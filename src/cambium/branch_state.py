@@ -1852,10 +1852,22 @@ def _reduce_artifact(state: BranchState, values: Mapping[str, Any]) -> BranchSta
             status = "integrated"
         elif kind in {"merge_committed", "merge_reconciled"}:
             status = "published"
+        child_result = child.result
+        if kind == "main_worktree_stale" and child_result is not None:
+            stale_files = _strings_value(values, "files_changed", "files")
+            stale_summary = _optional_string(values.get("summary"))
+            child_result = replace(
+                child_result,
+                files_changed=(
+                    stale_files if stale_files is not None else child_result.files_changed
+                ),
+                summary=stale_summary if stale_summary is not None else child_result.summary,
+            )
         child = replace(
             child,
             artifact_status=status,
             accepted_artifact_head=new_head or child.accepted_artifact_head,
+            result=child_result,
         )
         state = _replace_child(state, task_id, child)
         if kind == "child_integrated" and new_head is not None:
@@ -1880,7 +1892,12 @@ def _reduce_artifact(state: BranchState, values: Mapping[str, Any]) -> BranchSta
             worktree_head=new_head or artifacts.worktree_head,
             dirty=False if dirty is None else dirty,
         )
-    elif kind in {"child_integrated", "merge_committed", "merge_reconciled"}:
+    elif kind in {
+        "child_integrated",
+        "merge_committed",
+        "merge_reconciled",
+        "main_worktree_stale",
+    }:
         artifacts = replace(
             artifacts,
             accepted_integration_head=new_head or artifacts.accepted_integration_head,
@@ -1896,6 +1913,19 @@ def _reduce_artifact(state: BranchState, values: Mapping[str, Any]) -> BranchSta
     if kind == "worktree_salvaged":
         artifacts = replace(artifacts, dirty=True)
     state = replace(state, artifacts=artifacts)
+    if kind == "main_worktree_stale" and state.result is not None:
+        stale_files = _strings_value(values, "files_changed", "files")
+        stale_summary = _optional_string(values.get("summary"))
+        state = replace(
+            state,
+            result=replace(
+                state.result,
+                files_changed=(
+                    stale_files if stale_files is not None else state.result.files_changed
+                ),
+                summary=stale_summary if stale_summary is not None else state.result.summary,
+            ),
+        )
     state = _add_blocker(
         state,
         _optional_string(_value(values, "reason", "message"))
@@ -2038,6 +2068,7 @@ _GLOSSARY_KINDS = frozenset(
         "child_integrated",
         "join_invariant_failed",
         "merge_committed",
+        "main_worktree_stale",
         "merge_failed",
         "merge_reconciled",
         "merge_staging_prune_started",
@@ -2113,6 +2144,7 @@ def _handler_for(kind: str) -> Callable[[BranchState, Mapping[str, Any]], Branch
         "child_integrated",
         "join_invariant_failed",
         "merge_committed",
+        "main_worktree_stale",
         "merge_failed",
         "merge_reconciled",
         "worktree_salvaged",

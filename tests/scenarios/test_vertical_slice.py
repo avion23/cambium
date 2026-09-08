@@ -21,6 +21,7 @@ from pathlib import Path
 import pytest
 
 import cambium.supervisor as supervisor_module
+from cambium.state_view import load_state
 from cambium.supervisor import read_events, run_session
 
 pytestmark = pytest.mark.slow  # real worker subprocess spawn + real git merge
@@ -99,6 +100,93 @@ def test_vertical_slice_happy_path(tmp_path) -> None:
         "result",
         "exit",
     ]
+
+
+def test_publish_resynchronizes_clean_primary_main_worktree(tmp_path) -> None:
+    session_dir = tmp_path / "session"
+    scratch = session_dir / "scratch"
+    base = _make_scratch(scratch)
+
+    result = asyncio.run(run_session(session_dir, _spec(session_dir, write_marker=True)))
+
+    assert result.status == "succeeded"
+    assert result.merge_sha is not None and result.merge_sha != base
+    assert _show_main(scratch, "hello.txt") == "hello from the vertical slice\n// cambium-slice\n"
+    assert (scratch / "hello.txt").read_text() == _show_main(scratch, "hello.txt")
+    assert (
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(scratch),
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+                "--ignored=matching",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        == ""
+    )
+    events = read_events(session_dir)
+    assert not [event for event in events if event["kind"] == "main_worktree_stale"]
+
+
+@pytest.mark.parametrize("dirty_kind", ["staged", "unstaged", "untracked"])
+def test_publish_preserves_dirty_primary_and_reports_truthful_result(
+    tmp_path, dirty_kind: str
+) -> None:
+    session_dir = tmp_path / f"session-{dirty_kind}"
+    scratch = session_dir / "scratch"
+    base = _make_scratch(scratch)
+    caller_file = scratch / "caller.txt"
+    caller_content = f"caller {dirty_kind}\n"
+    if dirty_kind == "untracked":
+        caller_file.write_text(caller_content)
+    else:
+        (scratch / "hello.txt").write_text(caller_content)
+        if dirty_kind == "staged":
+            subprocess.run(["git", "-C", str(scratch), "add", "hello.txt"], check=True)
+
+    result = asyncio.run(run_session(session_dir, _spec(session_dir, write_marker=True)))
+
+    assert result.status == "succeeded"
+    assert result.merge_sha is not None
+    if dirty_kind == "untracked":
+        assert caller_file.read_text() == caller_content
+    else:
+        assert (scratch / "hello.txt").read_text() == caller_content
+        if dirty_kind == "staged":
+            staged = subprocess.run(
+                ["git", "-C", str(scratch), "diff", "--cached", "--", "hello.txt"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            assert caller_content in staged
+
+    stale_events = [
+        event for event in read_events(session_dir) if event["kind"] == "main_worktree_stale"
+    ]
+    assert len(stale_events) == 1
+    payload = stale_events[0]["payload"]
+    assert payload["primary_path"] == str(scratch.resolve())
+    assert payload["old"] == base
+    assert payload["new"] == result.merge_sha
+    assert payload["status"]
+    assert payload["files_changed"]
+    result_json = json.loads(
+        (session_dir / ".cambium" / "result.json").read_text(encoding="utf-8")
+    )
+    assert result_json["files_changed"] == payload["files_changed"]
+    assert result_json["summary"] == payload["summary"]
+    assert "content matches HEAD exactly" not in result_json["summary"]
+    inspected = load_state(session_dir, "slice-001")
+    assert inspected.result is not None
+    assert list(inspected.result.files_changed) == payload["files_changed"]
+    assert inspected.result.summary == payload["summary"]
 
 
 def test_worker_nonzero_exit_fails(tmp_path, monkeypatch) -> None:

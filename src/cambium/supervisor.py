@@ -1037,6 +1037,82 @@ def _status_line_is_fence(line: str) -> bool:
     return is_cache_artifact_path(path)
 
 
+@dataclass(frozen=True, slots=True)
+class _PrimaryWorktreeStatus:
+    """Bounded porcelain evidence for the repository's primary worktree."""
+
+    records: tuple[str, ...] = ()
+    paths: tuple[str, ...] = ()
+    error: str | None = None
+
+    @property
+    def dirty(self) -> bool:
+        return bool(self.records) or self.error is not None
+
+
+@dataclass(frozen=True, slots=True)
+class _PrimaryWorktreeSnapshot:
+    """Primary-main checkout state captured before a ref publication."""
+
+    path: Path
+    status: _PrimaryWorktreeStatus
+    branch: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _PrimaryWorktreeStale:
+    """Evidence that publication left the primary checkout intentionally stale."""
+
+    snapshot: _PrimaryWorktreeSnapshot
+    after: _PrimaryWorktreeStatus
+    reason: str
+
+
+def _parse_primary_worktree_status(output: str) -> _PrimaryWorktreeStatus:
+    """Parse bounded NUL-delimited porcelain status without losing path names."""
+    records: list[str] = []
+    paths: list[str] = []
+    fields = output.split("\0")
+    index = 0
+    while index < len(fields):
+        record = fields[index]
+        index += 1
+        if not record:
+            continue
+        if len(record) < 3:
+            records.append(_cap_utf8(record, MAX_ENVELOPE_FIELD_CHARS))
+            continue
+        code = record[:2]
+        path = record[3:]
+        if not path:
+            records.append(_cap_utf8(code, MAX_ENVELOPE_FIELD_CHARS))
+            continue
+        renamed_path: str | None = None
+        if "R" in code or "C" in code:
+            if index < len(fields) and fields[index]:
+                renamed_path = fields[index]
+                index += 1
+        display = f"{code} {path}"
+        if renamed_path is not None:
+            display += f" -> {renamed_path}"
+        records.append(_cap_utf8(display, MAX_ENVELOPE_FIELD_CHARS))
+        paths.append(path)
+        if renamed_path is not None:
+            paths.append(renamed_path)
+
+    return _PrimaryWorktreeStatus(
+        records=tuple(records[:MAX_ENVELOPE_ITEMS]),
+        paths=tuple(list(dict.fromkeys(paths))[:MAX_ENVELOPE_ITEMS]),
+    )
+
+
+def _primary_status_error(result: subprocess.CompletedProcess[str]) -> _PrimaryWorktreeStatus:
+    detail = (result.stderr + result.stdout).strip().replace("\n", " ")[:512]
+    return _PrimaryWorktreeStatus(
+        error=f"git status failed (rc={result.returncode}){': ' + detail if detail else ''}"
+    )
+
+
 def _discard_cache_artifacts(worktree: Path, status_lines: Sequence[str]) -> None:
     """Delete only cache paths Git just reported inside ``worktree``.
 
@@ -7156,6 +7232,179 @@ class _Runtime:
             return "worker_tree_dirty"
         return None
 
+    async def _primary_worktree_snapshot(self, repo: Path) -> _PrimaryWorktreeSnapshot | None:
+        """Capture the checked-out ``main`` worktree before ref publication."""
+        branch = await self._git_stdout(
+            repo, "symbolic-ref", "--quiet", "--short", "HEAD", check=False
+        )
+        if branch != "main":
+            return None
+        top_level = await self._git_stdout(repo, "rev-parse", "--show-toplevel", check=False)
+        primary = Path(top_level).resolve() if top_level is not None else Path(repo).resolve()
+        status = await self._git(
+            primary,
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignored=matching",
+            "-z",
+            check=False,
+        )
+        evidence = (
+            _parse_primary_worktree_status(status.stdout)
+            if status.returncode == 0
+            else _primary_status_error(status)
+        )
+        return _PrimaryWorktreeSnapshot(path=primary, status=evidence, branch=branch)
+
+    async def _primary_worktree_matches_old(
+        self, worktree: Path, old: str
+    ) -> tuple[bool, str | None]:
+        """Check the index, tracked files, and untracked files against ``old``."""
+        for args in (
+            ("diff", "--no-ext-diff", "--quiet", old, "--"),
+            ("diff", "--cached", "--no-ext-diff", "--quiet", old, "--"),
+        ):
+            result = await self._git(worktree, *args, check=False)
+            if result.returncode == 1:
+                return False, None
+            if result.returncode != 0:
+                detail = (result.stderr + result.stdout).strip().replace("\n", " ")[:512]
+                return False, f"git {args[0]} failed while checking {old}: {detail}"
+        untracked = await self._git(
+            worktree,
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "-z",
+            check=False,
+        )
+        if untracked.returncode != 0:
+            detail = (untracked.stderr + untracked.stdout).strip().replace("\n", " ")[:512]
+            return False, f"git ls-files failed while checking untracked files: {detail}"
+        return not any(untracked.stdout.split("\0")), None
+
+    async def _refresh_primary_worktree(
+        self,
+        snapshot: _PrimaryWorktreeSnapshot | None,
+        old: str,
+        new: str,
+    ) -> _PrimaryWorktreeStale | None:
+        """Refresh clean primary ``main`` files without reset or checkout.
+
+        ``publish_merge`` advances only the ref.  The primary checkout is
+        refreshed only when the snapshot and a second old-tree check prove that
+        no caller-owned state exists.  ``read-tree -m -u`` updates tracked files
+        and the index, but never runs destructive reset/checkout cleanup.
+        """
+        if snapshot is None:
+            return None
+        if snapshot.status.error is not None:
+            after = await self._primary_worktree_status(snapshot.path)
+            return _PrimaryWorktreeStale(snapshot, after, "status_failed_before_publish")
+        if snapshot.status.dirty:
+            after = await self._primary_worktree_status(snapshot.path)
+            return _PrimaryWorktreeStale(snapshot, after, "caller_changes")
+
+        branch = await self._git_stdout(
+            snapshot.path, "symbolic-ref", "--quiet", "--short", "HEAD", check=False
+        )
+        if branch != "main":
+            after = await self._primary_worktree_status(snapshot.path)
+            return _PrimaryWorktreeStale(snapshot, after, "primary_branch_changed")
+        matches_old, check_error = await self._primary_worktree_matches_old(snapshot.path, old)
+        if check_error is not None or not matches_old:
+            after = await self._primary_worktree_status(snapshot.path)
+            return _PrimaryWorktreeStale(
+                snapshot,
+                after,
+                (
+                    "refresh_check_failed"
+                    if check_error is not None
+                    else "caller_changes_after_snapshot"
+                ),
+            )
+        branch = await self._git_stdout(
+            snapshot.path, "symbolic-ref", "--quiet", "--short", "HEAD", check=False
+        )
+        if branch != "main":
+            after = await self._primary_worktree_status(snapshot.path)
+            return _PrimaryWorktreeStale(snapshot, after, "primary_branch_changed")
+
+        refreshed = await self._git(
+            snapshot.path, "read-tree", "-m", "-u", old, new, check=False
+        )
+        if refreshed.returncode != 0:
+            after = await self._primary_worktree_status(snapshot.path)
+            return _PrimaryWorktreeStale(snapshot, after, "refresh_failed")
+
+        after = await self._primary_worktree_status(snapshot.path)
+        if after.error is not None or after.dirty:
+            return _PrimaryWorktreeStale(snapshot, after, "refresh_left_worktree_dirty")
+        return None
+
+    async def _primary_worktree_status(self, worktree: Path) -> _PrimaryWorktreeStatus:
+        """Read bounded status evidence for a primary worktree."""
+        result = await self._git(
+            worktree,
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignored=matching",
+            "-z",
+            check=False,
+        )
+        if result.returncode != 0:
+            return _primary_status_error(result)
+        return _parse_primary_worktree_status(result.stdout)
+
+    def _record_primary_worktree_stale(
+        self, task_id: str, stale: _PrimaryWorktreeStale, old: str, new: str
+    ) -> dict[str, Any]:
+        """Overlay truthful primary-worktree evidence onto the retained result."""
+        paths = list(
+            dict.fromkeys([*stale.snapshot.status.paths, *stale.after.paths])
+        )[:MAX_ENVELOPE_ITEMS]
+        status_evidence = list(stale.after.records or stale.snapshot.status.records)
+        if not paths:
+            envelope = self._task_envelopes.get(task_id)
+            existing = envelope.get("files_changed") if envelope is not None else None
+            if isinstance(existing, list):
+                paths = [item for item in existing if isinstance(item, str)][
+                    :MAX_ENVELOPE_ITEMS
+                ]
+        status_text = "; ".join(status_evidence[:MAX_ENVELOPE_ITEMS])
+        if stale.after.error is not None:
+            status_text = stale.after.error
+        summary = _cap_utf8(
+            "main worktree is stale after publishing "
+            f"refs/heads/main {old[:12]} -> {new[:12]}; "
+            f"caller changes were preserved"
+            + (f" ({status_text})" if status_text else ""),
+            MAX_ENVELOPE_FIELD_CHARS,
+        )
+        envelope = self._task_envelopes.get(task_id)
+        if envelope is not None:
+            envelope["files_changed"] = list(paths)
+            envelope["summary"] = summary
+            if self._last_envelope is envelope:
+                self._last_envelope = envelope
+        return {
+            "primary_path": str(stale.snapshot.path),
+            "old": old,
+            "new": new,
+            "old_ref": f"refs/heads/main@{old}",
+            "new_ref": f"refs/heads/main@{new}",
+            "reason": stale.reason,
+            "status": status_evidence,
+            "status_before": list(stale.snapshot.status.records),
+            "status_evidence": status_evidence,
+            "files_changed": list(paths),
+            "summary": summary,
+            "dirty": True,
+        }
+
     # -- merge ---------------------------------------------------------------
 
     def _make_sequencer(
@@ -8156,6 +8405,7 @@ class _Runtime:
         merge_failed = False
         staging_tip: str | None = None
         current_main: str | None = None
+        primary_snapshot: _PrimaryWorktreeSnapshot | None = None
         self._merge_conflicts.pop(task_id, None)
         try:
             async with self._merge_lock:  # Unio single-writer: serialized merges
@@ -8213,6 +8463,7 @@ class _Runtime:
                 if hasattr(seq, "ensure_staging_clean") and not spec.get("_resolver_child"):
                     await asyncio.to_thread(seq.ensure_staging_clean, repo)
                     await self._flush_sequencer_events(seq, deferred_observers=deferred)
+                primary_snapshot = await self._primary_worktree_snapshot(repo)
                 await asyncio.to_thread(seq.publish_merge, repo, staging_tip, current_main)
                 ref_published = True
                 await self.emit(
@@ -8226,6 +8477,21 @@ class _Runtime:
                     _deferred_observers=deferred,
                 )
                 committed_persisted = True
+                if primary_snapshot is not None and staging_tip is not None:
+                    stale = await self._refresh_primary_worktree(
+                        primary_snapshot, current_main, staging_tip
+                    )
+                    if stale is not None:
+                        stale_payload = self._record_primary_worktree_stale(
+                            task_id, stale, current_main, staging_tip
+                        )
+                        await self.emit(
+                            "main_worktree_stale",
+                            task_id=task_id,
+                            generation=handle.generation,
+                            _deferred_observers=deferred,
+                            **stale_payload,
+                        )
                 parent_task_id = spec.get("parent_task_id")
                 if isinstance(parent_task_id, str) and staging_tip is not None:
                     self._accepted_integration_heads[parent_task_id] = staging_tip

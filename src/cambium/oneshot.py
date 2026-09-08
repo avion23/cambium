@@ -229,7 +229,17 @@ def _git_stdout(repo: Path, *args: str) -> str | None:
 
 
 def _primary_checkout_is_pristine(repo: Path) -> bool:
-    """Check that tracked primary-checkout files are unchanged before a run."""
+    """Check that no caller-owned primary-checkout state exists before a run."""
+    status = _git(
+        repo,
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--ignored=matching",
+        "-z",
+    )
+    if status.returncode != 0 or status.stdout:
+        return False
     return all(
         _git(repo, *args).returncode == 0
         for args in (
@@ -251,7 +261,8 @@ def _primary_checkout_matches_base(repo: Path, base_commit: str) -> bool:
 
 
 def _primary_checkout_has_untracked_conflict(repo: Path, target: str) -> bool:
-    """Refuse refresh when the target tree would overwrite an untracked path."""
+    """Refuse refresh whenever any caller-owned untracked path exists."""
+    del target
     status = _git(
         repo,
         "status",
@@ -260,21 +271,12 @@ def _primary_checkout_has_untracked_conflict(repo: Path, target: str) -> bool:
         "--ignored=matching",
         "-z",
     )
-    tree = _git(repo, "ls-tree", "-r", "--name-only", "-z", target)
-    if status.returncode != 0 or tree.returncode != 0:
+    if status.returncode != 0:
         return True
-    target_paths = tuple(path for path in tree.stdout.split("\0") if path)
     for record in status.stdout.split("\0"):
         if len(record) < 3 or record[:2] not in {"??", "!!"}:
             continue
-        path = record[3:].rstrip("/")
-        if any(
-            path == target_path
-            or path.startswith(f"{target_path}/")
-            or target_path.startswith(f"{path}/")
-            for target_path in target_paths
-        ):
-            return True
+        return True
     return False
 
 
