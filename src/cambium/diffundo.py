@@ -2736,10 +2736,10 @@ class Diffundo:
         health. Providers in cooldown, OPEN, DISABLED, or
         rate-limited are skipped by the selection filter.
         An explicit ``primary_provider`` is strict for the task until the
-         existing hard-failure fallback path serves a replacement. A pinned
-         ``model`` is strict unless this request explicitly sets
-         ``allow_model_substitution``; provider configuration alone never
-         authorizes a task to switch models. When every tier provider is
+        existing hard-failure fallback path serves a replacement. A pinned
+        ``model`` is strict unless this request explicitly sets
+        ``allow_model_substitution``; provider configuration alone never
+        authorizes a task to switch models. When every tier provider is
         unavailable the dispatch pauses on an ``asyncio.Event`` and a recovery
         monitor wakes it (D8f); if nothing recovers within the bounded pause
         window, raises ``AllProvidersFailed``. ``max_call_budget_s`` can impose
@@ -2848,13 +2848,7 @@ class Diffundo:
                         lease is not None
                         and lease.provider == provider.name
                         and lease.model == provider.model
-                        and (
-                            exc.is_real_death
-                            or (
-                                exc.outcome is ProviderOutcome.TIMEOUT
-                                and provider.name == self._pinned_provider
-                            )
-                        )
+                        and exc.is_real_death
                     ):
                         # A lease keeps a healthy incumbent sticky, but a
                         # terminally dead holder no longer owns the semantic
@@ -2865,12 +2859,17 @@ class Diffundo:
                     tried.append(provider.name)
                     last_error = exc
                     pinned_fallback = (
-                        self._pinned_provider is not None
-                        and provider.name == self._pinned_provider
-                        and (exc.is_real_death or exc.outcome is ProviderOutcome.TIMEOUT)
+                        exc.is_real_death
+                        and (
+                            (
+                                self._pinned_provider is not None
+                                and provider.name == self._pinned_provider
+                            )
+                            or (model is not None and allow_model_substitution)
+                        )
                     )
                     if pinned_fallback:
-                        fallback_origin = self._pinned_provider
+                        fallback_origin = provider.name
                         existing = {item.name for item in pending}
                         if existing:
                             fallback_triggered = True
@@ -3152,9 +3151,13 @@ class Diffundo:
             # ``primary_provider`` is a task pin, not a routing preference.
             # Do not spend against a sibling (including a different model)
             # before the pinned provider has produced a hard-failure fallback.
-            candidates = [
+            pinned = [
                 provider for provider in candidates if provider.name == self._pinned_provider
             ]
+            if pinned:
+                candidates = pinned
+            elif self._pinned_provider_is_waiting():
+                candidates = []
         requested_model = model
         if isinstance(requested_model, str) and requested_model:
             exact = [provider for provider in candidates if provider.model == requested_model]
@@ -3165,8 +3168,71 @@ class Diffundo:
                 and provider.model != requested_model
                 and provider.allow_model_substitution
             ]
-            candidates = [*exact, *substitutes]
+            if exact:
+                # Keep the semantic branch on the requested model. A sibling
+                # may serve only after a hard endpoint failure is handled by
+                # ``call``; placing it in ``pending`` would silently switch
+                # on timeout, cooldown, or rate limiting.
+                candidates = exact
+            elif self._strict_model_is_waiting(tier, requested_model, request=request):
+                # The exact lane is temporarily unavailable. Let the bounded
+                # recovery wait run instead of treating a soft failure as a
+                # permission to spend on a different model.
+                candidates = []
+            else:
+                candidates = substitutes
         return candidates
+
+    def _pinned_provider_is_waiting(self) -> bool:
+        """Whether the pinned provider is temporarily unavailable."""
+        if self._pinned_provider is None:
+            return False
+        if self._pinned_provider in self._terminal_death_providers:
+            return False
+        status = self.status(self._pinned_provider)
+        return status in {
+            ProviderStatus.OPEN,
+            ProviderStatus.COOLDOWN,
+            ProviderStatus.HALF_OPEN,
+            ProviderStatus.RATE_LIMITED,
+        }
+
+    def _strict_model_is_waiting(
+        self,
+        tier: ProviderTier,
+        model: str,
+        *,
+        request: Any | None,
+    ) -> bool:
+        """Whether a matching model lane is temporarily unavailable."""
+        provider_satisfies_request = None
+        if request is not None:
+            from .routing import provider_satisfies_request as satisfies_request
+
+            provider_satisfies_request = satisfies_request
+        for runtime in self._runtimes:
+            provider = runtime.provider
+            if (
+                provider.tier is not tier
+                or not provider.enabled
+                or provider.model != model
+                or provider.name in self._terminal_death_providers
+            ):
+                continue
+            if (
+                provider_satisfies_request is not None
+                and not provider_satisfies_request(provider, request)
+            ):
+                continue
+            status = self.status(provider.name)
+            if status in {
+                ProviderStatus.OPEN,
+                ProviderStatus.COOLDOWN,
+                ProviderStatus.HALF_OPEN,
+                ProviderStatus.RATE_LIMITED,
+            }:
+                return True
+        return False
 
     def _candidates_unleased(
         self,
@@ -3182,9 +3248,11 @@ class Diffundo:
         When ``model`` is pinned, providers in the same tier that declare a
         different model are kept as ordered fallback candidates behind the
         strict model matches. ``_candidates`` admits those substitutes only
-        when the request explicitly authorizes substitution and the sibling's
-        provider-global opt-in is true. If no provider declares the pinned
-        model, the pin is a configuration error and no candidate is returned.
+        after the exact lane has hard-failed or no exact lane is temporarily
+        waiting, when the request explicitly authorizes substitution and the
+        sibling's provider-global opt-in is true. If no provider declares the
+        pinned model, the pin is a configuration error and no candidate is
+        returned.
         """
         now = time.monotonic()
         eligible: list[ProviderConfig] = []

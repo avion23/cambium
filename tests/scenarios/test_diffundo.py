@@ -338,7 +338,7 @@ def test_pinned_death_stays_on_sibling_on_next_call() -> None:
         healthy.close()
 
 
-def test_pinned_timeout_falls_back_to_sibling_and_records_origin() -> None:
+def test_pinned_timeout_stays_on_pinned_lane() -> None:
     pinned = FakeServer([(200, _ok_payload("late", model="m-pinned"), 0.1)])
     sibling = FakeServer([(200, _ok_payload("served by sibling", model="m-sibling"), 0.0)])
     router = Diffundo(
@@ -357,11 +357,12 @@ def test_pinned_timeout_falls_back_to_sibling_and_records_origin() -> None:
         pause_timeout_s=0.01,
     )
     try:
-        result = asyncio.run(router.call(ProviderTier.FAST, PROMPT, model="m-pinned"))
-        assert result.provider == "p_sibling"
-        assert result.fell_back_from == "p_timeout"
+        with pytest.raises(AllProvidersFailed) as raised:
+            asyncio.run(router.call(ProviderTier.FAST, PROMPT, model="m-pinned"))
+        error = cast(ProviderError, raised.value.last_error)
+        assert error.outcome is ProviderOutcome.TIMEOUT
         assert len(pinned.calls) == 1
-        assert len(sibling.calls) == 1
+        assert sibling.calls == []
         assert router.health("p_timeout") is HealthState.COOLDOWN
     finally:
         pinned.close()
@@ -762,10 +763,9 @@ def test_model_pin_does_not_authorize_provider_global_substitution() -> None:
         sibling.close()
 
 
-def test_model_pin_unavailable_at_selection_falls_through_to_sibling() -> None:
-    """An explicitly substitution-enabled sibling remains eligible while the
-    exact model lane is in cooldown."""
-    bad = FakeServer([(500, _error_payload("boom"), 0.0)])
+def test_model_pin_unavailable_at_selection_blocks_sibling_substitution() -> None:
+    """A cooling exact model lane must not silently switch models."""
+    bad = FakeServer([(429, _error_payload("busy"), 0.0, {"Retry-After": "60"})])
     sibling = FakeServer([(200, _ok_payload("sibling served", model="m-other"), 0.0)])
     router = Diffundo(
         (
@@ -781,29 +781,31 @@ def test_model_pin_unavailable_at_selection_falls_through_to_sibling() -> None:
         pause_timeout_s=0.01,
     )
     try:
-        first = asyncio.run(
-            router.call(
-                ProviderTier.FAST,
-                PROMPT,
-                model="m2",
-                allow_model_substitution=True,
+        with pytest.raises(AllProvidersFailed) as raised:
+            asyncio.run(
+                router.call(
+                    ProviderTier.FAST,
+                    PROMPT,
+                    model="m2",
+                    allow_model_substitution=True,
+                )
             )
-        )
-        assert first.provider == "p_other"
+        error = cast(ProviderError, raised.value.last_error)
+        assert error.outcome is ProviderOutcome.QUOTA
         assert len(bad.calls) == 1
-        assert len(sibling.calls) == 1
-        # p_m2 is in COOLDOWN; the next selection relaxes straight to the sibling.
-        second = asyncio.run(
-            router.call(
-                ProviderTier.FAST,
-                PROMPT,
-                model="m2",
-                allow_model_substitution=True,
+        assert sibling.calls == []
+
+        with pytest.raises(AllProvidersFailed):
+            asyncio.run(
+                router.call(
+                    ProviderTier.FAST,
+                    PROMPT,
+                    model="m2",
+                    allow_model_substitution=True,
+                )
             )
-        )
-        assert second.provider == "p_other"
-        assert len(bad.calls) == 1  # cooldown skipped the strict match
-        assert len(sibling.calls) == 2
+        assert len(bad.calls) == 1
+        assert sibling.calls == []
     finally:
         bad.close()
         sibling.close()
