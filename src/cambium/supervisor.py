@@ -1037,6 +1037,16 @@ def _status_line_is_fence(line: str) -> bool:
     return is_cache_artifact_path(path)
 
 
+def _porcelain_path(line: str) -> str:
+    """Return the path portion of one v1 porcelain status line."""
+    if len(line) < 4 or line[2] != " ":
+        return ""
+    path = line[3:].strip()
+    if line[:2] in {"R ", "C "} and " -> " in path:
+        path = path.rsplit(" -> ", 1)[-1]
+    return path.strip('"')[:256]
+
+
 def _discard_cache_artifacts(worktree: Path, status_lines: Sequence[str]) -> None:
     """Delete only cache paths Git just reported inside ``worktree``.
 
@@ -2536,6 +2546,7 @@ class _Runtime:
         self._merge_lock = asyncio.Lock()
         self._rid = 0
         self._last_envelope: dict[str, Any] | None = None
+        self._primary_worktree_states: dict[str, dict[str, Any]] = {}
         # Dynamic child admission state (implementation-plan step 2).
         self._session_tasks: list[dict[str, Any]] = []
         # Each proposal is tagged with the generation that emitted it. A
@@ -3004,6 +3015,144 @@ class _Runtime:
             start_new_session=True,
         )
         return result.stdout if result.returncode == 0 else b""
+
+    async def _resync_primary_worktree(
+        self,
+        repo: Path,
+        old_ref: str,
+        new_ref: str,
+        *,
+        task_id: str,
+        generation: int,
+        deferred_observers: list[tuple[dict[str, Any], bool]],
+    ) -> None:
+        """Refresh the checked-out main worktree without touching caller edits.
+
+        ``publish_merge`` advances only ``refs/heads/main``. A checked-out
+        primary worktree therefore needs a bounded index/tree refresh, but
+        only when its tracked tree still matches the old published ref. Any
+        caller-owned delta or untracked collision is left in place and made
+        explicit through ``main_worktree_stale``.
+        """
+        state: dict[str, Any] = {
+            "repo": str(repo),
+            "old": old_ref,
+            "new": new_ref,
+            "resynced": False,
+            "stale": False,
+            "dirty_paths": [],
+        }
+        self._primary_worktree_states[task_id] = state
+
+        async def stale(reason: str, lines: Sequence[str] = ()) -> None:
+            paths = [path for line in lines if (path := _porcelain_path(line))][:32]
+            state.update(
+                {
+                    "stale": True,
+                    "reason": reason,
+                    "dirty_paths": paths,
+                    "worktree_head": old_ref,
+                }
+            )
+            await self.emit(
+                "main_worktree_stale",
+                task_id=task_id,
+                repo=str(repo),
+                old=old_ref,
+                new=new_ref,
+                reason=reason,
+                dirty=True,
+                clean=False,
+                dirty_paths=paths,
+                worktree_head=old_ref,
+                generation=generation,
+                _deferred_observers=deferred_observers,
+            )
+
+        try:
+            branch = await self._git_stdout(
+                repo, "symbolic-ref", "--quiet", "--short", "HEAD", check=False
+            )
+            if branch != "main":
+                await stale("branch")
+                return
+            head = await self._git_stdout(repo, "rev-parse", "HEAD^{commit}", check=False)
+            if head != new_ref:
+                await stale("head_moved")
+                return
+            status = await self._git(
+                repo,
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+                "--ignored=matching",
+                check=False,
+            )
+            if status.returncode != 0:
+                await stale("status_failed")
+                return
+            status_lines = status.stdout.splitlines()
+            tracked_diff = await self._git(
+                repo,
+                "diff",
+                "--no-ext-diff",
+                "--quiet",
+                old_ref,
+                "--",
+                check=False,
+            )
+            cached_diff = await self._git(
+                repo,
+                "diff",
+                "--cached",
+                "--no-ext-diff",
+                "--quiet",
+                old_ref,
+                "--",
+                check=False,
+            )
+            if tracked_diff.returncode not in (0, 1) or cached_diff.returncode not in (0, 1):
+                await stale("diff_failed", status_lines)
+                return
+            if tracked_diff.returncode == 1 or cached_diff.returncode == 1:
+                await stale("dirty", status_lines)
+                return
+
+            target_tree = await self._git(
+                repo, "ls-tree", "-r", "--name-only", new_ref, check=False
+            )
+            if target_tree.returncode != 0:
+                await stale("target_tree_failed", status_lines)
+                return
+            tracked_paths = tuple(target_tree.stdout.splitlines())
+            for line in status_lines:
+                if line[:2] not in {"??", "!!"}:
+                    continue
+                path = _porcelain_path(line).rstrip("/")
+                if path and any(
+                    target == path or target.startswith(f"{path}/")
+                    for target in tracked_paths
+                ):
+                    await stale("untracked_conflict", status_lines)
+                    return
+
+            refreshed = await self._git(
+                repo, "read-tree", "-m", "-u", "main", check=False
+            )
+            if refreshed.returncode != 0:
+                await stale("read_tree_failed", status_lines)
+                return
+            state.update(
+                {
+                    "resynced": True,
+                    "worktree_head": new_ref,
+                    "dirty_paths": [
+                        path for line in status_lines if (path := _porcelain_path(line))
+                    ][:32],
+                }
+            )
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            await stale("resync_failed")
 
     def _retain_salvage_ref(self, task_id: str, salvage_ref: str) -> None:
         self._salvage_refs[task_id] = salvage_ref
@@ -8233,6 +8382,14 @@ class _Runtime:
                     _deferred_observers=deferred,
                 )
                 committed_persisted = True
+                await self._resync_primary_worktree(
+                    repo,
+                    current_main,
+                    staging_tip,
+                    task_id=task_id,
+                    generation=handle.generation,
+                    deferred_observers=deferred,
+                )
                 parent_task_id = spec.get("parent_task_id")
                 if isinstance(parent_task_id, str) and staging_tip is not None:
                     self._accepted_integration_heads[parent_task_id] = staging_tip
@@ -9249,6 +9406,42 @@ def _build_session_result(
         unified_diff = ""
         diff_truncated = False
         summary = ""
+    stale_states = [
+        runtime._primary_worktree_states.get(result.task_id)
+        for result in results
+    ]
+    stale_states = [
+        state
+        for state in stale_states
+        if isinstance(state, dict) and state.get("stale") is True
+    ]
+    if stale_states:
+        stale_paths = tuple(
+            path
+            for state in stale_states
+            for path in state.get("dirty_paths", ())
+            if isinstance(path, str) and path
+        )
+        if isinstance(files_changed, (list, tuple)):
+            files_changed = tuple(dict.fromkeys((*files_changed, *stale_paths)))
+        reason = ", ".join(
+            sorted(
+                {
+                    str(state.get("reason"))
+                    for state in stale_states
+                    if state.get("reason")
+                }
+            )
+        ) or "unknown"
+        if "content matches HEAD exactly" in summary:
+            summary = summary.replace(
+                "content matches HEAD exactly",
+                "worker worktree content matches HEAD exactly",
+            )
+        note = f"primary worktree is stale ({reason}); caller-owned edits were preserved"
+        if stale_paths:
+            note += f": {', '.join(stale_paths[:8])}"
+        summary = f"{summary.rstrip()} | {note}" if summary.strip() else note
     return Result(
         status=status,
         exit_code=EXIT_CODES[status],
