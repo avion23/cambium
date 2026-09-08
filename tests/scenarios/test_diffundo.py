@@ -391,6 +391,102 @@ def test_pinned_429_retry_after_does_not_trigger_fallback() -> None:
         sibling.close()
 
 
+def test_explicit_provider_pin_does_not_substitute_after_transient_failure() -> None:
+    pinned = FakeServer([(429, _error_payload("busy"), 0.0, {"Retry-After": "60"})])
+    sibling = FakeServer([(200, _ok_payload("must not serve", model="m-luna"), 0.0)])
+    router = Diffundo(
+        (
+            _config("p_glm", pinned, "K_GLM", model="m-glm"),
+            _config(
+                "p_luna",
+                sibling,
+                "K_LUNA",
+                model="m-luna",
+                allow_model_substitution=True,
+            ),
+        ),
+        primary_provider="p_glm",
+        pause_timeout_s=0.01,
+    )
+    try:
+        with pytest.raises(AllProvidersFailed) as raised:
+            asyncio.run(
+                router.call(
+                    ProviderTier.FAST,
+                    PROMPT,
+                    model="m-glm",
+                    allow_model_substitution=True,
+                )
+            )
+        error = cast(ProviderError, raised.value.last_error)
+        assert error.outcome is ProviderOutcome.QUOTA
+        assert sibling.calls == []
+    finally:
+        pinned.close()
+        sibling.close()
+
+
+def test_explicit_provider_pin_blocks_healthy_different_model_substitution() -> None:
+    pinned = FakeServer([(200, _ok_payload("glm", model="m-glm"), 0.0)])
+    sibling = FakeServer([(200, _ok_payload("must not serve", model="m-luna"), 0.0)])
+    router = Diffundo(
+        (
+            _config("p_glm", pinned, "K_GLM_HEALTHY", model="m-glm"),
+            _config(
+                "p_luna",
+                sibling,
+                "K_LUNA_HEALTHY",
+                model="m-luna",
+                allow_model_substitution=True,
+            ),
+        ),
+        primary_provider="p_glm",
+        pause_timeout_s=0.01,
+    )
+    try:
+        result = asyncio.run(
+            router.call(
+                ProviderTier.FAST,
+                PROMPT,
+                model="m-glm",
+                allow_model_substitution=True,
+            )
+        )
+        assert result.provider == "p_glm"
+        assert result.model == "m-glm"
+        assert sibling.calls == []
+    finally:
+        pinned.close()
+        sibling.close()
+
+
+def test_hard_failure_fallback_excludes_cooldown_candidates() -> None:
+    dead = FakeServer([(503, _error_payload("endpoint unavailable"), 0.0)])
+    cooldown = FakeServer([(200, _ok_payload("must not serve", model="m-cooldown"), 0.0)])
+    healthy = FakeServer([(200, _ok_payload("healthy fallback", model="m-healthy"), 0.0)])
+    router = Diffundo(
+        (
+            _config("p_dead", dead, "K_DEAD", model="m-glm"),
+            _config("p_cooldown", cooldown, "K_COOLDOWN", model="m-cooldown"),
+            _config("p_healthy", healthy, "K_HEALTHY", model="m-healthy"),
+        ),
+        primary_provider="p_dead",
+        pause_timeout_s=0.01,
+    )
+    cooldown_runtime = router._runtime("p_cooldown")
+    cooldown_runtime.health = HealthState.COOLDOWN
+    cooldown_runtime.cooldown_until = time.monotonic() + 60.0
+    try:
+        result = asyncio.run(router.call(ProviderTier.FAST, PROMPT, model="m-glm"))
+        assert result.provider == "p_healthy"
+        assert result.fell_back_from == "p_dead"
+        assert cooldown.calls == []
+    finally:
+        dead.close()
+        cooldown.close()
+        healthy.close()
+
+
 def test_pinned_endpoint_death_without_alternative_remains_fatal() -> None:
     dead = FakeServer([(503, _error_payload("server_error"), 0.0)])
     router = Diffundo(

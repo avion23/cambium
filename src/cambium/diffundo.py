@@ -2656,12 +2656,13 @@ class Diffundo:
         self._primary_provider: str | None = None
         if primary_provider is not None:
             # Supervisor-level admission balancing (solution C) presets the
-            # per-subagent sticky primary from the task's assigned provider;
-            # an absent name falls back to the seeded first pick below.
-            for provider in self._providers:
-                if provider.name == primary_provider:
-                    self._primary_provider = provider.name
-                    break
+            # task's explicit provider pin. An absent name must not silently
+            # fall back to the seeded first pick below.
+            if not any(provider.name == primary_provider for provider in self._providers):
+                raise ValueError(
+                    f"primary provider {primary_provider!r} is not configured"
+                )
+            self._primary_provider = primary_provider
         self._pinned_provider = self._primary_provider
         self._fallback_origin: str | None = None
         self._active_tier: ProviderTier | None = None
@@ -2734,9 +2735,11 @@ class Diffundo:
         remain request-level signals for the caller and do not alter provider
         health. Providers in cooldown, OPEN, DISABLED, or
         rate-limited are skipped by the selection filter.
-        A pinned ``model`` is strict unless this request explicitly sets
-        ``allow_model_substitution``; provider configuration alone never
-        authorizes a task to switch models. When every tier provider is
+        An explicit ``primary_provider`` is strict for the task until the
+         existing hard-failure fallback path serves a replacement. A pinned
+         ``model`` is strict unless this request explicitly sets
+         ``allow_model_substitution``; provider configuration alone never
+         authorizes a task to switch models. When every tier provider is
         unavailable the dispatch pauses on an ``asyncio.Event`` and a recovery
         monitor wakes it (D8f); if nothing recovers within the bounded pause
         window, raises ``AllProvidersFailed``. ``max_call_budget_s`` can impose
@@ -3144,6 +3147,13 @@ class Diffundo:
         elif self._fallback_origin is not None:
             candidates = [
                 provider for provider in candidates if provider.name != self._fallback_origin
+            ]
+        elif self._pinned_provider is not None:
+            # ``primary_provider`` is a task pin, not a routing preference.
+            # Do not spend against a sibling (including a different model)
+            # before the pinned provider has produced a hard-failure fallback.
+            candidates = [
+                provider for provider in candidates if provider.name == self._pinned_provider
             ]
         requested_model = model
         if isinstance(requested_model, str) and requested_model:
