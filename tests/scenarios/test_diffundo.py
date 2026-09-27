@@ -1407,6 +1407,40 @@ def test_duplicate_half_open_probe_rejection_is_benign() -> None:
     assert list(runtime.outcomes) == [True]
 
 
+def test_successful_attempt_without_deadline_passes_unbounded_transport(monkeypatch) -> None:
+    provider = ProviderConfig(
+        name="p_no_deadline",
+        tier=ProviderTier.FAST,
+        base_url="http://127.0.0.1:1",
+        api_key_env="K_NO_DEADLINE",
+        api_key="sk-test-no-deadline",
+        max_retries=0,
+    )
+    router = Diffundo((provider,))
+    observed_deadlines: list[float | None] = []
+
+    async def successful_post(
+        _self: Diffundo,
+        current_provider: ProviderConfig,
+        _prompt: dict[str, Any],
+        *,
+        timeout_s: float,
+        deadline: float | None,
+        on_delta: Any = None,
+    ) -> _RawResponse:
+        del timeout_s, on_delta
+        assert current_provider is provider
+        observed_deadlines.append(deadline)
+        return _RawResponse(_ok_payload("done"), 0.01)
+
+    monkeypatch.setattr(Diffundo, "_post_with_deadline", successful_post)
+
+    result = asyncio.run(router._quota_wrapped_attempt(provider, PROMPT))
+
+    assert result.content == "done"
+    assert observed_deadlines == [None]
+
+
 def test_breaker_three_failures_put_provider_in_cooldown_and_skip() -> None:
     flaky = FakeServer([(500, _error_payload("intermittent"), 0.0)])
     good = FakeServer([(200, _ok_payload("good"), 0.0)])
