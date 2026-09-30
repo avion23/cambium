@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from . import oneshot, supervisor
+from .jsonutil import reject_duplicate_keys, reject_json_constant
 from .oneshot import OneShotConfig, SessionMode
 from .results import ROOT_RESULT_KEYS, Result
 from .store import EventStore, StoreError, iter_event_pages
@@ -829,18 +830,20 @@ class InteractiveSession:
         if strict:
             try:
                 from .ipc import MAX_LINE_BYTES
-                from .worker import (
-                    _reject_duplicate_pairs,
-                    _reject_json_constant,
-                    _validate_epoch_checkpoint_data,
-                )
+                from .worker import _validate_epoch_checkpoint_data
 
                 if checkpoint.stat().st_size > MAX_LINE_BYTES * 4:
                     return None
                 checkpoint_data = json.loads(
                     checkpoint.read_text(encoding="utf-8"),
-                    object_pairs_hook=_reject_duplicate_pairs,
-                    parse_constant=_reject_json_constant,
+                    object_pairs_hook=reject_duplicate_keys(
+                        lambda _key: ValueError("checkpoint contains duplicate JSON fields")
+                    ),
+                    parse_constant=reject_json_constant(
+                        lambda value: ValueError(
+                            f"checkpoint contains non-standard JSON constant {value!r}"
+                        )
+                    ),
                 )
                 validated = _validate_epoch_checkpoint_data(
                     checkpoint_data,

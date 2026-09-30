@@ -50,6 +50,7 @@ from .auth import (
     effective_home,
     validate_provider_id,
 )
+from .jsonutil import reject_json_constant
 from .provider_config import CODEX_CHATGPT_PROFILE, is_loopback_host
 
 OAUTH_VERSION = 1
@@ -289,10 +290,6 @@ def validate_issuer(value: str) -> str:
     return value
 
 
-def _reject_json_constant(_value: str) -> Any:
-    raise OAuthSchemaError("oauth store contains an invalid JSON constant")
-
-
 def _check_duplicate_object(value: object, context: str) -> None:
     if isinstance(value, _JSONObject) and value.duplicate_keys:
         raise OAuthSchemaError(f"{context} contains duplicate JSON fields")
@@ -384,7 +381,9 @@ def parse_document(data: bytes) -> OAuthDocument:
         raw = json.loads(
             text,
             object_pairs_hook=_JSONObject,
-            parse_constant=_reject_json_constant,
+            parse_constant=reject_json_constant(
+                lambda _value: OAuthSchemaError("oauth store contains an invalid JSON constant")
+            ),
         )
     except OAuthSchemaError:
         raise
@@ -1181,11 +1180,14 @@ def import_codex_cli_session(path: str | Path | None = None) -> OAuthDoc:
     except OSError as exc:
         raise OAuthError(f"could not read the codex cli session: {exc}") from exc
 
-    def _reject_constant(_value: str) -> Any:
-        raise OAuthError("codex cli session contains an invalid JSON constant")
-
     try:
-        raw = json.loads(raw_text, object_pairs_hook=_JSONObject, parse_constant=_reject_constant)
+        raw = json.loads(
+            raw_text,
+            object_pairs_hook=_JSONObject,
+            parse_constant=reject_json_constant(
+                lambda _value: OAuthError("codex cli session contains an invalid JSON constant")
+            ),
+        )
     except json.JSONDecodeError as exc:
         raise OAuthError("codex cli session is not valid JSON") from exc
     if not isinstance(raw, Mapping):

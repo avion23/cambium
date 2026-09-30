@@ -107,6 +107,7 @@ from .architectus import ActionKind, ArchitectusCore
 from .auth import MIN_API_KEY_BYTES, AuthStore, oauth_env_suffix, scrub_environment
 from .conversations import ConversationStore, ConversationStoreError
 from .ipc import MAX_LINE_BYTES, encode_message, write_frame
+from .jsonutil import reject_duplicate_keys, reject_json_constant
 from .merge import MergeConflictError, MergeSequencer
 from .oauth import (
     DEFAULT_REFRESH_MARGIN_S,
@@ -211,7 +212,7 @@ EventSink = Callable[[dict[str, Any]], None | Awaitable[None]]
 _DEFAULT_SESSION_KIND = TaskKind.FEATURE.value
 
 
-def make_request_id(seq: int) -> str:
+def make_sequenced_request_id(seq: int) -> str:
     """Monotonic-ish request id. Not a ULID (no deps in the slice)."""
     return f"{time.time_ns():x}-{seq:04x}"
 
@@ -655,21 +656,6 @@ def _load_epoch_checkpoint_messages(
     return loaded
 
 
-def _reject_duplicate_checkpoint_pairs(
-    pairs: list[tuple[str, Any]],
-) -> dict[str, Any]:
-    values: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in values:
-            raise ValueError("checkpoint contains duplicate JSON fields")
-        values[key] = value
-    return values
-
-
-def _reject_checkpoint_json_constant(value: str) -> object:
-    raise ValueError("checkpoint contains non-standard JSON constant")
-
-
 def _load_epoch_checkpoint_data(
     session_dir: Path, task_id: str, checkpoint_ref: str
 ) -> dict[str, Any]:
@@ -679,8 +665,12 @@ def _load_epoch_checkpoint_data(
             raise ValueError("checkpoint exceeds the size cap")
         data = json.loads(
             path.read_text(encoding="utf-8"),
-            object_pairs_hook=_reject_duplicate_checkpoint_pairs,
-            parse_constant=_reject_checkpoint_json_constant,
+            object_pairs_hook=reject_duplicate_keys(
+                lambda _key: ValueError("checkpoint contains duplicate JSON fields")
+            ),
+            parse_constant=reject_json_constant(
+                lambda _value: ValueError("checkpoint contains non-standard JSON constant")
+            ),
         )
     except (OSError, ValueError) as exc:
         raise ValueError("checkpoint unreadable") from exc
@@ -3338,7 +3328,7 @@ class ArchitectusAdmissionPort:
             self._seq += 1
             proposals.append(
                 {
-                    "request_id": make_request_id(self._seq),
+                    "request_id": make_sequenced_request_id(self._seq),
                     "parent_task_id": node.parent_task_id,
                     "child_task_id": task_id,
                     "kind": node.kind.value,
@@ -3695,7 +3685,7 @@ class _Runtime:
 
     def _next_rid(self) -> str:
         self._rid += 1
-        return make_request_id(self._rid)
+        return make_sequenced_request_id(self._rid)
 
     async def emit(
         self,
