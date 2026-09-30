@@ -472,12 +472,16 @@ def load_jsonl(path: str | Path) -> list[dict[str, Any]]:
     """
     dataset_path = Path(path)
     try:
-        lines = dataset_path.read_text().splitlines()
+        lines = dataset_path.read_bytes().splitlines()
     except OSError as exc:
         raise DatasetError(f"cannot read dataset {dataset_path}: {exc}") from exc
 
     records: list[dict[str, Any]] = []
-    for line_no, line in enumerate(lines, start=1):
+    for line_no, raw_line in enumerate(lines, start=1):
+        try:
+            line = raw_line.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise DatasetError(f"{dataset_path}:{line_no}: invalid text: {exc}") from exc
         if not line.strip():
             continue
         try:
