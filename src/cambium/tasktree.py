@@ -39,7 +39,7 @@ from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any
 
-from .cli import _SafeArgumentParser
+from .cli_support import _SafeArgumentParser
 
 # Build-time per-parent fan-out bound (I2.3). This is NOT the session-wide
 # parallel-worker cap of the same name: per architecture §3.7 I2.3 that cap
