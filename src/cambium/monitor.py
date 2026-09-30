@@ -397,9 +397,7 @@ async def monitor_session_async(
     state = ObservabilityState()
     event_cursor = EventCursor()
     try:
-        snapshot_positions = (
-            snapshot_event_positions(session) if once or json_output else None
-        )
+        snapshot_positions = snapshot_event_positions(session) if once or json_output else None
     except (OSError, StoreError, ValueError) as exc:
         print(f"cambium monitor: {exc}", file=sys.stderr)
         return 1

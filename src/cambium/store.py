@@ -558,9 +558,7 @@ def _iter_jsonl_event_pages(
 
                 seq = event["seq"]
                 if seq <= previous_seq:
-                    raise _event_store_error(
-                        path, f"event sequence is not increasing at seq {seq}"
-                    )
+                    raise _event_store_error(path, f"event sequence is not increasing at seq {seq}")
                 previous_seq = seq
                 event_id = event.get("event_id")
                 if event_id is not None:
@@ -625,9 +623,7 @@ def _iter_sqlite_event_pages(
 
                 seq = event["seq"]
                 if seq <= previous_seq:
-                    raise _event_store_error(
-                        path, f"event sequence is not increasing at seq {seq}"
-                    )
+                    raise _event_store_error(path, f"event sequence is not increasing at seq {seq}")
                 previous_seq = seq
                 event_id = event.get("event_id")
                 if event_id is not None:

@@ -273,9 +273,7 @@ def test_writes_invalidate_earlier_verification(
     )
     events = [verification]
     if checkpoint:
-        events.append(
-            _event("context_checkpoint", {"checkpoint_ref": "task/epoch-001-ref.json"})
-        )
+        events.append(_event("context_checkpoint", {"checkpoint_ref": "task/epoch-001-ref.json"}))
     events.append(
         _event("tool_event", {"tool": "write_file", "cmd": _write_cmd("a.py"), "ok": True})
     )

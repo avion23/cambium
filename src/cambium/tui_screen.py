@@ -1428,9 +1428,7 @@ class Transcript:
     def _remember_tool_activity(self, tool: Any, duration: int | float | None) -> None:
         self._tool_count += 1
         self._turn_tool_count += 1
-        self._last_tool_name = (
-            _safe_bounded_text(tool, 72) or "tool"
-        )
+        self._last_tool_name = _safe_bounded_text(tool, 72) or "tool"
         self._last_tool_duration_ms = duration
 
     def _clear_tool_failure_notice(self, task_id: str | None, turn: int | None) -> None:
@@ -1641,8 +1639,7 @@ class Transcript:
             return
 
         if kind in _PARENT_WAIT_KINDS or (
-            kind == "result"
-            and (_event_field(data, "status") or "").casefold() == "suspended"
+            kind == "result" and (_event_field(data, "status") or "").casefold() == "suspended"
         ):
             child_count = _event_field(data, "child_count")
             message = "parent waiting for children"
@@ -2478,8 +2475,7 @@ def _entry_lines(
             (entry.role, _clip(label_prefix + (summary_lines[0] if summary_lines else ""), width))
         ]
         rendered.extend(
-            (entry.role, _clip(continuation_prefix + line, width))
-            for line in summary_lines[1:]
+            (entry.role, _clip(continuation_prefix + line, width)) for line in summary_lines[1:]
         )
         summary = f"{entry.tool_name}: "
         detail = entry.text
@@ -2834,7 +2830,7 @@ def _status_fields(
     fields.setdefault(
         "tokens", format_human_count(_usage_int(getattr(snapshot, "total_tokens", 0)))
     )
-    fields.setdefault("out/s", f"{_usage_float(getattr(snapshot, "output_tokens_per_s", 0.0)):.1f}")
+    fields.setdefault("out/s", f"{_usage_float(getattr(snapshot, 'output_tokens_per_s', 0.0)):.1f}")
     fields.setdefault("rate", fields.get("out/s", ""))
     if transcript is not None:
         for key, value in transcript.status_metadata.items():
@@ -2876,13 +2872,10 @@ def _status_activity(activity_line: str, color: bool | int) -> str:
     if cache_match is not None:
         cache_label = cache_match.group(2)
         tail = (
-            f"{tail[:cache_match.start(2)]}"
+            f"{tail[: cache_match.start(2)]}"
             f"{_status_paint(cache_label, _CACHE_STATUS_STYLES[cache_label], color)}"
         )
-    return (
-        f"{match.group(1)}{match.group(2)}"
-        f"{_status_paint(match.group(3), style, color)}{tail}"
-    )
+    return f"{match.group(1)}{match.group(2)}{_status_paint(match.group(3), style, color)}{tail}"
 
 
 def _short_model(value: Any) -> str:
@@ -2944,10 +2937,7 @@ def _status_line(
     provider_label = f"{provider or '?'}/{_short_model(model or '?')}"
     activity_plain = _side_clean(activity_source)
     activity_has_provider = bool(
-        provider
-        and model
-        and provider in activity_plain
-        and _side_clean(model) in activity_plain
+        provider and model and provider in activity_plain and _side_clean(model) in activity_plain
     )
     if (provider or model) and not activity_has_provider:
         parts.append(_status_paint(provider_label, "cyan", color))
@@ -3479,9 +3469,7 @@ class LinearTimeline:
                     None,
                 )
                 if streamed_entry is not None:
-                    rendered_stream = tuple(
-                        _entry_lines(streamed_entry, width, color=self.color)
-                    )
+                    rendered_stream = tuple(_entry_lines(streamed_entry, width, color=self.color))
                     block_size = len(rendered_stream)
                     for index in range(len(history_new) - block_size + 1):
                         if history_new[index : index + block_size] != rendered_stream:

@@ -64,9 +64,7 @@ def test_experiment_budget_accepts_partial_codex_usage(usage, tokens) -> None:
     from cambium.diffundo import ProviderConfig, ProviderTier, _CodexRawResponse
 
     provider = ProviderConfig("p", ProviderTier.FAST, "", "", "m")
-    result = _CodexRawResponse({"response": {"usage": usage}}, 0.1, "done").to_result(
-        provider, {}
-    )
+    result = _CodexRawResponse({"response": {"usage": usage}}, 0.1, "done").to_result(provider, {})
     budget = ExperimentBudget(1, 100, 1.0)
     assert result.usage is not None
     budget.record(result.usage, 0.25)

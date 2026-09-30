@@ -341,7 +341,7 @@ def _cell_len(text: str) -> int:
 
 
 def _is_regional_indicator(char: str) -> bool:
-    return "\U0001F1E6" <= char <= "\U0001F1FF"
+    return "\U0001f1e6" <= char <= "\U0001f1ff"
 
 
 def _grapheme_spans(text: str) -> list[tuple[int, int, int]]:
@@ -349,10 +349,7 @@ def _grapheme_spans(text: str) -> list[tuple[int, int, int]]:
     try:
         from rich.cells import split_graphemes
     except ImportError:
-        spans = [
-            (index, index + 1, _fallback_cell_width(char))
-            for index, char in enumerate(text)
-        ]
+        spans = [(index, index + 1, _fallback_cell_width(char)) for index, char in enumerate(text)]
     else:
         spans = split_graphemes(text)[0]
     # Rich's splitter does not pair regional indicators (the two symbols in a

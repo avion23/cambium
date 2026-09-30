@@ -1058,6 +1058,7 @@ def _cprofile_hot_paths(prompt: dict[str, Any], schema: dict[str, Any], snapshot
     )
     call = {"paths": [f"src/cambium/module_{index:02d}.py" for index in range(16)]}
     profile = cProfile.Profile()
+
     def fixed_size(_default: tuple[int, int]) -> os.terminal_size:
         return os.terminal_size((120, 40))
 

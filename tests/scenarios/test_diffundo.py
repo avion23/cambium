@@ -322,9 +322,7 @@ def test_chat_completions_stream_terminal_reason_without_done_succeeds() -> None
     stream = _sse_without_done(
         {
             "model": "m-terminal-no-done",
-            "choices": [
-                {"index": 0, "delta": {"content": "complete"}, "finish_reason": "stop"}
-            ],
+            "choices": [{"index": 0, "delta": {"content": "complete"}, "finish_reason": "stop"}],
         }
     )
     server = FakeServer([(200, stream, 0.0, {"Content-Type": "text/event-stream"})])
@@ -389,9 +387,7 @@ def test_chat_completions_stream_rejects_data_after_finish_reason() -> None:
     stream = _sse(
         {
             "model": "m_late_delta",
-            "choices": [
-                {"index": 0, "delta": {"content": "first"}, "finish_reason": "stop"}
-            ],
+            "choices": [{"index": 0, "delta": {"content": "first"}, "finish_reason": "stop"}],
         },
         {
             "model": "m_late_delta",
@@ -399,9 +395,7 @@ def test_chat_completions_stream_rejects_data_after_finish_reason() -> None:
         },
     )
     server = FakeServer([(200, stream, 0.0, {"Content-Type": "text/event-stream"})])
-    router = Diffundo(
-        (_config("p_late_delta", server, "K_LATE_DELTA", model="m_late_delta"),)
-    )
+    router = Diffundo((_config("p_late_delta", server, "K_LATE_DELTA", model="m_late_delta"),))
     try:
         with pytest.raises(AllProvidersFailed) as raised:
             asyncio.run(router.call(ProviderTier.FAST, PROMPT))
@@ -563,7 +557,7 @@ def test_chat_completions_stream_multiple_choice_indexes_are_rejected() -> None:
         {
             "model": "m-multiple",
             "choices": [{"index": 1, "delta": {}, "finish_reason": "stop"}],
-        }
+        },
     )
     server = FakeServer([(200, stream, 0.0, {"Content-Type": "text/event-stream"})])
     router = Diffundo((_config("p_multiple", server, "K_MULTIPLE", model="m-multiple"),))
@@ -2355,9 +2349,9 @@ def test_nonfinite_usage_total_does_not_leak_quota_reservation(tmp_path, monkeyp
         assert result.content == "done"
         assert result.quota_windows[0]["used_tokens"] > 0
         with sqlite3.connect(quota_db) as connection:
-            assert connection.execute(
-                "SELECT reconciled FROM quota_reservations"
-            ).fetchall() == [(1,)]
+            assert connection.execute("SELECT reconciled FROM quota_reservations").fetchall() == [
+                (1,)
+            ]
     finally:
         server.close()
 

@@ -380,9 +380,7 @@ def _bounded_verbatim_items(value: Any) -> tuple[str, ...]:
         try:
             item.encode("utf-8")
         except UnicodeEncodeError as exc:
-            raise SummaryTrunkError(
-                f"summary entry {field}[{index}] must be valid UTF-8"
-            ) from exc
+            raise SummaryTrunkError(f"summary entry {field}[{index}] must be valid UTF-8") from exc
         for marker in _SUMMARY_FORBIDDEN_MARKERS:
             if marker and marker in item:
                 raise SummaryTrunkError(
@@ -399,16 +397,12 @@ def _bounded_verbatim_items(value: Any) -> tuple[str, ...]:
     return tuple(items)
 
 
-def _validate_verbatim_evidence(
-    items: Sequence[str], raw_tail_contents: Sequence[str]
-) -> None:
+def _validate_verbatim_evidence(items: Sequence[str], raw_tail_contents: Sequence[str]) -> None:
     """Accept only snippets that occur byte-for-byte in one raw message."""
     if not items:
         return
     if not raw_tail_contents:
-        raise SummaryTrunkError(
-            "summary entry verbatim_evidence requires the supplied raw tail"
-        )
+        raise SummaryTrunkError("summary entry verbatim_evidence requires the supplied raw tail")
     for index, item in enumerate(items):
         if not any(item in content for content in raw_tail_contents):
             raise SummaryTrunkError(
@@ -877,9 +871,7 @@ def compile_k0_projection(entries: Sequence[SummaryEntry]) -> K0Projection:
             ("facts_invalidated",),
         ),
         constraints=_unique_semantic_items(normalized, "relevant_failed_approaches"),
-        files_and_symbols_changed=_unique_semantic_items(
-            normalized, "files_and_symbols_changed"
-        ),
+        files_and_symbols_changed=_unique_semantic_items(normalized, "files_and_symbols_changed"),
         verification_state=_active_semantic_items(
             normalized,
             ("verification_results",),
@@ -1024,9 +1016,7 @@ def k0_entry(
             entry_mapping(
                 replace(
                     entry,
-                    outcome=_k0_outcome(
-                        len(normalized), [*loss_notes, *fit_loss_notes]
-                    ),
+                    outcome=_k0_outcome(len(normalized), [*loss_notes, *fit_loss_notes]),
                 )
             )
         )
@@ -1193,8 +1183,7 @@ def parse_summary_response(
         raw_tail_contents = expected.raw_tail
     else:
         copied_raw_tail = [
-            _copy_message(message, f"raw_tail[{index}]")
-            for index, message in enumerate(raw_tail)
+            _copy_message(message, f"raw_tail[{index}]") for index, message in enumerate(raw_tail)
         ]
         if len(copied_raw_tail) != expected.source_message_count:
             raise SummaryTrunkError("supplied raw tail does not match the summary expectation")

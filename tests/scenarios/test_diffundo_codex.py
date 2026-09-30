@@ -167,8 +167,7 @@ def _chunked_response(
     reason: str = "OK",
 ) -> http.client.HTTPResponse:
     raw = (
-        f"HTTP/1.1 {status} {reason}\r\n".encode("ascii")
-        + b"Content-Type: text/event-stream\r\n"
+        f"HTTP/1.1 {status} {reason}\r\n".encode("ascii") + b"Content-Type: text/event-stream\r\n"
         b"Transfer-Encoding: chunked\r\n\r\n"
         + format(len(body), "x").encode("ascii")
         + b"\r\n"
@@ -413,9 +412,7 @@ def test_codex_required_native_mismatch_falls_through_with_serving_provenance() 
             (
                 200,
                 _stream(
-                    _completed_call(
-                        "finish", {"summary": "fallback served", "objective_met": True}
-                    )
+                    _completed_call("finish", {"summary": "fallback served", "objective_met": True})
                 ),
                 0.0,
             ),

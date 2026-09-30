@@ -114,7 +114,7 @@ def test_non_utf8_line_is_skipped_and_next_frame_is_read() -> None:
 def test_frame_limit_includes_newline_and_preserves_next_message() -> None:
     async def scenario() -> None:
         frame = b'{"value":"boundary"}\n'
-        reader = _reader(frame + b'{}\n')
+        reader = _reader(frame + b"{}\n")
         with pytest.raises(MessageTooLong):
             await read_message(reader, limit=len(frame) - 1)
         assert await read_message(reader, limit=len(frame) - 1) == {}
@@ -129,7 +129,7 @@ def test_integer_conversion_limit_skips_bad_frame() -> None:
         pytest.skip("integer conversion limit disabled")
 
     async def scenario() -> None:
-        reader = _reader(b'{"value":' + b'1' * (digits + 1) + b'}\n{}\n')
+        reader = _reader(b'{"value":' + b"1" * (digits + 1) + b"}\n{}\n")
         assert await read_message(reader) == {}
 
     asyncio.run(scenario())

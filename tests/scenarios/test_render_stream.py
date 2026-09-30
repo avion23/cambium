@@ -402,9 +402,7 @@ def test_tui_non_tty_keeps_legacy_bytes(monkeypatch, tmp_path):
     assert "run_shell df -h OK 5ms" in text
 
 
-def test_tui_legacy_tty_uses_line_output_without_dashboard_frames(
-    monkeypatch, tmp_path
-) -> None:
+def test_tui_legacy_tty_uses_line_output_without_dashboard_frames(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("TERM", "xterm-256color")
     monkeypatch.setattr(oneshot, "run_oneshot", _scripted_run_with_response_transport)
     out = _TtyStream()

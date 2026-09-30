@@ -160,9 +160,7 @@ def _native_control_tool_schema(action_schema: dict[str, Any]) -> dict[str, Any]
                 if name not in {"type", "thought"}
             },
             "required": [
-                name
-                for name in action_schema["required"]
-                if name not in {"type", "thought"}
+                name for name in action_schema["required"] if name not in {"type", "thought"}
             ],
             "additionalProperties": False,
         },

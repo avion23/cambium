@@ -266,9 +266,7 @@ def test_child_rejected_lane_row_truncates_message_and_falls_back_to_reason() ->
 def test_child_lifecycle_events_form_bounded_linear_timeline() -> None:
     transcript = Transcript()
     task = (
-        "inspect README and report the provider routing path "
-        + ("detail " * 80)
-        + "private-tail"
+        "inspect README and report the provider routing path " + ("detail " * 80) + "private-tail"
     )
     events = [
         {
@@ -410,9 +408,7 @@ def test_heartbeats_and_private_provider_action_content_stay_out_of_timeline() -
     transcript.observe_event(
         {
             "kind": "checkpoint",
-            "payload": {
-                "paths": ['{"type":"tool_call","arguments":{"cmd":"cat SECRET_PATH"}}']
-            },
+            "payload": {"paths": ['{"type":"tool_call","arguments":{"cmd":"cat SECRET_PATH"}}']},
         }
     )
     transcript.finish_stream()
@@ -473,11 +469,7 @@ def test_private_heartbeat_tail_is_not_status_text() -> None:
 
 def test_status_and_tool_identity_redact_private_values_before_bounding() -> None:
     action = '{"type":"action","cmd":"SECRET_OWNER"}'
-    long_action = (
-        '{"secret":"SECRET_PREFIX","pad":"'
-        + ("x" * 120)
-        + '","type":"action"}'
-    )
+    long_action = '{"secret":"SECRET_PREFIX","pad":"' + ("x" * 120) + '","type":"action"}'
     lane = SimpleNamespace(
         task_id=action,
         role="main",
@@ -1514,9 +1506,7 @@ def test_live_timeline_preserves_markdown_color_depth_through_stream_and_commit(
     timeline.color = depth
 
     with timeline:
-        transcript.observe_event(
-            {"kind": "assistant_delta", "payload": {"delta": "# Streamed\n"}}
-        )
+        transcript.observe_event({"kind": "assistant_delta", "payload": {"delta": "# Streamed\n"}})
         timeline.draw(
             _snapshot(),
             transcript,
@@ -1573,9 +1563,7 @@ def test_accepted_response_chunks_append_one_assistant_timeline_entry_per_chunk(
 
 def test_durable_response_chunk_replaces_transient_assistant_tail() -> None:
     transcript = Transcript()
-    transcript.observe_event(
-        {"kind": "assistant_delta", "payload": {"delta": "canonical answer"}}
-    )
+    transcript.observe_event({"kind": "assistant_delta", "payload": {"delta": "canonical answer"}})
     transcript.observe_event(
         {
             "kind": "response_chunk",
@@ -1625,9 +1613,7 @@ def test_durable_response_chunks_preserve_answers_over_16k(tmp_path: Path) -> No
     assert len("".join(assistant)) > 16_384
 
     oversized = Transcript()
-    oversized.observe_event(
-        {"kind": "response_chunk", "payload": {"text": "x" * (32 * 1024 + 1)}}
-    )
+    oversized.observe_event({"kind": "response_chunk", "payload": {"text": "x" * (32 * 1024 + 1)}})
     assert oversized.entries == ()
 
     replayed = Transcript()

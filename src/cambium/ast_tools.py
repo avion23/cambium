@@ -285,9 +285,7 @@ def _ast_definition(index: _SourceIndex, node: _stdlib_ast.AST) -> _Definition:
             # Parenthesized decorators can start before their expression node.
             while not _line_text(index, body_line).lstrip().startswith("@"):
                 body_line -= 1
-            body_start_byte = index.byte_offset(
-                body_line, _line_text(index, body_line).index("@")
-            )
+            body_start_byte = index.byte_offset(body_line, _line_text(index, body_line).index("@"))
         signature = index.decode(start_byte, body_start_byte).strip()
         body_lines = max(0, node.end_lineno - body_line + 1)  # type: ignore[attr-defined]
     else:

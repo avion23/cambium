@@ -595,10 +595,7 @@ def test_redacted_delegate_checkpoint_fails_before_suspension(
     assert outcome["failure_reason"] == "context_suspend_failed: checkpoint redacted"
     assert len(router.prompts) == (2 if context_mode == "semantic" else 1)
     assert "checkpoint_ref" not in outcome
-    assert all(
-        "SECRETXYZ" not in path.read_text()
-        for path in (tmp_path / "ckpts").rglob("*.json")
-    )
+    assert all("SECRETXYZ" not in path.read_text() for path in (tmp_path / "ckpts").rglob("*.json"))
 
 
 def test_finish_cuts_terminal_epoch_when_context_reuse_enabled(
@@ -935,9 +932,7 @@ def test_rolling_compact_fold_advances_epoch_and_preserves_head(
         _drive_loop(
             config,
             worktree,
-            _ScriptedRouter(
-                ['{"name":"read_batch","arguments":{"paths":["alpha.txt"]}}']
-            ),
+            _ScriptedRouter(['{"name":"read_batch","arguments":{"paths":["alpha.txt"]}}']),
             writer,
             run_request_id="run-compact",
         )
@@ -1472,9 +1467,7 @@ def test_redacted_interactive_continuation_reuses_semantic_summary_without_cache
         summary_trunk_ref=persisted.checkpoint_ref,
     )
     writer = _FakeWriter()
-    router = _ScriptedRouter(
-        ['{"type":"finish","summary":"continued","objective_met":true}']
-    )
+    router = _ScriptedRouter(['{"type":"finish","summary":"continued","objective_met":true}'])
 
     outcome = asyncio.run(_drive_loop(continuation_config, worktree, router, writer))
 

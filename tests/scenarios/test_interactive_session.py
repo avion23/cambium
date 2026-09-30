@@ -101,9 +101,7 @@ def _write_branch_plan(turn) -> None:
     )
 
 
-def _write_orphan_lifecycle(
-    turn, *, late_failure: bool = False
-) -> worker.ContextCheckpoint:
+def _write_orphan_lifecycle(turn, *, late_failure: bool = False) -> worker.ContextCheckpoint:
     identity = {
         "repo": str(Path(turn.config.repo).resolve()),
         "worktree_path": str((turn.session_dir / "wt").resolve()),
@@ -660,9 +658,7 @@ def test_interactive_cursor_orders_early_parent_event_before_full_turn_page(
         root_store.append({"kind": "root-low", "payload": {"turn": 0}})
     finally:
         root_store.close()
-    turn_store = EventStore(
-        root / "turn-0001" / ".cambium" / "events.db", fsync_interval_s=60.0
-    )
+    turn_store = EventStore(root / "turn-0001" / ".cambium" / "events.db", fsync_interval_s=60.0)
     try:
         for _ in range(4_096):
             turn_store.append({"kind": "turn-one", "payload": {}})
@@ -811,9 +807,7 @@ def test_orphan_rejects_checkpoint_from_failed_generation(tmp_path: Path) -> Non
     checkpoint = _write_valid_context_checkpoint(orphan.session_dir, generation=1, epoch=1)
     store = EventStore(orphan.session_dir / ".cambium" / "events.db")
     try:
-        store.append(
-            {"kind": "task_assigned", "task_id": "interactive-main", "payload": identity}
-        )
+        store.append({"kind": "task_assigned", "task_id": "interactive-main", "payload": identity})
         store.append(
             {
                 "kind": "context_checkpoint",
@@ -1417,8 +1411,7 @@ def test_tui_restore_retains_sparse_tool_event_after_heartbeats(tmp_path: Path) 
     tui._restore_turn_transcript(turn_dir, iter(events), transcript)
 
     assert any(
-        entry.role == "tool" and "run_shell: ok" in entry.text
-        for entry in transcript.entries
+        entry.role == "tool" and "run_shell: ok" in entry.text for entry in transcript.entries
     )
 
 

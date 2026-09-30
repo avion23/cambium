@@ -682,9 +682,7 @@ def _shell_output(
     )
     marker = f"\n[... {total} bytes truncated, full output: {full_output} ...]\n"
     projection = (
-        head.decode("utf-8", errors="replace")
-        + marker
-        + tail.decode("utf-8", errors="replace")
+        head.decode("utf-8", errors="replace") + marker + tail.decode("utf-8", errors="replace")
     )
     return projection, output_ref, output_sha256, total if output_ref is not None else None
 
@@ -967,9 +965,7 @@ def is_parallel_shell_command(command: object) -> bool:
     arguments = tokens[1:]
     if _python_executable(executable):
         return (
-            len(arguments) >= 2
-            and arguments[0] == "-m"
-            and arguments[1] in _PARALLEL_CHECK_MODULES
+            len(arguments) >= 2 and arguments[0] == "-m" and arguments[1] in _PARALLEL_CHECK_MODULES
         )
     if executable not in _PARALLEL_CHECK_EXECUTABLES:
         return False

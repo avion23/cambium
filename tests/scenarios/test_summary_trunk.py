@@ -400,12 +400,13 @@ def test_verbatim_evidence_survives_append_k0_and_semantic_reuse() -> None:
         render_summary_message(replace(first, verbatim_evidence=())),
         render_summary_message(replace(second, verbatim_evidence=())),
     ]
-    identity_rolled, _identity_projection, _identity_sources = (
-        summary_trunk.rollover_summary_trunk(identity_trunk)
+    identity_rolled, _identity_projection, _identity_sources = summary_trunk.rollover_summary_trunk(
+        identity_trunk
     )
-    assert summary_entries(rolled)[0].source_sha256 != summary_entries(identity_rolled)[
-        0
-    ].source_sha256
+    assert (
+        summary_entries(rolled)[0].source_sha256
+        != summary_entries(identity_rolled)[0].source_sha256
+    )
 
 
 def test_summary_response_non_object_is_rejected_cleanly() -> None:
