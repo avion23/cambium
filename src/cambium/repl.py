@@ -14,7 +14,7 @@ from typing import Any, Protocol, TextIO, cast
 
 from . import oneshot, render, stats
 from .auth import AuthError
-from .cli import ExitCode
+from .cli_support import ExitCode
 from .oneshot import OneShotConfig
 from .render_markdown import render_markdown_if_tty
 from .supervisor import SessionAlreadyRunningError

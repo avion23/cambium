@@ -19,11 +19,10 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import replace
-from enum import IntEnum
 from pathlib import Path
-from typing import Any, NoReturn, TypeVar, cast, overload
+from typing import Any, cast
 
 from . import __version__
 from .auth import (
@@ -33,6 +32,7 @@ from .auth import (
     read_stdin_key,
     validate_provider_id,
 )
+from .cli_support import ExitCode, _SafeArgumentParser
 from .oauth import (
     DEFAULT_ISSUER,
     DeviceFlow,
@@ -43,59 +43,6 @@ from .oauth import (
     import_codex_cli_session,
     resolve_codex_client_id,
 )
-
-
-class ExitCode(IntEnum):
-    SUCCESS = 0
-    FAILURE = 1
-    USAGE = 2
-    TEMPORARY_FAILURE = 75
-    INTERRUPTED = 130
-
-
-_NamespaceT = TypeVar("_NamespaceT")
-
-
-class _SafeArgumentParser(argparse.ArgumentParser):
-    """Do not echo arbitrary rejected tokens, which may be credentials."""
-
-    @overload
-    def parse_known_args(
-        self,
-        args: Iterable[str] | None = None,
-        namespace: None = None,
-    ) -> tuple[argparse.Namespace, list[str]]: ...
-
-    @overload
-    def parse_known_args(
-        self,
-        args: Iterable[str] | None,
-        namespace: _NamespaceT,
-    ) -> tuple[_NamespaceT, list[str]]: ...
-
-    @overload
-    def parse_known_args(
-        self,
-        *,
-        namespace: _NamespaceT,
-    ) -> tuple[_NamespaceT, list[str]]: ...
-
-    def parse_known_args(
-        self,
-        args: Iterable[str] | None = None,
-        namespace: _NamespaceT | None = None,
-    ) -> tuple[argparse.Namespace | _NamespaceT, list[str]]:
-        if args is not None and "--" in args and self.prog.endswith(" run"):
-            self.error("invalid command arguments")
-        return cast(
-            tuple[argparse.Namespace | _NamespaceT, list[str]],
-            super().parse_known_args(args, namespace),
-        )
-
-    def error(self, message: str) -> NoReturn:
-        if "unrecognized arguments" in message or "invalid choice" in message:
-            message = "invalid command arguments"
-        super().error(message)
 
 
 def _provider_argument(value: str) -> str:
@@ -1296,6 +1243,13 @@ def _run_optimize(args: argparse.Namespace) -> int:
         if exc.name == "dspy":
             print(
                 "cambium optimize: DSPy is not installed; run `uv sync --extra dspy --python 3.14`",
+                file=sys.stderr,
+            )
+            return 1
+        if exc.name == "pytest":
+            print(
+                "cambium optimize: pytest is not installed; "
+                "run `uv sync --extra test --python 3.14`",
                 file=sys.stderr,
             )
             return 1

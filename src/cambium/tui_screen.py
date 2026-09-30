@@ -33,6 +33,7 @@ from typing import Any, TextIO
 from .render_markdown import render_markdown_lines as _shared_markdown_lines
 from .terminal import (
     clip_terminal_text,
+    format_human_count,
     sanitize_terminal_text,
     supports_cursor_controls,
     terminal_color_depth,
@@ -502,14 +503,6 @@ def _clip(text: str, width: int) -> str:
 def _fmt_secs(seconds: float) -> str:
     """Whole-second duration label; durations never render decimal delimiters."""
     return f"{int(seconds)}s"
-
-
-def _human_count(value: int) -> str:
-    if value < 1_000:
-        return str(value)
-    if value < 1_000_000:
-        return f"{value / 1_000:.1f}".rstrip("0").rstrip(".") + "k"
-    return f"{value / 1_000_000:.1f}".rstrip("0").rstrip(".") + "m"
 
 
 def _paint(text: str, color: str, enabled: bool | int) -> str:
@@ -2821,7 +2814,7 @@ def _status_fields(
             fields["turn"] = str(turn)
         fields.setdefault(
             "tokens",
-            _human_count(
+            format_human_count(
                 _usage_int(getattr(lane, "total_tokens", getattr(snapshot, "total_tokens", 0)))
             ),
         )
@@ -2838,7 +2831,9 @@ def _status_fields(
         clean = _safe_bounded_text(checkpoint, 96)
         if clean:
             fields.setdefault("checkpoint", clean)
-    fields.setdefault("tokens", _human_count(_usage_int(getattr(snapshot, "total_tokens", 0))))
+    fields.setdefault(
+        "tokens", format_human_count(_usage_int(getattr(snapshot, "total_tokens", 0)))
+    )
     fields.setdefault("out/s", f"{_usage_float(getattr(snapshot, "output_tokens_per_s", 0.0)):.1f}")
     fields.setdefault("rate", fields.get("out/s", ""))
     if transcript is not None:

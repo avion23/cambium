@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from cambium import worker  # noqa: E402
 from cambium.diffundo import Diffundo  # noqa: E402
+from cambium.jsonutil import reject_duplicate_keys, reject_json_constant  # noqa: E402
 from cambium.provider_config import load_providers  # noqa: E402
 from cambium.store import read_events_file  # noqa: E402
 
@@ -41,27 +42,18 @@ def _json(path: Path) -> dict[str, Any]:
     try:
         data = json.loads(
             path.read_text(encoding="utf-8"),
-            object_pairs_hook=_no_duplicate_keys,
-            parse_constant=_reject_json_constant,
+            object_pairs_hook=reject_duplicate_keys(
+                lambda _key: PrefixRegressionError("checkpoint contains duplicate JSON fields")
+            ),
+            parse_constant=reject_json_constant(
+                lambda value: PrefixRegressionError(f"non-standard JSON constant {value!r}")
+            ),
         )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PrefixRegressionError(f"cannot read checkpoint {path}: {exc}") from exc
     if not isinstance(data, dict):
         raise PrefixRegressionError(f"checkpoint {path} is not a JSON object")
     return data
-
-
-def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    data: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in data:
-            raise PrefixRegressionError("checkpoint contains duplicate JSON fields")
-        data[key] = value
-    return data
-
-
-def _reject_json_constant(value: str) -> object:
-    raise PrefixRegressionError(f"non-standard JSON constant {value!r}")
 
 
 def _root_paths(session: Path) -> tuple[Path, Path]:

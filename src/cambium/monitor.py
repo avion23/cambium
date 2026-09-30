@@ -29,20 +29,12 @@ from .store import StoreError
 from .supervisor import EventCursor, read_events_with_cursor, snapshot_event_positions
 from .terminal import (
     clip_terminal_text,
+    format_cache_percentage,
+    format_human_count,
     pad_terminal_text,
     sanitize_terminal_text,
     terminal_display_width,
 )
-
-
-def _human_count(value: int) -> str:
-    if value < 1_000:
-        return str(value)
-    if value < 1_000_000:
-        rendered = f"{value / 1_000:.1f}".rstrip("0").rstrip(".")
-        return f"{rendered}k"
-    rendered = f"{value / 1_000_000:.1f}".rstrip("0").rstrip(".")
-    return f"{rendered}m"
 
 
 def _human_bytes(value: int) -> str:
@@ -104,20 +96,14 @@ def _bottom(width: int) -> str:
     return "└" + "─" * max(0, width - 2) + "┘"
 
 
-def _cache_percentage(numerator: float, denominator: int | float) -> str:
-    if denominator <= 0:
-        return "n/a"
-    return f"{100.0 * numerator / denominator:.1f}%"
-
-
 def _cache_dashboard_detail(stats: CacheProviderStats) -> str:
     unknown = stats.calls - stats.cache_known
     share = (
-        _cache_percentage(stats.cached_token_total, stats.input_token_total)
+        format_cache_percentage(stats.cached_token_total, stats.input_token_total)
         if stats.token_pairs and stats.input_token_total > 0
         else "n/a"
     )
-    hit_rate = _cache_percentage(stats.cache_hits, stats.cache_known)
+    hit_rate = format_cache_percentage(stats.cache_hits, stats.cache_known)
     return (
         f"calls={stats.calls} cache-hits={stats.cache_hits} unknown={unknown} "
         f"hit={hit_rate} cached={share}"
@@ -196,10 +182,10 @@ def render_dashboard(
             f"active={snapshot.active_agents} queued={snapshot.queued_agents} "
             f"ok={snapshot.succeeded_agents} failed={snapshot.failed_agents}  "
             "usage "
-            f"in={_human_count(snapshot.input_tokens)} "
-            f"out={_human_count(snapshot.output_tokens)} "
-            f"cache={_human_count(snapshot.cached_tokens)} "
-            f"total={_human_count(snapshot.total_tokens)} "
+            f"in={format_human_count(snapshot.input_tokens)} "
+            f"out={format_human_count(snapshot.output_tokens)} "
+            f"cache={format_human_count(snapshot.cached_tokens)} "
+            f"total={format_human_count(snapshot.total_tokens)} "
             f"calls={snapshot.calls} summaries={snapshot.summary_calls} "
             f"out/s={snapshot.output_tokens_per_s:.1f} "
             f"cost=${snapshot.estimated_cost_usd:.4f}",
@@ -208,17 +194,19 @@ def render_dashboard(
     )
     context = snapshot.context
     prompt_tokens = (
-        "?" if context.exact_prompt_tokens is None else _human_count(context.exact_prompt_tokens)
+        "?"
+        if context.exact_prompt_tokens is None
+        else format_human_count(context.exact_prompt_tokens)
     )
     lines.append(
         _inside(
             "context "
             f"task={context.task_id or '?'} epoch={context.epoch} "
             f"prompt={prompt_tokens}tok "
-            f"trunk≈{_human_count(context.estimated_trunk_tokens)}tok/"
+            f"trunk≈{format_human_count(context.estimated_trunk_tokens)}tok/"
             f"{_human_bytes(context.summary_trunk_bytes)} "
             f"segments={context.summary_segments} "
-            f"raw≈{_human_count(context.estimated_raw_tail_tokens)}tok/"
+            f"raw≈{format_human_count(context.estimated_raw_tail_tokens)}tok/"
             f"{_human_bytes(context.raw_tail_bytes)} "
             f"messages={context.active_context_messages}",
             width,
@@ -254,7 +242,7 @@ def render_dashboard(
                 f" {role}  {pad_terminal_text(agent.task_id, 20)} "
                 f"{pad_terminal_text(agent.state, 10)} "
                 f"{pad_terminal_text(_model(agent), 24)} "
-                f"{agent.turn:>4} {_human_count(agent.total_tokens):>7} "
+                f"{agent.turn:>4} {format_human_count(agent.total_tokens):>7} "
                 f"{_rate(agent):>7} {clip_terminal_text(tool, 14)}"
             )
         else:
@@ -263,10 +251,10 @@ def render_dashboard(
                 f"{pad_terminal_text(agent.state, 10)} "
                 f"{pad_terminal_text(_model(agent), 34)} "
                 f"{agent.generation:>3} {agent.turn:>4} {agent.epoch:>2} "
-                f"{_human_count(agent.input_tokens):>7} "
-                f"{_human_count(agent.output_tokens):>7} "
-                f"{_human_count(agent.cached_tokens):>7} "
-                f"{_human_count(agent.total_tokens):>7} "
+                f"{format_human_count(agent.input_tokens):>7} "
+                f"{format_human_count(agent.output_tokens):>7} "
+                f"{format_human_count(agent.cached_tokens):>7} "
+                f"{format_human_count(agent.total_tokens):>7} "
                 f"{_rate(agent):>6} {clip_terminal_text(tool, 16)}"
             )
         lines.append(_inside(row, width))

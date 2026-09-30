@@ -155,6 +155,7 @@ from cambium.ipc import (
     read_message,
     write_message,
 )
+from cambium.jsonutil import reject_duplicate_keys, reject_json_constant
 from cambium.lint_diag import LintDiag
 from cambium.prompts import SUMMARY_PROTOCOL_LINES as _SUMMARY_PROTOCOL_LINES
 from cambium.prompts import coding_prompt, validate_policy
@@ -5083,19 +5084,6 @@ def _write_cast_rollover_manifest(
     return path
 
 
-def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    values: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in values:
-            raise ValueError("checkpoint contains duplicate JSON fields")
-        values[key] = value
-    return values
-
-
-def _reject_json_constant(value: str) -> object:
-    raise ValueError(f"checkpoint contains non-standard JSON constant {value!r}")
-
-
 def _write_epoch_checkpoint(
     config: AgentConfig,
     *,
@@ -5716,8 +5704,14 @@ def _load_epoch_checkpoint(
     try:
         data = json.loads(
             path.read_text(encoding="utf-8"),
-            object_pairs_hook=_reject_duplicate_pairs,
-            parse_constant=_reject_json_constant,
+            object_pairs_hook=reject_duplicate_keys(
+                lambda _key: ValueError("checkpoint contains duplicate JSON fields")
+            ),
+            parse_constant=reject_json_constant(
+                lambda value: ValueError(
+                    f"checkpoint contains non-standard JSON constant {value!r}"
+                )
+            ),
         )
     except (OSError, ValueError) as exc:
         raise ContextForkError(f"checkpoint unreadable: {exc.__class__.__name__}") from exc
@@ -5752,8 +5746,14 @@ def _load_turn_checkpoint(config: AgentConfig, checkpoint_ref: str) -> dict[str,
             raise ContextForkError("checkpoint exceeds the size cap")
         data = json.loads(
             path.read_text(encoding="utf-8"),
-            object_pairs_hook=_reject_duplicate_pairs,
-            parse_constant=_reject_json_constant,
+            object_pairs_hook=reject_duplicate_keys(
+                lambda _key: ValueError("checkpoint contains duplicate JSON fields")
+            ),
+            parse_constant=reject_json_constant(
+                lambda value: ValueError(
+                    f"checkpoint contains non-standard JSON constant {value!r}"
+                )
+            ),
         )
     except ContextForkError:
         raise

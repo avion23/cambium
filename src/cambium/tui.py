@@ -1127,7 +1127,7 @@ async def _run_legacy(
     """Preserve deterministic line-oriented behavior for pipes and tests."""
     from cambium import oneshot, render, stats
     from cambium.auth import AuthError
-    from cambium.cli import ExitCode
+    from cambium.cli_support import ExitCode
     from cambium.supervisor import SessionAlreadyRunningError
 
     failed = False
@@ -1337,7 +1337,7 @@ async def _run_interactive(
     """Run one persistent cache-aligned branch in one linear timeline."""
     from cambium import render
     from cambium.auth import AuthError
-    from cambium.cli import ExitCode
+    from cambium.cli_support import ExitCode
     from cambium.supervisor import SessionAlreadyRunningError
 
     session = InteractiveSession(config)

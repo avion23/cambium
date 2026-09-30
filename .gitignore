@@ -17,6 +17,12 @@ htmlcov/
 # uv
 .venv/
 
+# Desloppify tracker: state is committed, generated/volatile artifacts are not
+scorecard.png
+.desloppify/*.lock
+.desloppify/*.bak
+.desloppify/review_packet_blind.json
+
 # Cambium runtime (session state, worktrees, databases, queues, mock
 # environments, logs, checkpoints, and generated baselines)
 .cambium/
