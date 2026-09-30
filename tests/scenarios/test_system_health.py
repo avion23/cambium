@@ -6,7 +6,7 @@ import os
 
 import pytest
 
-from cambium.system_health import can_run_heavy, decide_heavy_work
+from cambium.system_health import decide_heavy_work, heavy_work_decision
 
 
 @pytest.mark.parametrize(
@@ -17,14 +17,14 @@ from cambium.system_health import can_run_heavy, decide_heavy_work
     ],
     ids=["generous-thresholds", "impossible-memory"],
 )
-def test_can_run_heavy_respects_thresholds(
+def test_heavy_work_decision_respects_thresholds(
     thresholds: dict[str, float], expected: bool, reason: str
 ) -> None:
     # The impossible-memory case uses decide_heavy_work with an explicit
     # low-memory reading: a live probe is only valid where the host can
     # read memory, and unreadable readings are skipped by contract.
     if expected:
-        allowed, reasons = can_run_heavy(thresholds)
+        allowed, reasons = heavy_work_decision(thresholds)
     else:
         allowed, reasons = decide_heavy_work(
             0.05, 0.5, os.cpu_count() or 4, 10 * (1 << 30), thresholds

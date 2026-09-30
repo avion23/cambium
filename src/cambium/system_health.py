@@ -255,7 +255,7 @@ def decide_heavy_work(
     return not reasons, reasons
 
 
-def can_run_heavy(thresholds: dict | None = None) -> tuple[bool, list[str]]:
+def heavy_work_decision(thresholds: dict | None = None) -> tuple[bool, list[str]]:
     """Check whether the current host meets the heavy-operation budget."""
     snapshot = health()
     memory = snapshot["mem"]

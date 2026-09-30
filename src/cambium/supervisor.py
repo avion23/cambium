@@ -101,7 +101,7 @@ from cambium.provider_config import (
     AuthMode,
     load_providers,
 )
-from cambium.system_health import can_run_heavy
+from cambium.system_health import heavy_work_decision
 
 from .architectus import ActionKind, ArchitectusCore
 from .auth import MIN_API_KEY_BYTES, AuthStore, oauth_env_suffix, scrub_environment
@@ -6338,7 +6338,7 @@ class _Runtime:
             else self._resource_thresholds
         )
         if thresholds is not None:
-            allowed, reasons = await asyncio.to_thread(can_run_heavy, thresholds)
+            allowed, reasons = await asyncio.to_thread(heavy_work_decision, thresholds)
             if not allowed:
                 await self.emit(
                     "resource_denied",
