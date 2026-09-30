@@ -299,8 +299,11 @@ def count_events_file(
         return 0
     try:
         with path.open("rb") as handle:
-            if handle.read(len(_SQLITE_HEADER)) != _SQLITE_HEADER:
-                return 0
+            header = handle.read(len(_SQLITE_HEADER))
+        if header != _SQLITE_HEADER:
+            return sum(
+                len(page) for page in _iter_jsonl_event_pages(path, 0, _DEFAULT_EVENT_PAGE_SIZE)
+            )
         conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
         try:
             _set_busy_timeout(conn, busy_timeout_ms)
@@ -1447,6 +1450,16 @@ class EventStore:
         cur_pending: _Pending | None = None
         cur_inserted = False
         dead_exc = None
+
+        def _abort_current_item(item: _QueueItem, pending: _Pending) -> None:
+            """Fail the current item and clear its writer state on stop."""
+            nonlocal cur_item, cur_pending
+            self._account_failed_item(item, inserted=cur_inserted)
+            pending.exc = self._termination_error()
+            pending.event.set()
+            cur_item = None
+            cur_pending = None
+
         try:
             while not self._stop_requested.is_set():
                 remaining = next_fsync - time.monotonic()
@@ -1472,11 +1485,7 @@ class EventStore:
                 cur_pending = pending
                 cur_inserted = False
                 if self._stop_requested.is_set():
-                    self._account_failed_item(item, inserted=cur_inserted)
-                    cur_pending.exc = self._termination_error()
-                    cur_pending.event.set()
-                    cur_item = None
-                    cur_pending = None
+                    _abort_current_item(item, cur_pending)
                     break
                 row = self._redact_row(row, already_redacted=pending.already_redacted)
                 conn.execute(_INSERT, (seq, kind, *row))
@@ -1484,21 +1493,13 @@ class EventStore:
                 dirty = True
                 if kind in CRITICAL_KINDS:
                     if self._stop_requested.is_set():
-                        self._account_failed_item(item, inserted=cur_inserted)
-                        cur_pending.exc = self._termination_error()
-                        cur_pending.event.set()
-                        cur_item = None
-                        cur_pending = None
+                        _abort_current_item(item, cur_pending)
                         break
                     self._fsync_now()
                     dirty = False
                     next_fsync = time.monotonic() + self._fsync_interval_s
                 if self._stop_requested.is_set():
-                    self._account_failed_item(item, inserted=cur_inserted)
-                    cur_pending.exc = self._termination_error()
-                    cur_pending.event.set()
-                    cur_item = None
-                    cur_pending = None
+                    _abort_current_item(item, cur_pending)
                     break
                 pending.event.set()
                 cur_item = None
