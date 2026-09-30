@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Any, TypedDict, cast
 from urllib.parse import urlparse
 
 from .auth import effective_home, validate_derived_env_name, validate_provider_id
+from .jsonutil import reject_duplicate_keys, reject_json_constant
 from .provider_scheduler import BillingMode, CacheCapability, QuotaWindowSpec
 
 if TYPE_CHECKING:
@@ -588,8 +589,14 @@ def _read_quarantine_sidecar(path: Path) -> tuple[list[object], bool]:
     try:
         existing_raw = json.loads(
             text,
-            object_pairs_hook=_reject_duplicate_pairs,
-            parse_constant=_reject_non_standard_constant,
+            object_pairs_hook=reject_duplicate_keys(
+                lambda _key: ValueError("provider config contains duplicate JSON fields")
+            ),
+            parse_constant=reject_json_constant(
+                lambda value: ValueError(
+                    f"provider config root: non-standard JSON constant {value!r}"
+                )
+            ),
         )
     except (json.JSONDecodeError, RecursionError) as exc:
         raise ValueError(f"invalid provider quarantine JSON in {path}: {exc}") from exc
@@ -1383,30 +1390,17 @@ def _read_config(source: str | Path | None) -> object:
         text = path.read_text(encoding="utf-8")
         return json.loads(
             text,
-            object_pairs_hook=_reject_duplicate_pairs,
-            parse_constant=_reject_non_standard_constant,
+            object_pairs_hook=reject_duplicate_keys(
+                lambda _key: ValueError("provider config contains duplicate JSON fields")
+            ),
+            parse_constant=reject_json_constant(
+                lambda value: ValueError(
+                    f"provider config root: non-standard JSON constant {value!r}"
+                )
+            ),
         )
     except json.JSONDecodeError as exc:
         raise ValueError(f"invalid provider config JSON in {path}: {exc}") from exc
-
-
-def _reject_duplicate_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    values: dict[str, object] = {}
-    for key, value in pairs:
-        if key in values:
-            raise ValueError("provider config contains duplicate JSON fields")
-        values[key] = value
-    return values
-
-
-def _reject_non_standard_constant(value: object) -> object:
-    """Reject the non-standard JSON constants NaN/Infinity/-Infinity.
-
-    ``json.loads`` accepts them by default; provider config is machine-written
-    numeric metadata, so the non-standard constants are always wrong and must
-    not reach the numeric field validators.
-    """
-    raise ValueError(f"provider config root: non-standard JSON constant {value!r}")
 
 
 def load_provider_specs(source: str | Path | None = None) -> tuple[ProviderEnvSpec, ...]:
