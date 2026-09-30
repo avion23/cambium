@@ -29,3 +29,4 @@ scorecard.png
 
 # Committed module baselines stay tracked. Runtime benchmark copies belong
 # under .cambium/ and are covered by the rule above.
+.desloppify/query.json
