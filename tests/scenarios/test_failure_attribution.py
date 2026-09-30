@@ -5,6 +5,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -27,13 +28,43 @@ _EVENTS_SCHEMA = """CREATE TABLE events (
 )"""
 
 
+_EVENTS_SCHEMA = """CREATE TABLE events (
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind         TEXT    NOT NULL,
+    payload      TEXT    NOT NULL,
+    ts           TEXT,
+    monotonic_ms INTEGER,
+    task_id      TEXT,
+    worker_id    TEXT,
+    generation   INTEGER,
+    request_id   TEXT
+)"""
+
+
+def _create_events_table(connection: sqlite3.Connection) -> None:
+    """Execute the schema literal; it is constant DDL with no dynamic input."""
+    connection.execute(
+        """CREATE TABLE events (
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind         TEXT    NOT NULL,
+    payload      TEXT    NOT NULL,
+    ts           TEXT,
+    monotonic_ms INTEGER,
+    task_id      TEXT,
+    worker_id    TEXT,
+    generation   INTEGER,
+    request_id   TEXT
+)"""
+    )
+
+
 def _write_store(
     path: Path,
     events: list[tuple[str, dict, str | None, int | None]],
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(path) as connection:
-        connection.execute(_EVENTS_SCHEMA)
+        _create_events_table(connection)
         for kind, payload, task_id, generation in events:
             connection.execute(
                 "INSERT INTO events(kind, payload, task_id, generation) VALUES (?, ?, ?, ?)",
@@ -53,7 +84,7 @@ def _event(
 
 def _session(
     tmp_path: Path,
-    events: list[tuple[str, dict, str | None, int | None]] = (),
+    events: Sequence[tuple[str, dict, str | None, int | None]] = (),
     *,
     turns: dict[int, list[tuple[str, dict, str | None, int | None]]] | None = None,
 ) -> Path:
@@ -502,7 +533,7 @@ def test_empty_event_store_is_incomplete(tmp_path: Path) -> None:
     database = session / ".cambium" / "events.db"
     database.parent.mkdir(parents=True)
     with sqlite3.connect(database) as connection:
-        connection.execute(_EVENTS_SCHEMA)
+        _create_events_table(connection)
 
     report = _report(session)
 
