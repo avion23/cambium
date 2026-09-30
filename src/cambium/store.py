@@ -198,6 +198,11 @@ _SELECT_AFTER = (
 _REQUIRED_EVENT_FIELDS = frozenset({"seq", "kind", "payload"})
 
 
+def _set_busy_timeout(conn: sqlite3.Connection, ms: int) -> sqlite3.Cursor:
+    """pysqlite rejects bound parameters for PRAGMA; the int() cast is the injection guard."""
+    return conn.execute(f"PRAGMA busy_timeout={int(ms)}")
+
+
 def read_events_file(
     db_path: Path | str,
     after_seq: int = 0,
@@ -298,7 +303,7 @@ def count_events_file(
                 return 0
         conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
         try:
-            conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+            _set_busy_timeout(conn, busy_timeout_ms)
             return int(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
         finally:
             conn.close()
@@ -329,7 +334,7 @@ def max_event_seq_file(
         if header == _SQLITE_HEADER:
             conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
             try:
-                conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+                _set_busy_timeout(conn, busy_timeout_ms)
                 row = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()
                 return int(row[0]) if row is not None else 0
             finally:
@@ -595,7 +600,7 @@ def _iter_sqlite_event_pages(
         done = False
         try:
             conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
-            conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+            _set_busy_timeout(conn, busy_timeout_ms)
             rows = conn.execute(_SELECT_AFTER, (cursor_seq, page_size)).fetchall()
             if not rows:
                 return
@@ -684,7 +689,7 @@ def _read_sqlite_events(
     conn = None
     try:
         conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
-        conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+        _set_busy_timeout(conn, busy_timeout_ms)
         rows = conn.execute(_SELECT_AFTER, (after_seq, row_limit + 1))
         events = _events_from_rows(rows, path, row_limit)
     except (OSError, sqlite3.Error) as exc:
@@ -1178,7 +1183,7 @@ class EventStore:
             conn = None
             try:
                 conn = sqlite3.connect(self._path, isolation_level=None, timeout=0.0)
-                conn.execute("PRAGMA busy_timeout=0").fetchall()
+                _set_busy_timeout(conn, 0).fetchall()
                 conn.execute("PRAGMA synchronous=FULL").fetchall()
                 cursor = conn.execute(_UPDATE_NEXT_SEQ, (next_seq,))
                 if cursor.rowcount != 1:
@@ -1221,7 +1226,7 @@ class EventStore:
         conn = sqlite3.connect(self._path, isolation_level=None, timeout=0.0)
         try:
             timeout_ms = max(int((deadline - time.monotonic()) * 1000), 0)
-            conn.execute(f"PRAGMA busy_timeout={int(timeout_ms)}").fetchall()
+            _set_busy_timeout(conn, timeout_ms).fetchall()
             conn.execute("PRAGMA synchronous=FULL").fetchall()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -1230,7 +1235,7 @@ class EventStore:
                     "critical append deadline"
                 )
             timeout_ms = int(remaining * 1000)
-            conn.execute(f"PRAGMA busy_timeout={int(timeout_ms)}").fetchall()
+            _set_busy_timeout(conn, timeout_ms).fetchall()
             cursor = conn.execute(_UPDATE_NEXT_SEQ, (next_seq,))
             if cursor.rowcount != 1:
                 raise StoreError("event store sequence counter is missing")
@@ -1397,7 +1402,7 @@ class EventStore:
         try:
             lock_fd = _acquire_writer_lock(self._path)
             conn = sqlite3.connect(self._path, isolation_level=None)
-            conn.execute(f"PRAGMA busy_timeout={_WRITER_BUSY_TIMEOUT_MS}").fetchall()
+            _set_busy_timeout(conn, _WRITER_BUSY_TIMEOUT_MS).fetchall()
             conn.execute("PRAGMA journal_mode=WAL").fetchall()
             conn.execute("PRAGMA synchronous=NORMAL").fetchall()
             conn.execute("PRAGMA wal_autocheckpoint=0").fetchall()
@@ -1585,7 +1590,7 @@ class EventStore:
         durability acknowledgement is given.
         """
         deadline = time.monotonic() + self._checkpoint_busy_retry_s
-        self._conn.execute(f"PRAGMA busy_timeout={_CHECKPOINT_BUSY_TIMEOUT_MS}").fetchall()
+        _set_busy_timeout(self._conn, _CHECKPOINT_BUSY_TIMEOUT_MS).fetchall()
         try:
             while True:
                 cur = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -1601,7 +1606,7 @@ class EventStore:
                     )
                 time.sleep(_CHECKPOINT_RETRY_SLEEP_S)
         finally:
-            self._conn.execute(f"PRAGMA busy_timeout={_WRITER_BUSY_TIMEOUT_MS}").fetchall()
+            _set_busy_timeout(self._conn, _WRITER_BUSY_TIMEOUT_MS).fetchall()
         os.fsync(self._wal_fd)
         os.fsync(self._db_fd)
 
