@@ -29,7 +29,12 @@ from typing import Any
 
 from .results import CHILD_RESULT_KEYS, ROOT_RESULT_KEYS, Result, result_to_dict
 from .stats import usage_stats_from_events
-from .terminal import sanitize_terminal_text, terminal_color_depth, terminal_display_width
+from .terminal import (
+    format_human_count,
+    sanitize_terminal_text,
+    terminal_color_depth,
+    terminal_display_width,
+)
 
 _SUPERVISOR_RESULT_FIELDS = frozenset(
     {
@@ -203,16 +208,6 @@ def render_text_result(result: Any) -> str:
     return " ".join(parts)
 
 
-def _human_count(n: int) -> str:
-    """Format a count for humans: ``3217`` -> ``3.2k``, ``347`` -> ``347``."""
-    if n < 1000:
-        return str(n)
-    value = f"{n / 1000:.1f}"
-    if value.endswith(".0"):
-        value = value[:-2]
-    return f"{value}k"
-
-
 def _short_worktree(worktree: str) -> str:
     """Shorten a worktree path to its last two segments (``…/run-x/wt``)."""
     parts = [p for p in Path(worktree.replace("\\", "/")).parts if p != "/"]
@@ -259,7 +254,7 @@ def render_usage_stats_line(stats: Any, *, worktree: str | None = None) -> str:
     tokens_group: list[str] = []
     total = count("total_tokens")
     if total is not None:
-        tokens_group.append(f"tokens={_human_count(total)}")
+        tokens_group.append(f"tokens={format_human_count(total)}")
     inner: list[str] = []
     for key, label in (
         ("input_tokens", "in"),
@@ -268,7 +263,7 @@ def render_usage_stats_line(stats: Any, *, worktree: str | None = None) -> str:
     ):
         value = count(key)
         if value is not None:
-            inner.append(f"{label}={_human_count(value)}")
+            inner.append(f"{label}={format_human_count(value)}")
     if inner:
         tokens_group.append(f"({' '.join(inner)})")
     if tokens_group:
@@ -277,7 +272,7 @@ def render_usage_stats_line(stats: Any, *, worktree: str | None = None) -> str:
     if isinstance(turns, int) and not isinstance(turns, bool):
         last_turn = count("last_turn_tokens")
         if last_turn is not None:
-            groups.append(f"last_turn=+{_human_count(last_turn)}")
+            groups.append(f"last_turn=+{format_human_count(last_turn)}")
     model = record.get("model")
     if isinstance(model, str) and model:
         groups.append(f"model={_sanitize_field(model)}")
