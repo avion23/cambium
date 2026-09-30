@@ -7955,9 +7955,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         name = tool_call["name"]
                         arguments = tool_call["arguments"]
                         batch_results.append((name, arguments, tool_result))
-                    verification_failed = any(
-                        not tool_result.ok for tool_result in shell_results
-                    )
+                    verification_failed = any(not tool_result.ok for tool_result in shell_results)
                     verified_after_change = not verification_failed
                 elif not all(
                     tool_call["name"] in _CONCURRENT_TOOL_NAMES for tool_call in tool_calls
@@ -9380,9 +9378,7 @@ async def run(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> int
 
     current: asyncio.Task[dict[str, Any]] | None = None
     current_request_id: str | None = None
-    lifecycle_ack_waiters: dict[
-        tuple[str, str], asyncio.Future[dict[str, Any]]
-    ] = {}
+    lifecycle_ack_waiters: dict[tuple[str, str], asyncio.Future[dict[str, Any]]] = {}
     stop = threading.Event()
 
     while True:
@@ -9412,8 +9408,15 @@ async def run(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> int
                     candidate = None
                 if isinstance(candidate, dict):
                     if candidate.get("type") == "tool_lifecycle_ack":
-                        key = (candidate.get("phase"), candidate.get("tool_id"))
-                        waiter = lifecycle_ack_waiters.get(key)
+                        phase = candidate.get("phase")
+                        tool_id = candidate.get("tool_id")
+                        if not isinstance(phase, str) or not isinstance(tool_id, str):
+                            return await _fatal(
+                                writer,
+                                candidate,
+                                "malformed tool lifecycle acknowledgement",
+                            )
+                        waiter = lifecycle_ack_waiters.get((phase, tool_id))
                         if (
                             waiter is None
                             or candidate.get("task_id") != task_id
@@ -9540,8 +9543,11 @@ async def run(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> int
 
         mtype = msg.get("type") if isinstance(msg, dict) else None
         if mtype == "tool_lifecycle_ack":
-            key = (msg.get("phase"), msg.get("tool_id"))
-            waiter = lifecycle_ack_waiters.get(key)
+            phase = msg.get("phase")
+            tool_id = msg.get("tool_id")
+            if not isinstance(phase, str) or not isinstance(tool_id, str):
+                return await _fatal(writer, msg, "malformed tool lifecycle acknowledgement")
+            waiter = lifecycle_ack_waiters.get((phase, tool_id))
             if (
                 current is None
                 or waiter is None

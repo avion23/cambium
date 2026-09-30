@@ -916,9 +916,7 @@ class InteractiveSession:
         summary_ref = task.get("summary_trunk_ref")
         if context_fork is not None and not isinstance(context_fork, Mapping):
             return None
-        if summary_ref is not None and (
-            not isinstance(summary_ref, str) or not summary_ref
-        ):
+        if summary_ref is not None and (not isinstance(summary_ref, str) or not summary_ref):
             return None
         context_reuse = task.get("context_reuse")
         if type(context_reuse) is not bool:
@@ -1221,10 +1219,7 @@ class InteractiveSession:
             or clean_exit is None
             or session_success_seq is None
             or context_tainted
-            or (
-                latest_context is not None
-                and latest_context_generation != successful_result[1]
-            )
+            or (latest_context is not None and latest_context_generation != successful_result[1])
             or (
                 latest_context is not None
                 and assigned_seq is not None
@@ -1583,9 +1578,7 @@ class InteractiveSession:
         if incumbent is None or provider == incumbent:
             return True, False
         genuine_fallback = (
-            call_kind == "agent"
-            and isinstance(fell_back_from, str)
-            and fell_back_from == incumbent
+            call_kind == "agent" and isinstance(fell_back_from, str) and fell_back_from == incumbent
         )
         return genuine_fallback, genuine_fallback
 
@@ -2009,9 +2002,7 @@ class InteractiveSession:
             model = serving.get("model")
             if isinstance(provider, str) and provider:
                 call_kind = payload.get("call_kind", serving.get("call_kind"))
-                failure_reason = serving.get(
-                    "failure_reason", payload.get("failure_reason")
-                )
+                failure_reason = serving.get("failure_reason", payload.get("failure_reason"))
                 allowed, force = self._serving_observation_allowed(
                     provider,
                     call_kind=call_kind,
