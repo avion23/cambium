@@ -753,12 +753,18 @@ def _reviewed_transcript_records(candidate_path: Path) -> list[dict[str, Any]]:
     approved: list[dict[str, Any]] = []
     pending = 0
     try:
-        lines = candidate_path.read_text(encoding="utf-8").splitlines()
+        lines = candidate_path.read_bytes().splitlines()
     except OSError as exc:
         raise OptimizeError(
             f"could not read transcript candidates {candidate_path}: {exc}"
         ) from exc
-    for line_no, line in enumerate(lines, start=1):
+    for line_no, raw_line in enumerate(lines, start=1):
+        try:
+            line = raw_line.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise OptimizeError(
+                f"transcript candidate {candidate_path}:{line_no} is invalid text"
+            ) from exc
         if not line.strip():
             continue
         try:
