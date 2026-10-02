@@ -2326,7 +2326,12 @@ def _reduce_artifact(state: BranchState, values: Mapping[str, Any]) -> BranchSta
             result=child_result,
         )
         state = _replace_child(state, task_id, child)
-        if kind == "child_integrated" and new_head is not None:
+        # Integration advances only the named parent's private worktree.
+        if (
+            kind == "child_integrated"
+            and new_head is not None
+            and (_parent_id(values) or child.parent_branch_id) == state.identity.branch_id
+        ):
             state = replace(
                 state,
                 artifacts=replace(state.artifacts, accepted_integration_head=new_head),

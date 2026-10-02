@@ -1463,14 +1463,18 @@ class EventStore:
         try:
             while not self._stop_requested.is_set():
                 remaining = next_fsync - time.monotonic()
-                try:
-                    item = self._queue.get(
-                        timeout=max(remaining, 0.0), stop_event=self._stop_requested
-                    )
-                except queue.Empty:
-                    if self._stop_requested.is_set():
-                        break
+                # A busy queue must not starve the periodic durability barrier.
+                if dirty and remaining <= 0:
                     item = _TIMER
+                else:
+                    try:
+                        item = self._queue.get(
+                            timeout=max(remaining, 0.0), stop_event=self._stop_requested
+                        )
+                    except queue.Empty:
+                        if self._stop_requested.is_set():
+                            break
+                        item = _TIMER
                 if item is _SENTINEL:
                     break
                 if item is _TIMER:
