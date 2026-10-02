@@ -1764,7 +1764,7 @@ class InteractiveSession:
                 return "compact: checkpoint provider is unavailable"
             provider_compat = {provider: (cache_key.protocol, cache_key.reasoning_effort)}
             rolled = _write_epoch_checkpoint(
-                config,
+                replace(config, generation=checkpoint.generation),
                 turn=checkpoint.turn,
                 epoch=checkpoint.epoch + 1,
                 provider_messages=rolled_messages,

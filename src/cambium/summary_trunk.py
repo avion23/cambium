@@ -271,7 +271,7 @@ def _bounded_text(value: Any, field: str, *, allow_empty: bool = False) -> str:
         # surrounding response is otherwise valid.  Keep compaction alive by
         # retaining the code point's printable escape rather than letting the
         # filesystem/provider boundary see an unencodable string.
-        value = value.encode("utf-8", errors="backslashreplace").decode("ascii")
+        value = value.encode("utf-8", errors="backslashreplace").decode("utf-8")
     if not allow_empty and not value.strip():
         raise SummaryTrunkError(f"summary entry {field} must be non-empty")
     for marker in _SUMMARY_FORBIDDEN_MARKERS:

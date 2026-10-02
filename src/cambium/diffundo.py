@@ -3950,10 +3950,13 @@ class Diffundo:
         reservation: Any,
         windows: Sequence[QuotaWindowSpec],
         actual_tokens: int,
+        *,
+        actual_requests: int | None = None,
     ) -> None:
         """Complete one quota reconciliation before surfacing cancellation."""
+        kwargs = {} if actual_requests is None else {"actual_requests": actual_requests}
         reconcile_task = asyncio.create_task(
-            asyncio.to_thread(ledger.reconcile, reservation, windows, actual_tokens)
+            asyncio.to_thread(ledger.reconcile, reservation, windows, actual_tokens, **kwargs)
         )
         try:
             await asyncio.shield(reconcile_task)
@@ -4022,7 +4025,9 @@ class Diffundo:
                 except BaseException:
                     reservation = None
                 if reservation is not None:
-                    await self._reconcile_quota(ledger, reservation, policy.quota_windows, 0)
+                    await self._reconcile_quota(
+                        ledger, reservation, policy.quota_windows, 0, actual_requests=0
+                    )
                 raise
             except QuotaLedgerBusyError as exc:
                 exhausted = deadline is not None and self._remaining(deadline) <= 0
@@ -4042,7 +4047,9 @@ class Diffundo:
                     "configured subscription quota window is exhausted",
                 )
             if deadline is not None and self._remaining(deadline) <= 0:
-                await self._reconcile_quota(ledger, reservation, policy.quota_windows, 0)
+                await self._reconcile_quota(
+                    ledger, reservation, policy.quota_windows, 0, actual_requests=0
+                )
                 raise self._quota_timeout(policy)
         try:
             result = await self._quota_wrapped_attempt(
@@ -4061,7 +4068,23 @@ class Diffundo:
                 or not math.isfinite(total)
                 or total < 0
             ):
-                total = estimated_tokens
+                counts = (
+                    usage.get("input_tokens", usage.get("prompt_tokens")),
+                    usage.get("output_tokens", usage.get("completion_tokens")),
+                )
+                # A missing total is not missing usage when both components
+                # were reported. Cached input remains part of quota consumption.
+                total = (
+                    sum(int(value) for value in counts)
+                    if all(
+                        not isinstance(value, bool)
+                        and isinstance(value, int | float)
+                        and math.isfinite(value)
+                        and value >= 0
+                        for value in counts
+                    )
+                    else estimated_tokens
+                )
             await self._reconcile_quota(
                 ledger,
                 reservation,

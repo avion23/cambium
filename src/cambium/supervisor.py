@@ -8788,8 +8788,8 @@ class _Runtime:
         if isinstance(admitted, _GenOutcome):
             return admitted
         state = admitted
-        await self._start_generation(state, ready_timeout)
         try:
+            await self._start_generation(state, ready_timeout)
             await self._drive_generation_loop(state)
         except asyncio.CancelledError:
             try:
@@ -10018,7 +10018,8 @@ class _Runtime:
                 internal=True,
             )
             return None
-        if merge_failed or cleanup_failed:
+        # Cleanup cannot revoke a published, durably recorded artifact.
+        if merge_failed or (cleanup_failed and not committed_persisted):
             return None
         return staging_tip
 

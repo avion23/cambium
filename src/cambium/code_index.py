@@ -183,7 +183,7 @@ def _python_symbols(path: Path, text: str, root: Path) -> list[SourceLocation]:
             SourceLocation(
                 str(path.relative_to(root)),
                 line_no,
-                int(getattr(node, "col_offset", 0)) + 1,
+                len(source_line.encode("utf-8")[: node.col_offset].decode("utf-8")) + 1,
                 kind,
                 name,
                 _preview(source_line),

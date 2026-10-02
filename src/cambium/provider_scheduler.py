@@ -636,26 +636,32 @@ class QuotaLedger:
         windows: Sequence[QuotaWindowSpec],
         actual_tokens: int,
         *,
+        actual_requests: int | None = None,
         now: float | None = None,
     ) -> None:
-        """Replace an estimate with actual token usage exactly once."""
+        """Replace reserved usage exactly once; retain requests unless specified."""
 
         if actual_tokens < 0:
             raise ValueError("actual_tokens must be non-negative")
+        if actual_requests is not None and (
+            type(actual_requests) is not int or actual_requests < 0
+        ):
+            raise ValueError("actual_requests must be a non-negative integer")
         timestamp = time.time() if now is None else float(now)
         if not math.isfinite(timestamp):
             raise ValueError("quota reconciliation time must be finite")
 
         def reconcile_transaction(connection: sqlite3.Connection) -> None:
             row = connection.execute(
-                "SELECT estimated_tokens,reconciled FROM quota_reservations "
+                "SELECT estimated_tokens,reconciled,requests FROM quota_reservations "
                 "WHERE reservation_id=? AND provider=?",
                 (reservation.reservation_id, reservation.provider),
             ).fetchone()
             if row is None or int(row[1]) != 0:
                 return
             delta = actual_tokens - int(row[0])
-            if delta:
+            request_delta = 0 if actual_requests is None else actual_requests - int(row[2])
+            if delta or request_delta:
                 for spec in windows:
                     reset_at = self._reservation_window_reset(
                         connection, reservation.reservation_id, reservation.provider, spec.name
@@ -663,9 +669,18 @@ class QuotaLedger:
                     if reset_at is None:
                         continue
                     connection.execute(
-                        "UPDATE quota_windows SET used_tokens=MAX(0,used_tokens+?),updated_at=? "
+                        "UPDATE quota_windows SET used_tokens=MAX(0,used_tokens+?),"
+                        "used_requests=MAX(0,used_requests+?),updated_at=? "
                         "WHERE provider=? AND name=? AND reset_at=? AND reset_at>?",
-                        (delta, timestamp, reservation.provider, spec.name, reset_at, timestamp),
+                        (
+                            delta,
+                            request_delta,
+                            timestamp,
+                            reservation.provider,
+                            spec.name,
+                            reset_at,
+                            timestamp,
+                        ),
                     )
             connection.execute(
                 "UPDATE quota_reservations SET reconciled=1 WHERE reservation_id=?",
