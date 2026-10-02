@@ -4074,17 +4074,17 @@ class Diffundo:
                 )
                 # A missing total is not missing usage when both components
                 # were reported. Cached input remains part of quota consumption.
-                total = (
-                    sum(int(value) for value in counts)
-                    if all(
-                        not isinstance(value, bool)
-                        and isinstance(value, int | float)
-                        and math.isfinite(value)
-                        and value >= 0
-                        for value in counts
-                    )
-                    else estimated_tokens
-                )
+                total = 0
+                for value in counts:
+                    if (
+                        isinstance(value, bool)
+                        or not isinstance(value, int | float)
+                        or not math.isfinite(value)
+                        or value < 0
+                    ):
+                        total = estimated_tokens
+                        break
+                    total += int(value)
             await self._reconcile_quota(
                 ledger,
                 reservation,

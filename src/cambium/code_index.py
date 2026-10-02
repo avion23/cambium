@@ -179,11 +179,12 @@ def _python_symbols(path: Path, text: str, root: Path) -> list[SourceLocation]:
             continue
         line_no = int(node.lineno)
         source_line = lines[line_no - 1] if 0 < line_no <= len(lines) else ""
+        byte_column = int(getattr(node, "col_offset", 0))
         result.append(
             SourceLocation(
                 str(path.relative_to(root)),
                 line_no,
-                len(source_line.encode("utf-8")[: node.col_offset].decode("utf-8")) + 1,
+                len(source_line.encode("utf-8")[:byte_column].decode("utf-8")) + 1,
                 kind,
                 name,
                 _preview(source_line),
