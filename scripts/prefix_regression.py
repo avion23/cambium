@@ -6,13 +6,17 @@ import argparse
 import asyncio
 import inspect
 import json
+import sqlite3
 import sys
+from collections import Counter, defaultdict
 from collections.abc import Callable, Coroutine, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
 from cambium import worker  # noqa: E402
@@ -20,6 +24,12 @@ from cambium.diffundo import Diffundo  # noqa: E402
 from cambium.jsonutil import reject_duplicate_keys, reject_json_constant  # noqa: E402
 from cambium.provider_config import load_providers  # noqa: E402
 from cambium.store import read_events_file  # noqa: E402
+from cambium.summary_trunk import (  # noqa: E402
+    is_k0_entry,
+    partition_summary_trunk,
+    summary_entries,
+)
+from scripts.cache_share_report import discover, identity, token_counts  # noqa: E402
 
 ACTION_TYPES = ("plan", "tool_call", "finish")
 Transport = Callable[[dict[str, Any]], Any]
@@ -462,14 +472,219 @@ def assert_prefix_regression(*args: Any, **kwargs: Any) -> dict[str, Any]:
     return result
 
 
+def _usage_position(task: Any, generation: Any, pm: tuple[str, str], prior: Any) -> str:
+    if (
+        not task
+        or type(generation) is not int
+        or "unknown" in pm
+        or (prior is not None and "unknown" in prior)
+    ):
+        return "unknown_identity"
+    if prior is None:
+        return "first_observed"
+    return "same_provider_model" if prior == pm else "provider_model_changed"
+
+
+def _tail_tool(content: str) -> str:
+    name = content.split(" ", 2)[1] if content.startswith("tool ") else "other"
+    return (
+        name
+        if name
+        in {
+            "read_batch",
+            "run_shell",
+            "git_op",
+            "repo_query",
+            "inspect_state",
+            "branch_history",
+            "write_file",
+            "edit_file",
+            "delegate",
+        }
+        else "other"
+    )
+
+
+def _record_cache_usage(stats: Counter[str], payload: Mapping[str, Any]) -> None:
+    stats["rows"] += 1
+    incoming, _, cached = token_counts(payload)
+    if incoming is None or cached is None or cached > incoming:
+        return
+    stats["paired"] += 1
+    stats["input"] += incoming
+    stats["cached"] += cached
+    stats["uncached"] += incoming - cached
+
+
+def cache_evidence(root: Path) -> dict[str, Any]:
+    """Inspect existing snapshots, not replay requests or infer cache-miss causes.
+
+    The position/boundary strata are observations only. In particular, first
+    observed is not cold, an epoch advance is not K0, and a checkpoint is not
+    an exact record of every request between checkpoints.
+    """
+    counts: Counter[str] = Counter()
+    strata: dict[tuple[str, ...], Counter[str]] = defaultdict(Counter)
+    fields: Counter[str] = Counter()
+    tools: Counter[str] = Counter()
+    tool_bytes: Counter[str] = Counter()
+    for db in discover(root.resolve()):
+        wal = Path(str(db) + "-wal")
+        if wal.exists() and wal.stat().st_size:
+            counts["wal_excluded"] += 1
+            continue
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+            try:
+                rows = conn.execute(
+                    "SELECT kind,payload,task_id,generation FROM events ORDER BY seq"
+                ).fetchall()
+            except sqlite3.Error:
+                counts["read_errors"] += 1
+                continue
+        counts["stores"] += 1
+        previous = {}
+        boundaries: dict[tuple[Any, Any], set[str]] = defaultdict(set)
+        checkpoints = {}
+        seen = set()
+        for kind, raw, task, generation in rows:
+            try:
+                payload = json.loads(raw)
+            except (TypeError, json.JSONDecodeError):
+                counts["malformed_events"] += 1
+                continue
+            if not isinstance(payload, dict):
+                counts["malformed_events"] += 1
+                continue
+            owner = task, generation
+            if kind in {"context_epoch_advanced", "context_resume", "context_fork"}:
+                boundaries[owner].add(kind)
+            if kind == "usage_event":
+                fields.update(payload.keys())
+                pm = identity(payload.get("provider")), identity(payload.get("model"))
+                prior = previous.get(owner)
+                position = _usage_position(task, generation, pm, prior)
+                flags = "+".join(sorted(boundaries.pop(owner, set()))) or "no_observed_boundary"
+                _record_cache_usage(strata[(*pm, position, flags)], payload)
+                previous[owner] = pm
+            if kind not in {"context_checkpoint", "context_epoch_advanced"}:
+                continue
+            reference = payload.get("checkpoint_ref")
+            if not isinstance(reference, str) or reference in seen:
+                continue
+            seen.add(reference)
+            counts["checkpoint_refs"] += 1
+            try:
+                data = _json(_safe_path((db.parent / "checkpoints").resolve(), reference))
+                body, _ = _body_and_meta(data)
+                trunk, tail = partition_summary_trunk(body["provider_messages"])
+                tail += _messages(body.get("continuation_suffix", []), "suffix", allow_empty=True)
+                entries = summary_entries(trunk)
+                cache = _metadata(data)["cache_key"]
+            except (ValueError, KeyError, TypeError):
+                counts["checkpoint_unusable"] += 1
+                continue
+            counts["checkpoint_readable"] += 1
+            counts["checkpoint_k0"] += any(is_k0_entry(entry) for entry in entries)
+            counts["checkpoint_redacted"] += cache.get("redacted") is True
+            # Compare only the same store/task/generation and available declared
+            # compatibility identity; changing content digests are not identity.
+            key = (
+                owner,
+                json.dumps(
+                    {
+                        k: v
+                        for k, v in cache.items()
+                        if k
+                        not in {
+                            "prefix_sha256",
+                            "suffix_sha256",
+                            "full_sha256",
+                            "prefix_bytes",
+                            "message_count",
+                        }
+                    },
+                    sort_keys=True,
+                ),
+            )
+            if (
+                task
+                and type(generation) is int
+                and cache.get("redacted") is False
+                and {
+                    "provider",
+                    "model",
+                    "protocol",
+                    "reasoning_effort",
+                    "system_sha256",
+                    "tools_sha256",
+                    "provider_boundary",
+                }
+                <= cache.keys()
+            ):
+                prior_trunk = checkpoints.get(key)
+                if prior_trunk is not None:
+                    counts["same_identity_checkpoint_pairs"] += 1
+                    counts["append_only_trunk_pairs"] += trunk[: len(prior_trunk)] == prior_trunk
+                checkpoints[key] = trunk
+            for message in tail:
+                content = message["content"]
+                label = _tail_tool(content)
+                tools[label] += 1
+                tool_bytes[label] += len(content.encode("utf-8"))
+    return {
+        "counts": dict(counts),
+        "usage_field_counts": {
+            name: fields[name]
+            for name in (
+                "epoch",
+                "fork_of",
+                "situation_frame_sha256",
+                "provider_cache_hit",
+                "usage",
+            )
+        },
+        "strata": [
+            {"provider": key[0], "model": key[1], "position": key[2], "boundaries": key[3], **stats}
+            for key, stats in sorted(strata.items())
+        ],
+        "checkpoint_tail_message_occurrences": dict(tools),
+        "checkpoint_tail_content_bytes": dict(tool_bytes),
+        "uncached_cause": "unknown",
+        "notes": [
+            "Strata are observed usage boundaries, not causal attribution "
+            "or controlled comparisons.",
+            "First observed is not cold; usage includes summary calls and failed attempts.",
+            "Epoch changes are not K0. Checkpoints do not record every request.",
+            "Tail counts repeat overlapping snapshot occurrences; they are not traffic totals.",
+            "Only canonical message content is compared; cache outcomes use provider usage only.",
+            "Stores must be quiescent and checkpointed; nonempty WAL stores are excluded.",
+        ],
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("session_dir", type=Path)
-    parser.add_argument("--turn", type=int, required=True)
-    parser.add_argument("--expect", action="append", required=True, metavar="ACTION")
+    parser.add_argument("--turn", type=int)
+    parser.add_argument("--expect", action="append", metavar="ACTION")
+    parser.add_argument(
+        "--cache-evidence",
+        action="store_true",
+        help="offline content-free cache/context evidence over session stores",
+    )
     parser.add_argument("--task", default=None, help="task id when a session has multiple tasks")
     parser.add_argument("--json", action="store_true", help="emit one JSON result")
     args = parser.parse_args(argv)
+    if args.cache_evidence:
+        if args.turn is not None or args.expect or args.task:
+            parser.error("--cache-evidence cannot be combined with replay selection")
+        if not args.session_dir.is_dir():
+            parser.error("sessions directory does not exist")
+        result = cache_evidence(args.session_dir)
+        print(json.dumps(result, sort_keys=True, indent=2))
+        return 0 if result["strata"] else 1
+    if args.turn is None or not args.expect:
+        parser.error("replay requires --turn and --expect; it makes a provider call")
     try:
         result = run_prefix_regression(args.session_dir, args.turn, args.expect, task_id=args.task)
     except PrefixRegressionError as exc:
