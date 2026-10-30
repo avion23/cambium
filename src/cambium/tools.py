@@ -887,8 +887,17 @@ async def _git_op(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
         )
         forbidden = {"--output", "--ext-diff", "--textconv", "--show-signature"}
         for token in options:
-            if token.partition("=")[0] in forbidden:
-                raise _ToolFailure(f"git inspection does not permit {token.partition('=')[0]}")
+            flag = token.partition("=")[0]
+            # diff --no-index uses Git's abbreviation-aware option parser.
+            # --text is itself a supported option, not a textconv abbreviation.
+            callback_abbreviation = (
+                op == "diff"
+                and flag.startswith("--")
+                and flag != "--text"
+                and any(option.startswith(flag) for option in ("--ext-diff", "--textconv"))
+            )
+            if flag in forbidden or callback_abbreviation:
+                raise _ToolFailure(f"git inspection does not permit {flag}")
         inspection_flags = []
         if op in {"diff", "log"}:
             inspection_flags = ["--no-ext-diff", "--no-textconv"]
