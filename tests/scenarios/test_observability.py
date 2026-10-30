@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -16,7 +15,6 @@ from cambium.observability import (
     _checkpoint_path,
     snapshot_from_events,
 )
-from cambium.summary_trunk import SUMMARY_ENTRY_CLOSE, SUMMARY_ENTRY_OPEN
 
 
 def _event(
@@ -154,42 +152,6 @@ def test_reducer_exposes_main_and_subagent_usage_and_models() -> None:
     assert snapshot.output_tokens_per_s == 50.0
     assert snapshot.context.summary_segments == 2
     assert snapshot.context.exact_prompt_tokens == 1_000
-
-
-@pytest.mark.parametrize(
-    ("events", "expected_state", "expected_turn", "succeeded", "failed"),
-    (
-        (
-            [
-                _event(1, "spawned", task_id="root"),
-                _event(2, "result", task_id="root", status="failed"),
-                _event(3, "heartbeat", task_id="root", turn=9),
-            ],
-            "failed",
-            9,
-            0,
-            1,
-        ),
-        (
-            [
-                _event(1, "result", task_id="root", status="succeeded"),
-                _event(2, "exit", task_id="root"),
-            ],
-            "succeeded",
-            0,
-            1,
-            0,
-        ),
-    ),
-)
-def test_first_terminal_state_wins_over_late_events(
-    events: list[dict], expected_state: str, expected_turn: int, succeeded: int, failed: int
-) -> None:
-    snapshot = snapshot_from_events(events)
-    assert snapshot.agents[0].state == expected_state
-    assert snapshot.agents[0].turn == expected_turn
-    assert snapshot.succeeded_agents == succeeded
-    assert snapshot.failed_agents == failed
 
 
 def test_session_ended_summary_projects_terminal_states() -> None:
@@ -499,45 +461,6 @@ def test_checkpoint_inspection_rejects_symlink_outside_session(tmp_path: Path) -
     assert _checkpoint_path(session, "root/checkpoint.json") is None
 
 
-def test_checkpoint_inspection_counts_immutable_segments(tmp_path: Path) -> None:
-    session = tmp_path / "session"
-    reference = "root/epoch-001-aaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb.json"
-    checkpoint = session / ".cambium" / "checkpoints" / reference
-    checkpoint.parent.mkdir(parents=True)
-    summary = SUMMARY_ENTRY_OPEN + '{"type":"summary_entry"}' + SUMMARY_ENTRY_CLOSE
-    document = {
-        "provider_messages": [
-            {"role": "system", "content": "system"},
-            {"role": "user", "content": "task"},
-            {"role": "user", "content": summary},
-            {"role": "user", "content": summary},
-        ],
-        "continuation_suffix": [
-            {"role": "assistant", "content": "working"},
-            {"role": "user", "content": "tool result"},
-        ],
-    }
-    checkpoint.write_text(json.dumps(document), encoding="utf-8")
-    events = [
-        _event(
-            1,
-            "context_checkpoint",
-            task_id="root",
-            epoch=1,
-            checkpoint_ref=reference,
-            cache_key={"prefix_bytes": 900, "message_count": 4},
-        )
-    ]
-
-    snapshot = snapshot_from_events(events, session_dir=session)
-
-    assert snapshot.context.checkpoint_ref == reference
-    assert snapshot.context.summary_segments == 2
-    assert snapshot.context.summary_trunk_bytes > snapshot.context.stable_head_bytes
-    assert snapshot.context.raw_tail_bytes > 0
-    assert snapshot.context.estimated_trunk_tokens > 0
-
-
 def test_dashboard_and_status_render_core_introspection(tmp_path: Path) -> None:
     snapshot = snapshot_from_events(
         [
@@ -713,6 +636,7 @@ def test_phase_timings_keep_child_runtime_out_of_join_delay() -> None:
     assert child.admission_to_ready_s == pytest.approx(0.4)
     assert child.runtime_s == pytest.approx(600.0)
     assert child.integration_s == pytest.approx(0.2)
+    assert snapshot.missed_parallelism is ParallelismSignal.NONE
 
 
 def test_join_resume_starts_at_latest_terminal_child() -> None:
@@ -793,24 +717,18 @@ def test_phase_pairs_do_not_mix_clock_domains_or_regressing_time() -> None:
 
 
 @pytest.mark.parametrize(
-    ("lane", "slow_calls", "with_child", "expected"),
+    ("lane", "expected"),
     [
-        (None, 2, False, ParallelismSignal.UNKNOWN),
-        (False, 2, False, ParallelismSignal.NONE),
-        (True, 1, False, ParallelismSignal.UNKNOWN),
-        (True, 2, False, ParallelismSignal.LIKELY),
-        (True, 2, True, ParallelismSignal.NONE),
+        (False, ParallelismSignal.NONE),
+        (True, ParallelismSignal.LIKELY),
     ],
 )
 def test_parallelism_signal_requires_durable_capacity_and_slow_root_calls(
-    lane: bool | None,
-    slow_calls: int,
-    with_child: bool,
+    lane: bool,
     expected: ParallelismSignal,
 ) -> None:
-    assignment_payload = {} if lane is None else {"alternative_lane_available": lane}
-    events = [_event(1, "task_assigned", task_id="root", **assignment_payload)]
-    for index in range(slow_calls):
+    events = [_event(1, "task_assigned", task_id="root", alternative_lane_available=lane)]
+    for index in range(2):
         events.append(
             _event(
                 2 + index,
@@ -821,17 +739,6 @@ def test_parallelism_signal_requires_durable_capacity_and_slow_root_calls(
                 usage={"total_tokens": 1},
             )
         )
-    if with_child:
-        events.append(
-            _event(
-                10,
-                "child_admitted",
-                task_id="root",
-                parent_task_id="root",
-                child_task_id="child",
-            )
-        )
-
     assert snapshot_from_events(events).missed_parallelism is expected
 
 

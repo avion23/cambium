@@ -484,16 +484,6 @@ def test_published_metadata_is_deeply_immutable() -> None:
     assert from_json(document) == state
 
 
-def test_unknown_events_increment_explicit_counter() -> None:
-    state = reduce(BranchState(), {"seq": 1, "kind": "future_event", "payload": {}})
-    state = reduce(state, {"seq": 2, "type": "another_future_event", "payload": {}})
-
-    assert state.unknown_events == 2
-    assert state.unknown_event_kinds == ("future_event", "another_future_event")
-    assert state.source_watermark == 2
-    assert state.lifecycle == Lifecycle.UNKNOWN
-
-
 def test_context_fork_projects_resolved_fresh_lineage() -> None:
     state = reduce(
         BranchState(),

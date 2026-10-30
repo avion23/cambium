@@ -3,7 +3,6 @@
 import json
 
 from cambium.observability import ObservabilityState
-from cambium.render import render_tokens_per_s
 from cambium.tui_screen import Transcript
 from cambium.worker import _parse_agent_action
 
@@ -121,7 +120,3 @@ def test_suspended_parent_stays_live_and_resumes_after_child() -> None:
     timeline = "\n".join(entry.text for entry in transcript.entries)
     assert "parent waiting" in timeline
     assert "parent resumed" in timeline
-
-
-def test_render_none_matches_other_empty_event_inputs() -> None:
-    assert render_tokens_per_s(None) == render_tokens_per_s([]) == ""

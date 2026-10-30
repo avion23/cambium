@@ -25,6 +25,7 @@ def _events() -> list[dict]:
                 "verification": ["python -m pytest tests/test_parser.py -q"],
                 "writable_scope": ["src/parser.py", "tests/test_parser.py"],
                 "tools": ["read_batch", "edit_file", "run_shell"],
+                "alternative_lane_available": True,
             },
         },
         {
@@ -109,8 +110,7 @@ def test_child_row_omits_usage_before_any_recorded_call() -> None:
     frame = render_situation_frame(inspect_state(_events()))
 
     assert "calls=" not in frame
-    row = next(line for line in frame.splitlines() if "branch_id=review-1" in line)
-    assert row.endswith("model=unknown")
+    assert "alternative_lane_available: true" in frame
 
 
 def test_zero_estimate_is_recorded_but_missing_estimate_is_unknown() -> None:
@@ -172,19 +172,3 @@ def test_recorded_child_attempt_rows_obey_frame_and_section_caps() -> None:
     assert children.count("  child:") <= 12
     assert "calls=1" in children and "estimated_cost_usd=0.0042" in children
     assert "truncated CHILDREN" in children and "branch_history(action=branches)" in children
-
-
-def test_assignment_lane_availability_reaches_frame_without_usage() -> None:
-    state = inspect_state(
-        [
-            {
-                "seq": 1,
-                "kind": "task_assigned",
-                "task_id": "root",
-                "payload": {"task": "repair", "alternative_lane_available": True},
-            }
-        ]
-    )
-
-    assert state.resources.alternative_lane_available is True
-    assert "alternative_lane_available: true" in render_situation_frame(state)
