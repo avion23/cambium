@@ -26,7 +26,7 @@ vocabulary.
 | `log` | `supervisor.py` | Records a bounded worker log/diagnostic line (stderr tail, worker log/error messages, EOF lifecycle notes). |
 | `heartbeat` | `worker.py`; forwarded by `supervisor.py` | Worker liveness/progress: `turn`, current `tool`, status, provider phase (`waiting`, `thinking`, `streaming`) and a monotonic `phase_revision`. Only visible streaming may carry a bounded tail; private reasoning text is not emitted. |
 | `tool_event` | `worker.py`; forwarded by `supervisor.py` | Redacted bounded tool invocation/result with turn, outcome, command, and duration. |
-| `tool_output_delta` | `worker.py`; forwarded by `supervisor.py` | Records a redacted streamed chunk of tool output with tool, turn, and stream name. |
+| `tool_output_delta` | `worker.py`; forwarded by `supervisor.py` | Records a bounded, terminal-safe tool-output tail after complete-output redaction, with tool, turn, and stream name. Process text waits for completion, timeout or cancellation so secrets split across reads cannot escape; activity/heartbeats remain live. Full safe output remains in the tool result or spill artifact. |
 | `usage_event` | `worker.py`; forwarded by `supervisor.py` | Redacted provider call usage, cost, latency, rate, quota, and context accounting. |
 | `provider_boundary_degraded` | `supervisor.py` (worker message in `worker.py`) | Records a provider call that failed at the worker boundary with its typed `error_type`. |
 | `checkpoint` | `worker.py`; forwarded by `supervisor.py` | Records an ordinary turn checkpoint reference and commits-so-far. |
@@ -37,7 +37,7 @@ vocabulary.
 | `context_resume` | `supervisor.py` | Records a suspended parent resuming after bounded child results and join checks. |
 | `context_resume_failed` | `supervisor.py` | Records a parent resume after child join failing its budget/deadline checks. |
 | `compaction_failed` | `worker.py`; forwarded by `supervisor.py` | Records a context-compaction failure with its epoch and bounded reason. |
-| `compaction_deferred` | `worker.py`; forwarded by `supervisor.py` | Records a malformed/invalid summary fold deferred before the bounded retry limit. |
+| `compaction_deferred` | `worker.py`; forwarded by `supervisor.py` | Records a malformed summary or eligible transient ordinary-fold provider failure deferred within the bounded recovery policy; see [CAST](context-engine.md). |
 | `worktree_salvaged` | `supervisor.py` | Records a bounded dirty-worktree evidence artifact captured before recovery or cleanup. |
 | `worktree_pruned` | `supervisor.py` | Records successful removal of a task worktree and branch. |
 | `worktree_cleanup_deferred` | `supervisor.py` | Records cleanup being retained/deferred because a safety or removal step failed. |

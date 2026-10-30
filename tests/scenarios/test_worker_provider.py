@@ -1588,7 +1588,7 @@ def test_worker_ipc_observability_tool_event_checkpoint_heartbeat(tmp_path) -> N
 
 @pytest.mark.slow
 def test_run_shell_output_deltas_reach_supervisor_and_tui_rows(tmp_path, monkeypatch) -> None:
-    """Real subprocess chunks travel worker -> supervisor -> live rows."""
+    """A completely redacted process tail reaches supervisor and timeline rows."""
     _reset_server()
     server = _FakeOpenAIServer()
     try:
@@ -1672,20 +1672,16 @@ def test_run_shell_output_deltas_reach_supervisor_and_tui_rows(tmp_path, monkeyp
         events = read_events(session_dir)
         deltas = [event for event in events if event["kind"] == "tool_output_delta"]
         assert result.exit_code == 0
-        assert 2 <= len(deltas) < 20
+        assert len(deltas) == 1
         assert all(event["payload"]["tool"] == "run_shell" for event in deltas)
         assert all(event["payload"]["stream"] == "stdout" for event in deltas)
         assert all(len(event["payload"]["delta"].encode("utf-8")) <= 2048 for event in deltas)
-        timestamps = [event["payload"]["monotonic_ms"] for event in deltas]
-        # Deltas must be chronological; exact spacing is not a contract because a
-        # pending tail is legitimately flushed immediately before the next direct
-        # emit. The 2 <= len(deltas) < 20 bound already proves the throttle works.
-        assert all(
-            later >= earlier for earlier, later in zip(timestamps, timestamps[1:], strict=False)
-        )
+        # Process fragments are withheld until complete-output redaction: only
+        # the bounded final two lines are projected, before the terminal result.
+        result_event = next(event for event in events if event["kind"] == "result")
+        assert deltas[0]["seq"] < result_event["seq"]
         joined_deltas = "".join(event["payload"]["delta"] for event in deltas)
-        assert "delta-0" in joined_deltas
-        assert "delta-" in joined_deltas
+        assert joined_deltas.splitlines() == ["delta-18", "delta-19"]
         # Live output stays in normal scrollback; no fixed frame or operator
         # rail is painted around the timeline.
         assert "┌ Cambium · conversation" not in output
