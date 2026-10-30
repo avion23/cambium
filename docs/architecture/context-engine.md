@@ -86,9 +86,20 @@ an unnecessary summary provider is unavailable. Both a one-call finish and a
 blocking exact child can retain useful history without a single summary call.
 
 Malformed summary output leaves the prior trunk and raw tail intact while the
-existing bounded deferral path applies. A failed fold cannot erase its source.
-The current worker can still fail a task on an unrecoverable compaction error;
-CAST does not yet make every summary failure transparent.
+bounded deferral path applies. Ordinary folds can also defer transient provider
+timeouts/errors with no HTTP status, status 408, or a server-error status. At most
+two consecutive deferrals are allowed, and retaining the source must stay below
+the context-message limit. Mandatory semantic folds cannot defer transport
+failures; quota, policy/configuration errors, exhausted content-filter recovery,
+invalid or missing usable usage, and wall/token/context/deferral limits remain
+fail-closed. A failed fold cannot erase its source or authorize semantic
+delegation from a stale checkpoint.
+
+Summary transport uses its configured logical call budget, capped by the task's
+remaining wall budget. An actively streaming summary is not cut off by the
+ordinary HTTP-duration deadline before that headroom is used. Socket inactivity
+timeouts and the task wall deadline still apply. These are runtime rules, not
+evidence of a successful real-provider run.
 
 ## What remains outside the prompt
 
@@ -210,6 +221,10 @@ remain semantic payload and never make the fork exact or cache-compatible.
 CAST optimizes a working set, not the number of tokens produced. Measure the
 whole task: action calls, summary calls, retries, input/cache/output usage,
 child startup, provider queues, integration, verification and elapsed time.
+Every served summary attempt with valid usable usage is recorded, accumulated
+and charged to the worker's token budget before semantic parsing, including an
+attempt rejected and retried for malformed output. This budget charge is not a
+billing measurement; unknown tariffs remain unknown.
 
 For an estimated `N` remaining calls, the break-even comparison is:
 
