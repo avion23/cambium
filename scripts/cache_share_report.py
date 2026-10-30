@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Read-only cache/context evidence; no prompt, task or account text is emitted."""
+"""Read-only cache/context evidence; no prompt, task or account text is emitted.
+
+Exit 1 when no usage rows could be measured; per-store read errors remain explicit.
+"""
 
 from __future__ import annotations
 
@@ -223,7 +226,9 @@ def discover(root):
 def read_store(path):
     rows, workers, epochs = [], defaultdict(list), Counter()
     malformed = 0
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1")) as conn:
+    with closing(
+        sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
+    ) as conn:
         conn.execute("PRAGMA query_only=ON")
         conn.execute("BEGIN")
         for kind, raw, task, generation in conn.execute(
@@ -356,7 +361,8 @@ def main():
         print(json.dumps(data, indent=2, allow_nan=False))
     else:
         print_text(data)
+    return 0 if data["aggregate"]["calls"] else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
