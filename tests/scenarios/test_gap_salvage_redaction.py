@@ -213,6 +213,7 @@ def test_normal_checkpoint_resumes_by_workspace_hash_without_salvage(
     assert resume == {
         "checkpoint_ref": "normal/turn-001.json",
         "epoch": 1,
+        "child_ids": [],
         "child_results": [],
         "child_results_truncated": False,
         "rejection_feedback": None,
