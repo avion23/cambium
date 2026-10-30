@@ -877,6 +877,33 @@ async def _git_op(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
         raise _ToolFailure(f"invalid git arguments: {exc}") from exc
 
     command = ["git", op, *argument_tokens]
+    if op in {"status", "diff", "log"}:
+        # Inspection authority does not authorize redirected writes or commands
+        # selected by repository config, attributes, or the caller's options.
+        options = (
+            argument_tokens[: argument_tokens.index("--")]
+            if "--" in argument_tokens
+            else argument_tokens
+        )
+        forbidden = {"--output", "--ext-diff", "--textconv", "--show-signature"}
+        for token in options:
+            if token.partition("=")[0] in forbidden:
+                raise _ToolFailure(f"git inspection does not permit {token.partition('=')[0]}")
+        inspection_flags = []
+        if op in {"diff", "log"}:
+            inspection_flags = ["--no-ext-diff", "--no-textconv"]
+        if op == "log":
+            inspection_flags.append("--no-show-signature")
+        command = [
+            "git",
+            "--no-pager",
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            op,
+            *inspection_flags,
+            *argument_tokens,
+        ]
 
     try:
         result = await _run_process(command, Path(ctx.cwd), GIT_TIMEOUT_S, ctx.progress)
