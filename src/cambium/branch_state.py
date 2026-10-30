@@ -2589,6 +2589,8 @@ def _reduce_noop(state: BranchState, values: Mapping[str, Any]) -> BranchState:
     return state
 
 
+_UNKNOWN_EVENT_KIND_LIMIT = 256
+
 _GLOSSARY_KINDS = frozenset(
     {
         "task_assigned",
@@ -2753,8 +2755,9 @@ def reduce(state: BranchState, event: Mapping[str, Any]) -> BranchState:
     """Fold one event into ``state`` without performing I/O.
 
     Unknown kinds do not affect branch semantics.  They do advance the durable
-    watermark and increment ``unknown_events`` (with the kind retained in
-    ``unknown_event_kinds``), so schema drift is visible rather than silent.
+    watermark and increment ``unknown_events`` (with the most recent kinds
+    retained in ``unknown_event_kinds``, bounded), so schema drift stays
+    visible rather than silent while folding stays bounded.
     """
 
     if not isinstance(state, BranchState):
@@ -2763,10 +2766,13 @@ def reduce(state: BranchState, event: Mapping[str, Any]) -> BranchState:
     updated = _advance_metadata(state, event, kind)
     if kind is None or kind not in _GLOSSARY_KINDS:
         unknown_kind = kind or "<missing>"
+        kinds = (*updated.unknown_event_kinds, unknown_kind)
+        if len(kinds) > _UNKNOWN_EVENT_KIND_LIMIT:
+            kinds = kinds[-_UNKNOWN_EVENT_KIND_LIMIT:]
         return replace(
             updated,
             unknown_events=updated.unknown_events + 1,
-            unknown_event_kinds=(*updated.unknown_event_kinds, unknown_kind),
+            unknown_event_kinds=kinds,
         )
     values = _event_record(kind, event)
     handler = _handler_for(kind)

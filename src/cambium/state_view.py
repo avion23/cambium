@@ -9,19 +9,11 @@ from pathlib import Path
 from typing import Any
 
 from .branch_history import _session_event_stores
-from .branch_state import (
-    _GLOSSARY_KINDS,
-    BranchState,
-    Identity,
-    _advance_metadata,
-    _event_kind,
-    reduce,
-)
+from .branch_state import BranchState, Identity, reduce
 from .situation import render_situation_frame
 from .store import iter_event_pages
 
 _EVENT_PAGE_SIZE = 4096
-_UNKNOWN_EVENT_KIND_LIMIT = 256
 
 
 def _iter_store_events(store: Path):
@@ -38,24 +30,6 @@ def _iter_store_events(store: Path):
     for page in iter_event_pages(store, page_size=_EVENT_PAGE_SIZE):
         for event in page:
             yield {**event, "session": scope} if scope else event
-
-
-def _reduce_bounded(state: BranchState, event: Mapping[str, Any]) -> BranchState:
-    """Fold one event without retaining an unbounded unknown-kind tuple."""
-
-    kind = _event_kind(event)
-    if kind is not None and kind in _GLOSSARY_KINDS:
-        return reduce(state, event)
-    updated = _advance_metadata(state, event, kind)
-    unknown_kind = kind or "<missing>"
-    kinds = (*updated.unknown_event_kinds, unknown_kind)
-    if len(kinds) > _UNKNOWN_EVENT_KIND_LIMIT:
-        kinds = kinds[-_UNKNOWN_EVENT_KIND_LIMIT:]
-    return replace(
-        updated,
-        unknown_events=updated.unknown_events + 1,
-        unknown_event_kinds=kinds,
-    )
 
 
 def _is_child_admission_for(event: Mapping[str, Any], task_id: str) -> bool:
@@ -121,7 +95,7 @@ def load_state(session_dir: str | Path, task_id: str | None = None) -> BranchSta
         if task_id is None:
             state = BranchState()
             for event in _iter_store_events(store):
-                state = _reduce_bounded(state, event)
+                state = reduce(state, event)
             if state.source_watermark == 0:
                 continue
         else:
@@ -153,7 +127,7 @@ def load_state(session_dir: str | Path, task_id: str | None = None) -> BranchSta
                         "parent_branch_id": None,
                         "payload": payload,
                     }
-                state = _reduce_bounded(state, event)
+                state = reduce(state, event)
                 if owner == task_id and parent_id is not None:
                     state = replace(
                         state,
