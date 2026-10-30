@@ -4189,9 +4189,13 @@ class Diffundo:
                     timeout_s = provider.timeout_s
                     if remaining is not None:
                         timeout_s = min(timeout_s, remaining)
+                    # Summary calls already have their own logical deadline.
+                    # Keep the socket inactivity timeout, but do not cut an
+                    # actively streaming summary off at the ordinary HTTP
+                    # timeout before its summary headroom can be used.
                     request_deadline = (
-                        None
-                        if deadline is None
+                        deadline
+                        if deadline is None or getattr(self, "_summary_parent", None) is not None
                         else min(
                             deadline,
                             time.monotonic() + _attempt_budget(provider.timeout_s, provider),

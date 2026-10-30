@@ -142,6 +142,7 @@ from cambium.diffundo import (
     CredentialSource,
     Diffundo,
     ProviderError,
+    ProviderOutcome,
     ProviderTier,
     _is_opencode_destination,
     prompt_prefix_bytes,
@@ -229,7 +230,7 @@ _BRANCH_HISTORY_BRANCH_REF_RE = re.compile(r"^(branch:[^\s]+)")
 _BRANCH_HISTORY_COUNTER_VALUE_RE = re.compile(r"\s+(tools|turn)=([0-9]+)(?=\s|$)")
 _SITUATION_HEADER_BOOKKEEPING_RE = re.compile(r'\s+(?:source_watermark|frame_sha256)="[^"]*"')
 _SITUATION_SCALAR_RE = re.compile(r"^(\s+)([a-z_]+):\s*(.*)$")
-# Do not retry a provider that keeps returning invalid semantic summaries.
+# Do not defer indefinitely after invalid summaries or transient provider failures.
 MAX_CONSECUTIVE_COMPACTION_DEFERRALS = 2
 # A provider-boundary lookup may fall back to the unknown boundary, but never
 # indefinitely within one provider turn.
@@ -6434,6 +6435,7 @@ async def _bound_context_continuation(
         summary_result: CallResult | None = None
         sent_summary_prompt = copy.deepcopy(summary_prompt)
         summary_entry: SummaryEntry | None = None
+        deferred_reason: str | None = None
         for summary_attempt in range(2):
             sent_summary_prompt = copy.deepcopy(summary_prompt)
             provider_errors: list[ProviderError] = []
@@ -6510,14 +6512,30 @@ async def _bound_context_continuation(
                 if time.monotonic() >= wall_deadline:
                     raise ContextForkError("wall budget exceeded during summary flush") from exc
                 detail = exc.__class__.__name__
-                if isinstance(exc, AllProvidersFailed) and exc.last_error is not None:
-                    inner = exc.last_error
+                provider_error = exc.last_error if isinstance(exc, AllProvidersFailed) else exc
+                if isinstance(provider_error, ProviderError):
+                    inner = provider_error
                     inner_message = str(inner).strip() or "<no message>"
                     detail = (
                         f"{detail}: {inner.__class__.__name__}: "
                         f"{_cap_utf8(inner_message, MAX_ENVELOPE_FIELD_CHARS)}"
                     )
-                raise ContextForkError(f"summary provider call failed: {detail}") from exc
+                deferred_reason = f"summary provider call failed: {detail}"
+                # Only ordinary folds may retain the unchanged raw range
+                # after a transport failure. Mandatory semantic folds and
+                # policy/quota/configuration failures remain fail-closed.
+                if (
+                    not force
+                    and isinstance(provider_error, ProviderError)
+                    and provider_error.outcome in (ProviderOutcome.TIMEOUT, ProviderOutcome.ERROR)
+                    and (
+                        provider_error.http_status is None
+                        or provider_error.http_status == 408
+                        or provider_error.http_status >= 500
+                    )
+                ):
+                    break
+                raise ContextForkError(deferred_reason) from exc
             if writer is not None:
                 for failure_event in _attempt_failure_usage_events(
                     provider_errors,
@@ -6560,6 +6578,42 @@ async def _bound_context_continuation(
                         fork_of=usage_fork_of,
                     )
                 cumulative_usage = _accumulate_usage(cumulative_usage, summary_result.usage)
+                summary_source = (summary_result.provider, summary_result.model)
+                if previous_usage_source != summary_source:
+                    previous_prompt_tokens = 0
+                summary_charge, previous_prompt_tokens = _usage_budget_charge(
+                    summary_result.usage, previous_prompt_tokens
+                )
+                previous_usage_source = summary_source
+                budget_new_tokens += summary_charge
+                (
+                    finalized,
+                    forced_finalization,
+                    finalization_grace_used,
+                    context_continuation,
+                    transcript,
+                ) = _arm_finalization(
+                    turn,
+                    turn_limit=False,
+                    base_messages=base_messages,
+                    context_continuation=context_continuation,
+                    transcript=transcript,
+                    config=config,
+                    budget_new_tokens=budget_new_tokens,
+                    soft_cap=soft_cap,
+                    finalized=finalized,
+                    forced_finalization=forced_finalization,
+                    finalization_grace_used=finalization_grace_used,
+                )
+                if finalized and budget_new_tokens > finalization_cap:
+                    raise ContextForkError(
+                        _phase_failure(
+                            "token budget exceeded during summary flush", final_synthesis=True
+                        )
+                    )
+                declared_summary_model = router.declared_model(summary_result.provider)
+                if declared_summary_model and summary_result.model != declared_summary_model:
+                    raise ContextForkError("summary response model mismatch")
                 summary_entry = parse_summary_response(summary_result.content, expectation)
                 break
             except SummaryTrunkError as exc:
@@ -6570,57 +6624,16 @@ async def _bound_context_continuation(
                 if summary_attempt == 0:
                     summary_prompt = _correct_summary_contract_prompt(summary_prompt, exc)
                     continue
+                deferred_reason = str(exc).strip() or exc.__class__.__name__
                 break
-        # A successful parse in the loop already set summary_entry.  A failed
-        # one falls through to the second parse below, whose SummaryTrunkError
-        # handler owns the deferred-compaction decision (including the
-        # MAX_CONSECUTIVE_COMPACTION_DEFERRALS bound).
         if time.monotonic() >= wall_deadline:
             raise ContextForkError("wall budget exceeded during summary flush")
-        if summary_result is None:  # unreachable: every loop exit follows a provider call
-            raise ContextForkError("summary provider call returned no result")
-        declared_summary_model = router.declared_model(summary_result.provider)
-        if declared_summary_model and summary_result.model != declared_summary_model:
-            raise ContextForkError("summary response model mismatch")
-        # Every served attempt already had its usage validated, emitted, and
-        # accumulated inside the attempt loop above; only budget and
-        # finalization accounting remain here.
-        summary_source = (summary_result.provider, summary_result.model)
-        if previous_usage_source != summary_source:
-            previous_prompt_tokens = 0
-        summary_charge, previous_prompt_tokens = _usage_budget_charge(
-            summary_result.usage, previous_prompt_tokens
-        )
-        previous_usage_source = summary_source
-        budget_new_tokens += summary_charge
-        (
-            finalized,
-            forced_finalization,
-            finalization_grace_used,
-            context_continuation,
-            transcript,
-        ) = _arm_finalization(
-            turn,
-            turn_limit=False,
-            base_messages=base_messages,
-            context_continuation=context_continuation,
-            transcript=transcript,
-            config=config,
-            budget_new_tokens=budget_new_tokens,
-            soft_cap=soft_cap,
-            finalized=finalized,
-            forced_finalization=forced_finalization,
-            finalization_grace_used=finalization_grace_used,
-        )
-        if finalized and budget_new_tokens > finalization_cap:
-            raise ContextForkError(
-                _phase_failure("token budget exceeded during summary flush", final_synthesis=True)
-            )
-        try:
-            summary_entry = parse_summary_response(summary_result.content, expectation)
-        except SummaryTrunkError as exc:
+        if summary_entry is None:
+            assert deferred_reason is not None
             if consecutive_compaction_deferrals >= MAX_CONSECUTIVE_COMPACTION_DEFERRALS:
-                raise
+                raise ContextForkError(deferred_reason)
+            if len(trunk_messages) + len(raw_tail) >= MAX_CONTEXT_MESSAGES:
+                raise ContextForkError(f"context message limit exceeded: {deferred_reason}")
             compaction_deferred = True
             consecutive_compaction_deferrals += 1
             await asyncio.to_thread(
@@ -6635,7 +6648,6 @@ async def _bound_context_continuation(
                 code_changed=code_changed,
                 no_progress_actions=no_progress_actions,
             )
-            deferred_reason = str(exc).strip() or exc.__class__.__name__
             if writer is not None:
                 await _emit_compaction_deferred(
                     writer,
