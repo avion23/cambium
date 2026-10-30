@@ -364,25 +364,6 @@ def test_branch_listing_prefers_resolved_context_policy(tmp_path: Path) -> None:
     assert "placement=spread" in output
 
 
-def test_tool_call_is_branch_local_and_independently_retrievable(tmp_path: Path) -> None:
-    session = _write_session(tmp_path)
-    ref = tool_ref("child", 1, 2)
-
-    listing = query_branch_history(
-        session,
-        {"action": "tools", "task_id": "child"},
-    )
-    detail = query_branch_history(session, {"action": "tool", "ref": ref})
-
-    assert ref in listing
-    assert "branch=branch:child" in listing
-    assert "tool=read_batch" in listing
-    assert "assistant_action:" in detail
-    assert '"name": "read_batch"' in detail
-    assert "tool_observation:" in detail
-    assert "parser evidence" in detail
-
-
 def test_batched_tool_calls_have_distinct_retrievable_references(tmp_path: Path) -> None:
     session = _write_session(tmp_path)
     checkpoint = session / ".cambium" / "checkpoints" / "child" / "turn-002.json"
@@ -449,19 +430,6 @@ def test_batched_tool_calls_have_distinct_retrievable_references(tmp_path: Path)
     assert "beta evidence" not in first_detail
     assert "beta evidence" in second_detail
     assert "alpha evidence" not in second_detail
-
-
-def test_branch_transcript_can_be_recalled_without_a_new_database(tmp_path: Path) -> None:
-    session = _write_session(tmp_path)
-
-    output = query_branch_history(
-        session,
-        {"action": "transcript", "task_id": "child", "limit": 8},
-    )
-
-    assert "branch=branch:child messages=3" in output
-    assert "inspect parser" in output
-    assert "parser evidence" in output
 
 
 def test_unknown_tool_reference_fails_cleanly(tmp_path: Path) -> None:

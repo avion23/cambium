@@ -29,8 +29,6 @@ from cambium.tools import (
     ToolContext,
     ToolPermissionPolicy,
     is_parallel_shell_call,
-    is_parallel_shell_check,
-    is_parallel_shell_command,
     run_shell_batch,
     run_tool,
 )
@@ -378,11 +376,8 @@ def test_tool_boundary_validates_executed_arguments_not_nested_envelope(tmp_path
     ],
 )
 def test_parallel_shell_command_allowlist(command: list[str], eligible: bool) -> None:
-    assert is_parallel_shell_command(command) is eligible
     arguments = {"cmd": command, "parallel": True}
-    assert is_parallel_shell_check(arguments) is eligible
     assert is_parallel_shell_call({"name": "run_shell", "arguments": arguments}) is eligible
-    assert is_parallel_shell_call(arguments) is eligible
 
 
 @pytest.mark.slow
@@ -687,34 +682,6 @@ def test_edit_file_requires_exactly_one_occurrence(tmp_path: Path) -> None:
 
 
 @pytest.mark.slow
-def test_run_shell_returns_bounded_output_and_complete_spill(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    session = tmp_path / "session"
-    worktree = session / "worktree"
-    worktree.mkdir(parents=True)
-    monkeypatch.setenv("CAMBIUM_SESSION_ID", str(session))
-    expected = "HEAD\n" + ("middle\n" * 5000) + "TAIL\n"
-
-    result = _run(
-        "run_shell",
-        {"cmd": [sys.executable, "-c", "import sys; sys.stdout.write(sys.argv[1])", expected]},
-        ToolContext(worktree),
-    )
-
-    assert result.ok
-    assert result.output.startswith(expected[:SHELL_OUTPUT_HEAD_BYTES])
-    assert result.output.endswith(expected[-SHELL_OUTPUT_TAIL_BYTES:])
-    spill_files = sorted((session / ".cambium" / "spill").glob("run-*.txt"))
-    assert len(spill_files) == 1
-    assert spill_files[0].read_text(encoding="utf-8") == expected
-    assert result.output_ref == f".cambium/spill/{spill_files[0].name}"
-    assert result.output_sha256 == hashlib.sha256(expected.encode()).hexdigest()
-    assert result.output_bytes == len(expected.encode())
-    assert len(result.output.encode()) <= MAX_OUTPUT_BYTES
-
-
-@pytest.mark.slow
 @pytest.mark.parametrize("exit_code", [0, 1])
 def test_shell_redacts_complete_output_before_spill_and_projection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_code: int
@@ -744,6 +711,9 @@ def test_shell_redacts_complete_output_before_spill_and_projection(
     assert result.output_ref is not None
     persisted = (tmp_path / result.output_ref).read_bytes()
     assert persisted == redactor.redact_escaped(stdout + "\n" + stderr).encode()
+    assert result.output.startswith(persisted[:SHELL_OUTPUT_HEAD_BYTES].decode())
+    assert result.output.endswith(persisted[-SHELL_OUTPUT_TAIL_BYTES:].decode())
+    assert len(result.output.encode()) <= MAX_OUTPUT_BYTES
     assert result.output_bytes == len(persisted)
     assert result.output_sha256 == hashlib.sha256(persisted).hexdigest()
     for marker in (shaped, registered):

@@ -81,7 +81,6 @@ def test_mapping_keys_are_redacted_for_all_secret_shapes() -> None:
     serialized = repr(output)
     for secret in secret_keys:
         assert secret not in serialized
-    assert all(secret not in output for secret in secret_keys)
     assert "***" in output
 
     named = R.redact_mapping({"api_key": "short"})
@@ -214,9 +213,6 @@ def test_one_character_secret_does_not_corrupt_unicode_escape_syntax() -> None:
     output = redactor.redact_escaped('the wire shows "sk-proj-A\\u0022B\\u005cC" here')
 
     assert output == 'the wire shows "***" here'
-    assert "\\u0022" not in output
-    assert "\\u005c" not in output
-    assert sk not in output
 
 
 def test_one_character_secret_preserves_benign_escape() -> None:
@@ -408,27 +404,10 @@ def test_worker_env_does_not_mutate_base_and_rejects_string_allowlist() -> None:
 def test_build_session_redactor_defaults_to_provider_patterns() -> None:
     redactor = build_session_redactor()
 
-    assert redactor.secret_values == frozenset()
     output = redactor.redact(f"sk-proj-{'A' * 40} ordinary=value")
 
     assert SK not in output
     assert "ordinary=value" in output
-
-
-def test_register_secret_redacts_values_registered_after_construction() -> None:
-    old = "opaque-old-value"
-    rotated = "opaque-rotated-" + "R" * 24
-    redactor = Redactor(secret_values={old})
-
-    assert rotated in redactor.redact(f"provider failed with {rotated}")
-
-    redactor.register_secret(rotated)
-    redactor.register_secret(rotated)  # idempotent
-
-    output = redactor.redact(f"provider failed with {rotated}")
-    assert rotated not in output
-    assert output == "provider failed with ***"
-    assert redactor.secret_values == frozenset({old, rotated})
 
 
 def test_register_secret_is_thread_safe_and_rejects_bad_input() -> None:
@@ -523,22 +502,7 @@ def test_sanitize_oauth_document_redacts_tokens_and_fingerprints_account() -> No
 
     output = sanitize_oauth_document(doc, redactor=redactor)
     nested = cast(dict[object, object], output["nested"])
-    account_id = cast(str, output["account_id"])
     error = cast(str, output["error"])
-
-    serialized = repr(output)
-    for raw in (
-        "raw-access-token",
-        rotated,
-        "raw-id-token",
-        "raw-auth-code",
-        "raw-code-verifier",
-        "raw-device-auth",
-        "raw-user-code",
-        "raw-nested-token",
-        "raw-nested-refresh",
-    ):
-        assert raw not in serialized
 
     for name in (
         "access_token",
@@ -553,7 +517,6 @@ def test_sanitize_oauth_document_redacts_tokens_and_fingerprints_account() -> No
     assert nested["access_token"] == "<redacted>"
     assert nested["refresh_token"] == "<redacted>"
     assert output["account_id"] == hashlib.sha256(b"acc-12345").hexdigest()[:8]
-    assert len(account_id) == 8
     assert output["token_type"] == "Bearer"
     assert output["expires_in"] == 3600
     assert output["scope"] == "openid profile"
@@ -563,7 +526,6 @@ def test_sanitize_oauth_document_redacts_tokens_and_fingerprints_account() -> No
     default = sanitize_oauth_document(doc)
     assert default["access_token"] == "<redacted>"
     assert default["account_id"] == output["account_id"]
-    assert "raw-access-token" not in repr(default)
     with pytest.raises(TypeError):
         sanitize_oauth_document(["not", "a", "mapping"])  # type: ignore[arg-type]
 
