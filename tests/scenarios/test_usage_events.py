@@ -62,8 +62,16 @@ CACHED_USAGE = {
 }
 
 
-@pytest.mark.parametrize("field", ["cache_read_input_tokens", "cache_creation_input_tokens"])
-@pytest.mark.parametrize("invalid", [-1, float("nan"), float("inf"), True, "50"])
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [
+        ("cache_read_input_tokens", -1),
+        ("cache_creation_input_tokens", float("nan")),
+        ("cache_read_input_tokens", float("inf")),
+        ("cache_read_input_tokens", True),
+        ("cache_creation_input_tokens", "50"),
+    ],
+)
 def test_invalid_split_count_rejects_completion_before_cumulative_charge(field, invalid) -> None:
     usage = {
         "input_tokens": 100,

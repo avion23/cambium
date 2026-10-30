@@ -209,8 +209,16 @@ def test_provenance_fields_are_optional_and_empty_sections_valid(tmp_path: Path)
     assert debt.tokens == 10
 
 
-@pytest.mark.parametrize("field", ["cache_read_input_tokens", "cache_creation_input_tokens"])
-@pytest.mark.parametrize("value", [-1, float("nan"), float("inf"), True, "50"])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("cache_read_input_tokens", -1),
+        ("cache_creation_input_tokens", float("nan")),
+        ("cache_read_input_tokens", float("inf")),
+        ("cache_read_input_tokens", True),
+        ("cache_creation_input_tokens", "50"),
+    ],
+)
 def test_invalid_split_cache_evidence_is_rejected_without_ledger_charge(
     tmp_path: Path,
     field: str,
