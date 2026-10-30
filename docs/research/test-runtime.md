@@ -44,8 +44,8 @@ microprofile's overall wall times were not used as a speedup estimate.
 The combined measured reduction is **42.96%**, primarily from scheduling.
 Do not attribute that reduction to the two fixture edits alone.
 
-All eleven full runs passed exactly the same 2,030 test identities with zero
-skips. Comparison normalized only the checkout-root prefix in two fixture-path
+All eleven runs in this execution-profile phase passed the same 2,030 test
+identities with zero skips. Comparison normalized only the checkout-root prefix in two fixture-path
 parameter IDs. Benchmarks did not run concurrently. Existing provider-timing
 and DSPy groups, routing-state isolation, durability checks and real subprocess/
 PTY boundaries were retained; no tests were removed or reclassified.
@@ -63,3 +63,40 @@ Raw logs, JUnit identities and resource measurements are retained in
 
 Higher concurrency uses more processes and collection CPU; reevaluate on other
 hosts or under different load. Live-provider acceptance tests were not profiled.
+
+## Follow-on: smaller core-flow/regression portfolio
+
+The operator explicitly chose less exhaustive helper/permutation coverage,
+not merely faster setup or a smaller default selection. Relative to `bd5dbbf9`,
+the suite now collects **1,876 non-acceptance cases instead of 2,030**:
+154 fewer cases and **2,188 net test lines removed**. No cases were hidden in
+matrix loops, skipped, or moved into another tier; pytest selection, timing
+groups, plugins and routing-state isolation are unchanged.
+
+Core process flows and known regressions remain: publication/salvage, exact
+context reuse and usage attribution, bounded nine-key child envelopes,
+lossless immutable state, redaction at persistence/retrieval and across output
+fragments, Git write/callback boundaries, cancellation, OAuth rotation, and
+terminal/PTY safety. Separate getters, internal descriptor/formatting matrices,
+cosmetic variants and repeated scenario fixtures were reduced. Coverage is
+deliberately less exhaustive, not claimed equivalent. Retained checks rejected
+representative historical/bad implementations during sensitivity experiments.
+
+One retained recovery scenario exposed a real supervisor race: result-fsync
+latency was charged to the running heartbeat deadline even with a valid result
+and exit already queued. The separately authorized production fix transitions
+accepted terminal envelopes to bounded exit/reuse draining, retaining the wall
+deadline and exit/return-code checks. The existing scenario now injects a
+180 ms durability barrier; no heartbeat limit was increased. Response-transport
+probe clocks were updated to match the required generation-state interface.
+
+With all implementation agents idle, three serial full-suite runs passed all
+1,876 cases with zero skips: **49.02, 50.42, 48.55 seconds**; median **49.02s**,
+versus the earlier 51.34s median. This observed 4.52% decrease is not a causal
+estimate for pruning alone: the terminal fix and shared-host variation also
+differ. Preliminary overlapping runs and the exposed failures are retained in
+the logs, not counted as successful timing samples.
+
+Evidence: `reports/lean-core-final-{1,2,3}.{log,xml,time}`, focused and failed
+preliminary runs under `reports/lean-*`. Source/test contents were frozen at
+`da1d31ef` for the final runs; the later changes are documentation only.

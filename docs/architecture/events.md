@@ -67,7 +67,7 @@ vocabulary.
 | `worker_failed` | `supervisor.py` | Records task/generation failure after protocol, integrity, recovery, or restart exhaustion. |
 | `restart_scheduled` | `supervisor.py` | Records a scheduled worker restart with its count, max, and bounded backoff delay. |
 | `worker_terminated` | `supervisor.py` | Records an orphaned worker found at startup with its pid, reason, and audited event sequence range. |
-| `timeout` | `supervisor.py` | Records a wall, ready, heartbeat, pong, or stdin deadline timeout and its phase. |
+| `timeout` | `supervisor.py` | Records a wall, ready, heartbeat, pong, stdin, or terminal-drain deadline timeout and its phase. After an accepted terminal envelope, exit/reuse draining uses the existing bounded exit wait and absolute wall deadline, not the running heartbeat watchdog. |
 | `recover` | `supervisor.py` | Records fenced worktree reset/clean recovery and the next generation. |
 | `session_ended` | `supervisor.py` | Records final session status and per-task statuses after shutdown cleanup. |
 
