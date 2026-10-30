@@ -133,7 +133,7 @@ from pathlib import Path
 from typing import Any, TypeGuard, cast
 
 from cambium.auth import oauth_env_suffix, scrub_environment
-from cambium.branch_state import BranchState, inspect_state
+from cambium.branch_state import BranchState, Usage, inspect_state
 from cambium.context_policy import CastPolicy
 from cambium.diffundo import (
     MAX_PROVIDER_RESPONSE_BYTES,
@@ -473,6 +473,7 @@ _RESUME_KEYS = frozenset(
         "checkpoint_ref",
         "epoch",
         "child_ids",
+        "child_usage",
         "child_results",
         "child_results_truncated",
         "workspace_changed",
@@ -682,7 +683,7 @@ def _validate_required_context_mode(value: Any, source: str) -> str | None:
 def _validate_resume(value: Any) -> dict[str, Any] | None:
     """Strictly validate the run_task ``resume`` payload, or return None.
 
-    Exactly the plan §9 key set is accepted. Each child envelope is validated
+    Exactly the internal supervisor key set is accepted. Each child envelope is validated
     as a strict parent envelope and the list is bounded by
     ``MAX_ENVELOPE_ITEMS``; anything else is a supervisor/corruption defect
     and fails closed.
@@ -732,11 +733,23 @@ def _validate_resume(value: Any) -> dict[str, Any] | None:
         raise ContextForkError("resume 'child_ids' exceeds the item cap")
     for index, child_id in enumerate(child_ids):
         if not isinstance(child_id, str) or not child_id:
-            raise ContextForkError(
-                f"resume 'child_ids[{index}]' must be a non-empty string"
-            )
+            raise ContextForkError(f"resume 'child_ids[{index}]' must be a non-empty string")
     if len(child_ids) < len(validated_results):
         raise ContextForkError("resume 'child_ids' must cover every child result")
+    if len(set(child_ids)) != len(child_ids):
+        raise ContextForkError("resume 'child_ids' must be unique")
+    child_usage = value.get("child_usage")
+    if not isinstance(child_usage, list) or len(child_usage) != len(child_ids):
+        raise ContextForkError("resume 'child_usage' must parallel child_ids")
+    for snapshot in child_usage:
+        if snapshot is None:
+            continue
+        try:
+            if not isinstance(snapshot, dict) or len(json.dumps(snapshot).encode("utf-8")) > 2048:
+                raise ValueError("usage snapshot exceeds byte cap or is not an object")
+            Usage.from_dict(snapshot)
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ContextForkError(f"invalid resume child usage: {exc}") from exc
     truncated = value.get("child_results_truncated")
     if type(truncated) is not bool:
         raise ContextForkError("resume 'child_results_truncated' must be a boolean")
@@ -757,6 +770,7 @@ def _validate_resume(value: Any) -> dict[str, Any] | None:
         "checkpoint_ref": checkpoint_ref,
         "epoch": epoch,
         "child_ids": child_ids,
+        "child_usage": child_usage,
         "child_results": validated_results,
         "child_results_truncated": truncated,
         "workspace_changed": workspace_changed,
@@ -4166,6 +4180,21 @@ def _worker_situation_state(
 ) -> BranchState:
     """Project the latest local event prefix plus the validated Git snapshot."""
     state = inspect_state(events)
+    if config.resume is not None:
+        # Snapshots are supervisor-correlated child facts, not new calls or
+        # charges against this parent's usage/budget. Replacing is idempotent.
+        child_usage = dict(
+            zip(config.resume["child_ids"], config.resume["child_usage"], strict=True)
+        )
+        state = replace(
+            state,
+            children=tuple(
+                replace(child, usage=Usage.from_dict(child_usage[child.branch_id]))
+                if child_usage.get(child.branch_id) is not None
+                else child
+                for child in state.children
+            ),
+        )
     head, dirty = _situation_git_snapshot(worktree)
     checkpoint_ref = (
         current_epoch_checkpoint.checkpoint_ref if current_epoch_checkpoint is not None else None

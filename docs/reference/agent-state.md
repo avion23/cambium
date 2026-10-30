@@ -81,7 +81,24 @@ completed children when space is tight; omitted detail points to
 
 CHILDREN rows carry recorded per-child usage evidence (calls, token counts,
 estimated cost) once a child has served a provider call; a child with no
-recorded usage keeps its compact row. Within RESOURCES, recorded values are
+recorded usage keeps its compact row. Automatic parent resume includes this
+evidence without an inspection call. Summary and failed attempts count too;
+`cost_known_calls=N/M` and `cost_status=partial|unknown` distinguish incomplete
+tariff evidence from a complete estimate (including a known zero).
+
+The supervisor's internal resume object has exactly `checkpoint_ref`, `epoch`,
+`child_ids`, `child_results`, `child_usage`, `child_results_truncated`,
+`workspace_changed`, and `rejection_feedback`. `child_ids`, `child_results`, and
+`child_usage` share admission order and truncation (at most 16 children).
+`child_usage` entries are null without recorded calls, otherwise fixed-shape
+`Usage.to_dict()` snapshots of at most 2,048 UTF-8 JSON bytes each. The existing
+durable `usage_event` reducer owns these facts, not child result summaries or
+worker totals. Checkpoint-only restarts send all three child lists empty.
+Workers validate snapshots and project them into child rows, never parent
+usage/budgets or immutable checkpoint prefixes. The strict nine-key child result
+envelope is unchanged.
+
+Within RESOURCES, recorded values are
 ordered before unknown placeholders so measured evidence survives the
 per-section item cap.
 

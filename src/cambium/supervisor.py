@@ -105,6 +105,7 @@ from cambium.system_health import heavy_work_decision
 
 from .architectus import ActionKind, ArchitectusCore
 from .auth import MIN_API_KEY_BYTES, AuthStore, oauth_env_suffix, scrub_environment
+from .branch_state import BranchState, Identity, reduce
 from .conversations import ConversationStore, ConversationStoreError
 from .ipc import MAX_LINE_BYTES, encode_message, write_frame
 from .jsonutil import reject_duplicate_keys, reject_json_constant
@@ -4364,6 +4365,7 @@ class _Runtime:
             "checkpoint_ref": checkpoint_ref,
             "epoch": turn,
             "child_ids": [],
+            "child_usage": [],
             "child_results": [],
             "child_results_truncated": False,
             "workspace_changed": False,
@@ -5191,7 +5193,9 @@ class _Runtime:
         Children are ordered by admission (deterministic); ``child_ids``
         carries those admitted identities parallel to ``child_results`` (same
         order, same truncation) so the worker attributes each envelope by
-        admission, never by proposal order. A child with no
+        admission, never by proposal order. ``child_usage`` carries recorded
+        reducer snapshots in that same order, not envelope accounting claims.
+        A child with no
         terminal envelope yet synthesizes a bounded failure envelope so the
         resume never blocks on a missing result. Every envelope is normalized
         to the strict parent-envelope caps (the worker re-validates each
@@ -5200,7 +5204,15 @@ class _Runtime:
         dropped. ``rejection_feedback`` carries the one bounded per-batch
         correction for a fully-rejected delegate batch (None otherwise).
         """
+        # Replay the existing durable owner; worker result usage is not the
+        # accounting source and may omit summary or failed attempts.
+        recorded = BranchState(identity=Identity(branch_id=parent_task_id))
+        if self._store is not None:
+            for event in self._store.events_after(0):
+                recorded = reduce(recorded, event)
+        usage_by_child = {child.branch_id: child.usage for child in recorded.children}
         child_results: list[dict[str, Any]] = []
+        child_usage: list[dict[str, Any] | None] = []
         emitted_child_ids: list[str] = []
         truncated = False
         workspace_changed = False
@@ -5239,10 +5251,16 @@ class _Runtime:
                 continue
             child_results.append(_bounded_resume_envelope(envelope))
             emitted_child_ids.append(child_id)
+            usage = usage_by_child.get(child_id)
+            snapshot = usage.to_dict() if usage is not None and usage.calls else None
+            if snapshot is not None and len(json.dumps(snapshot).encode("utf-8")) > 2048:
+                raise ValueError("recorded child usage exceeds resume byte cap")
+            child_usage.append(snapshot)
         return {
             "checkpoint_ref": checkpoint_ref,
             "epoch": epoch,
             "child_ids": emitted_child_ids,
+            "child_usage": child_usage,
             "child_results": child_results,
             "child_results_truncated": truncated,
             "workspace_changed": workspace_changed,

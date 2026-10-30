@@ -260,14 +260,21 @@ def _child_usage_values(child: Child) -> list[str]:
     if usage.calls <= 0:
         return []
     values = [f"calls={usage.calls}"]
+    if usage.summary_calls:
+        values.append(f"summary_calls={usage.summary_calls}")
+    if usage.failed_calls:
+        values.append(f"failed_calls={usage.failed_calls}")
     if usage.input_tokens > 0:
         values.append(f"input_tokens={usage.input_tokens}")
     if usage.output_tokens > 0:
         values.append(f"output_tokens={usage.output_tokens}")
     if usage.cached_tokens > 0:
         values.append(f"cached_tokens={usage.cached_tokens}")
-    if usage.estimated_cost_usd > 0:
+    if usage.costed_calls or usage.estimated_cost_usd > 0:
         values.append(f"estimated_cost_usd={usage.estimated_cost_usd:.6g}")
+    if usage.costed_calls < usage.calls:
+        values.append(f"cost_known_calls={usage.costed_calls}/{usage.calls}")
+        values.append("cost_status=partial" if usage.costed_calls else "cost_status=unknown")
     return values
 
 

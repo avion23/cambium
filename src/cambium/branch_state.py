@@ -216,9 +216,33 @@ class Usage:
     cached_tokens: int = 0
     total_tokens: int = 0
     estimated_cost_usd: float = 0.0
+    costed_calls: int = 0
     last_latency_s: float | None = None
     last_output_tokens_per_s: float | None = None
     provider_cache_hits: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return _usage_to_dict(self)
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> Usage:
+        """Validate an internal, fixed-shape recorded usage snapshot."""
+        if set(value) != set(_usage_to_dict(cls())):
+            raise ValueError("invalid usage snapshot keys")
+        for key, item in value.items():
+            if key in {"last_latency_s", "last_output_tokens_per_s"} and item is None:
+                continue
+            if key in {"estimated_cost_usd", "last_latency_s", "last_output_tokens_per_s"}:
+                if _finite_nonnegative(item) is None:
+                    raise ValueError("invalid usage snapshot number")
+            elif type(item) is not int or item < 0:
+                raise ValueError("invalid usage snapshot count")
+        if any(
+            value[key] > value["calls"]
+            for key in ("summary_calls", "failed_calls", "costed_calls", "provider_cache_hits")
+        ):
+            raise ValueError("usage snapshot counts exceed calls")
+        return cls(**value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -891,6 +915,7 @@ def _usage_to_dict(value: Usage) -> dict[str, Any]:
         "cached_tokens": value.cached_tokens,
         "total_tokens": value.total_tokens,
         "estimated_cost_usd": value.estimated_cost_usd,
+        "costed_calls": value.costed_calls,
         "last_latency_s": value.last_latency_s,
         "last_output_tokens_per_s": value.last_output_tokens_per_s,
         "provider_cache_hits": value.provider_cache_hits,
@@ -909,6 +934,7 @@ def _usage_from_dict(value: Mapping[str, Any]) -> Usage:
         estimated_cost_usd=(
             _optional_nonnegative_number(value.get("estimated_cost_usd", 0.0)) or 0.0
         ),
+        costed_calls=_required_nonnegative_int(value.get("costed_calls", 0)),
         last_latency_s=_optional_nonnegative_number(value.get("last_latency_s")),
         last_output_tokens_per_s=_optional_nonnegative_number(
             value.get("last_output_tokens_per_s")
@@ -1885,7 +1911,7 @@ def _usage_counts(value: Any) -> tuple[int, int, int, int]:
 def _usage_update(usage: Usage, values: Mapping[str, Any]) -> Usage:
     input_tokens, output_tokens, cached_tokens, total_tokens = _usage_counts(values.get("usage"))
     latency = _finite_nonnegative(values.get("latency_s"))
-    cost = _finite_nonnegative(values.get("estimated_cost_usd")) or 0.0
+    cost = _finite_nonnegative(values.get("estimated_cost_usd"))
     output_rate = output_tokens / latency if latency and latency > 0 else None
     return replace(
         usage,
@@ -1897,7 +1923,8 @@ def _usage_update(usage: Usage, values: Mapping[str, Any]) -> Usage:
         output_tokens=usage.output_tokens + output_tokens,
         cached_tokens=usage.cached_tokens + cached_tokens,
         total_tokens=usage.total_tokens + total_tokens,
-        estimated_cost_usd=round(usage.estimated_cost_usd + cost, 12),
+        estimated_cost_usd=round(usage.estimated_cost_usd + (cost or 0.0), 12),
+        costed_calls=usage.costed_calls + (cost is not None),
         last_latency_s=latency,
         last_output_tokens_per_s=output_rate,
         provider_cache_hits=usage.provider_cache_hits
