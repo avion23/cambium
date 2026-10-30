@@ -14,7 +14,8 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any
-from urllib.parse import quote
+
+from .branch_history import tool_ref
 
 SCHEMA_VERSION = 1
 
@@ -1408,7 +1409,11 @@ def _tool_anchor(state: BranchState, values: Mapping[str, Any]) -> str | None:
     if task_id is None or generation is None or turn is None:
         return None
     batch_index = _nonnegative_int(values.get("batch_index")) or 0
-    return f"tool:{quote(task_id, safe='')}:{generation}:{turn}:{batch_index}"
+    # One owner for the reference format: branch_history parses and resolves
+    # these refs, and its tool_ref carries the interactive-turn scope without
+    # which a repeated identity is ambiguous across turns.
+    session = _optional_string(values.get("session")) or ""
+    return tool_ref(task_id, generation, turn, batch_index, session=session)
 
 
 def _set_delta(state: BranchState, delta: str | None) -> BranchState:

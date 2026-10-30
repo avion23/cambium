@@ -473,6 +473,49 @@ def test_lifecycle_fold_tracks_tool_usage_and_terminal_result() -> None:
     assert state.result.status == "succeeded"
 
 
+def test_tool_anchor_is_history_reference_with_turn_scope() -> None:
+    scoped = inspect_state(
+        [
+            {
+                "seq": 1,
+                "kind": "tool_event",
+                "task_id": "root",
+                "generation": 1,
+                "session": "turn-0002",
+                "payload": {
+                    "tool": "run_shell",
+                    "cmd": "ls",
+                    "turn": 2,
+                    "batch_index": 0,
+                    "ok": True,
+                },
+            }
+        ]
+    )
+    plain = inspect_state(
+        [
+            {
+                "seq": 1,
+                "kind": "tool_event",
+                "task_id": "root",
+                "generation": 1,
+                "payload": {
+                    "tool": "run_shell",
+                    "cmd": "ls",
+                    "turn": 2,
+                    "batch_index": 0,
+                    "ok": True,
+                },
+            }
+        ]
+    )
+
+    # branch_history owns the reference format; without the source-turn scope
+    # a repeated identity is ambiguous across interactive turns.
+    assert scoped.tool_events[0].evidence_ref == "tool:root:1:2:0@turn-0002"
+    assert plain.tool_events[0].evidence_ref == "tool:root:1:2:0"
+
+
 def test_json_round_trip_preserves_state_equality() -> None:
     state = inspect_state(
         [

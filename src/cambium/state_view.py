@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -24,10 +25,19 @@ _UNKNOWN_EVENT_KIND_LIMIT = 256
 
 
 def _iter_store_events(store: Path):
-    """Yield one durable store's rows without materializing the turn."""
+    """Yield one durable store's rows stamped with their interactive-turn scope.
 
+    The reducer folds a pure event stream; the reader owns where each event
+    was recorded. Stamping the source turn lets projected tool references
+    carry the scope branch_history needs to resolve identities that repeat
+    across interactive turns.
+    """
+
+    name = store.parent.parent.name
+    scope = name if re.fullmatch(r"turn-[0-9]+", name) else ""
     for page in iter_event_pages(store, page_size=_EVENT_PAGE_SIZE):
-        yield from page
+        for event in page:
+            yield {**event, "session": scope} if scope else event
 
 
 def _reduce_bounded(state: BranchState, event: Mapping[str, Any]) -> BranchState:
