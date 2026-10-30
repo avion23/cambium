@@ -6908,6 +6908,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
     final_synthesis_call = False
     transcript: list[dict[str, Any]] = []
     tools = _exposed_tool_schemas(config)
+    redactor = config.redactor or _checkpoint_redactor(config.provider_env_keys)
     repository, branch = _situation_git_identity(worktree)
     situation_events = _initial_situation_events(config, worktree, repository, branch, tools)
     lint_diag = LintDiag()
@@ -7971,6 +7972,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     with ToolContext(
                         worktree,
                         lint=lint_diag,
+                        redactor=redactor,
                         policy=ToolPermissionPolicy(
                             shell=config.shell_permission,
                             network=config.network_permission,
@@ -8022,6 +8024,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         with ToolContext(
                             worktree,
                             lint=lint_diag,
+                            redactor=redactor,
                             policy=ToolPermissionPolicy(
                                 shell=config.shell_permission,
                                 network=config.network_permission,
@@ -8071,6 +8074,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     with ToolContext(
                         worktree,
                         lint=lint_diag,
+                        redactor=redactor,
                         policy=ToolPermissionPolicy(
                             shell=config.shell_permission,
                             network=config.network_permission,
