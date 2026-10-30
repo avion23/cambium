@@ -72,3 +72,53 @@ def test_same_replayed_state_renders_byte_identically() -> None:
     assert first == second
     assert [line for line in first.splitlines() if line in SECTION_ORDER] == list(SECTION_ORDER)
     assert 'frame_sha256="' in first.splitlines()[0]
+
+
+def _usage_event() -> dict:
+    return {
+        "seq": 5,
+        "kind": "usage_event",
+        "task_id": "review-1",
+        "payload": {
+            "provider": "provider-b",
+            "model": "model-b",
+            "call_kind": "action",
+            "usage": {
+                "input_tokens": 1200,
+                "output_tokens": 450,
+                "input_tokens_details": {"cached_tokens": 800},
+                "total_tokens": 1650,
+            },
+            "latency_s": 2.5,
+            "estimated_cost_usd": 0.0042,
+        },
+    }
+
+
+def test_child_row_carries_recorded_usage_evidence() -> None:
+    state = inspect_state([*_events(), _usage_event()])
+
+    frame = render_situation_frame(state)
+    replayed = render_situation_frame(BranchState.from_json(state.to_json()))
+    assert frame == replayed
+
+    row = next(
+        line
+        for line in frame.splitlines()
+        if line.startswith("  child: ") and "branch_id=review-1" in line
+    )
+    assert "calls=1" in row
+    assert "input_tokens=1200" in row
+    assert "output_tokens=450" in row
+    assert "cached_tokens=800" in row
+    assert "estimated_cost_usd=0.0042" in row
+
+
+def test_child_row_omits_usage_before_any_recorded_call() -> None:
+    frame = render_situation_frame(inspect_state(_events()))
+
+    assert "calls=" not in frame
+    row = next(
+        line for line in frame.splitlines() if "branch_id=review-1" in line
+    )
+    assert row.endswith("model=unknown")

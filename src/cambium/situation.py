@@ -249,6 +249,28 @@ def _open_rows(state: BranchState) -> list[str]:
     return rows
 
 
+def _child_usage_values(child: Child) -> list[str]:
+    """Cost evidence the reducer already recorded for this child.
+
+    Emitted only after the child has served at least one provider call, and
+    only for nonzero fields, so a child without recorded usage keeps its
+    compact row.
+    """
+    usage = child.usage
+    if usage.calls <= 0:
+        return []
+    values = [f"calls={usage.calls}"]
+    if usage.input_tokens > 0:
+        values.append(f"input_tokens={usage.input_tokens}")
+    if usage.output_tokens > 0:
+        values.append(f"output_tokens={usage.output_tokens}")
+    if usage.cached_tokens > 0:
+        values.append(f"cached_tokens={usage.cached_tokens}")
+    if usage.estimated_cost_usd > 0:
+        values.append(f"estimated_cost_usd={usage.estimated_cost_usd:.6g}")
+    return values
+
+
 def _child_row(child: Child) -> str:
     values = [
         f"branch_id={_text(child.branch_id)}",
@@ -263,6 +285,7 @@ def _child_row(child: Child) -> str:
         values.append(f"current_tool={_text(child.current_tool)}")
     if child.result is not None:
         values.append(f"result={_text(child.result.status)}")
+    values.extend(_child_usage_values(child))
     return "  child: " + " ".join(values)
 
 

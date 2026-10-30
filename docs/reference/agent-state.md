@@ -79,6 +79,10 @@ per section. Unknown values stay `unknown`. Live children are kept ahead of
 completed children when space is tight; omitted detail points to
 `branch_history` instead of inventing another state API.
 
+CHILDREN rows carry recorded per-child usage evidence (calls, token counts,
+estimated cost) once a child has served a provider call; a child with no
+recorded usage keeps its compact row.
+
 The header carries projection version, source watermark, frame digest,
 branch/generation, context epoch, and artifact identity. The frame is a
 projection, not a second truth store. Recorded `inspect_state` output is a normal
