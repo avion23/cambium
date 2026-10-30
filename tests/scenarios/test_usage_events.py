@@ -179,7 +179,9 @@ class _FakeOpenAIHandler(BaseHTTPRequestHandler):
 class _FakeOpenAIServer:
     def __init__(self) -> None:
         self._httpd = HTTPServer(("127.0.0.1", 0), _FakeOpenAIHandler)
-        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._httpd.serve_forever, kwargs={"poll_interval": 0.005}, daemon=True
+        )
         self._thread.start()
 
     @property
