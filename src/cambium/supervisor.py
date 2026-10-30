@@ -5212,7 +5212,7 @@ class _Runtime:
         # accounting source and may omit summary or failed attempts.
         recorded = BranchState(identity=Identity(branch_id=parent_task_id))
         admitted_ids = set(child_ids)
-        if self._store is not None:
+        if self._store is not None and admitted_ids:
             for event in self._store.events_after(0):
                 if (
                     event.get("kind") == "child_admitted" and event.get("task_id") == parent_task_id
