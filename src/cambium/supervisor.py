@@ -1503,10 +1503,10 @@ class SliceResult:
     worker_status: str | None = None  # from the result_envelope (advisory)
     merge_sha: str | None = None
     timed_out: bool = False
-    timeout_phase: str | None = None  # "ready" | "wall" | "heartbeat" | "pong" | "stdin"
+    timeout_phase: str | None = None  # ready | wall | heartbeat | pong | stdin | terminal
 
 
-_TIMEOUT_PHASES = ("ready", "wall", "heartbeat", "pong", "stdin")
+_TIMEOUT_PHASES = ("ready", "wall", "heartbeat", "pong", "stdin", "terminal")
 
 
 def _status_line_is_fence(line: str) -> bool:
@@ -3468,6 +3468,7 @@ class _GenerationState:
     messages: asyncio.Queue[dict[str, Any] | None]
     heartbeat_timeout: float
     ready_deadline: float = 0.0
+    terminal_deadline: float = 0.0
     stdout_task: asyncio.Task[None] | None = None
     stderr_task: asyncio.Task[None] | None = None
     parse_errors: int = 0
@@ -7559,6 +7560,10 @@ class _Runtime:
                 state.timeout_phase = "ready"
             await self._cancel_generation(state)
             return True
+        if state.phase == "terminal" and now >= state.terminal_deadline:
+            state.timeout_phase = "terminal"
+            await self._cancel_generation(state)
+            return True
         if (
             state.phase == "run"
             and state.last_heartbeat is not None
@@ -7573,6 +7578,8 @@ class _Runtime:
         next_deadline = state.wall_deadline
         if state.phase == "ready":
             next_deadline = min(next_deadline, state.ready_deadline)
+        if state.phase == "terminal":
+            next_deadline = min(next_deadline, state.terminal_deadline)
         if state.phase == "run" and state.last_heartbeat is not None:
             next_deadline = min(next_deadline, state.last_heartbeat + state.heartbeat_timeout)
         return next_deadline
@@ -8010,6 +8017,11 @@ class _Runtime:
             if state.sandbox_failure_reason is not None and msg.get("status") != "succeeded":
                 msg = {**msg, "failure_reason": state.sandbox_failure_reason}
             state.envelope = msg
+            # Canonical workers stop heartbeats before their terminal result.
+            # Durability latency is not worker silence: now require a bounded
+            # exit/reuse-ready drain, still subject to the absolute wall limit.
+            state.phase = "terminal"
+            state.terminal_deadline = state.loop.time() + WORKER_EXIT_WAIT_S
         # Proposals are retained until this generation returns. In particular,
         # a correlated worker ``succeeded`` envelope is still provisional until
         # _supervise has passed integrity and merge; admitting here would orphan

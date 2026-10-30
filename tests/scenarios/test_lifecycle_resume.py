@@ -6,10 +6,13 @@ import asyncio
 import json
 import subprocess
 import textwrap
+import threading
 from pathlib import Path
 
 import pytest
 
+from cambium import supervisor
+from cambium.store import EventStore
 from cambium.supervisor import read_events, run_plan
 from tests.scenarios._helpers_g3 import TEST_RESOURCE_THRESHOLDS
 
@@ -138,11 +141,51 @@ def test_stall_respawn_hash_handling(tmp_path: Path, monkeypatch, mismatch: bool
     monkeypatch.setattr("cambium.supervisor.RESTART_BASE_DELAY_S", 0.01)
     task = _task(session, repo, base, worker, task_id)
 
-    result = asyncio.run(run_plan(session, {"tasks": [task]}))
+    # Hold the real result durability barrier while stdout and process exit
+    # finish. The worker has stopped heartbeating; store latency is not a stall.
+    fsync_entered = threading.Event()
+    release_fsync = threading.Event()
+    fsync_now = EventStore._fsync_now
+    handle_result = supervisor._Runtime._handle_result_message
+    terminal_state = None
+
+    def result_fsync(store):
+        if store._conn.execute("SELECT kind FROM events ORDER BY seq DESC LIMIT 1").fetchone() == (
+            "result",
+        ):
+            fsync_entered.set()
+            assert release_fsync.wait(5), "result fsync barrier was not released"
+        fsync_now(store)
+
+    async def capture_result(runtime, state, msg):
+        nonlocal terminal_state
+        terminal_state = state
+        await handle_result(runtime, state, msg)
+
+    monkeypatch.setattr(EventStore, "_fsync_now", result_fsync)
+    monkeypatch.setattr(supervisor._Runtime, "_handle_result_message", capture_result)
+
+    async def scenario():
+        running = asyncio.create_task(run_plan(session, {"tasks": [task]}))
+        try:
+            assert await asyncio.to_thread(fsync_entered.wait, 5)
+            await asyncio.sleep(0.18)
+            assert terminal_state is not None
+            await asyncio.wait_for(terminal_state.proc.wait(), 2)
+            await asyncio.wait_for(terminal_state.stdout_task, 2)
+            assert terminal_state.messages.qsize() == 2  # exit_message, EOF
+            assert terminal_state.loop.time() - terminal_state.last_heartbeat > 0.12
+            assert not running.done()  # a result cannot bypass durability
+        finally:
+            release_fsync.set()
+        return await running
+
+    result = asyncio.run(scenario())
 
     assert result.exit_code == 0
     assert result.results[0].restarts == 1
     events = read_events(session)
+    assert not any(event["kind"] == "timeout" for event in events)
     inits = [event for event in events if event["kind"] == "init"]
     assert len(inits) == 2
     assert inits[1]["generation"] == 2
