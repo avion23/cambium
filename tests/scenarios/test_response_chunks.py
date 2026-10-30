@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -37,6 +38,7 @@ def _state() -> SimpleNamespace:
         sandbox_failure_reason=None,
         protocol_failure=None,
         proc=None,
+        loop=SimpleNamespace(time=time.monotonic),
         response_chunks={},
         response_next_index=0,
         response_bytes=0,
