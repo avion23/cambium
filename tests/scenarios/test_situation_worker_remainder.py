@@ -254,6 +254,7 @@ def test_summary_only_resume_restores_admitted_child_branch_ids(tmp_path: Path) 
             "checkpoint_ref": checkpoint.checkpoint_ref,
             "epoch": checkpoint.epoch,
             "child_ids": [admitted_branch_id],
+            "child_usage": [None],
             "child_results": [_child_result(admitted_branch_id)],
             "child_results_truncated": False,
             "rejection_feedback": None,

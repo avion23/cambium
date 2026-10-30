@@ -5211,9 +5211,13 @@ class _Runtime:
         # Replay the existing durable owner; worker result usage is not the
         # accounting source and may omit summary or failed attempts.
         recorded = BranchState(identity=Identity(branch_id=parent_task_id))
+        admitted_ids = set(child_ids)
         if self._store is not None:
             for event in self._store.events_after(0):
-                recorded = reduce(recorded, event)
+                if (
+                    event.get("kind") == "child_admitted" and event.get("task_id") == parent_task_id
+                ) or (event.get("kind") == "usage_event" and event.get("task_id") in admitted_ids):
+                    recorded = reduce(recorded, event)
         usage_by_child = {child.branch_id: child.usage for child in recorded.children}
         child_results: list[dict[str, Any]] = []
         child_usage: list[dict[str, Any] | None] = []

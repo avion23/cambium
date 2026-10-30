@@ -216,7 +216,7 @@ class Usage:
     cached_tokens: int = 0
     total_tokens: int = 0
     estimated_cost_usd: float = 0.0
-    costed_calls: int = 0
+    cost_estimate_calls: int = 0
     last_latency_s: float | None = None
     last_output_tokens_per_s: float | None = None
     provider_cache_hits: int = 0
@@ -239,7 +239,12 @@ class Usage:
                 raise ValueError("invalid usage snapshot count")
         if any(
             value[key] > value["calls"]
-            for key in ("summary_calls", "failed_calls", "costed_calls", "provider_cache_hits")
+            for key in (
+                "summary_calls",
+                "failed_calls",
+                "cost_estimate_calls",
+                "provider_cache_hits",
+            )
         ):
             raise ValueError("usage snapshot counts exceed calls")
         return cls(**value)
@@ -915,7 +920,7 @@ def _usage_to_dict(value: Usage) -> dict[str, Any]:
         "cached_tokens": value.cached_tokens,
         "total_tokens": value.total_tokens,
         "estimated_cost_usd": value.estimated_cost_usd,
-        "costed_calls": value.costed_calls,
+        "cost_estimate_calls": value.cost_estimate_calls,
         "last_latency_s": value.last_latency_s,
         "last_output_tokens_per_s": value.last_output_tokens_per_s,
         "provider_cache_hits": value.provider_cache_hits,
@@ -934,7 +939,7 @@ def _usage_from_dict(value: Mapping[str, Any]) -> Usage:
         estimated_cost_usd=(
             _optional_nonnegative_number(value.get("estimated_cost_usd", 0.0)) or 0.0
         ),
-        costed_calls=_required_nonnegative_int(value.get("costed_calls", 0)),
+        cost_estimate_calls=_required_nonnegative_int(value.get("cost_estimate_calls", 0)),
         last_latency_s=_optional_nonnegative_number(value.get("last_latency_s")),
         last_output_tokens_per_s=_optional_nonnegative_number(
             value.get("last_output_tokens_per_s")
@@ -1924,7 +1929,7 @@ def _usage_update(usage: Usage, values: Mapping[str, Any]) -> Usage:
         cached_tokens=usage.cached_tokens + cached_tokens,
         total_tokens=usage.total_tokens + total_tokens,
         estimated_cost_usd=round(usage.estimated_cost_usd + (cost or 0.0), 12),
-        costed_calls=usage.costed_calls + (cost is not None),
+        cost_estimate_calls=usage.cost_estimate_calls + (cost is not None),
         last_latency_s=latency,
         last_output_tokens_per_s=output_rate,
         provider_cache_hits=usage.provider_cache_hits

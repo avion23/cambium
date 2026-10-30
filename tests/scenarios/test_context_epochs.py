@@ -14,17 +14,19 @@ import asyncio
 import json
 import subprocess
 import threading
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from cambium import worker
+from cambium.branch_state import Usage
 from cambium.context_policy import CastPolicy
 from cambium.diffundo import ProviderTier
 from cambium.fencing import write_generation
 from cambium.redact import Redactor
+from cambium.store import EventStore
 from cambium.summary_trunk import SummaryEntry, append_summary_entry, is_k0_entry, summary_entries
 from cambium.supervisor import (
     TaskResult,
@@ -321,6 +323,7 @@ def test_validate_resume_strict() -> None:
         "epoch": 1,
         "child_ids": ["child-a"],
         "child_results": [_strict_child_envelope()],
+        "child_usage": [None],
         "child_results_truncated": False,
         "rejection_feedback": None,
         "workspace_changed": False,
@@ -330,6 +333,24 @@ def test_validate_resume_strict() -> None:
 
     with pytest.raises(ContextForkError, match="missing keys"):
         worker._validate_resume({k: v for k, v in payload.items() if k != "child_ids"})
+    with pytest.raises(ContextForkError, match="missing keys"):
+        worker._validate_resume({k: v for k, v in payload.items() if k != "child_usage"})
+    with pytest.raises(ContextForkError, match="parallel child_ids"):
+        worker._validate_resume({**payload, "child_usage": []})
+    with pytest.raises(ContextForkError, match="unique"):
+        worker._validate_resume({**payload, "child_ids": ["child-a", "child-a"]})
+    snapshot = Usage(calls=1).to_dict()
+    assert worker._validate_resume({**payload, "child_usage": [snapshot]}) is not None
+    for corrupt in (
+        {**snapshot, "calls": True},
+        {**snapshot, "input_tokens": -1},
+        {**snapshot, "estimated_cost_usd": float("nan")},
+        {**snapshot, "failed_calls": 2},
+        {**snapshot, "injected": "not usage"},
+        {**snapshot, "input_tokens": 10**2100},
+    ):
+        with pytest.raises(ContextForkError, match="invalid resume child usage"):
+            worker._validate_resume({**payload, "child_usage": [corrupt]})
     with pytest.raises(ContextForkError, match="unknown keys"):
         worker._validate_resume({**payload, "transcript": []})
     with pytest.raises(ContextForkError, match="epoch"):
@@ -725,6 +746,7 @@ def test_resume_seeds_transcript_and_usage_epoch(tmp_path: Path) -> None:
             "epoch": checkpoint.epoch,
             "child_ids": ["child-a"],
             "child_results": [_strict_child_envelope()],
+            "child_usage": [None],
             "child_results_truncated": False,
             "rejection_feedback": None,
             "workspace_changed": False,
@@ -768,6 +790,7 @@ def test_resume_rejection_feedback_reaches_parent_context_once(tmp_path: Path) -
             "epoch": checkpoint.epoch,
             "child_ids": [],
             "child_results": [],
+            "child_usage": [],
             "child_results_truncated": False,
             "workspace_changed": False,
             "rejection_feedback": feedback,
@@ -803,6 +826,7 @@ def test_resume_without_rejection_feedback_adds_no_correction(tmp_path: Path) ->
             "epoch": checkpoint.epoch,
             "child_ids": [],
             "child_results": [],
+            "child_usage": [],
             "child_results_truncated": False,
             "workspace_changed": False,
             "rejection_feedback": None,
@@ -843,6 +867,7 @@ def test_resume_continuation_guard_preserves_checkpoint_prefix(
             "epoch": checkpoint.epoch,
             "child_ids": ["child-a"],
             "child_results": [_strict_child_envelope()],
+            "child_usage": [None],
             "child_results_truncated": False,
             "rejection_feedback": None,
             "workspace_changed": False,
@@ -902,6 +927,7 @@ def test_resume_missing_checkpoint_fails_closed(tmp_path: Path) -> None:
             "epoch": 1,
             "child_ids": [],
             "child_results": [],
+            "child_usage": [],
             "child_results_truncated": False,
             "rejection_feedback": None,
             "workspace_changed": False,
@@ -927,6 +953,7 @@ def test_rolling_compact_fold_advances_epoch_and_preserves_head(
         "checkpoint_ref": checkpoint.checkpoint_ref,
         "epoch": checkpoint.epoch,
         "child_ids": ["child-a", "child-b"],
+        "child_usage": [None, None],
         "child_results": [
             _strict_child_envelope(summary="a" * 140),
             _strict_child_envelope(summary="b" * 140),
@@ -995,6 +1022,7 @@ def test_rolling_compact_fold_advances_epoch_and_preserves_head(
             "epoch": folded.epoch,
             "child_ids": [],
             "child_results": [],
+            "child_usage": [],
             "child_results_truncated": False,
             "rejection_feedback": None,
             "workspace_changed": False,
@@ -1019,6 +1047,7 @@ def test_rolling_compact_does_not_refold_below_high(
         "checkpoint_ref": checkpoint.checkpoint_ref,
         "epoch": checkpoint.epoch,
         "child_ids": ["child-a", "child-b"],
+        "child_usage": [None, None],
         "child_results": [
             _strict_child_envelope(summary="a" * 500),
             _strict_child_envelope(summary="b" * 500),
@@ -1072,6 +1101,7 @@ def test_rolling_compact_failure_is_fail_closed_and_preserves_checkpoint(
         "checkpoint_ref": checkpoint.checkpoint_ref,
         "epoch": checkpoint.epoch,
         "child_ids": ["child-a", "child-b"],
+        "child_usage": [None, None],
         "child_results": [_strict_child_envelope(summary="x" * 300)] * 2,
         "child_results_truncated": False,
         "rejection_feedback": None,
@@ -1130,6 +1160,7 @@ def test_rolling_compact_internal_opt_out_keeps_existing_epoch_path(
         "checkpoint_ref": checkpoint.checkpoint_ref,
         "epoch": checkpoint.epoch,
         "child_ids": ["child-a", "child-b"],
+        "child_usage": [None, None],
         "child_results": [_strict_child_envelope(summary="x" * 300)] * 2,
         "child_results_truncated": False,
         "rejection_feedback": None,
@@ -1404,6 +1435,7 @@ def test_redacted_resume_fails_without_seeding_transcript(tmp_path: Path) -> Non
             "epoch": checkpoint.epoch,
             "child_ids": ["child-a"],
             "child_results": [_strict_child_envelope()],
+            "child_usage": [None],
             "child_results_truncated": False,
             "rejection_feedback": None,
             "workspace_changed": False,
@@ -1633,6 +1665,7 @@ def test_child_results_for_resume_order_and_synthesis(tmp_path: Path) -> None:
     assert payload["checkpoint_ref"] == "ref"
     assert payload["epoch"] == 2
     assert payload["child_ids"] == ["c1", "c2"]
+    assert payload["child_usage"] == [None, None]
     assert payload["child_results_truncated"] is False
     assert len(payload["child_results"]) == 2
     assert payload["child_results"][0]["status"] == "failed"
@@ -1648,6 +1681,86 @@ def test_child_results_for_resume_order_and_synthesis(tmp_path: Path) -> None:
     assert many["child_results_truncated"] is True
     assert len(many["child_results"]) == worker.MAX_ENVELOPE_ITEMS
     assert many["child_ids"] == [f"c{i}" for i in range(worker.MAX_ENVELOPE_ITEMS)]
+    assert many["child_usage"] == [None] * worker.MAX_ENVELOPE_ITEMS
+
+
+def test_resume_usage_is_scoped_to_durable_parent_admission(tmp_path: Path) -> None:
+    store = EventStore(tmp_path / "events.db")
+    try:
+        runtime = _Runtime(session_dir=tmp_path, store=store)
+
+        async def record() -> None:
+            # The first event belongs to a different parent; it cannot seed
+            # the identity of the parent whose resume is being constructed.
+            for parent, child, tokens in (("other", "other-child", 900), ("root", "c1", 7)):
+                await runtime.emit(
+                    "child_admitted",
+                    task_id=parent,
+                    parent_task_id=parent,
+                    child_task_id=child,
+                )
+                await runtime.emit(
+                    "usage_event",
+                    task_id=child,
+                    generation=1,
+                    usage={"input_tokens": tokens},
+                    estimated_cost_usd=0,
+                )
+            # Even a usage row for an unadmitted ID cannot invent admission.
+            await runtime.emit("usage_event", task_id="unadmitted", usage={"input_tokens": 800})
+
+        asyncio.run(record())
+        payload = runtime._child_results_for_resume(
+            "root",
+            ["c1", "other-child", "unadmitted"],
+            checkpoint_ref=_REF,
+            epoch=1,
+        )
+        assert payload["child_usage"][0]["input_tokens"] == 7
+        assert payload["child_usage"][1:] == [None, None]
+        assert worker._validate_resume(payload) == payload
+
+        many = runtime._child_results_for_resume(
+            "root",
+            ["c1", *[f"missing-{i}" for i in range(20)]],
+            checkpoint_ref=_REF,
+            epoch=1,
+        )
+        assert many["child_results_truncated"] is True
+        assert (
+            len(many["child_ids"]) == len(many["child_results"]) == len(many["child_usage"]) == 16
+        )
+        assert many["child_usage"][0]["calls"] == 1
+        assert len(json.dumps(many["child_usage"][0]).encode("utf-8")) <= 2048
+        assert worker._validate_resume(many) == many
+    finally:
+        store.close()
+
+
+def test_checkpoint_restart_resume_has_explicit_empty_child_usage(tmp_path: Path) -> None:
+    worktree = _make_worktree(tmp_path / "repo")
+    checkpoint = tmp_path / ".cambium" / "checkpoints" / "epoch-agent" / "turn-001.json"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_text(
+        json.dumps(
+            {
+                "turn": 1,
+                "workspace_hash": worker._workspace_hash(worktree),
+            }
+        )
+    )
+    runtime = _Runtime(session_dir=tmp_path, store=None)
+    payload = asyncio.run(
+        runtime._checkpoint_resume_payload(
+            {
+                "task_id": "epoch-agent",
+                "worktree_path": str(worktree),
+            }
+        )
+    )
+    assert payload is not None
+    assert payload["child_ids"] == payload["child_results"] == payload["child_usage"] == []
+    assert worker._validate_resume(payload) == payload
 
 
 # ---------------------------------------------------------------------------
@@ -1978,6 +2091,103 @@ def test_suspend_resume_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert resume_init["resume"]["child_results"][0]["files_changed"] == ["b.txt"]
     # An admitted batch adds no rejection correction to the parent context.
     assert resume_init["resume"]["rejection_feedback"] is None
+
+
+@pytest.mark.slow
+def test_admitted_child_usage_reaches_first_resumed_provider_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session, parent_dump, _child_dump, root, _ = _wire_epoch_setup(
+        tmp_path,
+        monkeypatch,
+        fork_pin=False,
+    )
+    # Proposal order differs from admission order: the first proposal fails.
+    root["proposed_children"].insert(
+        0,
+        {
+            "child_task_id": "t-root",
+            "kind": "test",
+            "spec": {"task": "duplicate"},
+        },
+    )
+    attempts = [
+        {
+            "call_kind": "agent",
+            "usage": {"input_tokens": 100, "output_tokens": 20},
+            "estimated_cost_usd": 0.01,
+        },
+        {
+            "call_kind": "summary",
+            "usage": {"input_tokens": 30, "output_tokens": 5},
+            "estimated_cost_usd": 0.002,
+        },
+        {
+            "call_kind": "agent",
+            "usage": {"input_tokens": 7, "output_tokens": 1},
+            "failure_reason": "timeout",
+        },
+    ]
+    # Exercise real child subprocess IPC and supervisor usage validation, not
+    # a fabricated result-usage field or a formatter-only state fixture.
+    child_worker = Path(root["proposed_children"][1]["spec"]["worker"])
+    injection = "".join(
+        "    send(dict(type='usage_event', task_id=task_id, "
+        f"generation=init.get('generation', 1), **{attempt!r}))\n"
+        for attempt in attempts
+    )
+    source = child_worker.read_text()
+    marker = "    run_rid = run['request_id']\n"
+    assert source.count(marker) == 1
+    child_worker.write_text(source.replace(marker, marker + injection))
+
+    result = asyncio.run(run_plan(session, {"tasks": [root]}, context_reuse=True))
+    assert result.exit_code == 0, result.results
+    events = read_events(session)
+    assert len(_kinds(events, "child_rejected")) == 1
+    assert [event["payload"]["child_task_id"] for event in _kinds(events, "child_admitted")] == [
+        "c1"
+    ]
+    assert len(_kinds(events, "usage_event")) == 3
+    payload = json.loads(parent_dump.read_text().splitlines()[1])["resume"]
+    assert payload["child_ids"] == ["c1"]
+    assert len(payload["child_results"][0]) == 9
+    assert payload["child_usage"][0]["calls"] == 3
+    assert payload["child_usage"][0]["cost_estimate_calls"] == 2
+
+    # The subprocess fixture records wire resume; feed that exact child
+    # transport into the real worker using a compatible persisted prefix.
+    worktree = _make_worktree(tmp_path / "next-request" / "repo")
+    config = _agent_config(worktree, task_id="t-root", checkpoint_root=tmp_path / "ckpts")
+    checkpoint = _write_epoch(config)
+    checkpoint_path = tmp_path / "ckpts" / checkpoint.checkpoint_ref
+    before = checkpoint_path.read_bytes()
+    payload.update(checkpoint_ref=checkpoint.checkpoint_ref, epoch=checkpoint.epoch)
+    config = replace(config, resume=worker._validate_resume(payload))
+    router = _ScriptedRouter(['{"type":"finish","summary":"done","objective_met":true}'])
+    writer = _FakeWriter()
+    outcome = asyncio.run(_drive_loop(config, worktree, router, writer))
+    assert outcome["status"] == "succeeded", outcome
+    assert len(router.prompts) == 1  # no summary/planner/inspection provider call
+    content = router.prompts[0]["messages"][-1]["content"]
+    frame = content[content.index("<cambium-situation ") : content.index("</cambium-situation>")]
+    row = next(line for line in frame.splitlines() if "branch_id=c1 " in line)
+    for evidence in (
+        "calls=3",
+        "summary_calls=1",
+        "failed_calls=1",
+        "input_tokens=137",
+        "output_tokens=26",
+        "estimated_cost_usd=0.012",
+        "cost_estimate_coverage=2/3",
+        "cost_estimate_status=partial",
+    ):
+        assert evidence in row
+    assert "\n  calls: 0\n" in frame  # child attempts never become parent calls
+    assert outcome["usage"]["total_tokens"] == 10  # only this parent's own call
+    assert len(frame.encode("utf-8")) < 12 * 1024
+    assert checkpoint_path.read_bytes() == before
 
 
 @pytest.mark.slow

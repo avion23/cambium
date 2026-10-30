@@ -250,11 +250,9 @@ def _open_rows(state: BranchState) -> list[str]:
 
 
 def _child_usage_values(child: Child) -> list[str]:
-    """Cost evidence the reducer already recorded for this child.
+    """Recorded provider attempts and estimate-field coverage, not billing.
 
-    Emitted only after the child has served at least one provider call, and
-    only for nonzero fields, so a child without recorded usage keeps its
-    compact row.
+    A child without recorded attempts keeps its compact row.
     """
     usage = child.usage
     if usage.calls <= 0:
@@ -270,11 +268,15 @@ def _child_usage_values(child: Child) -> list[str]:
         values.append(f"output_tokens={usage.output_tokens}")
     if usage.cached_tokens > 0:
         values.append(f"cached_tokens={usage.cached_tokens}")
-    if usage.costed_calls or usage.estimated_cost_usd > 0:
+    if usage.cost_estimate_calls or usage.estimated_cost_usd > 0:
         values.append(f"estimated_cost_usd={usage.estimated_cost_usd:.6g}")
-    if usage.costed_calls < usage.calls:
-        values.append(f"cost_known_calls={usage.costed_calls}/{usage.calls}")
-        values.append("cost_status=partial" if usage.costed_calls else "cost_status=unknown")
+    values.append(f"cost_estimate_coverage={usage.cost_estimate_calls}/{usage.calls}")
+    if usage.cost_estimate_calls < usage.calls:
+        values.append(
+            "cost_estimate_status=partial"
+            if usage.cost_estimate_calls
+            else "cost_estimate_status=unknown"
+        )
     return values
 
 

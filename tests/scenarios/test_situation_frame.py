@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from cambium.branch_state import BranchState, Usage, inspect_state
 from cambium.situation import SECTION_ORDER, render_situation_frame
 
@@ -118,10 +120,33 @@ def test_child_row_omits_usage_before_any_recorded_call() -> None:
     frame = render_situation_frame(inspect_state(_events()))
 
     assert "calls=" not in frame
-    row = next(
-        line for line in frame.splitlines() if "branch_id=review-1" in line
-    )
+    row = next(line for line in frame.splitlines() if "branch_id=review-1" in line)
     assert row.endswith("model=unknown")
+
+
+def test_zero_estimate_is_recorded_but_missing_estimate_is_unknown() -> None:
+    zero = _usage_event()
+    zero["payload"]["estimated_cost_usd"] = 0.0
+    row = next(
+        line
+        for line in render_situation_frame(inspect_state([*_events(), zero])).splitlines()
+        if "branch_id=review-1" in line
+    )
+    assert "estimated_cost_usd=0" in row
+    assert "cost_estimate_coverage=1/1" in row
+    assert "cost_estimate_status=unknown" not in row
+
+    del zero["payload"]["estimated_cost_usd"]
+    row = next(
+        line
+        for line in render_situation_frame(inspect_state([*_events(), zero])).splitlines()
+        if "branch_id=review-1" in line
+    )
+    assert "estimated_cost_usd=" not in row
+    assert "cost_estimate_coverage=0/1" in row
+    assert "cost_estimate_status=unknown" in row
+    # These rows describe estimate-field coverage, not tariffs or billing.
+    assert "billing" not in row and "tariff" not in row and "free" not in row
 
 
 def test_resources_recorded_values_survive_item_cap() -> None:
@@ -143,6 +168,21 @@ def test_resources_recorded_values_survive_item_cap() -> None:
     assert "  estimated_cost_usd: 0.013" in frame
     # Unknown placeholders still render after recorded values.
     assert "  remaining_wall_s: unknown" in frame
+
+
+def test_recorded_child_attempt_rows_obey_frame_and_section_caps() -> None:
+    state = inspect_state([*_events(), _usage_event()])
+    child = state.children[0]
+    state = replace(
+        state, children=tuple(replace(child, branch_id=f"review-{index}") for index in range(16))
+    )
+    frame = render_situation_frame(state)
+    children = frame.split("\nCHILDREN\n", 1)[1].split("\nRESOURCES\n", 1)[0]
+    assert len(frame.encode("utf-8")) <= 12 * 1024
+    assert len(("CHILDREN\n" + children + "\n").encode("utf-8")) <= 2 * 1024
+    assert children.count("  child:") <= 12
+    assert "calls=1" in children and "estimated_cost_usd=0.0042" in children
+    assert "truncated CHILDREN" in children and "branch_history(action=branches)" in children
 
 
 def test_assignment_lane_availability_reaches_frame_without_usage() -> None:

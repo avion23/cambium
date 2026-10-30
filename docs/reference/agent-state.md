@@ -80,11 +80,13 @@ completed children when space is tight; omitted detail points to
 `branch_history` instead of inventing another state API.
 
 CHILDREN rows carry recorded per-child usage evidence (calls, token counts,
-estimated cost) once a child has served a provider call; a child with no
+estimated cost) once a child has a recorded provider attempt; a child with no
 recorded usage keeps its compact row. Automatic parent resume includes this
 evidence without an inspection call. Summary and failed attempts count too;
-`cost_known_calls=N/M` and `cost_status=partial|unknown` distinguish incomplete
-tariff evidence from a complete estimate (including a known zero).
+`cost_estimate_coverage=N/M` and `cost_estimate_status=partial|unknown` describe
+only presence of recorded estimate fields. An explicit zero is a recorded
+estimate; a missing estimate stays unknown. Neither proves known tariffs,
+free usage, or billing completeness.
 
 The supervisor's internal resume object has exactly `checkpoint_ref`, `epoch`,
 `child_ids`, `child_results`, `child_usage`, `child_results_truncated`,
