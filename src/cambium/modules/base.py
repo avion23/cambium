@@ -32,9 +32,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, ClassVar, NoReturn, Protocol
+from typing import Any, ClassVar, Protocol
 
-from cambium.auth import is_provider_env_name
+from cambium.auth import is_credential_like_name, is_provider_env_name
+from cambium.jsonutil import reject_duplicate_keys, reject_json_constant
 from cambium.redact import Redactor, is_secret_name
 
 MODULE_CONTRACT_VERSION = 1
@@ -75,13 +76,6 @@ _MODULE_ENV_KEYS = frozenset(
         "WINDIR",
     }
 )
-# Mirrors the credential-namespace pattern used by auth.scrub_environment and
-# module_conformance: any name containing one of these tokens is treated as a
-# credential and is never passed across the module boundary.
-_MODULE_ENV_CREDENTIAL_RE = re.compile(
-    r"(?:api|key|token|secret|password|passwd|credential|authorization)",
-    re.IGNORECASE,
-)
 
 
 def _module_env(source_root: str | Path | None) -> dict[str, str]:
@@ -95,7 +89,7 @@ def _module_env(source_root: str | Path | None) -> dict[str, str]:
     env: dict[str, str] = {}
     for name, value in os.environ.items():
         allowed = name in _MODULE_ENV_KEYS or name.startswith(("LC_", "LANG"))
-        if not allowed or _MODULE_ENV_CREDENTIAL_RE.search(name):
+        if not allowed or is_credential_like_name(name):
             continue
         env[name] = value
     env["PYTHONUNBUFFERED"] = "1"
@@ -470,19 +464,6 @@ class DatasetLoader(ABC):
         """Load and validate all examples in the dataset."""
 
 
-def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    record: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in record:
-            raise ValueError(f"duplicate JSON object key {key!r}")
-        record[key] = value
-    return record
-
-
-def _reject_json_constant(value: str) -> Any:
-    raise ValueError(f"non-standard JSON constant {value!r}")
-
-
 def load_jsonl(path: str | Path) -> list[dict[str, Any]]:
     """Read a JSONL file into a list of records, ignoring blank lines.
 
@@ -491,19 +472,27 @@ def load_jsonl(path: str | Path) -> list[dict[str, Any]]:
     """
     dataset_path = Path(path)
     try:
-        lines = dataset_path.read_text().splitlines()
+        lines = dataset_path.read_bytes().splitlines()
     except OSError as exc:
         raise DatasetError(f"cannot read dataset {dataset_path}: {exc}") from exc
 
     records: list[dict[str, Any]] = []
-    for line_no, line in enumerate(lines, start=1):
+    for line_no, raw_line in enumerate(lines, start=1):
+        try:
+            line = raw_line.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise DatasetError(f"{dataset_path}:{line_no}: invalid text: {exc}") from exc
         if not line.strip():
             continue
         try:
             record = json.loads(
                 line,
-                object_pairs_hook=_reject_duplicate_json_keys,
-                parse_constant=_reject_json_constant,
+                object_pairs_hook=reject_duplicate_keys(
+                    lambda key: ValueError(f"duplicate JSON object key {key!r}")
+                ),
+                parse_constant=reject_json_constant(
+                    lambda value: ValueError(f"non-standard JSON constant {value!r}")
+                ),
             )
         except (json.JSONDecodeError, ValueError) as exc:
             raise DatasetError(f"{dataset_path}:{line_no}: invalid JSON: {exc}") from exc
@@ -525,11 +514,6 @@ class Split(Enum):
     TRAIN = "train"
     EVAL = "eval"
     CANARIES = "canaries"
-
-
-def _reject_dataset_json_constant(value: str) -> NoReturn:
-    """Reject non-standard JSON constants in module metadata."""
-    raise ValueError(f"invalid JSON constant {value}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -619,7 +603,12 @@ class SharedDatasetLoader(DatasetLoader):
         except UnicodeError as exc:
             raise DatasetError(f"{meta}: invalid text: {exc}") from exc
         try:
-            data = json.loads(text, parse_constant=_reject_dataset_json_constant)
+            data = json.loads(
+                text,
+                parse_constant=reject_json_constant(
+                    lambda value: ValueError(f"invalid JSON constant {value}")
+                ),
+            )
         except ValueError as exc:
             raise DatasetError(f"{meta}: invalid JSON: {exc}") from exc
         if not isinstance(data, dict):
@@ -888,21 +877,6 @@ def _parse_module_input(payload: Any, input_type: type) -> Any:
     return input_type(task=task, context=context)
 
 
-def _reject_duplicate_module_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Reject duplicate JSON fields with the CLI's historical error type."""
-    fields: dict[str, Any] = {}
-    for name, value in pairs:
-        if name in fields:
-            raise json.JSONDecodeError(f"duplicate JSON object field: {name!r}", "", 0)
-        fields[name] = value
-    return fields
-
-
-def _reject_module_json_constant(value: str) -> Any:
-    """Reject non-standard JSON constants on the module wire boundary."""
-    raise InputValidationError(f"invalid JSON constant {value!r}")
-
-
 def _serialize_module_output(
     output: Any, output_type: type, decision_type: type[Enum], label_field: str
 ) -> dict[str, bool | float | str]:
@@ -1019,8 +993,12 @@ def run_module_entrypoint(
     try:
         payload = json.loads(
             sys.stdin.buffer.read(),
-            object_pairs_hook=_reject_duplicate_module_fields,
-            parse_constant=_reject_module_json_constant,
+            object_pairs_hook=reject_duplicate_keys(
+                lambda name: json.JSONDecodeError(f"duplicate JSON object field: {name!r}", "", 0)
+            ),
+            parse_constant=reject_json_constant(
+                lambda value: InputValidationError(f"invalid JSON constant {value!r}")
+            ),
         )
         module = module_type()
         if isinstance(payload, dict) and "operation" in payload:

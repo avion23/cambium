@@ -101,12 +101,13 @@ from cambium.provider_config import (
     AuthMode,
     load_providers,
 )
-from cambium.system_health import can_run_heavy
+from cambium.system_health import heavy_work_decision
 
 from .architectus import ActionKind, ArchitectusCore
 from .auth import MIN_API_KEY_BYTES, AuthStore, oauth_env_suffix, scrub_environment
 from .conversations import ConversationStore, ConversationStoreError
 from .ipc import MAX_LINE_BYTES, encode_message, write_frame
+from .jsonutil import reject_duplicate_keys, reject_json_constant
 from .merge import MergeConflictError, MergeSequencer
 from .oauth import (
     DEFAULT_REFRESH_MARGIN_S,
@@ -211,7 +212,7 @@ EventSink = Callable[[dict[str, Any]], None | Awaitable[None]]
 _DEFAULT_SESSION_KIND = TaskKind.FEATURE.value
 
 
-def make_request_id(seq: int) -> str:
+def make_sequenced_request_id(seq: int) -> str:
     """Monotonic-ish request id. Not a ULID (no deps in the slice)."""
     return f"{time.time_ns():x}-{seq:04x}"
 
@@ -655,21 +656,6 @@ def _load_epoch_checkpoint_messages(
     return loaded
 
 
-def _reject_duplicate_checkpoint_pairs(
-    pairs: list[tuple[str, Any]],
-) -> dict[str, Any]:
-    values: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in values:
-            raise ValueError("checkpoint contains duplicate JSON fields")
-        values[key] = value
-    return values
-
-
-def _reject_checkpoint_json_constant(value: str) -> object:
-    raise ValueError("checkpoint contains non-standard JSON constant")
-
-
 def _load_epoch_checkpoint_data(
     session_dir: Path, task_id: str, checkpoint_ref: str
 ) -> dict[str, Any]:
@@ -679,8 +665,12 @@ def _load_epoch_checkpoint_data(
             raise ValueError("checkpoint exceeds the size cap")
         data = json.loads(
             path.read_text(encoding="utf-8"),
-            object_pairs_hook=_reject_duplicate_checkpoint_pairs,
-            parse_constant=_reject_checkpoint_json_constant,
+            object_pairs_hook=reject_duplicate_keys(
+                lambda _key: ValueError("checkpoint contains duplicate JSON fields")
+            ),
+            parse_constant=reject_json_constant(
+                lambda _value: ValueError("checkpoint contains non-standard JSON constant")
+            ),
         )
     except (OSError, ValueError) as exc:
         raise ValueError("checkpoint unreadable") from exc
@@ -809,11 +799,7 @@ def _invalid_result_envelope_fields(msg: Mapping[str, Any]) -> list[str]:
             type(value) is not int
             or value < 0
             or value
-            > (
-                MAX_RESPONSE_CHUNKS
-                if field == "response_chunk_count"
-                else MAX_RESPONSE_TOTAL_BYTES
-            )
+            > (MAX_RESPONSE_CHUNKS if field == "response_chunk_count" else MAX_RESPONSE_TOTAL_BYTES)
         ):
             invalid.append(field)
     if "failure_reason" in msg and not (
@@ -935,12 +921,10 @@ def reconstruct_response(
         malformed = status not in terminal_statuses
         malformed |= response_valid_present and type(response_valid) is not bool
         malformed |= count_present and not (
-            type(raw_count) is int
-            and 0 <= raw_count <= MAX_RESPONSE_DURABLE_CHUNKS
+            type(raw_count) is int and 0 <= raw_count <= MAX_RESPONSE_DURABLE_CHUNKS
         )
         malformed |= bytes_present and not (
-            type(raw_bytes) is int
-            and 0 <= raw_bytes <= MAX_RESPONSE_DURABLE_TOTAL_BYTES
+            type(raw_bytes) is int and 0 <= raw_bytes <= MAX_RESPONSE_DURABLE_TOTAL_BYTES
         )
         return (
             (
@@ -983,9 +967,7 @@ def reconstruct_response(
             # EventStore keeps identity in the event envelope, separate from
             # the redacted payload.  Missing envelope identity is malformed;
             # never let payload-only claims bypass that trust boundary.
-            envelope_identity_present = all(
-                event.get(key) is not None for key in identity_fields
-            )
+            envelope_identity_present = all(event.get(key) is not None for key in identity_fields)
             envelope_identity_matches = envelope_identity_present and (
                 _response_chunk_identity_matches(event, task_id, generation, request_id)
             )
@@ -1019,9 +1001,7 @@ def reconstruct_response(
                     blocked = True
                 continue
             if not envelope_identity_present:
-                if _response_chunk_identity_matches(
-                    candidate, task_id, generation, request_id
-                ):
+                if _response_chunk_identity_matches(candidate, task_id, generation, request_id):
                     blocked = True
                 continue
             parsed = _response_chunk_values(
@@ -1106,9 +1086,7 @@ def reconstruct_response(
             continue
         payload = event.get("payload")
         data: Mapping[str, Any] = payload if isinstance(payload, Mapping) else event
-        if any(
-            key in data and data[key] != event.get(key) for key in identity_fields
-        ):
+        if any(key in data and data[key] != event.get(key) for key in identity_fields):
             # Result payloads are redacted data, not a second correlation
             # authority. Contradictory claims on an otherwise target result
             # invalidate completion; stale/mismatched envelopes are ignored
@@ -1191,9 +1169,7 @@ def _ensure_response_state(state: Any) -> None:
         state.response_redaction_done = False
 
 
-def _claimed_identity_mismatch(
-    msg: Mapping[str, Any], task_id: str, generation: int
-) -> str | None:
+def _claimed_identity_mismatch(msg: Mapping[str, Any], task_id: str, generation: int) -> str | None:
     """Return a claimed identity field that does not match this generation.
 
     Worker identity fields are optional for compatibility with older/custom
@@ -3278,8 +3254,7 @@ def _tool_lifecycle_recovery_reason(
             return "ambiguous_effectful_tool_lifecycle"
         turn = state.get("finished_turn", state["turn"])
         covered = any(
-            seq > finished_seq and checkpoint_turn >= turn
-            for seq, checkpoint_turn in checkpoints
+            seq > finished_seq and checkpoint_turn >= turn for seq, checkpoint_turn in checkpoints
         )
         if not covered:
             return "ambiguous_effectful_tool_lifecycle"
@@ -3338,7 +3313,7 @@ class ArchitectusAdmissionPort:
             self._seq += 1
             proposals.append(
                 {
-                    "request_id": make_request_id(self._seq),
+                    "request_id": make_sequenced_request_id(self._seq),
                     "parent_task_id": node.parent_task_id,
                     "child_task_id": task_id,
                     "kind": node.kind.value,
@@ -3695,7 +3670,7 @@ class _Runtime:
 
     def _next_rid(self) -> str:
         self._rid += 1
-        return make_request_id(self._rid)
+        return make_sequenced_request_id(self._rid)
 
     async def emit(
         self,
@@ -4057,9 +4032,7 @@ class _Runtime:
             start_new_session=True,
         )
         if result.returncode != 0:
-            raise WorktreeRecoveryError(
-                f"git diff failed during salvage (rc={result.returncode})"
-            )
+            raise WorktreeRecoveryError(f"git diff failed during salvage (rc={result.returncode})")
         return result.stdout
 
     async def _snapshot_primary_worktree(self, repo: Path) -> dict[str, Any] | None:
@@ -4107,9 +4080,9 @@ class _Runtime:
         self._primary_worktree_states[task_id] = state
 
         async def stale(reason: str, lines: Sequence[str] = ()) -> None:
-            paths = list(
-                dict.fromkeys(path for line in lines if (path := _porcelain_path(line)))
-            )[:MAX_ENVELOPE_ITEMS]
+            paths = list(dict.fromkeys(path for line in lines if (path := _porcelain_path(line))))[
+                :MAX_ENVELOPE_ITEMS
+            ]
             summary = _cap_utf8(
                 "main worktree is stale after publishing "
                 f"refs/heads/main {old_ref[:12]} -> {new_ref[:12]}; "
@@ -6365,7 +6338,7 @@ class _Runtime:
             else self._resource_thresholds
         )
         if thresholds is not None:
-            allowed, reasons = await asyncio.to_thread(can_run_heavy, thresholds)
+            allowed, reasons = await asyncio.to_thread(heavy_work_decision, thresholds)
             if not allowed:
                 await self.emit(
                     "resource_denied",
@@ -7654,9 +7627,10 @@ class _Runtime:
         to observers.
         """
         _ensure_response_state(state)
-        if getattr(state, "protocol_failure", None) is not None or getattr(
-            state, "envelope", None
-        ) is not None:
+        if (
+            getattr(state, "protocol_failure", None) is not None
+            or getattr(state, "envelope", None) is not None
+        ):
             return await self._reject_response_chunk(
                 state, "response_chunk rejected: generation is already terminal"
             )
@@ -8708,10 +8682,7 @@ class _Runtime:
                 "response_valid" not in state.envelope
                 or state.envelope.get("response_valid") is True
             )
-            and self._response_completion_error(
-                state, state.envelope.get("status")
-            )
-            is None
+            and self._response_completion_error(state, state.envelope.get("status")) is None
         )
         protocol_failed = state.protocol_failure is not None or state.protocol_reason is not None
         if state.reuse_ready and not state.message_too_long and not protocol_failed:
@@ -8817,8 +8788,8 @@ class _Runtime:
         if isinstance(admitted, _GenOutcome):
             return admitted
         state = admitted
-        await self._start_generation(state, ready_timeout)
         try:
+            await self._start_generation(state, ready_timeout)
             await self._drive_generation_loop(state)
         except asyncio.CancelledError:
             try:
@@ -10047,7 +10018,8 @@ class _Runtime:
                 internal=True,
             )
             return None
-        if merge_failed or cleanup_failed:
+        # Cleanup cannot revoke a published, durably recorded artifact.
+        if merge_failed or (cleanup_failed and not committed_persisted):
             return None
         return staging_tip
 
@@ -11008,14 +10980,9 @@ def _build_session_result(
         unified_diff = ""
         diff_truncated = False
         summary = ""
+    stale_states = [runtime._primary_worktree_states.get(result.task_id) for result in results]
     stale_states = [
-        runtime._primary_worktree_states.get(result.task_id)
-        for result in results
-    ]
-    stale_states = [
-        state
-        for state in stale_states
-        if isinstance(state, dict) and state.get("stale") is True
+        state for state in stale_states if isinstance(state, dict) and state.get("stale") is True
     ]
     if stale_states:
         stale_paths = [

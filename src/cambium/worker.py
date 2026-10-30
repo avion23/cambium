@@ -155,6 +155,7 @@ from cambium.ipc import (
     read_message,
     write_message,
 )
+from cambium.jsonutil import reject_duplicate_keys, reject_json_constant
 from cambium.lint_diag import LintDiag
 from cambium.prompts import SUMMARY_PROTOCOL_LINES as _SUMMARY_PROTOCOL_LINES
 from cambium.prompts import coding_prompt, validate_policy
@@ -5083,19 +5084,6 @@ def _write_cast_rollover_manifest(
     return path
 
 
-def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    values: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in values:
-            raise ValueError("checkpoint contains duplicate JSON fields")
-        values[key] = value
-    return values
-
-
-def _reject_json_constant(value: str) -> object:
-    raise ValueError(f"checkpoint contains non-standard JSON constant {value!r}")
-
-
 def _write_epoch_checkpoint(
     config: AgentConfig,
     *,
@@ -5716,8 +5704,14 @@ def _load_epoch_checkpoint(
     try:
         data = json.loads(
             path.read_text(encoding="utf-8"),
-            object_pairs_hook=_reject_duplicate_pairs,
-            parse_constant=_reject_json_constant,
+            object_pairs_hook=reject_duplicate_keys(
+                lambda _key: ValueError("checkpoint contains duplicate JSON fields")
+            ),
+            parse_constant=reject_json_constant(
+                lambda value: ValueError(
+                    f"checkpoint contains non-standard JSON constant {value!r}"
+                )
+            ),
         )
     except (OSError, ValueError) as exc:
         raise ContextForkError(f"checkpoint unreadable: {exc.__class__.__name__}") from exc
@@ -5752,8 +5746,14 @@ def _load_turn_checkpoint(config: AgentConfig, checkpoint_ref: str) -> dict[str,
             raise ContextForkError("checkpoint exceeds the size cap")
         data = json.loads(
             path.read_text(encoding="utf-8"),
-            object_pairs_hook=_reject_duplicate_pairs,
-            parse_constant=_reject_json_constant,
+            object_pairs_hook=reject_duplicate_keys(
+                lambda _key: ValueError("checkpoint contains duplicate JSON fields")
+            ),
+            parse_constant=reject_json_constant(
+                lambda value: ValueError(
+                    f"checkpoint contains non-standard JSON constant {value!r}"
+                )
+            ),
         )
     except ContextForkError:
         raise
@@ -7955,9 +7955,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         name = tool_call["name"]
                         arguments = tool_call["arguments"]
                         batch_results.append((name, arguments, tool_result))
-                    verification_failed = any(
-                        not tool_result.ok for tool_result in shell_results
-                    )
+                    verification_failed = any(not tool_result.ok for tool_result in shell_results)
                     verified_after_change = not verification_failed
                 elif not all(
                     tool_call["name"] in _CONCURRENT_TOOL_NAMES for tool_call in tool_calls
@@ -9380,9 +9378,7 @@ async def run(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> int
 
     current: asyncio.Task[dict[str, Any]] | None = None
     current_request_id: str | None = None
-    lifecycle_ack_waiters: dict[
-        tuple[str, str], asyncio.Future[dict[str, Any]]
-    ] = {}
+    lifecycle_ack_waiters: dict[tuple[str, str], asyncio.Future[dict[str, Any]]] = {}
     stop = threading.Event()
 
     while True:
@@ -9412,8 +9408,15 @@ async def run(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> int
                     candidate = None
                 if isinstance(candidate, dict):
                     if candidate.get("type") == "tool_lifecycle_ack":
-                        key = (candidate.get("phase"), candidate.get("tool_id"))
-                        waiter = lifecycle_ack_waiters.get(key)
+                        phase = candidate.get("phase")
+                        tool_id = candidate.get("tool_id")
+                        if not isinstance(phase, str) or not isinstance(tool_id, str):
+                            return await _fatal(
+                                writer,
+                                candidate,
+                                "malformed tool lifecycle acknowledgement",
+                            )
+                        waiter = lifecycle_ack_waiters.get((phase, tool_id))
                         if (
                             waiter is None
                             or candidate.get("task_id") != task_id
@@ -9540,8 +9543,11 @@ async def run(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> int
 
         mtype = msg.get("type") if isinstance(msg, dict) else None
         if mtype == "tool_lifecycle_ack":
-            key = (msg.get("phase"), msg.get("tool_id"))
-            waiter = lifecycle_ack_waiters.get(key)
+            phase = msg.get("phase")
+            tool_id = msg.get("tool_id")
+            if not isinstance(phase, str) or not isinstance(tool_id, str):
+                return await _fatal(writer, msg, "malformed tool lifecycle acknowledgement")
+            waiter = lifecycle_ack_waiters.get((phase, tool_id))
             if (
                 current is None
                 or waiter is None

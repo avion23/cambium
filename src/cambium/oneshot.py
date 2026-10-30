@@ -228,7 +228,6 @@ def _git_stdout(repo: Path, *args: str) -> str | None:
     return result.stdout.strip() or None
 
 
-
 def preflight(
     config: OneShotConfig,
     repo: Path | None = None,

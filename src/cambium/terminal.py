@@ -60,6 +60,24 @@ _CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _LINE_WHITESPACE = re.compile(r"[\t\n\r]+")
 
 
+def format_human_count(value: int) -> str:
+    """Format a count with compact ``k`` and ``m`` suffixes."""
+    if value < 1_000:
+        return str(value)
+    if value < 1_000_000:
+        rendered = f"{value / 1_000:.1f}".rstrip("0").rstrip(".")
+        return f"{rendered}k"
+    rendered = f"{value / 1_000_000:.1f}".rstrip("0").rstrip(".")
+    return f"{rendered}m"
+
+
+def format_cache_percentage(numerator: float, denominator: int | float) -> str:
+    """Format a percentage, using ``n/a`` when its denominator is not positive."""
+    if denominator <= 0:
+        return "n/a"
+    return f"{100.0 * numerator / denominator:.1f}%"
+
+
 def _escape_bidi_control(match: re.Match[str]) -> str:
     return f"\\u{ord(match.group(0)):04X}"
 
@@ -323,7 +341,7 @@ def _cell_len(text: str) -> int:
 
 
 def _is_regional_indicator(char: str) -> bool:
-    return "\U0001F1E6" <= char <= "\U0001F1FF"
+    return "\U0001f1e6" <= char <= "\U0001f1ff"
 
 
 def _grapheme_spans(text: str) -> list[tuple[int, int, int]]:
@@ -331,10 +349,7 @@ def _grapheme_spans(text: str) -> list[tuple[int, int, int]]:
     try:
         from rich.cells import split_graphemes
     except ImportError:
-        spans = [
-            (index, index + 1, _fallback_cell_width(char))
-            for index, char in enumerate(text)
-        ]
+        spans = [(index, index + 1, _fallback_cell_width(char)) for index, char in enumerate(text)]
     else:
         spans = split_graphemes(text)[0]
     # Rich's splitter does not pair regional indicators (the two symbols in a

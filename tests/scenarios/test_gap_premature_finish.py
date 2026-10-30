@@ -183,10 +183,7 @@ def test_exact_observable_read_repeat_still_stalls(
         "calls": [{"name": name, "arguments": arguments}],
     }
 
-    outcomes = [
-        detector.observe(action=action, result_content="same evidence")
-        for _ in range(3)
-    ]
+    outcomes = [detector.observe(action=action, result_content="same evidence") for _ in range(3)]
 
     assert outcomes == [False, False, True]
     assert detector.no_progress_actions == 2

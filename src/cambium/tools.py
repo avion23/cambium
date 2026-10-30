@@ -293,6 +293,10 @@ def _read_text(path: Path) -> str:
 
 def _atomic_write(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        mode = None
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
     )
@@ -301,6 +305,8 @@ def _atomic_write(path: Path, content: str) -> None:
         with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as handle:
             handle.write(content)
             handle.flush()
+            if mode is not None:
+                os.fchmod(handle.fileno(), mode)
             os.fsync(handle.fileno())
         os.replace(temporary_name, path)
         temporary_path = None
@@ -682,9 +688,7 @@ def _shell_output(
     )
     marker = f"\n[... {total} bytes truncated, full output: {full_output} ...]\n"
     projection = (
-        head.decode("utf-8", errors="replace")
-        + marker
-        + tail.decode("utf-8", errors="replace")
+        head.decode("utf-8", errors="replace") + marker + tail.decode("utf-8", errors="replace")
     )
     return projection, output_ref, output_sha256, total if output_ref is not None else None
 
@@ -967,9 +971,7 @@ def is_parallel_shell_command(command: object) -> bool:
     arguments = tokens[1:]
     if _python_executable(executable):
         return (
-            len(arguments) >= 2
-            and arguments[0] == "-m"
-            and arguments[1] in _PARALLEL_CHECK_MODULES
+            len(arguments) >= 2 and arguments[0] == "-m" and arguments[1] in _PARALLEL_CHECK_MODULES
         )
     if executable not in _PARALLEL_CHECK_EXECUTABLES:
         return False

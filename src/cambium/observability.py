@@ -682,7 +682,8 @@ class ObservabilityState:
                     and task_id is not None
                     and payload.get("call_kind") != "summary"
                     and _string(payload.get("failure_reason")) is None
-                    and payload.get("status") not in {
+                    and payload.get("status")
+                    not in {
                         "failed",
                         "cancelled",
                         "rejected",
@@ -766,9 +767,7 @@ class ObservabilityState:
         if kind == "context_resume":
             terminals = self._pending_join_terminal.pop(task_id, ())
             compatible = [
-                mark[1]
-                for mark in terminals
-                if mark[0] == timestamp[0] and mark[1] <= timestamp[1]
+                mark[1] for mark in terminals if mark[0] == timestamp[0] and mark[1] <= timestamp[1]
             ]
             if compatible:
                 elapsed = timestamp[1] - max(compatible)

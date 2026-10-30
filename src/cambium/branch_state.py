@@ -1082,7 +1082,7 @@ def _value(values: Mapping[str, Any], *keys: str) -> Any:
     return None
 
 
-def _has_value(values: Mapping[str, Any], *keys: str) -> tuple[bool, Any]:
+def _find_value(values: Mapping[str, Any], *keys: str) -> tuple[bool, Any]:
     for key in keys:
         if key in values:
             return True, values[key]
@@ -1090,7 +1090,7 @@ def _has_value(values: Mapping[str, Any], *keys: str) -> tuple[bool, Any]:
 
 
 def _strings_value(values: Mapping[str, Any], *keys: str) -> tuple[str, ...] | None:
-    found, value = _has_value(values, *keys)
+    found, value = _find_value(values, *keys)
     if not found:
         return None
     if isinstance(value, str):
@@ -1397,21 +1397,6 @@ def _progress(
         current_tool=current_tool,
         resources=resources,
     )
-
-
-def _add_anchor(state: BranchState, anchor: str | None) -> BranchState:
-    if not anchor or anchor in state.anchors:
-        return state
-    return replace(state, anchors=(*state.anchors, anchor))
-
-
-def _event_anchor(state: BranchState, values: Mapping[str, Any], kind: str) -> str | None:
-    sequence = _nonnegative_int(values.get("seq"))
-    if sequence is None:
-        sequence = state.last_event_seq
-    if sequence is None or state.identity.session_id is None:
-        return None
-    return f"event:{quote(state.identity.session_id, safe='')}:{sequence}"
 
 
 def _tool_anchor(state: BranchState, values: Mapping[str, Any]) -> str | None:
@@ -2341,7 +2326,12 @@ def _reduce_artifact(state: BranchState, values: Mapping[str, Any]) -> BranchSta
             result=child_result,
         )
         state = _replace_child(state, task_id, child)
-        if kind == "child_integrated" and new_head is not None:
+        # Integration advances only the named parent's private worktree.
+        if (
+            kind == "child_integrated"
+            and new_head is not None
+            and (_parent_id(values) or child.parent_branch_id) == state.identity.branch_id
+        ):
             state = replace(
                 state,
                 artifacts=replace(state.artifacts, accepted_integration_head=new_head),

@@ -122,6 +122,7 @@ def test_editor_disconnect_during_close_still_saves_history(tmp_path: Path) -> N
         os.close(read_fd)
         # Unbuffered writes expose the real EPIPE without another flush on close.
         with os.fdopen(write_fd, "wb", buffering=0) as pipe:
+
             class DisconnectedOutput:
                 def write(self, text: str) -> int:
                     return pipe.write(text.encode())
@@ -323,9 +324,7 @@ def test_terminal_input_grapheme_editing_and_cell_vertical_navigation(tmp_path: 
         ("\ud800", 1),
     ],
 )
-def test_terminal_input_keeps_graphemes_atomic(
-    tmp_path: Path, grapheme: str, end: int
-) -> None:
+def test_terminal_input_keeps_graphemes_atomic(tmp_path: Path, grapheme: str, end: int) -> None:
     async def scenario() -> None:
         with _editor(tmp_path) as (editor, _master, _timeline, _focused):
             editor.text = f"a{grapheme}b"

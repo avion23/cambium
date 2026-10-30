@@ -1289,7 +1289,7 @@ def test_resource_preflight_is_opt_in_and_skipped_without_thresholds(tmp_path, m
     import cambium.supervisor as supervisor_module
 
     forced_deny = (False, ["forced health denial"])
-    monkeypatch.setattr(supervisor_module, "can_run_heavy", lambda thresholds: forced_deny)
+    monkeypatch.setattr(supervisor_module, "heavy_work_decision", lambda thresholds: forced_deny)
 
     session_dir = tmp_path / "session"
     repo = session_dir / "repo"

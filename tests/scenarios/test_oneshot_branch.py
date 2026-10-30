@@ -111,9 +111,7 @@ def test_successful_run_deletes_its_generated_branch(monkeypatch, tmp_path: Path
     )
 
 
-def test_oneshot_does_not_second_guess_supervisor_stale_resync(
-    monkeypatch, tmp_path: Path
-) -> None:
+def test_oneshot_does_not_second_guess_supervisor_stale_resync(monkeypatch, tmp_path: Path) -> None:
     repo = _repo(tmp_path / "repo")
     session_dir = tmp_path / "session-stale"
     original_git = supervisor._Runtime._git

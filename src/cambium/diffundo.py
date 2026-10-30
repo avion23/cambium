@@ -1136,9 +1136,7 @@ def _read_provider_sse(
 
     while True:
         try:
-            chunk = cast(
-                bytes, reader(min(16 * 1024, MAX_PROVIDER_RESPONSE_BYTES + 1 - len(body)))
-            )
+            chunk = cast(bytes, reader(min(16 * 1024, MAX_PROVIDER_RESPONSE_BYTES + 1 - len(body))))
         except http.client.IncompleteRead as exc:
             raise ProviderError(
                 provider,
@@ -1902,9 +1900,7 @@ def _codex_native_action_required(prompt: dict[str, Any]) -> bool:
     """Return whether this Cambium worker request requires one native action."""
     tools = _codex_tools(prompt.get("tools"))
     return bool(
-        tools
-        and _codex_agent_tools(tools)
-        and prompt.get("tool_choice", "required") == "required"
+        tools and _codex_agent_tools(tools) and prompt.get("tool_choice", "required") == "required"
     )
 
 
@@ -2232,10 +2228,7 @@ def _chat_stream_payload(
                 raise ProviderError(
                     provider.name,
                     ProviderOutcome.ERROR,
-                    (
-                        "malformed response: chat stream contains multiple completion "
-                        "choice indexes"
-                    ),
+                    ("malformed response: chat stream contains multiple completion choice indexes"),
                 )
             raw_finish_reason = choice.get("finish_reason")
             has_delta = "delta" in choice
@@ -2277,8 +2270,10 @@ def _chat_stream_payload(
             if isinstance(piece, str):
                 content.append(piece)
             refusal_piece = delta.get("refusal")
-            if "refusal" in delta and refusal_piece is not None and not isinstance(
-                refusal_piece, str
+            if (
+                "refusal" in delta
+                and refusal_piece is not None
+                and not isinstance(refusal_piece, str)
             ):
                 raise ProviderError(
                     provider.name,
@@ -3153,16 +3148,9 @@ class Diffundo:
                     tried.append(provider.name)
                     last_error = exc
                     pinned_fallback = (
-                        (
-                            provider.name == self._pinned_provider
-                            or lease_matches_provider
-                        )
+                        (provider.name == self._pinned_provider or lease_matches_provider)
                         and (exc.is_real_death or exc.outcome is ProviderOutcome.TIMEOUT)
-                    ) or (
-                        exc.is_real_death
-                        and model is not None
-                        and allow_model_substitution
-                    )
+                    ) or (exc.is_real_death and model is not None and allow_model_substitution)
                     if pinned_fallback:
                         fallback_origin = provider.name
                         existing = {item.name for item in pending}
@@ -3405,11 +3393,7 @@ class Diffundo:
         if owner is None:
             return ""
         configured = next(
-            (
-                item
-                for item in self._providers
-                if item.name == owner[0] and item.model == owner[1]
-            ),
+            (item for item in self._providers if item.name == owner[0] and item.model == owner[1]),
             None,
         )
         if configured is None:
@@ -3607,9 +3591,7 @@ class Diffundo:
                 provider for provider in candidates if provider.name != self._fallback_origin
             ]
         elif self._pinned_provider is not None:
-            pinned = [
-                provider for provider in candidates if provider.name == self._pinned_provider
-            ]
+            pinned = [provider for provider in candidates if provider.name == self._pinned_provider]
             if pinned:
                 candidates = pinned
             elif self._pinned_provider_is_waiting():
@@ -3968,10 +3950,13 @@ class Diffundo:
         reservation: Any,
         windows: Sequence[QuotaWindowSpec],
         actual_tokens: int,
+        *,
+        actual_requests: int | None = None,
     ) -> None:
         """Complete one quota reconciliation before surfacing cancellation."""
+        kwargs = {} if actual_requests is None else {"actual_requests": actual_requests}
         reconcile_task = asyncio.create_task(
-            asyncio.to_thread(ledger.reconcile, reservation, windows, actual_tokens)
+            asyncio.to_thread(ledger.reconcile, reservation, windows, actual_tokens, **kwargs)
         )
         try:
             await asyncio.shield(reconcile_task)
@@ -4040,7 +4025,9 @@ class Diffundo:
                 except BaseException:
                     reservation = None
                 if reservation is not None:
-                    await self._reconcile_quota(ledger, reservation, policy.quota_windows, 0)
+                    await self._reconcile_quota(
+                        ledger, reservation, policy.quota_windows, 0, actual_requests=0
+                    )
                 raise
             except QuotaLedgerBusyError as exc:
                 exhausted = deadline is not None and self._remaining(deadline) <= 0
@@ -4060,7 +4047,9 @@ class Diffundo:
                     "configured subscription quota window is exhausted",
                 )
             if deadline is not None and self._remaining(deadline) <= 0:
-                await self._reconcile_quota(ledger, reservation, policy.quota_windows, 0)
+                await self._reconcile_quota(
+                    ledger, reservation, policy.quota_windows, 0, actual_requests=0
+                )
                 raise self._quota_timeout(policy)
         try:
             result = await self._quota_wrapped_attempt(
@@ -4079,7 +4068,23 @@ class Diffundo:
                 or not math.isfinite(total)
                 or total < 0
             ):
-                total = estimated_tokens
+                counts = (
+                    usage.get("input_tokens", usage.get("prompt_tokens")),
+                    usage.get("output_tokens", usage.get("completion_tokens")),
+                )
+                # A missing total is not missing usage when both components
+                # were reported. Cached input remains part of quota consumption.
+                total = 0
+                for value in counts:
+                    if (
+                        isinstance(value, bool)
+                        or not isinstance(value, int | float)
+                        or not math.isfinite(value)
+                        or value < 0
+                    ):
+                        total = estimated_tokens
+                        break
+                    total += int(value)
             await self._reconcile_quota(
                 ledger,
                 reservation,
@@ -4184,9 +4189,13 @@ class Diffundo:
                     timeout_s = provider.timeout_s
                     if remaining is not None:
                         timeout_s = min(timeout_s, remaining)
-                    request_deadline = min(
-                        deadline,
-                        time.monotonic() + _attempt_budget(provider.timeout_s, provider),
+                    request_deadline = (
+                        None
+                        if deadline is None
+                        else min(
+                            deadline,
+                            time.monotonic() + _attempt_budget(provider.timeout_s, provider),
+                        )
                     )
                     try:
                         raw = await self._post_with_deadline(
@@ -4536,11 +4545,7 @@ class Diffundo:
         ):
             runtime.health = HealthState.OPEN
             runtime.open_until = now + cooldown_s * self._open_backoff_base
-        if (
-            retry_after_s is not None
-            and math.isfinite(retry_after_s)
-            and retry_after_s >= 0
-        ):
+        if retry_after_s is not None and math.isfinite(retry_after_s) and retry_after_s >= 0:
             summary_parent = getattr(self, "_summary_parent", None)
             if isinstance(summary_parent, Diffundo):
                 summary_parent._merge_summary_retry_after(

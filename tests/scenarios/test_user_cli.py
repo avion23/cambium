@@ -854,9 +854,7 @@ def test_session_status_and_usage_read_turn_store_only_session(capsys, tmp_path:
 
 
 @pytest.mark.parametrize("command", ("status", "usage"))
-def test_session_commands_reject_corrupt_turn_store(
-    command: str, capsys, tmp_path: Path
-) -> None:
+def test_session_commands_reject_corrupt_turn_store(command: str, capsys, tmp_path: Path) -> None:
     root = tmp_path / "sessions"
     session_dir = root / "corrupt"
     event_db = session_dir / "turn-0001" / ".cambium" / "events.db"

@@ -622,9 +622,7 @@ def _normalized_utilization(provider: Any, debt: Mapping[str, ProviderDebt] | No
 def _retry_at(entry: Any) -> float | None:
     """Read a persisted cooldown deadline from either debt representation."""
     value = (
-        entry.get("retry_at")
-        if isinstance(entry, Mapping)
-        else getattr(entry, "retry_at", None)
+        entry.get("retry_at") if isinstance(entry, Mapping) else getattr(entry, "retry_at", None)
     )
     if type(value) not in (int, float) or not math.isfinite(value):
         return None

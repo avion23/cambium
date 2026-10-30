@@ -27,6 +27,8 @@ from typing import Any, cast
 
 import pytest
 
+from cambium.auth import is_credential_like_name
+from cambium.jsonutil import reject_duplicate_keys, reject_json_constant
 from cambium.modules.base import (
     ModuleBoundaryError,
     ModuleManifest,
@@ -77,9 +79,6 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 GIT_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 VERSION_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?$")
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_SENSITIVE_ENV_RE = re.compile(
-    r"(?:api|key|token|secret|password|passwd|credential|authorization)", re.IGNORECASE
-)
 _OPTIONS_ADDED = False
 _AUDIT_HOOK_INSTALLED = False
 
@@ -210,21 +209,14 @@ def discover_modules() -> list[str]:
 
 
 def _load_json(path: Path) -> Any:
-    def reject_constant(value: str) -> None:
-        raise ValueError(f"non-standard JSON constant {value!r}")
-
-    def reject_duplicate(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError(f"duplicate JSON field {key!r}")
-            result[key] = value
-        return result
-
     return json.loads(
         path.read_text(encoding="utf-8"),
-        object_pairs_hook=reject_duplicate,
-        parse_constant=reject_constant,
+        object_pairs_hook=reject_duplicate_keys(
+            lambda key: ValueError(f"duplicate JSON field {key!r}")
+        ),
+        parse_constant=reject_json_constant(
+            lambda value: ValueError(f"non-standard JSON constant {value!r}")
+        ),
     )
 
 
@@ -297,19 +289,16 @@ def _valid_freeze_date(value: object) -> bool:
 def _load_jsonl_records(path: Path) -> list[tuple[int, dict[str, Any]]]:
     records: list[tuple[int, dict[str, Any]]] = []
 
-    def reject_duplicate(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError(f"duplicate JSON field {key!r}")
-            result[key] = value
-        return result
-
     for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         if not line.strip():
             continue
         try:
-            value = json.loads(line, object_pairs_hook=reject_duplicate)
+            value = json.loads(
+                line,
+                object_pairs_hook=reject_duplicate_keys(
+                    lambda key: ValueError(f"duplicate JSON field {key!r}")
+                ),
+            )
         except (TypeError, ValueError, json.JSONDecodeError) as exc:
             raise ModuleConformanceError(f"{path}:{line_number}: invalid JSONL: {exc}") from exc
         if not isinstance(value, dict):
@@ -1563,7 +1552,7 @@ def _module_test_env() -> dict[str, str]:
         key: value
         for key, value in os.environ.items()
         if key in _SAFE_MODULE_ENV_KEYS
-        or (key.startswith("LC_") and not _SENSITIVE_ENV_RE.search(key))
+        or (key.startswith("LC_") and not is_credential_like_name(key))
     }
 
 

@@ -33,14 +33,17 @@ def test_fractional_request_reserve_blocks_admission_at_integer_cap(tmp_path, re
     window = QuotaWindowSpec("requests", 3600, request_allowance=3, reserve_fraction=0.5)
     assert ledger.reserve("a", (window,), 0) is not None
     assert ledger.reserve("a", (window,), 0) is None
-    assert resolve_assignment(
-        [_provider("a")],
-        ["a"],
-        {},
-        {},
-        quota_windows=ledger.snapshots(),
-        requirements=requirements,
-    ) is None
+    assert (
+        resolve_assignment(
+            [_provider("a")],
+            ["a"],
+            {},
+            {},
+            quota_windows=ledger.snapshots(),
+            requirements=requirements,
+        )
+        is None
+    )
 
 
 @pytest.mark.parametrize("requirements", [None, {"needs_python_tool": True}])

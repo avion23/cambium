@@ -627,6 +627,7 @@ def test_semantic_delegate_fold_failure_does_not_suspend_stale_checkpoint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A deferred forced fold cannot publish the pre-fold checkpoint."""
+
     async def direct_to_thread(function: Any, *args: Any, **kwargs: Any) -> Any:
         return function(*args, **kwargs)
 
@@ -695,9 +696,10 @@ def test_semantic_delegate_fold_failure_does_not_suspend_stale_checkpoint(
     assert "compaction" in (outcome["failure_reason"] or "")
     assert not any(message["type"] == "context_checkpoint" for message in writer.messages())
     assert (checkpoint_root / prior_checkpoint.checkpoint_ref).read_bytes() == prior_bytes
-    assert len(
-        [message for message in writer.messages() if message["type"] == "compaction_deferred"]
-    ) == 1
+    assert (
+        len([message for message in writer.messages() if message["type"] == "compaction_deferred"])
+        == 1
+    )
 
 
 def test_two_malformed_summaries_fail_on_the_third_fold_attempt(tmp_path: Path) -> None:
@@ -1097,11 +1099,14 @@ def test_repeated_evidence_gets_one_finish_directive_before_stall(tmp_path: Path
     assert outcome["summary"] == "evidence complete"
     assert len(router.prompts) == 3
     final_prompt_messages = router.prompts[-1]["messages"]
-    assert sum(
-        message.get("content") == worker.REPEATED_EVIDENCE_DIRECTIVE
-        for message in final_prompt_messages
-        if isinstance(message, dict)
-    ) == 1
+    assert (
+        sum(
+            message.get("content") == worker.REPEATED_EVIDENCE_DIRECTIVE
+            for message in final_prompt_messages
+            if isinstance(message, dict)
+        )
+        == 1
+    )
 
 
 def _write_progress_session(session: Path, events: list[dict[str, Any]]) -> None:
@@ -2315,7 +2320,9 @@ def test_finalize_worktree_publishes_deleted_files(tmp_path: Path, staged: bool)
 @pytest.mark.parametrize("artifact", [".cambium/private.txt", "src/sample.egg-info/PKG-INFO"])
 @pytest.mark.parametrize("rename", [False, True])
 def test_finalize_worktree_rejects_staged_excluded_artifacts(
-    tmp_path: Path, artifact: str, rename: bool,
+    tmp_path: Path,
+    artifact: str,
+    rename: bool,
 ) -> None:
     repo = tmp_path / "repo"
     worktree = _make_worktree(repo)
@@ -2323,16 +2330,19 @@ def test_finalize_worktree_rejects_staged_excluded_artifacts(
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("private runtime artifact\n")
     subprocess.run(
-        ["git", "-C", str(worktree), "add", "-f", "--", artifact], check=True,
+        ["git", "-C", str(worktree), "add", "-f", "--", artifact],
+        check=True,
         capture_output=True,
     )
     if rename:
         subprocess.run(
-            ["git", "-C", str(worktree), "commit", "-m", "fixture"], check=True,
+            ["git", "-C", str(worktree), "commit", "-m", "fixture"],
+            check=True,
             capture_output=True,
         )
         subprocess.run(
-            ["git", "-C", str(worktree), "mv", artifact, "published.txt"], check=True,
+            ["git", "-C", str(worktree), "mv", artifact, "published.txt"],
+            check=True,
             capture_output=True,
         )
     config = replace(_agent_config(worktree), base_commit=_base_commit(worktree))
@@ -2356,7 +2366,9 @@ def test_finalize_worktree_ignores_package_metadata_but_not_arbitrary_ignored_fi
     config = replace(_agent_config(worktree), base_commit=_base_commit(worktree))
     exclude = subprocess.run(
         ["git", "-C", str(worktree), "rev-parse", "--git-path", "info/exclude"],
-        check=True, capture_output=True, text=True,
+        check=True,
+        capture_output=True,
+        text=True,
     ).stdout.strip()
     with (worktree / exclude).open("a") as handle:
         handle.write("\n*.egg-info/\nprivate.txt\n")
@@ -2379,7 +2391,8 @@ def test_finalize_worktree_ignores_package_metadata_but_not_arbitrary_ignored_fi
 
 @pytest.mark.parametrize("filename", ["main.py", "*", ":(glob)*"])
 def test_finalize_worktree_excludes_cache_artifacts_from_commit(
-    tmp_path: Path, filename: str,
+    tmp_path: Path,
+    filename: str,
 ) -> None:
     repo = tmp_path / "repo"
     worktree = _make_worktree(repo)

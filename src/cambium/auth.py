@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO, cast
 
+from .jsonutil import reject_json_constant
+
 AUTH_VERSION = 1
 MAX_API_KEY_BYTES = 16 * 1024
 MIN_API_KEY_BYTES = 5
@@ -191,6 +193,11 @@ def is_provider_env_name(value: object) -> bool:
     return isinstance(value, str) and _PROVIDER_ENV_RE.fullmatch(value) is not None
 
 
+def is_credential_like_name(name: str) -> bool:
+    """Return whether an environment name resembles a credential name."""
+    return _CREDENTIAL_NAME_RE.search(name) is not None
+
+
 def validate_derived_env_name(provider: str, env_name: object) -> str:
     """Require a provider mapping to use its canonical Cambium name."""
     provider = validate_provider_id(provider)
@@ -262,10 +269,6 @@ def _validate_raw_document(raw: object) -> AuthDocument:
     return AuthDocument(version=version, providers=tuple(credentials))
 
 
-def _reject_json_constant(_value: str) -> Any:
-    raise AuthSchemaError("auth store contains an invalid JSON constant")
-
-
 def parse_document(data: bytes) -> AuthDocument:
     """Decode and validate one complete UTF-8 auth document."""
     try:
@@ -276,7 +279,9 @@ def parse_document(data: bytes) -> AuthDocument:
         raw = json.loads(
             text,
             object_pairs_hook=_JSONObject,
-            parse_constant=_reject_json_constant,
+            parse_constant=reject_json_constant(
+                lambda _value: AuthSchemaError("auth store contains an invalid JSON constant")
+            ),
         )
     except AuthSchemaError:
         raise
@@ -773,7 +778,7 @@ def scrub_environment(base: Mapping[str, str] | None = None) -> dict[str, str]:
         if name.startswith("GIT_CONFIG_")
         or (
             not name.startswith(("CAMBIUM_PROVIDER_", "CAMBIUM_OAUTH_"))
-            and not _CREDENTIAL_NAME_RE.search(name)
+            and not is_credential_like_name(name)
         )
     }
 

@@ -65,6 +65,7 @@ from .provider_config import (
 )
 from .routing import DebtStore
 from .system_health import format_health, health
+from .terminal import format_cache_percentage
 
 
 def _minimum_python() -> tuple[int, int]:
@@ -205,12 +206,6 @@ def cache_provider_status(stats: CacheProviderStats) -> Status:
     return Status.PASS if stats.cache_known == stats.calls else Status.WARN
 
 
-def _cache_percentage(numerator: float, denominator: float) -> str:
-    if denominator <= 0:
-        return "n/a"
-    return f"{100.0 * numerator / denominator:.1f}%"
-
-
 def _cache_token_number(value: float) -> str:
     return f"{value:g}"
 
@@ -218,10 +213,10 @@ def _cache_token_number(value: float) -> str:
 def format_cache_provider_detail(stats: CacheProviderStats) -> str:
     """Format the operator-facing metrics for one provider."""
     unknown = stats.calls - stats.cache_known
-    hit_detail = _cache_percentage(stats.cache_hits, stats.cache_known)
+    hit_detail = format_cache_percentage(stats.cache_hits, stats.cache_known)
     hit_detail += f" ({stats.cache_hits}/{stats.cache_known} known)"
     if stats.token_pairs and stats.input_token_total > 0:
-        share = _cache_percentage(stats.cached_token_total, stats.input_token_total)
+        share = format_cache_percentage(stats.cached_token_total, stats.input_token_total)
         token_detail = (
             f"{share} ({_cache_token_number(stats.cached_token_total)} cached/"
             f"{_cache_token_number(stats.input_token_total)} input)"

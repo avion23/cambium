@@ -22,9 +22,7 @@ class _RuntimeProbe(supervisor._Runtime):
         self._response_session_bytes = 0
         self._redactor = redactor
 
-    async def emit(
-        self, kind: str, *, _already_redacted: bool = False, **payload: Any
-    ) -> None:
+    async def emit(self, kind: str, *, _already_redacted: bool = False, **payload: Any) -> None:
         self.records.append((kind, payload))
 
 
@@ -184,9 +182,7 @@ def test_worker_result_envelope_bounds_non_response_fields(
     assert encode_message(result) is not None
     assert len(result["commits"]) == worker.MAX_ENVELOPE_ITEMS
     assert len(result["files_changed"]) == worker.MAX_ENVELOPE_ITEMS
-    assert all(
-        len(item.encode()) <= worker.MAX_ENVELOPE_FIELD_CHARS for item in result["commits"]
-    )
+    assert all(len(item.encode()) <= worker.MAX_ENVELOPE_FIELD_CHARS for item in result["commits"])
     assert len(result["diff"].encode()) <= worker.MAX_DIFF_BYTES + 32
     assert len(result["summary"].encode()) <= worker.MAX_SUMMARY_CHARS
     assert len(result["failure_reason"].encode()) <= worker.MAX_ENVELOPE_FIELD_CHARS

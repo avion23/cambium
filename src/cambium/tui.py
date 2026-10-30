@@ -318,11 +318,7 @@ def _safe_live_draw(
 @contextmanager
 def _bracketed_paste_mode(source: TextIO, out: TextIO) -> Iterator[None]:
     """Enable terminal bracketed paste only for interactive input reads."""
-    if not (
-        _is_tty(source)
-        and _is_tty(out)
-        and terminal_capabilities(out).cursor_controls
-    ):
+    if not (_is_tty(source) and _is_tty(out) and terminal_capabilities(out).cursor_controls):
         yield
         return
     started = False
@@ -778,18 +774,16 @@ class _BoundedRestoreEvents:
         self._lifecycle_events: deque[tuple[int, dict[str, Any]]] = deque(
             maxlen=self._LIFECYCLE_EVENT_LIMIT
         )
-        self._responses: OrderedDict[
-            tuple[str, int, str], list[tuple[int, dict[str, Any]]]
-        ] = OrderedDict()
+        self._responses: OrderedDict[tuple[str, int, str], list[tuple[int, dict[str, Any]]]] = (
+            OrderedDict()
+        )
         self._response_overflow: set[tuple[str, int, str]] = set()
         self._chunk_counts: dict[tuple[str, int, str], int] = {}
         self._result_counts: dict[tuple[str, int, str], int] = {}
         self._lifecycle_counts: dict[tuple[str, int, str], int] = {}
         self._sequence = 0
 
-    def _response_bucket(
-        self, identity: tuple[str, int, str]
-    ) -> list[tuple[int, dict[str, Any]]]:
+    def _response_bucket(self, identity: tuple[str, int, str]) -> list[tuple[int, dict[str, Any]]]:
         bucket = self._responses.get(identity)
         if bucket is not None:
             self._responses.move_to_end(identity)
@@ -871,9 +865,7 @@ class _BoundedRestoreEvents:
             self._response_overflow.add(identity)
 
     def events(self) -> list[dict[str, Any]]:
-        selected: dict[int, dict[str, Any]] = {
-            sequence: event for sequence, event in self._tail
-        }
+        selected: dict[int, dict[str, Any]] = {sequence: event for sequence, event in self._tail}
         for sequence, event in self._prompts:
             selected[sequence] = event
         for sequence, event in self._tool_events:
@@ -987,9 +979,7 @@ def _restore_turn_transcript(
                     prompt_task_ids.add(str(task.get("task_id", "")))
 
     transcript.finish_stream(
-        None
-        if response_identities
-        else result_summary or _restore_result_summary(turn_dir)
+        None if response_identities else result_summary or _restore_result_summary(turn_dir)
     )
 
 
@@ -1127,7 +1117,7 @@ async def _run_legacy(
     """Preserve deterministic line-oriented behavior for pipes and tests."""
     from cambium import oneshot, render, stats
     from cambium.auth import AuthError
-    from cambium.cli import ExitCode
+    from cambium.cli_support import ExitCode
     from cambium.supervisor import SessionAlreadyRunningError
 
     failed = False
@@ -1337,7 +1327,7 @@ async def _run_interactive(
     """Run one persistent cache-aligned branch in one linear timeline."""
     from cambium import render
     from cambium.auth import AuthError
-    from cambium.cli import ExitCode
+    from cambium.cli_support import ExitCode
     from cambium.supervisor import SessionAlreadyRunningError
 
     session = InteractiveSession(config)
@@ -1604,9 +1594,7 @@ async def _run_interactive(
                     continue
                 if command == "/clear":
                     transcript.clear()
-                    transcript.system(
-                        "Timeline cleared; durable session history is unchanged."
-                    )
+                    transcript.system("Timeline cleared; durable session history is unchanged.")
                     continue
                 if command == "/new":
                     session.reset()

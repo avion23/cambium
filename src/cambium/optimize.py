@@ -26,7 +26,6 @@ from typing import Any, cast
 
 import dspy  # type: ignore[import-untyped]
 
-from cambium import module_conformance
 from cambium.diffundo import Diffundo, DiffundoError, ProviderTier
 from cambium.jlens import JlenClient, JlenError, render_messages
 from cambium.lm import CambiumLM
@@ -44,8 +43,21 @@ _DSPY_EXCEPTIONS: Any = importlib.import_module("dspy.utils.exceptions")
 AdapterParseError = cast(type[Exception], _DSPY_EXCEPTIONS.__dict__["AdapterParseError"])
 DSPyError = cast(type[Exception], _DSPY_EXCEPTIONS.__dict__["DSPyError"])
 
-MODULES_DIR = module_conformance.MODULES_DIR
-_ARTIFACT_ROOT = module_conformance.REPO_ROOT / "optimized"
+PACKAGE_ROOT = Path(__file__).resolve().parent
+
+
+def _find_repo_root() -> Path:
+    source = Path(__file__).resolve().parent
+    for candidate in (source, *source.parents):
+        if (candidate / ".git").exists() and source == candidate / "src" / "cambium":
+            return candidate
+    # A wheel has no repository root. Keep artifact operations package-relative.
+    return source
+
+
+REPO_ROOT = _find_repo_root()
+MODULES_DIR = PACKAGE_ROOT / "modules"
+_ARTIFACT_ROOT = REPO_ROOT / "optimized"
 
 _MISSING = object()
 _MODULES_PREFIX = ".".join(("cambium", "modules"))
@@ -741,12 +753,18 @@ def _reviewed_transcript_records(candidate_path: Path) -> list[dict[str, Any]]:
     approved: list[dict[str, Any]] = []
     pending = 0
     try:
-        lines = candidate_path.read_text(encoding="utf-8").splitlines()
+        lines = candidate_path.read_bytes().splitlines()
     except OSError as exc:
         raise OptimizeError(
             f"could not read transcript candidates {candidate_path}: {exc}"
         ) from exc
-    for line_no, line in enumerate(lines, start=1):
+    for line_no, raw_line in enumerate(lines, start=1):
+        try:
+            line = raw_line.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise OptimizeError(
+                f"transcript candidate {candidate_path}:{line_no} is invalid text"
+            ) from exc
         if not line.strip():
             continue
         try:

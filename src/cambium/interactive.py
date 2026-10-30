@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from . import oneshot, supervisor
+from .jsonutil import reject_duplicate_keys, reject_json_constant
 from .oneshot import OneShotConfig, SessionMode
 from .results import ROOT_RESULT_KEYS, Result
 from .store import EventStore, StoreError, iter_event_pages
@@ -829,18 +830,20 @@ class InteractiveSession:
         if strict:
             try:
                 from .ipc import MAX_LINE_BYTES
-                from .worker import (
-                    _reject_duplicate_pairs,
-                    _reject_json_constant,
-                    _validate_epoch_checkpoint_data,
-                )
+                from .worker import _validate_epoch_checkpoint_data
 
                 if checkpoint.stat().st_size > MAX_LINE_BYTES * 4:
                     return None
                 checkpoint_data = json.loads(
                     checkpoint.read_text(encoding="utf-8"),
-                    object_pairs_hook=_reject_duplicate_pairs,
-                    parse_constant=_reject_json_constant,
+                    object_pairs_hook=reject_duplicate_keys(
+                        lambda _key: ValueError("checkpoint contains duplicate JSON fields")
+                    ),
+                    parse_constant=reject_json_constant(
+                        lambda value: ValueError(
+                            f"checkpoint contains non-standard JSON constant {value!r}"
+                        )
+                    ),
                 )
                 validated = _validate_epoch_checkpoint_data(
                     checkpoint_data,
@@ -913,9 +916,7 @@ class InteractiveSession:
         summary_ref = task.get("summary_trunk_ref")
         if context_fork is not None and not isinstance(context_fork, Mapping):
             return None
-        if summary_ref is not None and (
-            not isinstance(summary_ref, str) or not summary_ref
-        ):
+        if summary_ref is not None and (not isinstance(summary_ref, str) or not summary_ref):
             return None
         context_reuse = task.get("context_reuse")
         if type(context_reuse) is not bool:
@@ -1218,10 +1219,7 @@ class InteractiveSession:
             or clean_exit is None
             or session_success_seq is None
             or context_tainted
-            or (
-                latest_context is not None
-                and latest_context_generation != successful_result[1]
-            )
+            or (latest_context is not None and latest_context_generation != successful_result[1])
             or (
                 latest_context is not None
                 and assigned_seq is not None
@@ -1580,9 +1578,7 @@ class InteractiveSession:
         if incumbent is None or provider == incumbent:
             return True, False
         genuine_fallback = (
-            call_kind == "agent"
-            and isinstance(fell_back_from, str)
-            and fell_back_from == incumbent
+            call_kind == "agent" and isinstance(fell_back_from, str) and fell_back_from == incumbent
         )
         return genuine_fallback, genuine_fallback
 
@@ -1768,7 +1764,7 @@ class InteractiveSession:
                 return "compact: checkpoint provider is unavailable"
             provider_compat = {provider: (cache_key.protocol, cache_key.reasoning_effort)}
             rolled = _write_epoch_checkpoint(
-                config,
+                replace(config, generation=checkpoint.generation),
                 turn=checkpoint.turn,
                 epoch=checkpoint.epoch + 1,
                 provider_messages=rolled_messages,
@@ -2006,9 +2002,7 @@ class InteractiveSession:
             model = serving.get("model")
             if isinstance(provider, str) and provider:
                 call_kind = payload.get("call_kind", serving.get("call_kind"))
-                failure_reason = serving.get(
-                    "failure_reason", payload.get("failure_reason")
-                )
+                failure_reason = serving.get("failure_reason", payload.get("failure_reason"))
                 allowed, force = self._serving_observation_allowed(
                     provider,
                     call_kind=call_kind,

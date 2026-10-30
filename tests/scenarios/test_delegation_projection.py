@@ -116,9 +116,7 @@ def test_suspended_parent_stays_live_and_resumes_after_child() -> None:
     assert snapshot.agents[0].state == "suspended"
     assert snapshot.agents[1].lineage == "fresh"
     state.apply({"seq": 5, "task_id": "root", "kind": "context_resume", "payload": {}})
-    transcript.observe_event(
-        {"seq": 5, "task_id": "root", "kind": "context_resume", "payload": {}}
-    )
+    transcript.observe_event({"seq": 5, "task_id": "root", "kind": "context_resume", "payload": {}})
     assert state.snapshot().agents[0].state == "active"
     timeline = "\n".join(entry.text for entry in transcript.entries)
     assert "parent waiting" in timeline

@@ -17,9 +17,15 @@ htmlcov/
 # uv
 .venv/
 
+# Desloppify tracker: state is committed, generated/volatile artifacts are not
+scorecard.png
+.desloppify/*.lock
+.desloppify/*.bak
+
 # Cambium runtime (session state, worktrees, databases, queues, mock
 # environments, logs, checkpoints, and generated baselines)
 .cambium/
 
 # Committed module baselines stay tracked. Runtime benchmark copies belong
 # under .cambium/ and are covered by the rule above.
+.desloppify/query.json

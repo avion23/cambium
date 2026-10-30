@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 
 import cambium.system_health as system_health
-from cambium.system_health import can_run_heavy, decide_heavy_work
+from cambium.system_health import decide_heavy_work, heavy_work_decision
 
 BOUNDARY_THRESHOLDS = {
     "mem_available_frac": 0.5,
@@ -131,7 +131,7 @@ def test_invalid_thresholds_fail_closed() -> None:
         assert reason in reasons, thresholds
 
 
-def test_can_run_heavy_keeps_io_at_the_edge(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_heavy_work_decision_keeps_io_at_the_edge(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         system_health,
         "health",
@@ -143,6 +143,6 @@ def test_can_run_heavy_keeps_io_at_the_edge(monkeypatch: pytest.MonkeyPatch) -> 
         },
     )
 
-    result, reasons = can_run_heavy(BOUNDARY_THRESHOLDS)
+    result, reasons = heavy_work_decision(BOUNDARY_THRESHOLDS)
     assert result is True, reasons
     assert reasons == []
