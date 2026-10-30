@@ -7,6 +7,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from scripts import prefix_regression
 from scripts.prefix_regression import assert_prefix_regression, run_prefix_regression
 
 _EVENTS_SCHEMA = """CREATE TABLE events (
@@ -98,6 +99,56 @@ def test_replays_one_turn_from_frozen_prefix(tmp_path: Path) -> None:
         "role": "user",
         "content": "tool output before the error",
     }
+
+
+def test_offline_cache_evidence_reports_boundaries_without_claiming_causes(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    session = _synthetic_session(tmp_path)
+    observations = [
+        (
+            3,
+            "usage_event",
+            {
+                "provider": "recorded",
+                "model": "test-model",
+                "usage": {"prompt_tokens": 10, "cached_tokens": 5},
+            },
+        ),
+        (4, "context_epoch_advanced", {}),
+        (
+            5,
+            "usage_event",
+            {
+                "provider": "recorded",
+                "model": "test-model",
+                "usage": {"prompt_tokens": 10, "cached_tokens": 9},
+            },
+        ),
+    ]
+    with sqlite3.connect(session / ".cambium/events.db") as connection:
+        connection.executemany(
+            "INSERT INTO events VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (seq, kind, json.dumps(payload), None, None, "task-1", "task-1:1", 1, None)
+                for seq, kind, payload in observations
+            ],
+        )
+
+    def reject_provider(*args, **kwargs):
+        raise AssertionError("offline evidence must not dispatch a provider request")
+
+    monkeypatch.setattr(prefix_regression, "_provider_response", reject_provider)
+    assert prefix_regression.main([str(session), "--cache-evidence"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert sum(row["uncached"] for row in result["strata"]) == 6
+    assert {(row["position"], row["boundaries"]) for row in result["strata"]} == {
+        ("first_observed", "no_observed_boundary"),
+        ("same_provider_model", "context_epoch_advanced"),
+    }
+    assert result["uncached_cause"] == "unknown"
+    assert result["counts"]["checkpoint_k0"] == 0
+    assert "tool output before the error" not in json.dumps(result)
 
 
 def test_replays_production_turn_checkpoint_layout(tmp_path: Path) -> None:
