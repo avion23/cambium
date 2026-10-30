@@ -388,6 +388,17 @@ async def _drive_worker(
             if msg is None:
                 raise AssertionError(f"EOF before exit_message; stderr={runner.stderr_lines!r}")
             messages.append(msg)
+            if msg["type"] in {"tool_started", "tool_finished"}:
+                await runner.send(
+                    {
+                        "type": "tool_lifecycle_ack",
+                        "task_id": msg["task_id"],
+                        "generation": msg["generation"],
+                        "tool_id": msg["tool_id"],
+                        "phase": msg["type"].removeprefix("tool_"),
+                        "ok": True,
+                    }
+                )
             if msg["type"] == "exit_message":
                 break
         proc = cast(asyncio.subprocess.Process, runner.proc)
