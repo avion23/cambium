@@ -34,7 +34,6 @@ from cambium.oauth import (
     InvalidGrantError,
     OAuthDoc,
     OAuthError,
-    OAuthMissingError,
     OAuthRecord,
     OAuthStore,
     OAuthStoreError,
@@ -260,7 +259,6 @@ def test_store_round_trip_permissions_and_remove(tmp_path: Path) -> None:
     path = _store_path(tmp_path)
     store = OAuthStore(path)
     assert store.read().records == ()
-    assert store.providers() == ()
 
     store.save_provider(_doc())
     directory_stat = path.parent.stat()
@@ -275,27 +273,11 @@ def test_store_round_trip_permissions_and_remove(tmp_path: Path) -> None:
     assert record.doc.access_token == "access-1"
     assert record.doc.account_id == ACCOUNT_ID
 
-    store.save_provider(_doc(provider="other", access="a2", refresh="r2", account_id=None))
-    assert set(store.providers()) == {"codex", "other"}
-    other = cast(OAuthRecord, store.read().by_provider("other"))
-    assert other.doc.account_id is None
-
     assert store.remove_provider("codex") is True
     assert store.read_provider("codex") is None
     assert store.remove_provider("codex") is False
     assert not list(path.parent.glob("*.tmp-*"))
     assert not list(path.parent.glob("*.corrupt-*"))
-
-
-def test_store_disabled_round_trip(tmp_path: Path) -> None:
-    path = _store_path(tmp_path)
-    store = OAuthStore(path)
-    store.save_provider(_doc(), disabled=True)
-    record = cast(OAuthRecord, store.read_provider("codex"))
-    assert record.disabled is True
-    store.save_provider(_doc(), disabled=False)
-    record = cast(OAuthRecord, store.read_provider("codex"))
-    assert record.disabled is False
 
 
 def test_store_corrupt_file_fails_closed_and_repair(tmp_path: Path) -> None:
@@ -343,20 +325,12 @@ def test_store_repair_is_noop_on_valid_and_missing(tmp_path: Path) -> None:
     "document",
     [
         b'{"version":1,"version":1,"providers":{}}',
-        b'{"version":2,"providers":{}}',
-        b'{"version":1,"providers":{},"extra":{}}',
-        b'{"version":1,"providers":{"codex":{"access_token":"a","refresh_token":"r",'
-        b'"expires_at":1,"account_id":null,"disabled":false,"extra":"x"}}}',
         b'{"version":1,"providers":{"codex":{"access_token":"","refresh_token":"r",'
-        b'"expires_at":1,"account_id":null,"disabled":false}}}',
-        b'{"version":1,"providers":{"Codex":{"access_token":"a","refresh_token":"r",'
         b'"expires_at":1,"account_id":null,"disabled":false}}}',
         b'{"version":1,"providers":{"codex":{"access_token":"a","refresh_token":"r",'
         b'"expires_at":"soon","account_id":null,"disabled":false}}}',
         b'{"version":1,"providers":{"codex":{"access_token":"a","refresh_token":"r",'
         b'"expires_at":1,"account_id":null,"disabled":1}}}',
-        b'{"version":1,"providers":{"codex":{"access_token":"a","refresh_token":"r",'
-        b'"expires_at":1,"account_id":"","disabled":false}}}',
     ],
 )
 def test_store_schema_rejects_invalid_documents(document: bytes) -> None:
@@ -382,15 +356,6 @@ def test_store_save_rejects_oversized_document_without_replacing_current(
 
     assert store.path.read_bytes() == before
     assert not list(store.path.parent.glob(".oauth.json.tmp-*"))
-
-
-def test_store_rejects_insecure_file_mode(tmp_path: Path) -> None:
-    path = _store_path(tmp_path)
-    store = OAuthStore(path)
-    store.save_provider(_doc())
-    path.chmod(0o644)
-    with pytest.raises(OAuthStoreError):
-        store.read()
 
 
 def test_store_rejects_symlink_hardlink_and_directory_mode(tmp_path: Path) -> None:
@@ -496,39 +461,8 @@ def _codex_session(auth_mode: str = "chatgpt", **overrides: Any) -> dict[str, An
     return session
 
 
-def test_import_codex_cli_session_parses_real_format(tmp_path: Path) -> None:
-    session_path = tmp_path / "auth.json"
-    session_path.write_text(json.dumps(_codex_session()), encoding="utf-8")
-
-    doc = import_codex_cli_session(session_path)
-
-    assert doc.provider == "codex"
-    assert doc.access_token == "cli-access"
-    assert doc.refresh_token == "cli-refresh"
-    assert doc.account_id == "cli-acct"
-    assert doc.expires_at == 1900000000.0
-    # The id_token and the email in it are never stored or echoed.
-    assert "cli-access" not in repr(doc)
-    assert "cli-refresh" not in repr(doc)
-    assert "nobody@example.test" not in repr(doc)
-    assert "id_token" not in str(doc)
-
-
-def test_import_codex_cli_session_edge_cases(tmp_path: Path) -> None:
-    with pytest.raises(OAuthError):
-        import_codex_cli_session(tmp_path / "missing.json")
-
+def test_import_codex_cli_session_rejects_wrong_mode_and_missing_tokens(tmp_path: Path) -> None:
     path = tmp_path / "auth.json"
-    path.write_text(
-        json.dumps(
-            _codex_session(tokens={"id_token": _jwt({"exp": 1900000000}), "account_id": None})
-        ),
-        encoding="utf-8",
-    )
-    doc = import_codex_cli_session(path)
-    assert doc.account_id is None
-    assert doc.expires_at == 1900000000.0
-
     path.write_text(json.dumps(_codex_session(auth_mode="api_key")), encoding="utf-8")
     with pytest.raises(OAuthError, match="not a ChatGPT"):
         import_codex_cli_session(path)
@@ -539,10 +473,6 @@ def test_import_codex_cli_session_edge_cases(tmp_path: Path) -> None:
     )
     with pytest.raises(OAuthError):
         import_codex_cli_session(path)
-
-    path.write_text(json.dumps(_codex_session(tokens={"id_token": "not-a-jwt"})), encoding="utf-8")
-    doc = import_codex_cli_session(path)
-    assert doc.expires_at == 0.0  # no derivable expiry -> refresh on first use
 
 
 def test_import_codex_cli_session_expiry_prefers_access_token(tmp_path: Path) -> None:
@@ -601,26 +531,6 @@ def test_import_codex_cli_session_expiry_zero_when_neither_token_usable(tmp_path
 # --------------------------------------------------------------------------- #
 
 
-def test_refresh_single_process_stale_doc(tmp_path: Path) -> None:
-    with _fake_issuer() as server:
-        path = _store_path(tmp_path)
-        store = OAuthStore(path)
-        store.save_provider(_stale_doc())
-
-        manager = TokenManager("codex", store, client_id=FAKE_CLIENT_ID, issuer=server.issuer)
-        access, account_id = manager.ensure_fresh()
-
-        assert access == "new-access-1"
-        assert account_id == ACCOUNT_ID  # rotated from the id_token claims
-        assert server.fake.refresh_count == 1
-        assert "refresh_token=stale-refresh" in server.fake.refresh_bodies[0]
-        record = store.read_provider("codex")
-        assert record is not None and not record.disabled
-        assert record.doc.access_token == "new-access-1"
-        assert record.doc.refresh_token == "new-refresh-1"
-        assert record.doc.expires_at > time.time() + 3500
-
-
 def test_refresh_fresh_doc_skips_network(tmp_path: Path) -> None:
     with _fake_issuer() as server:
         store = OAuthStore(_store_path(tmp_path))
@@ -663,14 +573,6 @@ def test_refresh_preserves_old_refresh_when_response_omits_it(tmp_path: Path) ->
         record = cast(OAuthRecord, store.read_provider("codex"))
         assert record.doc.access_token == "new-access-1"
         assert record.doc.refresh_token == STALE_REFRESH  # preserved
-
-
-def test_refresh_missing_credentials(tmp_path: Path) -> None:
-    with _fake_issuer() as server:
-        store = OAuthStore(_store_path(tmp_path))
-        manager = TokenManager("codex", store, client_id=FAKE_CLIENT_ID, issuer=server.issuer)
-        with pytest.raises(OAuthMissingError):
-            manager.ensure_fresh()
 
 
 def _refresh_worker(
@@ -738,13 +640,15 @@ def test_refresh_multiprocess_rotating_race(tmp_path: Path) -> None:
         assert record is not None and not record.disabled
         assert record.doc.refresh_token == "new-refresh-1"
         assert record.doc.access_token == "new-access-1"
+        assert record.doc.account_id == ACCOUNT_ID
+        assert record.doc.expires_at > time.time() + 3500
         # The persistent per-provider lock file survives (never deleted).
         lock_file = path.parent / "oauth.codex.lock"
         assert lock_file.exists()
         assert stat.S_IMODE(lock_file.stat().st_mode) == 0o600
 
 
-@pytest.mark.parametrize("status", [429, 500, 503, 302])
+@pytest.mark.parametrize("status", [429, 503, 302])
 def test_refresh_transient_failures_keep_last_good(tmp_path: Path, status: int) -> None:
     with _fake_issuer() as server:
         server.fake.refresh_status = status

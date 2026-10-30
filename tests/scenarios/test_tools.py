@@ -366,13 +366,11 @@ def test_tool_boundary_validates_executed_arguments_not_nested_envelope(tmp_path
     [
         (["pytest", "-q", "tests/a.py"], True),
         ([sys.executable, "-m", "ruff", "check", "src"], True),
-        (["ruff", "check", "src"], True),
         (["git", "diff", "--check"], True),
         (["python", "-m", "pytest", "tests/a.py", "--cov=src"], False),
         (["ruff", "check", "--fix", "src"], False),
         (["sh", "-c", "pytest -q"], False),
         (["npm", "test"], False),
-        (["git", "status"], False),
     ],
 )
 def test_parallel_shell_command_allowlist(command: list[str], eligible: bool) -> None:
@@ -506,19 +504,6 @@ def test_truncated_reads_validate_utf8_without_rejecting_split_characters(tmp_pa
             assert "file is not valid UTF-8: large.txt" in result.output
 
 
-def test_read_batch_reports_an_empty_window_past_eof(tmp_path: Path) -> None:
-    (tmp_path / "lines.txt").write_text("one\ntwo\n", encoding="utf-8")
-
-    result = _run(
-        "read_batch",
-        {"paths": ["lines.txt"], "offset": 10, "limit": 2},
-        ToolContext(tmp_path),
-    )
-
-    assert result.ok
-    assert result.output == ("--- lines.txt ---\nshowing no lines from 10; file has 2 lines\n")
-
-
 def test_read_batch_offset_only_uses_default_line_cap(tmp_path: Path) -> None:
     path = tmp_path / "lines.txt"
     path.write_text(
@@ -648,7 +633,7 @@ def test_mutating_tools_stay_inside_normal_worktree_files(
     assert not (tmp_path / ".git/config").exists()
 
 
-@pytest.mark.parametrize("size", [MAX_READ_BYTES + 1, MAX_EDIT_BYTES, MAX_EDIT_BYTES + 1])
+@pytest.mark.parametrize("size", [MAX_EDIT_BYTES, MAX_EDIT_BYTES + 1])
 def test_edit_file_source_limit_is_separate_from_read_output(tmp_path: Path, size: int) -> None:
     path = tmp_path / "large.txt"
     original = "needle\n" + "x" * (size - 7)

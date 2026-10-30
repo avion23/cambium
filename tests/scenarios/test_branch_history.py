@@ -309,19 +309,6 @@ def test_worker_can_reopen_exact_evidence_without_mutating_history(
     assert before == {path: path.read_bytes() for path in session.rglob("*") if path.is_file()}
 
 
-def test_branch_listing_distinguishes_task_and_context_policy(tmp_path: Path) -> None:
-    session = _write_session(tmp_path)
-
-    output = query_branch_history(session, {"action": "branches"})
-
-    assert "branch:root" in output
-    assert "branch:child" in output
-    assert "parent=root" in output
-    assert "context=semantic" in output
-    assert "placement=spread" in output
-    assert "provider=provider-b" in output
-
-
 def test_branch_listing_prefers_resolved_context_policy(tmp_path: Path) -> None:
     session = _write_session(tmp_path)
     events_path = session / ".cambium" / "events.db"

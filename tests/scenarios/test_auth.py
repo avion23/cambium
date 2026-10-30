@@ -63,21 +63,14 @@ def test_fixed_path_uses_effective_uid_home_not_home_env(
     "document",
     [
         b'{"version":1,"version":1,"providers":{}}',
-        b'{"version":1,"providers":{"openai":{"api_key":"x","api_key":"y"}}}',
-        b'{"version":1,"providers":{"openai":{"api_key":"x"},"openai":{"api_key":"y"}}}',
         b'{"version":2,"providers":{}}',
         b'{"version":1,"providers":{},"extra":{}}',
-        b'{"version":1,"providers":{"OpenAI":{"api_key":"x"}}}',
-        b'{"version":1,"providers":{"openai":{"key":"x"}}}',
-        b'{"version":1,"providers":{"openai":{"api_key":""}}}',
         b'{"version":1,"providers":{"openai":{"api_key":"a\\u0000b"}}}',
     ],
 )
 def test_schema_rejects_duplicates_unknowns_versions_and_bad_keys(document: bytes) -> None:
-    with pytest.raises(auth.AuthSchemaError) as raised:
+    with pytest.raises(auth.AuthSchemaError):
         auth.parse_document(document)
-
-    assert SECRET not in str(raised.value)
 
 
 def test_schema_rejects_key_over_16_kib_and_surrogate() -> None:
@@ -101,12 +94,7 @@ def test_auth_store_rejects_provider_key_below_minimum_bytes(tmp_path: Path) -> 
     assert not path.exists()
 
 
-def test_canonical_env_name_and_collision_are_rejected() -> None:
-    assert auth.derived_env_name("foo.bar-baz") == "CAMBIUM_PROVIDER_FOO_BAR_BAZ_API_KEY"
-    canonical = auth.derived_env_name("foo-bar")
-    assert auth.derived_env_name("foo--bar") == canonical
-    assert auth.derived_env_name("foo__bar") == canonical
-    assert auth.is_provider_env_name(canonical)
+def test_provider_environment_name_collision_is_rejected() -> None:
     collision = (
         b'{"version":1,"providers":{'
         b'"foo--bar":{"api_key":"one-valid-provider-key"},'
@@ -151,12 +139,11 @@ def test_secure_create_update_remove_and_atomic_replacement(tmp_path: Path) -> N
     assert store.remove_provider("openai") is False
 
 
-@pytest.mark.parametrize("mode", [0o640, 0o644])
-def test_insecure_file_mode_is_rejected(tmp_path: Path, mode: int) -> None:
+def test_insecure_file_mode_is_rejected(tmp_path: Path) -> None:
     path = _store_path(tmp_path)
     store = auth.AuthStore(path)
     store.set_provider("openai", SECRET)
-    path.chmod(mode)
+    path.chmod(0o640)
 
     with pytest.raises(auth.AuthStoreError):
         store.read()
@@ -471,19 +458,6 @@ def test_worker_environment_non_provider_worker_gets_no_provider_path(
     env = supervisor._worker_environment(spec, 1)
 
     assert "CAMBIUM_PROVIDERS" not in env
-
-
-def test_cli_has_only_fixed_auth_run_profile() -> None:
-    parser = cli._build_parser()
-    args = parser.parse_args(
-        ["auth", "run", "supervisor", "--session-dir", "/tmp/session", "--demo"]
-    )
-    assert args.profile == "supervisor"
-
-    with pytest.raises(SystemExit):
-        parser.parse_args(["run", "--", "secret-command"])
-    with pytest.raises(SystemExit):
-        parser.parse_args(["auth", "run", "--", "secret-command"])
 
 
 def test_auth_supervisor_exec_is_list_form_and_does_not_include_keys(

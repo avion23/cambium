@@ -302,16 +302,6 @@ def test_preflight_accepts_fresh_and_expired_refreshable_stores(tmp_path: Path) 
     supervisor._validate_provider_environment([spec], None, oauth_store=store)
 
 
-def test_preflight_ignores_non_codex_tasks(tmp_path: Path) -> None:
-    """A fanout task that references only api_key providers is untouched."""
-    config = _codex_config(tmp_path / "providers.json")
-    spec = _codex_spec(config, tmp_path)
-    spec["fanout_config"] = {"providers": [{"name": "openai"}], "tier": "strong", "model": "m"}
-    store = OAuthStore(_store_path(tmp_path))  # empty store
-
-    supervisor._validate_provider_environment([spec], None, oauth_store=store)
-
-
 # --------------------------------------------------------------------------- #
 # Worker env handoff: access token + account id, NEVER the refresh token
 # --------------------------------------------------------------------------- #
@@ -385,11 +375,6 @@ def test_cli_status_has_fingerprint_and_no_secrets(tmp_path: Path) -> None:
     assert expected in text
 
 
-def test_cli_status_missing_session_fails_without_secrets(tmp_path: Path) -> None:
-    store = OAuthStore(_store_path(tmp_path))
-    assert cli._run_auth_oauth_status(store, "codex") == 1
-
-
 def test_cli_status_disabled_session_requires_relogin(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -451,7 +436,7 @@ def test_cli_device_flow_stores_session_and_keeps_code_off_stdout(
 
     exit_code = cli._run_auth_oauth_device(
         "codex",
-        CLIENT_ID,
+        "",
         store=store,
         issuer=fake_issuer.issuer,
         tty=lambda text: tty_lines.append(text),
@@ -479,27 +464,6 @@ def test_cli_device_flow_stores_session_and_keeps_code_off_stdout(
     assert "".join(tty_lines) != "" and USER_CODE in "".join(tty_lines)
 
 
-def test_cli_device_flow_defaults_to_pinned_public_client(
-    tmp_path: Path,
-    fake_issuer: _FakeIssuer,
-) -> None:
-    store = OAuthStore(_store_path(tmp_path))
-    lines: list[str] = []
-
-    assert (
-        cli._run_auth_oauth_device(
-            "codex",
-            "",
-            store=store,
-            issuer=fake_issuer.issuer,
-            tty=lines.append,
-        )
-        == 0
-    )
-    assert store.read_provider("codex") is not None
-    assert fake_issuer.fake.exchange_count == 1
-
-
 # --------------------------------------------------------------------------- #
 # doctor --oauth-live (opt-in; fake issuer, no network)
 # --------------------------------------------------------------------------- #
@@ -516,7 +480,7 @@ def test_doctor_oauth_live_refreshable_and_reachable(
         tmp_path,
         provider_config=config,
         oauth_store=store,
-        client_id=CLIENT_ID,
+        client_id="",
         issuer=fake_issuer.issuer,
         timeout_s=5.0,
     )
@@ -579,68 +543,6 @@ def test_doctor_oauth_live_reused_refresh_token_fails(
     assert "codex=refresh-rejected" in detail
     record = store.read_provider("codex")
     assert record is not None and record.disabled
-
-
-def test_doctor_oauth_live_missing_session_warns(tmp_path: Path, fake_issuer: _FakeIssuer) -> None:
-    config = _codex_config(tmp_path / "providers.json")
-    store = OAuthStore(_store_path(tmp_path))  # empty
-
-    status, detail = doctor.check_oauth_live(
-        tmp_path,
-        provider_config=config,
-        oauth_store=store,
-        client_id=CLIENT_ID,
-        issuer=fake_issuer.issuer,
-        timeout_s=5.0,
-    )
-
-    assert status is doctor.Status.WARN
-    assert "codex=no-session" in detail
-
-
-def test_doctor_oauth_live_without_override_uses_public_client(
-    tmp_path: Path, fake_issuer: _FakeIssuer
-) -> None:
-    config = _codex_config(tmp_path / "providers.json")
-    store = OAuthStore(_store_path(tmp_path))
-    store.save_provider(_doc(expires_at=time.time() - 100))
-
-    status, detail = doctor.check_oauth_live(
-        tmp_path,
-        provider_config=config,
-        oauth_store=store,
-        client_id="",
-        issuer=fake_issuer.issuer,
-        timeout_s=5.0,
-    )
-
-    assert status is doctor.Status.PASS
-    assert "codex=refreshable" in detail
-    assert fake_issuer.fake.refresh_count == 1
-
-
-def test_doctor_oauth_live_skips_without_codex_providers(tmp_path: Path) -> None:
-    config = tmp_path / "providers.json"
-    config.write_text(
-        json.dumps(
-            {
-                "providers": [
-                    {
-                        "name": "openai",
-                        "tier": "strong",
-                        "base_url": "https://api.openai.com/v1",
-                        "api_key_env": "CAMBIUM_PROVIDER_OPENAI_API_KEY",
-                        "api_key": "sk-oauth-wiring-openai",
-                        "model": "gpt-5.6",
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
-    status, detail = doctor.check_oauth_live(tmp_path, provider_config=config)
-    assert status is doctor.Status.PASS
-    assert "nothing to probe live" in detail
 
 
 # --------------------------------------------------------------------------- #

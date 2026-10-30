@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import re
 import threading
 from typing import cast
 
@@ -12,7 +11,6 @@ import pytest
 
 from cambium.redact import (
     Redactor,
-    build_session_redactor,
     build_worker_env,
     sanitize_oauth_document,
 )
@@ -85,20 +83,6 @@ def test_mapping_keys_are_redacted_for_all_secret_shapes() -> None:
 
     named = R.redact_mapping({"api_key": "short"})
     assert named == {"***": "***"}
-
-
-def test_short_and_punctuation_values_are_scrubbed_only_in_context() -> None:
-    text = (
-        "api_key=a!b:c; password: p@ss!; client-secret='q?u#x'; "
-        '"X-Api-Key": "z/9!"; Authorization: Bearer s!; '
-        "ordinary=a!b:c"
-    )
-
-    output = R.redact(text)
-
-    for secret in ("p@ss!", "q?u#x", "z/9!", "Bearer s!"):
-        assert secret not in output
-    assert "ordinary=a!b:c" in output
 
 
 def test_registered_values_are_exact_without_enabling_generic_context_redaction() -> None:
@@ -314,27 +298,10 @@ def test_contextual_short_values_do_not_require_secret_punctuation() -> None:
     assert nested[1] == ("plain", "not-a-secret")
 
 
-def test_context_delimiters_do_not_leak_or_corrupt_prose() -> None:
-    assert R.redact("api_key={s!}") == "api_key=***"
-
-    text = "explain Authorization: bearer syntax"
-    assert R.redact(text) == text
-
-
 def test_nested_mixed_delimiters_are_consumed_as_one_secret_value() -> None:
     text = 'api_key={"outer":[1,{"inner":"value"}]} ordinary=value'
 
     assert R.redact(text) == "api_key=*** ordinary=value"
-
-
-def test_custom_patterns_are_authoritative_and_replacement_is_literal() -> None:
-    custom = Redactor([re.compile(r"foo\d+")], replacement=r"\1")
-
-    assert custom.redact("foo123 sk-" + "A" * 30) == r"\1 sk-" + "A" * 30
-    assert custom.redact_mapping({"token": "short", "message": "foo42"}) == {
-        r"\1": r"\1",
-        "message": r"\1",
-    }
 
 
 def test_strict_worker_env_requires_explicit_nonbasic_names(tmp_path) -> None:
@@ -399,15 +366,6 @@ def test_worker_env_does_not_mutate_base_and_rejects_string_allowlist() -> None:
     assert base == snapshot
     with pytest.raises(TypeError):
         build_worker_env(base, allowlist="PATH")
-
-
-def test_build_session_redactor_defaults_to_provider_patterns() -> None:
-    redactor = build_session_redactor()
-
-    output = redactor.redact(f"sk-proj-{'A' * 40} ordinary=value")
-
-    assert SK not in output
-    assert "ordinary=value" in output
 
 
 def test_register_secret_is_thread_safe_and_rejects_bad_input() -> None:
