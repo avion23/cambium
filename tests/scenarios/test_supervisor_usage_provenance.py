@@ -18,6 +18,8 @@ import hashlib
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from cambium.routing import DebtStore
 from cambium.supervisor import (
     _GenerationState,
@@ -205,3 +207,32 @@ def test_provenance_fields_are_optional_and_empty_sections_valid(tmp_path: Path)
     assert emitted["situation_frame_truncated_sections"] == []
     debt = runtime._debt_store.as_mapping()["loopback-provider"]
     assert debt.tokens == 10
+
+
+@pytest.mark.parametrize("field", ["cache_read_input_tokens", "cache_creation_input_tokens"])
+@pytest.mark.parametrize("value", [-1, float("nan"), float("inf"), True, "50"])
+def test_invalid_split_cache_evidence_is_rejected_without_ledger_charge(
+    tmp_path: Path,
+    field: str,
+    value: Any,
+) -> None:
+    msg = _worker_usage_event()
+    msg["usage"].update({"cache_read_input_tokens": 50, "cache_creation_input_tokens": 0})
+    msg["usage"][field] = value
+    assert _invalid_usage_event_fields(msg) == ["usage"]
+    events: list[dict[str, Any]] = []
+    runtime = _handle(tmp_path, events, msg)
+    assert [event["kind"] for event in events] == ["protocol"]
+    assert events[0]["fields"] == ["usage"]
+    assert runtime._debt_store.as_mapping() == {}
+
+
+def test_unknown_usage_counter_still_rejects_whole_event(tmp_path: Path) -> None:
+    msg = _worker_usage_event()
+    msg["usage"]["unrecognized_cache_counter"] = 50
+    assert _invalid_usage_event_fields(msg) == ["usage"]
+    events: list[dict[str, Any]] = []
+    runtime = _handle(tmp_path, events, msg)
+    assert [event["kind"] for event in events] == ["protocol"]
+    assert events[0]["fields"] == ["usage"]
+    assert runtime._debt_store.as_mapping() == {}
