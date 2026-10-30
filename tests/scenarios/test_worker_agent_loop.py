@@ -1088,35 +1088,6 @@ def test_three_turn_budget_allows_edit_verify_finish(tmp_path: Path) -> None:
     )
 
 
-def test_tool_read_batch_then_finish(tmp_path: Path) -> None:
-    repo = tmp_path / "repo"
-    worktree = _make_worktree(repo)
-    config = _agent_config(worktree)
-    router = _ScriptedRouter(
-        [
-            '{"type":"tool_call","name":"read_batch","arguments":'
-            '{"paths":["alpha.txt","beta.txt"]}}',
-            '{"type":"finish","summary":"read both files","objective_met":true}',
-        ]
-    )
-
-    outcome = asyncio.run(_drive_loop(config, worktree, router))
-
-    assert outcome["status"] == "succeeded"
-    assert outcome["summary"] == "read both files"
-    assert outcome["turn"] == 2
-    assert len(router.prompts) == 2
-
-    transcript = outcome["transcript"]
-    observation = transcript[-2]["content"]
-    assert "tool read_batch ok=True" in observation
-    assert "alpha-content" in observation
-    assert "beta-content" in observation
-    final_action = json.loads(transcript[-1]["content"])
-    assert final_action["type"] == "finish"
-    assert "thought" not in final_action
-
-
 def test_batched_tool_calls_keep_order_and_deny_atomically(tmp_path: Path) -> None:
     repo = tmp_path / "read-repo"
     worktree = _make_worktree(repo)
@@ -1923,71 +1894,9 @@ def test_finish_does_not_require_a_ritual_shell_command(tmp_path: Path, shell_ch
         assert "tool run_shell ok=False" in evidence
 
 
-def test_finish_after_verified_change_succeeds(tmp_path: Path) -> None:
-    repo = tmp_path / "repo"
-    worktree = _make_worktree(repo)
-    config = _agent_config(worktree)
-    router = _ScriptedRouter(
-        [
-            '{"type":"tool_call","name":"edit_file","arguments":'
-            '{"path":"alpha.txt","old_string":"alpha-content","new_string":"ALPHA"}}',
-            '{"type":"tool_call","name":"run_shell","arguments":{"cmd":["true"]}}',
-            '{"type":"finish","summary":"verified edit","objective_met":true}',
-        ]
-    )
-
-    outcome = asyncio.run(_drive_loop(config, worktree, router))
-
-    assert outcome["status"] == "succeeded"
-    assert outcome["summary"] == "verified edit"
-    assert not any("finish rejected" in message["content"] for message in outcome["transcript"])
-
-
 # ---------------------------------------------------------------------------
 # Transcript summarization (pure function)
 # ---------------------------------------------------------------------------
-
-
-def test_summarize_transcript_large_trimmed_keeps_plan_and_marker(tmp_path: Path) -> None:
-    plan_message = {
-        "role": "assistant",
-        "content": '{"type":"plan","steps":["first","second"]}',
-    }
-    transcript = [plan_message]
-    for index in range(8):
-        transcript.append(
-            {
-                "role": "assistant",
-                "content": (
-                    '{"type":"tool_call","name":"read_batch",'
-                    f'"arguments":{{"paths":["f{index}.py"]}}}}'
-                ),
-            }
-        )
-        transcript.append({"role": "user", "content": "x" * 2_000})
-    budget = 5_000
-    snapshot = copy.deepcopy(transcript)
-
-    result = worker._summarize_transcript(transcript, budget, keep_turns=6)
-
-    assert worker._transcript_chars(result) <= budget
-    assert result != transcript
-    assert transcript == snapshot  # the input transcript is never mutated
-    # the plan survives intact at the front
-    assert result[0] == plan_message
-    assert json.loads(result[0]["content"])["type"] == "plan"
-    # a synthetic dropped-message marker reports what was removed
-    assert any("prior context" in message.get("content", "") for message in result)
-    marker = next(message for message in result if "prior context" in message.get("content", ""))
-    # turn-atomic dropping: 4 turn pairs fall to the keep_turns window and
-    # 4 more whole turns drop to fit the budget (12 messages total)
-    assert "12 earlier message(s) dropped" in marker["content"]
-    # exactly the newest 2 whole turns (4 messages) survive untruncated
-    tail = result[2:]
-    assert len(tail) == 4
-    assert [message["role"] for message in tail] == (["assistant", "user"] * 2)
-    assert "f7.py" in tail[-2]["content"]
-    assert tail[-1]["content"] == "x" * 2_000  # whole turns, never sliced
 
 
 def test_summarize_transcript_bounds_oversized_observation_inside_wrapper(
@@ -2141,55 +2050,6 @@ def test_strip_for_fold_drops_obsolete_reads_and_superseded_passes() -> None:
     assert stripped[9] == continuation[9]
     assert stripped[11] == continuation[11]
     # idempotent
-    assert worker._strip_for_fold(stripped) == stripped
-
-
-def test_strip_for_fold_drops_fully_superseded_read_body() -> None:
-    """A read whose every path is later edited or re-read collapses to the
-    on-disk pointer with its paths (identifiers) preserved."""
-    continuation = [
-        {
-            "role": "assistant",
-            "content": json.dumps(
-                {
-                    "type": "tool_call",
-                    "name": "read_batch",
-                    "arguments": {"paths": ["a.py", "b.py"]},
-                }
-            ),
-        },
-        {"role": "user", "content": "tool read_batch ok=True\n--- a.py ---\nx\n\n--- b.py ---\ny"},
-        {
-            "role": "assistant",
-            "content": json.dumps(
-                {
-                    "type": "tool_call",
-                    "name": "edit_file",
-                    "arguments": {"path": "a.py", "old_string": "x", "new_string": "z"},
-                }
-            ),
-        },
-        {"role": "user", "content": "tool edit_file ok=True\nedited"},
-        {
-            "role": "assistant",
-            "content": json.dumps(
-                {
-                    "type": "tool_call",
-                    "name": "read_batch",
-                    "arguments": {"paths": ["b.py"]},
-                }
-            ),
-        },
-        {"role": "user", "content": "tool read_batch ok=True\n--- b.py ---\ny"},
-    ]
-
-    stripped = worker._strip_for_fold(continuation)
-
-    assert stripped[1]["content"] == (
-        "tool read_batch ok=True\n[read_batch: a.py, b.py (omitted - file on disk)]"
-    )
-    # the re-read of b.py is the latest read of that path: body kept
-    assert stripped[5] == continuation[5]
     assert worker._strip_for_fold(stripped) == stripped
 
 

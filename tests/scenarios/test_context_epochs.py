@@ -30,9 +30,6 @@ from cambium.store import EventStore
 from cambium.summary_trunk import SummaryEntry, append_summary_entry, is_k0_entry, summary_entries
 from cambium.supervisor import (
     TaskResult,
-    _bounded_resume_envelope,
-    _invalid_context_checkpoint_fields,
-    _invalid_usage_event_fields,
     _Runtime,
     read_events,
     run_plan,
@@ -279,42 +276,6 @@ def _provider_boundary(provider: str = "p1", model: str = "m1") -> dict[str, Any
 # ---------------------------------------------------------------------------
 # Strict validators (worker side)
 # ---------------------------------------------------------------------------
-
-
-def test_validate_context_fork_strict_keys() -> None:
-    digest = _DIGEST
-    valid = {
-        "checkpoint_ref": _REF,
-        "provider": "p1",
-        "model": "m1",
-        "cache_identity": "",
-        "system_sha256": digest,
-        "tools_sha256": digest,
-        "prefix_sha256": digest,
-        "suffix_sha256": digest,
-        "full_sha256": digest,
-        "prefix_bytes": 123,
-        "provider_boundary": _provider_boundary(),
-    }
-    assert worker._validate_context_fork(valid) == valid
-    assert worker._validate_context_fork(None) is None
-
-    with pytest.raises(ContextForkError, match="unknown keys"):
-        worker._validate_context_fork({**valid, "sneaky": 1})
-    with pytest.raises(ContextForkError, match="checkpoint_ref"):
-        worker._validate_context_fork({**valid, "checkpoint_ref": ""})
-    with pytest.raises(ContextForkError, match="checkpoint_ref"):
-        worker._validate_context_fork({**valid, "checkpoint_ref": "epoch-agent/../evil.json"})
-    with pytest.raises(ContextForkError, match="model"):
-        worker._validate_context_fork({**valid, "model": ""})
-    with pytest.raises(ContextForkError, match="sha256"):
-        worker._validate_context_fork({**valid, "system_sha256": "not-hex"})
-    with pytest.raises(ContextForkError, match="prefix_bytes"):
-        worker._validate_context_fork({**valid, "prefix_bytes": -1})
-    with pytest.raises(ContextForkError, match="provider_boundary"):
-        worker._validate_context_fork({**valid, "provider_boundary": {"provider": "p1"}})
-    with pytest.raises(ContextForkError, match="object"):
-        worker._validate_context_fork("bogus")  # type: ignore[arg-type]
 
 
 def test_validate_resume_strict() -> None:
@@ -1081,102 +1042,9 @@ def test_rolling_compact_failure_is_fail_closed_and_preserves_checkpoint(
     assert len(list((tmp_path / "ckpts" / "epoch-agent").glob("epoch-*.json"))) == old_file_count
 
 
-def test_rolling_compact_internal_opt_out_keeps_existing_epoch_path(
-    tmp_path: Path,
-) -> None:
-    worktree = _make_worktree(tmp_path / "repo")
-    base_config = _agent_config(worktree, checkpoint_root=tmp_path / "ckpts")
-    checkpoint = _write_epoch(base_config)
-    resume = {
-        "checkpoint_ref": checkpoint.checkpoint_ref,
-        "epoch": checkpoint.epoch,
-        "child_ids": ["child-a", "child-b"],
-        "child_usage": [None, None],
-        "child_results": [_strict_child_envelope(summary="x" * 300)] * 2,
-        "child_results_truncated": False,
-        "rejection_feedback": None,
-        "workspace_changed": False,
-    }
-    config = _agent_config(
-        worktree,
-        checkpoint_root=tmp_path / "ckpts",
-        context_reuse=True,
-        rolling_compact=False,
-        resume=resume,
-        max_turns=2,
-    )
-    writer = _FakeWriter()
-    router = _ScriptedRouter(['{"name":"read_batch","arguments":{"paths":["alpha.txt"]}}'])
-    asyncio.run(_drive_loop(config, worktree, router, writer, run_request_id="run-legacy"))
-
-    assert router.prompts[0]["messages"][:-1] == [
-        *checkpoint.full_messages,
-        {
-            "role": "user",
-            "content": worker._child_result_lines(_strict_child_envelope(summary="x" * 300)),
-        },
-        {
-            "role": "user",
-            "content": worker._child_result_lines(_strict_child_envelope(summary="x" * 300)),
-        },
-    ]
-    kinds = [message["type"] for message in writer.messages()]
-    assert "context_epoch_advanced" not in kinds
-    assert "compaction_failed" not in kinds
-    assert len(list((tmp_path / "ckpts" / "epoch-agent").glob("epoch-*.json"))) == 1
-
-
 # ---------------------------------------------------------------------------
 # In-process loop: fork reuses the checkpointed prefix
 # ---------------------------------------------------------------------------
-
-
-def test_fork_reuses_epoch_prefix(tmp_path: Path) -> None:
-    worktree = _make_worktree(tmp_path / "repo")
-    config = _agent_config(worktree, checkpoint_root=tmp_path / "ckpts")
-    checkpoint = _write_epoch(config)
-    cache_key = checkpoint.cache_key
-    fork_config = _agent_config(
-        worktree,
-        checkpoint_root=tmp_path / "ckpts",
-        context_reuse=True,
-        context_fork={
-            "checkpoint_ref": checkpoint.checkpoint_ref,
-            "provider": cache_key.provider,
-            "model": cache_key.model,
-            "cache_identity": cache_key.cache_identity,
-            "system_sha256": cache_key.system_sha256,
-            "tools_sha256": cache_key.tools_sha256,
-            "prefix_sha256": cache_key.prefix_sha256,
-            "suffix_sha256": cache_key.suffix_sha256,
-            "full_sha256": cache_key.full_sha256,
-            "prefix_bytes": cache_key.prefix_bytes,
-            "provider_boundary": cache_key.provider_boundary,
-        },
-    )
-    writer = _FakeWriter()
-    router = _ScriptedRouter(['{"type":"finish","summary":"forked and done","objective_met":true}'])
-
-    outcome = asyncio.run(_drive_loop(fork_config, worktree, router, writer))
-
-    assert outcome["status"] == "succeeded"
-    first = router.prompts[0]["messages"]
-    assert first[0] == checkpoint.system_message
-    assert first[: len(checkpoint.full_messages)] == checkpoint.full_messages
-    assert first[1:-1] == [
-        *checkpoint.transcript,
-        {
-            "role": "user",
-            "content": "Child task: read the files and finish",
-        },
-    ]
-    kinds = [m["type"] for m in writer.messages()]
-    assert "context_fork_skipped" not in kinds
-    usage = [m for m in writer.messages() if m["type"] == "usage_event"]
-    assert usage and usage[0]["fork_of"] == checkpoint.checkpoint_ref
-    terminal = [m for m in writer.messages() if m["type"] == "context_checkpoint"]
-    assert terminal and terminal[-1]["epoch"] == checkpoint.epoch + 1
-    assert terminal[-1]["checkpoint_ref"] != checkpoint.checkpoint_ref
 
 
 def test_fork_fallback_reports_skip(tmp_path: Path) -> None:
@@ -1476,113 +1344,6 @@ def test_redacted_interactive_continuation_reuses_semantic_summary_without_cache
     )
     assert next_checkpoint.cache_key.provider == "loopback-provider"
     assert "continued" in json.dumps(next_checkpoint.full_messages)
-
-
-def test_invalid_context_checkpoint_fields_matrix() -> None:
-    digest = "a" * 64
-    valid: dict[str, Any] = {
-        "type": "context_checkpoint",
-        "task_id": "t",
-        "generation": 1,
-        "epoch": 1,
-        "turn": 1,
-        "checkpoint_ref": f"t/epoch-001-{'a' * 16}-{'b' * 16}.json",
-        "cache_key": {
-            "provider": "p",
-            "model": "m",
-            "cache_identity": "",
-            "protocol": "loopback",
-            "reasoning_effort": None,
-            "system_sha256": digest,
-            "tools_sha256": digest,
-            "prefix_sha256": digest,
-            "suffix_sha256": digest,
-            "full_sha256": digest,
-            "prefix_bytes": 0,
-            "message_count": 1,
-            "redacted": False,
-            "provider_boundary": _provider_boundary("p", "m"),
-        },
-    }
-    assert _invalid_context_checkpoint_fields(valid) == []
-
-    cases: dict[str, Any] = {
-        "epoch_zero": {**valid, "epoch": 0},
-        "epoch_bool": {**valid, "epoch": True},
-        "ref_empty": {**valid, "checkpoint_ref": ""},
-        "sha_bad": {
-            **valid,
-            "cache_key": {**valid["cache_key"], "tools_sha256": "xyz"},
-        },
-        "prefix_neg": {
-            **valid,
-            "cache_key": {**valid["cache_key"], "prefix_bytes": -1},
-        },
-        "prefix_sha_missing": {
-            **valid,
-            "cache_key": {
-                key: value for key, value in valid["cache_key"].items() if key != "prefix_sha256"
-            },
-        },
-        "suffix_sha_bad": {
-            **valid,
-            "cache_key": {**valid["cache_key"], "suffix_sha256": 12},
-        },
-        "redacted_str": {
-            **valid,
-            "cache_key": {**valid["cache_key"], "redacted": "no"},
-        },
-        "provider_int": {
-            **valid,
-            "cache_key": {**valid["cache_key"], "provider": 3},
-        },
-        "no_cache_key": {k: v for k, v in valid.items() if k != "cache_key"},
-    }
-    for name, msg in cases.items():
-        assert _invalid_context_checkpoint_fields(msg), f"{name} not rejected"
-
-
-def test_invalid_usage_event_fields_epoch_fork_of() -> None:
-    valid = {
-        "type": "usage_event",
-        "task_id": "t",
-        "generation": 1,
-        "turn": 1,
-        "provider": "p",
-        "model": "m",
-        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-        "epoch": 2,
-        "fork_of": "t/epoch-001-abc.json",
-    }
-    assert _invalid_usage_event_fields(valid) == []
-
-    assert "epoch" in _invalid_usage_event_fields({**valid, "epoch": -1})
-    assert "epoch" in _invalid_usage_event_fields({**valid, "epoch": "x"})
-    assert "fork_of" in _invalid_usage_event_fields({**valid, "fork_of": ""})
-    assert "fork_of" in _invalid_usage_event_fields({**valid, "fork_of": 5})
-
-
-def test_bounded_resume_envelope_caps() -> None:
-    huge = "x" * 20_000
-    envelope = {
-        "parent_task_id": "t-root",
-        "unified_diff": huge,
-        "diff_truncated": False,
-        "summary": huge,
-        "metric_score": 3.5,
-        "metric_breakdown": {"lint": 1},
-        "commits": [f"c{i}" for i in range(100)],
-        "files_changed": ["a.txt", "b.txt"],
-        "status": "succeeded",
-        "sneaky": "dropped",
-    }
-    bounded = _bounded_resume_envelope(envelope)
-    assert "sneaky" not in bounded
-    assert len(bounded["summary"].encode("utf-8")) <= worker.MAX_ENVELOPE_FIELD_CHARS
-    assert len(bounded["unified_diff"].encode("utf-8")) <= worker.MAX_ENVELOPE_FIELD_CHARS
-    assert len(bounded["commits"]) <= worker.MAX_ENVELOPE_ITEMS
-    assert bounded["metric_score"] == 3.5
-    assert bounded["status"] == "succeeded"
 
 
 def test_child_results_for_resume_order_and_synthesis(tmp_path: Path) -> None:

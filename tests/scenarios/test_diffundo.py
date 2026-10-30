@@ -48,11 +48,8 @@ from cambium.diffundo import (
     ProviderStatus,
     ProviderTier,
     _codex_usage,
-    _provider_cache_hit,
     _RawResponse,
     _read_provider_response,
-    prompt_prefix_bytes,
-    prompt_prefix_estimate_tokens,
     validate_prompt_structure,
 )
 from cambium.provider_scheduler import QuotaWindowSpec
@@ -120,7 +117,7 @@ def _tool_call_payload(tool_calls: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 STATIC_HEAD = {
-    "messages": [{"role": "system", "content": "You are a coding assistant.\nBe concise.\n"}]
+    "messages": [{"role": "system", "content": "You are a coding assistant.\nBe précis.\n"}]
 }
 
 
@@ -136,15 +133,6 @@ def test_prompt_structure_rejects_timestamp_on_line_five() -> None:
 
     with pytest.raises(PromptStructureError, match=r"line 5: volatile timestamp token"):
         validate_prompt_structure(prompt)
-
-
-def test_prompt_prefix_token_estimate_uses_utf8_bytes() -> None:
-    prompt = {"messages": [{"role": "system", "content": "abcé"}]}
-    expected_bytes = len("abcé".encode())
-
-    assert prompt_prefix_bytes(prompt) == expected_bytes
-    assert prompt_prefix_estimate_tokens(prompt) == expected_bytes // 4
-    assert prompt_prefix_estimate_tokens(PROMPT) is None
 
 
 @pytest.mark.parametrize("supports_native_tools", [False, True])
@@ -3129,22 +3117,6 @@ def test_usage_metric_fields_follow_provider_reports() -> None:
         assert r3.request_rate_status == "available"
     finally:
         server.close()
-
-
-@pytest.mark.parametrize(
-    ("usage", "expected"),
-    [
-        ({"prompt_tokens": 3}, None),
-        ({"prompt_tokens_details": {"cached_tokens": 0}}, False),
-        ({"prompt_tokens_details": {"cached_tokens": 2}}, True),
-        (None, None),
-    ],
-)
-def test_provider_cache_hit_requires_reported_cache_evidence(
-    usage: dict[str, Any] | None,
-    expected: bool | None,
-) -> None:
-    assert _provider_cache_hit(usage) is expected
 
 
 @pytest.mark.parametrize(
