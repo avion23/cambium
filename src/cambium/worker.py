@@ -6514,6 +6514,30 @@ async def _bound_context_continuation(
             try:
                 if summary_result is None:  # narrowing aid: captured by closures below
                     raise ContextForkError("summary provider call returned no result")
+                # A served call was paid for even when its content is about to
+                # be rejected: validate, emit, and accumulate this attempt's
+                # usage before the semantic parse, or a retried first
+                # attempt's cost would never be recorded (conservation of
+                # provider calls).
+                invalid_usage_fields = _invalid_usage_fields(summary_result.usage)
+                if invalid_usage_fields:
+                    raise ContextForkError("summary usage contains invalid token counts")
+                if _usage_total(summary_result.usage) is None:
+                    raise ContextForkError("summary usage missing usable token counts")
+                if writer is not None:
+                    await _emit_usage_event(
+                        writer,
+                        config,
+                        _success_usage_event(
+                            summary_result,
+                            turn,
+                            prompt=sent_summary_prompt,
+                            call_kind="summary",
+                        ),
+                        epoch=usage_epoch,
+                        fork_of=usage_fork_of,
+                    )
+                cumulative_usage = _accumulate_usage(cumulative_usage, summary_result.usage)
                 summary_entry = parse_summary_response(summary_result.content, expectation)
                 break
             except SummaryTrunkError as exc:
@@ -6536,26 +6560,9 @@ async def _bound_context_continuation(
         declared_summary_model = router.declared_model(summary_result.provider)
         if declared_summary_model and summary_result.model != declared_summary_model:
             raise ContextForkError("summary response model mismatch")
-        invalid_usage_fields = _invalid_usage_fields(summary_result.usage)
-        if invalid_usage_fields:
-            raise ContextForkError("summary usage contains invalid token counts")
-        summary_total = _usage_total(summary_result.usage)
-        if summary_total is None:
-            raise ContextForkError("summary usage missing usable token counts")
-        if writer is not None:
-            await _emit_usage_event(
-                writer,
-                config,
-                _success_usage_event(
-                    summary_result,
-                    turn,
-                    prompt=sent_summary_prompt,
-                    call_kind="summary",
-                ),
-                epoch=usage_epoch,
-                fork_of=usage_fork_of,
-            )
-        cumulative_usage = _accumulate_usage(cumulative_usage, summary_result.usage)
+        # Every served attempt already had its usage validated, emitted, and
+        # accumulated inside the attempt loop above; only budget and
+        # finalization accounting remain here.
         summary_source = (summary_result.provider, summary_result.model)
         if previous_usage_source != summary_source:
             previous_prompt_tokens = 0
