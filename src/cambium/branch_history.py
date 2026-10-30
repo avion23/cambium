@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
 
+from .redact import Redactor
 from .store import StoreError, iter_event_pages
 
 MAX_HISTORY_ROWS = 64
@@ -457,6 +458,7 @@ def _checkpoint_messages(
     task_id: str | None = None,
     generation: int | None = None,
     turn: int | None = None,
+    redactor: Redactor,
 ) -> list[dict[str, str]]:
     value = _regular_json(path)
     for key in ("generation", "turn"):
@@ -493,7 +495,7 @@ def _checkpoint_messages(
         role = message.get("role")
         content = message.get("content")
         if isinstance(role, str) and isinstance(content, str):
-            messages.append({"role": role, "content": content})
+            messages.append({"role": role, "content": redactor.redact_escaped(content)})
     return messages
 
 
@@ -590,6 +592,7 @@ def _artifact_page(
     *,
     offset: int,
     limit: int,
+    redactor: Redactor,
 ) -> tuple[str, int | None]:
     """Read one hash-verified page from a durable tool-output spill artifact."""
     output_ref = event.payload.get("output_ref")
@@ -639,15 +642,19 @@ def _artifact_page(
                 raise BranchHistoryError(
                     "tool output artifact digest does not match durable evidence"
                 )
-            page_start = min(offset, output_bytes)
-            handle.seek(page_start)
-            raw = handle.read(limit)
+            handle.seek(0)
+            # Legacy artifacts may contain raw secrets. Redact before paging,
+            # not after: an offset must not expose a credential's suffix.
+            safe = redactor.redact_escaped(handle.read().decode("utf-8", errors="replace"))
+            safe_bytes = safe.encode("utf-8")
+            page_start = min(offset, len(safe_bytes))
+            raw = safe_bytes[page_start : page_start + limit]
     except OSError as exc:
         raise BranchHistoryError("tool output artifact cannot be read") from exc
     next_offset = page_start + len(raw)
     return (
         raw.decode("utf-8", errors="replace"),
-        next_offset if next_offset < output_bytes else None,
+        next_offset if next_offset < len(safe_bytes) else None,
     )
 
 
@@ -658,6 +665,7 @@ def _read_tool(
     root: Path,
     output_offset: int = 0,
     output_limit: int = MAX_MESSAGE_BYTES,
+    redactor: Redactor,
 ) -> str:
     task_id, generation, turn, batch_index, session = _parse_tool_ref(ref)
     latest_tool: _Event | None = None
@@ -711,6 +719,7 @@ def _read_tool(
         task_id=task_id,
         generation=generation,
         turn=turn,
+        redactor=redactor,
     )
     action, observation = _extract_tool_exchange(messages, tool_name, batch_index)
     if not action:
@@ -726,6 +735,7 @@ def _read_tool(
             latest_artifact,
             offset=output_offset,
             limit=output_limit,
+            redactor=redactor,
         )
         lines.extend(
             (
@@ -743,14 +753,16 @@ def _read_tool(
     return _bounded("\n".join(lines))
 
 
-def _latest_transcript(events: Iterable[_Event], task_id: str, offset: int, limit: int) -> str:
+def _latest_transcript(
+    events: Iterable[_Event], task_id: str, offset: int, limit: int, redactor: Redactor
+) -> str:
     checkpoint = _checkpoint_event(events, task_id, None, None)
     if checkpoint is None:
         raise BranchHistoryError(f"branch has no retrievable checkpoint: {task_id}")
     state_ref = checkpoint.payload.get("state_ref")
     if not isinstance(state_ref, str):
         raise BranchHistoryError(f"branch checkpoint has no state_ref: {task_id}")
-    messages = _checkpoint_messages(Path(state_ref).expanduser())
+    messages = _checkpoint_messages(Path(state_ref).expanduser(), redactor=redactor)
     lines = [f"branch={branch_ref(task_id)} messages={len(messages)}"]
     for index, message in enumerate(messages):
         content = _bounded(message["content"], MAX_MESSAGE_BYTES)
@@ -758,7 +770,12 @@ def _latest_transcript(events: Iterable[_Event], task_id: str, offset: int, limi
     return _page(lines[0], lines[1 + offset : 1 + offset + limit], offset, len(messages))
 
 
-def query_branch_history(session_dir: Path | str, arguments: Mapping[str, Any]) -> str:
+def query_branch_history(
+    session_dir: Path | str,
+    arguments: Mapping[str, Any],
+    *,
+    redactor: Redactor | None = None,
+) -> str:
     """Execute one bounded branch-history query against existing artifacts."""
     action_value = arguments.get("action")
     if not isinstance(action_value, str):
@@ -772,7 +789,17 @@ def query_branch_history(session_dir: Path | str, arguments: Mapping[str, Any]) 
     root = Path(session_dir).expanduser().resolve()
     if re.fullmatch(r"turn-[0-9]+", root.name):
         root = root.parent
-    events = _events(root)
+    redactor = redactor if redactor is not None else Redactor()
+    events = [
+        _Event(
+            event.order,
+            event.kind,
+            redactor.redact_mapping(event.payload),
+            event.task_id,
+            event.session,
+        )
+        for event in _events(root)
+    ]
     offset = _non_negative_offset(arguments.get("offset"))
     limit = _positive_limit(arguments.get("limit"))
     task_id = arguments.get("task_id")
@@ -792,10 +819,11 @@ def query_branch_history(session_dir: Path | str, arguments: Mapping[str, Any]) 
             root=root,
             output_offset=output_offset,
             output_limit=output_limit,
+            redactor=redactor,
         )
     if task_id is None:
         raise BranchHistoryError("branch_history action=transcript requires task_id")
-    return _latest_transcript(events, task_id, offset, limit)
+    return _latest_transcript(events, task_id, offset, limit, redactor)
 
 
 __all__ = [

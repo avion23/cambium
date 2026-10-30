@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import codecs
 import hashlib
+import io
 import os
 import shlex
 import signal
@@ -18,7 +19,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from inspect import isawaitable
 from itertools import count
 from pathlib import Path
@@ -27,6 +28,7 @@ from typing import Any, cast
 from .auth import scrub_environment
 from .child_policy import ChildPolicyError
 from .lint_diag import LintDiag
+from .redact import Redactor
 from .schemas import TOOL_SCHEMAS, validate_tool_call
 from .tasktree import TaskKind
 from .terminal import sanitize_terminal_text
@@ -135,6 +137,7 @@ class ToolContext:
     emit: ToolEventSink | None = None
     progress: ToolProgressSink | None = None
     policy: ToolPermissionPolicy | None = None
+    redactor: Redactor = field(default_factory=Redactor)
 
     def __post_init__(self) -> None:
         self.cwd = Path(self.cwd).resolve()
@@ -648,6 +651,14 @@ def _shell_output(
         stdout.seek(stdout_size - 1)
         separator = b"" if stdout.read(1) == b"\n" else b"\n"
     total = stdout_size + len(separator) + stderr_size
+    # Redact the complete logical output before persistence or slicing: a
+    # credential may cross pipe reads, stream joins, or projection boundaries.
+    raw = _read_logical_slice(stdout, stdout_size, separator, stderr, stderr_size, 0, total)
+    safe = ctx.redactor.redact_escaped(raw.decode("utf-8", errors="replace")).encode("utf-8")
+    stdout = io.BytesIO(safe)
+    stderr = io.BytesIO()
+    stdout_size, stderr_size, separator = len(safe), 0, b""
+    total = len(safe)
     if total <= SHELL_OUTPUT_MAX_BYTES:
         return (
             _read_logical_slice(
@@ -1095,7 +1106,10 @@ async def _branch_history(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
     session_dir = os.environ.get("CAMBIUM_SESSION_ID")
     if not session_dir:
         raise _ToolFailure("branch history requires a supervised session")
-    return _Outcome(True, await asyncio.to_thread(query_branch_history, session_dir, args))
+    return _Outcome(
+        True,
+        await asyncio.to_thread(query_branch_history, session_dir, args, redactor=ctx.redactor),
+    )
 
 
 async def _inspect_state(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
