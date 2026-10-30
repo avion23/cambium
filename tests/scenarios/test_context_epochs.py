@@ -732,45 +732,6 @@ def test_no_suspend_when_context_reuse_disabled(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_resume_seeds_transcript_and_usage_epoch(tmp_path: Path) -> None:
-    worktree = _make_worktree(tmp_path / "repo")
-    config = _agent_config(worktree, checkpoint_root=tmp_path / "ckpts")
-    checkpoint = _write_epoch(config)
-    resume_config = _agent_config(
-        worktree,
-        checkpoint_root=tmp_path / "ckpts",
-        context_reuse=True,
-        required_context_mode="trunk",
-        resume={
-            "checkpoint_ref": checkpoint.checkpoint_ref,
-            "epoch": checkpoint.epoch,
-            "child_ids": ["child-a"],
-            "child_results": [_strict_child_envelope()],
-            "child_usage": [None],
-            "child_results_truncated": False,
-            "rejection_feedback": None,
-            "workspace_changed": False,
-        },
-    )
-    writer = _FakeWriter()
-    router = _ScriptedRouter(
-        ['{"type":"finish","summary":"resumed and done","objective_met":true}']
-    )
-
-    outcome = asyncio.run(_drive_loop(resume_config, worktree, router, writer))
-
-    assert outcome["status"] == "succeeded"
-    first = router.prompts[0]["messages"]
-    assert first[0]["role"] == "system"
-    contents = " ".join(m.get("content", "") for m in first if isinstance(m.get("content"), str))
-    assert "observe tool output" in contents
-    assert "Child task result:" in contents
-    assert "child did the work" in contents
-    usage = [m for m in writer.messages() if m["type"] == "usage_event"]
-    assert usage and usage[0]["epoch"] == checkpoint.epoch
-    assert "fork_of" not in usage[0]
-
-
 def test_resume_rejection_feedback_reaches_parent_context_once(tmp_path: Path) -> None:
     worktree = _make_worktree(tmp_path / "repo")
     config = _agent_config(worktree, checkpoint_root=tmp_path / "ckpts")
@@ -811,41 +772,6 @@ def test_resume_rejection_feedback_reaches_parent_context_once(tmp_path: Path) -
     assert len(feedback_messages) == 1
     assert feedback_messages[0]["role"] == "user"
     assert feedback in feedback_messages[0]["content"]
-
-
-def test_resume_without_rejection_feedback_adds_no_correction(tmp_path: Path) -> None:
-    worktree = _make_worktree(tmp_path / "repo")
-    config = _agent_config(worktree, checkpoint_root=tmp_path / "ckpts")
-    checkpoint = _write_epoch(config)
-    resume_config = _agent_config(
-        worktree,
-        checkpoint_root=tmp_path / "ckpts",
-        context_reuse=True,
-        resume={
-            "checkpoint_ref": checkpoint.checkpoint_ref,
-            "epoch": checkpoint.epoch,
-            "child_ids": [],
-            "child_results": [],
-            "child_usage": [],
-            "child_results_truncated": False,
-            "workspace_changed": False,
-            "rejection_feedback": None,
-        },
-    )
-    writer = _FakeWriter()
-    router = _ScriptedRouter(
-        ['{"type":"finish","summary":"resumed and done","objective_met":true}']
-    )
-
-    outcome = asyncio.run(_drive_loop(resume_config, worktree, router, writer))
-
-    assert outcome["status"] == "succeeded"
-    first = router.prompts[0]["messages"]
-    assert not [
-        m
-        for m in first
-        if isinstance(m.get("content"), str) and "Delegation feedback" in m["content"]
-    ]
 
 
 def test_resume_continuation_guard_preserves_checkpoint_prefix(
@@ -899,6 +825,11 @@ def test_resume_continuation_guard_preserves_checkpoint_prefix(
     ]
     assert len(action_prompts) == 3
     assert len(summary_prompts) == 1
+    assert not any(
+        "Delegation feedback" in message.get("content", "")
+        for message in action_prompts[0]["messages"]
+    )
+    assert not any(message["type"] == "compaction_deferred" for message in writer.messages())
     assert all(prompt["messages"][: len(prefix)] == prefix for prompt in action_prompts)
     assert all(
         len(prompt["messages"]) - len(prefix) <= worker.MAX_CONTEXT_MESSAGES
@@ -2056,44 +1987,6 @@ def _wire_epoch_setup(
 
 
 @pytest.mark.slow
-def test_suspend_resume_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    session_dir, context_dump, _child_dump, root, _tools_sha = _wire_epoch_setup(
-        tmp_path, monkeypatch, fork_pin=False
-    )
-
-    result = asyncio.run(run_plan(session_dir, {"tasks": [root]}, context_reuse=True))
-
-    assert result.exit_code == 0, result.results
-    assert {r.task_id for r in result.results} == {"t-root", "c1"}
-    assert all(r.status == "succeeded" for r in result.results)
-
-    events = read_events(session_dir)
-    resumes = _kinds(events, "context_resume")
-    assert len(resumes) == 1
-    assert resumes[0]["payload"]["epoch"] == 1
-    assert resumes[0]["payload"]["checkpoint_ref"]
-    assert resumes[0]["payload"]["child_count"] == 1
-    assert _kinds(events, "context_checkpoint")
-    child_results = _kinds(events, "child_result")
-    assert child_results and child_results[0]["payload"]["status"] == "succeeded"
-
-    lines = context_dump.read_text(encoding="utf-8").strip().splitlines()
-    assert len(lines) == 2
-    first_init = json.loads(lines[0])
-    resume_init = json.loads(lines[1])
-    assert "resume" not in first_init
-    assert first_init["rolling_compact"] is True
-    assert resume_init["resume"]["epoch"] == 1
-    assert resume_init["rolling_compact"] is True
-    assert resume_init["resume"]["checkpoint_ref"]
-    assert resume_init["resume"]["child_results"]
-    assert resume_init["resume"]["child_results"][0]["status"] == "succeeded"
-    assert resume_init["resume"]["child_results"][0]["files_changed"] == ["b.txt"]
-    # An admitted batch adds no rejection correction to the parent context.
-    assert resume_init["resume"]["rejection_feedback"] is None
-
-
-@pytest.mark.slow
 def test_admitted_child_usage_reaches_first_resumed_provider_request(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2159,7 +2052,13 @@ def test_admitted_child_usage_reaches_first_resumed_provider_request(
     # The subprocess fixture records wire resume; feed that exact child
     # transport into the real worker using a compatible persisted prefix.
     worktree = _make_worktree(tmp_path / "next-request" / "repo")
-    config = _agent_config(worktree, task_id="t-root", checkpoint_root=tmp_path / "ckpts")
+    config = _agent_config(
+        worktree,
+        task_id="t-root",
+        checkpoint_root=tmp_path / "ckpts",
+        context_reuse=True,
+        required_context_mode="trunk",
+    )
     checkpoint = _write_epoch(config)
     checkpoint_path = tmp_path / "ckpts" / checkpoint.checkpoint_ref
     before = checkpoint_path.read_bytes()
@@ -2170,6 +2069,17 @@ def test_admitted_child_usage_reaches_first_resumed_provider_request(
     outcome = asyncio.run(_drive_loop(config, worktree, router, writer))
     assert outcome["status"] == "succeeded", outcome
     assert len(router.prompts) == 1  # no summary/planner/inspection provider call
+    messages = router.prompts[0]["messages"]
+    assert messages[: len(checkpoint.full_messages)] == checkpoint.full_messages
+    child_result = next(
+        message for message in messages if message["content"].startswith("Child task result:")
+    )
+    assert child_result["role"] == "user"
+    assert "status: succeeded" in child_result["content"]
+    assert "files changed: b.txt" in child_result["content"]
+    usage = [message for message in writer.messages() if message["type"] == "usage_event"]
+    assert usage[0]["epoch"] == checkpoint.epoch
+    assert "fork_of" not in usage[0]
     content = router.prompts[0]["messages"][-1]["content"]
     frame = content[content.index("<cambium-situation ") : content.index("</cambium-situation>")]
     row = next(line for line in frame.splitlines() if "branch_id=c1 " in line)
@@ -2363,12 +2273,20 @@ def test_suspend_resume_two_children_concurrency_one(
     resumes = _kinds(events, "context_resume")
     assert len(resumes) == 1
     assert resumes[0]["payload"]["child_count"] == 2
+    assert resumes[0]["payload"]["epoch"] == 1
+    assert resumes[0]["payload"]["checkpoint_ref"]
+    assert _kinds(events, "context_checkpoint")
+    assert [event["payload"]["status"] for event in _kinds(events, "child_result")] == [
+        "succeeded",
+        "succeeded",
+    ]
 
     lines = context_dump.read_text(encoding="utf-8").strip().splitlines()
     assert len(lines) == 2
     resume_init = json.loads(lines[1])
     child_results = resume_init["resume"]["child_results"]
     assert len(child_results) == 2
+    assert all(child["status"] == "succeeded" for child in child_results)
     assert {r["files_changed"][0] for r in child_results if r["files_changed"]} == {
         "b.txt",
         "c.txt",
@@ -2376,6 +2294,12 @@ def test_suspend_resume_two_children_concurrency_one(
     # Same worktree and generation across suspend/resume (no restart).
     first_init = json.loads(lines[0])
     assert first_init["generation"] == resume_init["generation"]
+    assert "resume" not in first_init
+    assert first_init["rolling_compact"] is True
+    assert resume_init["rolling_compact"] is True
+    assert resume_init["resume"]["epoch"] == 1
+    assert resume_init["resume"]["checkpoint_ref"]
+    assert resume_init["resume"]["rejection_feedback"] is None
 
 
 def test_result_identity_note_matrix() -> None:

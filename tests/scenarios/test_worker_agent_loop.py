@@ -742,47 +742,6 @@ def test_finish_keeps_raw_evidence_without_summary_call(tmp_path: Path) -> None:
     assert "alpha-content" in text and "read alpha" in text
 
 
-def test_malformed_summary_defers_and_task_completes(tmp_path: Path) -> None:
-    repo = tmp_path / "repo"
-    worktree = _make_worktree(repo)
-    config = _agent_config(
-        worktree,
-        context_reuse=True,
-        rolling_compact=True,
-        rolling_compact_threshold_high=1,
-        checkpoint_root=tmp_path / "checkpoints",
-        max_turns=10,
-    )
-    writer = _FakeWriter()
-    router = _SummaryFlushRouter(
-        malformed_summaries=2,
-        responses=[
-            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["alpha.txt"]}}',
-            '{"type":"finish","summary":"done","objective_met":true}',
-        ],
-    )
-
-    outcome = asyncio.run(
-        _drive_loop(config, worktree, router, writer, "deferred-once")  # type: ignore[arg-type]
-    )
-
-    assert outcome["status"] == "succeeded"
-    deferred = [
-        message for message in writer.messages() if message["type"] == "compaction_deferred"
-    ]
-    assert deferred == [
-        {
-            "type": "compaction_deferred",
-            "request_id": "deferred-once",
-            "task_id": "loop-agent",
-            "generation": 1,
-            "epoch": 1,
-            "reason": "summary response must be exactly one JSON object",
-        }
-    ]
-    assert not any(message["type"] == "compaction_failed" for message in writer.messages())
-
-
 def test_summary_retry_records_every_served_call(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     worktree = _make_worktree(repo)
@@ -821,18 +780,28 @@ def test_summary_retry_records_every_served_call(tmp_path: Path) -> None:
         )
 
     summary_calls = sum(1 for prompt in router.prompts if _is_summary_prompt(prompt))
-    usage_events = [
-        message for message in writer.messages() if message["type"] == "usage_event"
-    ]
-    summary_usage_events = [
-        event for event in usage_events if event.get("call_kind") == "summary"
-    ]
+    usage_events = [message for message in writer.messages() if message["type"] == "usage_event"]
+    summary_usage_events = [event for event in usage_events if event.get("call_kind") == "summary"]
 
     # The malformed first summary response is served and then retried; both
     # attempts were paid for, so both must be recorded exactly once.
     assert summary_calls == 2
     assert len(summary_usage_events) == summary_calls
     assert len(usage_events) == len(router.prompts)
+    deferred = [
+        message for message in writer.messages() if message["type"] == "compaction_deferred"
+    ]
+    assert deferred == [
+        {
+            "type": "compaction_deferred",
+            "request_id": "summary-usage",
+            "task_id": "loop-agent",
+            "generation": 1,
+            "epoch": 1,
+            "reason": "summary response must be exactly one JSON object",
+        }
+    ]
+    assert not any(message["type"] == "compaction_failed" for message in writer.messages())
 
 
 def test_semantic_delegate_fold_failure_does_not_suspend_stale_checkpoint(

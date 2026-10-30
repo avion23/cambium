@@ -174,27 +174,6 @@ async def _drive(
     )
 
 
-def test_valid_summary_response_does_not_defer(tmp_path: Path) -> None:
-    worktree = _worktree(tmp_path / "repo")
-    router = _SummaryRouter()
-    router.responses = [
-        '{"type":"tool_call","name":"read_batch","arguments":{"paths":["alpha.txt"]}}',
-        '{"type":"finish","summary":"done","objective_met":true}',
-    ]
-    writer = _Writer()
-
-    outcome = asyncio.run(
-        _drive(_config(worktree, tmp_path / "checkpoints"), worktree, router, writer)
-    )
-
-    assert outcome["status"] == "succeeded"
-    assert router.summary_calls == 1  # Completion saves the raw tail without another fold.
-    assert not [
-        message for message in writer.messages() if message["type"] == "compaction_deferred"
-    ]
-    assert any(message["type"] == "context_checkpoint" for message in writer.messages())
-
-
 def test_compaction_deferral_count_survives_generation_boundary(tmp_path: Path) -> None:
     worktree = _worktree(tmp_path / "repo")
     checkpoint_root = tmp_path / "checkpoints"
