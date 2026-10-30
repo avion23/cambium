@@ -14,18 +14,12 @@ from .summary_trunk import (
     SUMMARY_VERBATIM_FIELD,
 )
 
-PROMPTS_VERSION = 19
+PROMPTS_VERSION = 20
 
 CODING_POLICY = (
     "Work directly and minimally. Locate with repo_query, read exact regions with read_batch, "
     "reuse existing code and the standard library, and verify relevant behavior. Treat failures "
-    "as evidence instead of repeating calls. Keep trivial lookups and one-turn read-only probes "
-    "local. Batch known independent reads in one action instead of creating children for them. "
-    "Delegate substantial independent reasoning, editing, or long verification together in one "
-    "parallel batch, with one bounded child per target. Set scope-appropriate max_turns and "
-    "max_wall_s on each delegate; explicit values win and omitted parallel budgets use "
-    "max_turns=8/max_wall_s=300 for read-only investigations or "
-    "max_turns=12/max_wall_s=600 for writable children. Keep small or tightly "
+    "as evidence instead of repeating calls. Keep small or tightly "
     "coupled work local. "
     "After joins, inspect the accepted files and run the combined check. Use branch_history for "
     "exact old evidence. Act directly when work is ready. Finish "
