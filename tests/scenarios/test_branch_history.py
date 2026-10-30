@@ -13,6 +13,7 @@ from cambium.branch_history import (
     query_branch_history,
     tool_ref,
 )
+from cambium.redact import Redactor
 from cambium.tools import ToolContext, run_tool
 
 
@@ -217,6 +218,60 @@ def test_tool_history_reopens_hash_verified_large_output_artifact(
     ref = tool_ref("child", 1, 2, session=scope if scope.startswith("turn-") else "")
     with pytest.raises(BranchHistoryError):
         query_branch_history(session, {"action": "tool", "ref": ref})
+
+
+def test_history_redacts_legacy_artifacts_before_pagination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shaped = "sk-" + "SYNTHETICONLY" * 3
+    registered = "SYNTHETIC-REGISTERED-ONLY-93827"
+    redactor = Redactor(secret_values=[registered])
+    raw = f"start\n{shaped}\n{registered}\nend\n".encode()
+    session = _write_session(tmp_path, evidence=raw.decode())
+    monkeypatch.setenv("CAMBIUM_SESSION_ID", str(session))
+    spill = session / ".cambium/spill/legacy.txt"
+    spill.parent.mkdir()
+    spill.write_bytes(raw)
+    events_path = session / ".cambium/events.db"
+    with events_path.open("a") as handle:
+        handle.write(
+            json.dumps(
+                {
+                    "seq": 6,
+                    "kind": "tool_output_artifact",
+                    "task_id": "child",
+                    "generation": 1,
+                    "payload": {
+                        "turn": 2,
+                        "output_ref": ".cambium/spill/legacy.txt",
+                        "output_bytes": len(raw),
+                        "output_sha256": hashlib.sha256(raw).hexdigest(),
+                    },
+                }
+            )
+            + "\n"
+        )
+    expected = redactor.redact_escaped(raw.decode()).encode()
+    for offset in range(len(expected)):
+        result = asyncio.run(
+            run_tool(
+                "branch_history",
+                {
+                    "action": "tool",
+                    "ref": "tool:child:1:2:0",
+                    "output_offset": offset,
+                    "output_limit": 7,
+                },
+                ToolContext(tmp_path, redactor=redactor),
+            )
+        )
+        assert result.ok, result.error
+        assert shaped not in result.output and registered not in result.output
+        artifact = result.output.split("tool_output_artifact:\n", 1)[1].split("\n", 1)[1]
+        page = artifact.split("\nnext_output_offset=", 1)[0]
+        assert page == expected[offset : offset + 7].decode()
+    # Retrieval redacts its projection without rewriting historical evidence.
+    assert spill.read_bytes() == raw
 
 
 @pytest.mark.parametrize("scopes", [("turn-0001", "turn-0002"), ("turn-9999", "turn-10000")])

@@ -790,7 +790,7 @@ def query_branch_history(
     if re.fullmatch(r"turn-[0-9]+", root.name):
         root = root.parent
     redactor = redactor if redactor is not None else Redactor()
-    events = [
+    events = (
         _Event(
             event.order,
             event.kind,
@@ -799,7 +799,7 @@ def query_branch_history(
             event.session,
         )
         for event in _events(root)
-    ]
+    )
     offset = _non_negative_offset(arguments.get("offset"))
     limit = _positive_limit(arguments.get("limit"))
     task_id = arguments.get("task_id")

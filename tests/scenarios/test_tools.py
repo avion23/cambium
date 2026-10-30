@@ -13,6 +13,7 @@ from typing import cast
 import pytest
 
 from cambium.lint_diag import LintDiag
+from cambium.redact import Redactor
 from cambium.tools import (
     MAX_EDIT_BYTES,
     MAX_OUTPUT_BYTES,
@@ -398,6 +399,43 @@ def test_run_shell_returns_bounded_output_and_complete_spill(
     assert result.output_sha256 == hashlib.sha256(expected.encode()).hexdigest()
     assert result.output_bytes == len(expected.encode())
     assert len(result.output.encode()) <= MAX_OUTPUT_BYTES
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_shell_redacts_complete_output_before_spill_and_projection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_code: int
+) -> None:
+    monkeypatch.setenv("CAMBIUM_SESSION_ID", str(tmp_path))
+    shaped = "sk-" + "SYNTHETICONLY" * 3
+    registered = "SYNTHETIC-REGISTERED-ONLY-93827"
+    redactor = Redactor(secret_values=[registered])
+    stdout = "start\n" + shaped + "\n" + "x" * 65520 + "\n" + registered
+    stderr = "\nstderr\n" + shaped + "\n" + registered
+    result = _run(
+        "run_shell",
+        {
+            "cmd": [
+                sys.executable,
+                "-c",
+                "import sys; sys.stdout.write(sys.argv[1]); "
+                "sys.stderr.write(sys.argv[2]); sys.exit(int(sys.argv[3]))",
+                stdout,
+                stderr,
+                str(exit_code),
+            ]
+        },
+        ToolContext(tmp_path, redactor=redactor),
+    )
+    assert result.ok is (exit_code == 0)
+    assert result.output_ref is not None
+    persisted = (tmp_path / result.output_ref).read_bytes()
+    assert persisted == redactor.redact_escaped(stdout + "\n" + stderr).encode()
+    assert result.output_bytes == len(persisted)
+    assert result.output_sha256 == hashlib.sha256(persisted).hexdigest()
+    for marker in (shaped, registered):
+        assert marker not in result.output
+        assert marker.encode() not in persisted
 
 
 @pytest.mark.slow
