@@ -29,7 +29,10 @@ from cambium.diffundo import (
     ProviderTier,
 )
 from cambium.fencing import write_generation
+from cambium.redact import Redactor
 from cambium.state_view import state_text
+from cambium.store import EventStore
+from cambium.supervisor import _Runtime
 
 
 class _FakeWriter:
@@ -326,6 +329,161 @@ async def _drive_loop(
         progress=worker.AgentProgress(),
         run_request_id=run_request_id,
     )
+
+
+async def _persist_loop_history(session: Path, writer: _FakeWriter) -> None:
+    """Persist actual worker messages through their supervisor event handlers."""
+    store = EventStore(session / ".cambium" / "events.db")
+
+    async def emit(kind: str, **payload: Any) -> None:
+        store.append(
+            {
+                "kind": kind,
+                "payload": payload,
+                "task_id": payload.get("task_id"),
+                "generation": payload.get("generation"),
+            }
+        )
+
+    runtime = cast(Any, SimpleNamespace(emit=emit))
+    state = cast(Any, SimpleNamespace(task_id="loop-agent", generation=1, turn=0))
+    try:
+        for message in writer.messages():
+            if message["type"] == "tool_event":
+                await _Runtime._handle_tool_or_pong_message(runtime, state, message)
+            elif message["type"] == "checkpoint":
+                await _Runtime._handle_checkpoint_message(runtime, state, message)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_failed_shell_diagnostics_survive_request_checkpoint_and_history(
+    tmp_path: Path, timeout: bool
+) -> None:
+    worktree = _make_worktree(tmp_path / "repo")
+    diagnostic = "FAILED test_add: expected2 got3"
+    (worktree / "check.py").write_text(
+        f"import sys,time\nprint({diagnostic!r}, flush=True)\n"
+        "print('assertion stderr detail', file=sys.stderr, flush=True)\n"
+        + ("time.sleep(5)\n" if timeout else "sys.exit(1)\n")
+    )
+    config = _agent_config(worktree, checkpoint_root=tmp_path / ".cambium/checkpoints")
+    router = _ScriptedRouter(
+        [
+            json.dumps(
+                {
+                    "name": "run_shell",
+                    "arguments": {"cmd": [sys.executable, "check.py"], "timeout_s": 1},
+                }
+            ),
+            '{"type":"finish","summary":"check failed","objective_met":false}',
+        ]
+    )
+    writer = _FakeWriter()
+    asyncio.run(_drive_loop(config, worktree, router, writer))
+    asyncio.run(_persist_loop_history(tmp_path, writer))
+
+    error = "run_shell timed out after 1s" if timeout else "run_shell exited with status 1"
+    checkpoint = (tmp_path / ".cambium/checkpoints/loop-agent/turn-001.json").read_text()
+    history = query_branch_history(tmp_path, {"action": "tool", "ref": "tool:loop-agent:1:1:0"})
+    transcript = query_branch_history(tmp_path, {"action": "transcript", "task_id": "loop-agent"})
+    for text in (json.dumps(router.prompts[1]), checkpoint, history, transcript):
+        assert diagnostic in text
+        assert "assertion stderr detail" in text
+        assert error in text
+    assert not list((tmp_path / ".cambium/spill").glob("*.txt"))
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_session_redactor_reaches_shell_spills_and_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parallel: bool
+) -> None:
+    worktree = _make_worktree(tmp_path / "repo")
+    monkeypatch.setenv("CAMBIUM_SESSION_ID", str(tmp_path))
+    marker = "SYNTHETIC-REGISTERED-ONLY-93827"
+    assert Redactor().redact(marker) == marker
+    redactor = Redactor(secret_values=[marker])
+    (worktree / "emit_check.py").write_text(
+        "import unittest\nclass Check(unittest.TestCase):\n"
+        f" def test_output(self):\n  print('head ' + {marker!r})\n"
+        f"  print('z'*18000)\n  print('tail ' + {marker!r})\n"
+    )
+    config = _agent_config(
+        worktree, checkpoint_root=tmp_path / ".cambium/checkpoints", redactor=redactor
+    )
+    call = {
+        "name": "run_shell",
+        "arguments": {
+            "cmd": [sys.executable, "-m", "unittest", "emit_check"],
+            "parallel": parallel,
+        },
+    }
+    writer = _FakeWriter()
+
+    class HistoryRouter(_ScriptedRouter):
+        async def call(
+            self,
+            tier: ProviderTier,
+            prompt: dict[str, Any],
+            *,
+            model: str | None = None,
+            budget_usd: float | None = None,
+            allow_model_substitution: bool = False,
+        ) -> _FakeCallResult:
+            if len(self.prompts) == 1:
+                await _persist_loop_history(tmp_path, writer)
+                # Legacy checkpoints may contain unredacted registered values.
+                path = tmp_path / ".cambium/checkpoints/loop-agent/turn-001.json"
+                payload = json.loads(path.read_text())
+                observation = next(
+                    message
+                    for message in payload["transcript"]
+                    if message["content"].startswith("tool run_shell")
+                )
+                observation["content"] = observation["content"].replace(
+                    "\n", f"\nlegacy evidence: {marker}\n", 1
+                )
+                path.write_text(json.dumps(payload))
+            return await super().call(
+                tier,
+                prompt,
+                model=model,
+                budget_usd=budget_usd,
+                allow_model_substitution=allow_model_substitution,
+            )
+
+    router = HistoryRouter(
+        [
+            json.dumps({"type": "tool_call", "calls": [call, call] if parallel else [call]}),
+            json.dumps(
+                {
+                    "name": "branch_history",
+                    "arguments": {"action": "tool", "ref": "tool:loop-agent:1:1:0"},
+                }
+            ),
+            '{"type":"finish","summary":"evidence retrieved","objective_met":true}',
+        ]
+    )
+    outcome = asyncio.run(_drive_loop(config, worktree, router, writer))
+
+    assert outcome["status"] == "succeeded", outcome
+    artifacts = list((tmp_path / ".cambium/spill").glob("*.txt"))
+    assert len(artifacts) == (2 if parallel else 1)
+    for artifact in artifacts:
+        raw = artifact.read_bytes()
+        assert marker.encode() not in raw
+        assert b"head ***" in raw and b"tail ***" in raw
+    for prompt in router.prompts[1:]:
+        assert marker not in json.dumps(prompt)
+    history_observation = next(
+        message["content"]
+        for message in router.prompts[2]["messages"]
+        if message["content"].startswith("tool branch_history")
+    )
+    assert "tool branch_history ok=True" in history_observation
+    assert "legacy evidence: ***" in history_observation
+    assert "tool_output_artifact:" in history_observation
 
 
 def test_provider_boundary_degradation_is_emitted_and_fails_on_three_consecutive_errors(
