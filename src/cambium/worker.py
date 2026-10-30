@@ -789,6 +789,12 @@ _USAGE_COUNT_FIELDS = frozenset(
         "cached_tokens",
     }
 )
+# Per-call provider evidence can express disjoint input/cache buckets. Keep
+# these counters without folding them into existing budget/cumulative aliases.
+_USAGE_EVIDENCE_COUNT_FIELDS = _USAGE_COUNT_FIELDS | {
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+}
 _DIFFUNDO_OPTIONS = frozenset(
     {
         "call_budget_s",
@@ -2140,7 +2146,7 @@ def _usage_counts(usage: dict[str, Any] | None) -> dict[str, int | float]:
     return {
         key: value
         for key, value in usage.items()
-        if key in _USAGE_COUNT_FIELDS and _valid_usage_count(value)
+        if key in _USAGE_EVIDENCE_COUNT_FIELDS and _valid_usage_count(value)
     }
 
 
@@ -2505,7 +2511,7 @@ def _accumulate_usage(cumulative: dict[str, int], usage: dict[str, Any] | None) 
     if _invalid_usage_fields(usage):
         return cumulative
     for key, value in _usage_counts(usage).items():
-        if key == "total_tokens":
+        if key not in _USAGE_COUNT_FIELDS or key == "total_tokens":
             continue
         cumulative[key] = cumulative.get(key, 0) + int(value)
     total = _usage_total(usage)

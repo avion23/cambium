@@ -1475,7 +1475,7 @@ def _invalid_usage_event_fields(msg: dict[str, Any]) -> list[str]:
     if "usage" in msg and (
         not isinstance(usage, dict)
         or any(
-            key not in _PROVIDER_METADATA_USAGE_FIELDS or not _valid_usage_count(value)
+            key not in _USAGE_EVENT_COUNT_FIELDS or not _valid_usage_count(value)
             for key, value in usage.items()
         )
     ):
@@ -1822,6 +1822,10 @@ _PROVIDER_METADATA_USAGE_FIELDS = frozenset(
         "cached_tokens",
     }
 )
+_USAGE_EVENT_COUNT_FIELDS = _PROVIDER_METADATA_USAGE_FIELDS | {
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+}
 
 
 def _valid_usage_count(value: Any) -> bool:
