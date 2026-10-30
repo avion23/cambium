@@ -3317,7 +3317,9 @@ def _build_agent_prompt(
 
 
 def _tool_observation(name: str, result: ToolResult) -> str:
-    body = result.output if result.ok else (result.error or result.output or "")
+    body = result.output
+    if not result.ok and result.error:
+        body = f"{result.error}\n{body}" if body else result.error
     return _bounded_text(f"tool {name} ok={result.ok}\n{body}", MAX_OBSERVATION_BYTES)
 
 
