@@ -4331,6 +4331,7 @@ class _Runtime:
         return {
             "checkpoint_ref": checkpoint_ref,
             "epoch": turn,
+            "child_ids": [],
             "child_results": [],
             "child_results_truncated": False,
             "workspace_changed": False,
