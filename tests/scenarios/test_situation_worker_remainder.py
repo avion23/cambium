@@ -1,8 +1,9 @@
 """Regression tests for the Phase 2 worker SituationFrame remainder slice.
 
 Covers three worker.py behaviors end to end:
-1. a summary-only epoch checkpoint restores the real admitted child branch IDs
-   from checkpoint metadata after the delegate actions were summarized away;
+1. a summary-only epoch checkpoint resumes with the real admitted child
+   branch IDs carried by the supervisor's resume payload after the delegate
+   actions were summarized away;
 2. a resumed non-summary epoch checkpoint projects correct raw-tail
    message/byte metrics from the ``partition_summary_trunk`` remainder;
 3. a redacted SituationFrame header digest matches the frame bytes actually
@@ -21,6 +22,8 @@ import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+
+import pytest
 
 from cambium import worker
 from cambium.diffundo import ProviderTier
@@ -165,6 +168,33 @@ def _child_result(child_task_id: str) -> dict[str, Any]:
     }
 
 
+def test_resume_events_attribute_results_by_payload_identity() -> None:
+    """Resume attribution follows supervisor admission, never proposal order.
+
+    Only ``child-b`` was admitted; its envelope must land under ``child-b``
+    even when the transcript held an earlier proposal for another branch,
+    and a result beyond the admitted ids fails loudly instead of inventing
+    a fallback identity.
+    """
+    config = SimpleNamespace(task_id="parent")
+    envelope = _child_result("child-b")
+
+    events: list[dict[str, Any]] = []
+    worker._append_resume_situation_events(events, config, [envelope], ["child-b"])
+
+    assert [(event["kind"], event["task_id"]) for event in events] == [
+        ("child_admitted", "parent"),
+        ("child_result", "child-b"),
+    ]
+    assert events[0]["payload"]["child_task_id"] == "child-b"
+    assert not any("resume-child" in json.dumps(event) for event in events)
+
+    with pytest.raises(worker.ContextForkError, match="exceed admitted"):
+        worker._append_resume_situation_events(
+            [], config, [envelope, envelope], ["child-b"]
+        )
+
+
 def test_summary_only_resume_restores_admitted_child_branch_ids(tmp_path: Path) -> None:
     """Post-delegation summary checkpoint resumes with the real admitted branch ID.
 
@@ -223,6 +253,7 @@ def test_summary_only_resume_restores_admitted_child_branch_ids(tmp_path: Path) 
         resume={
             "checkpoint_ref": checkpoint.checkpoint_ref,
             "epoch": checkpoint.epoch,
+            "child_ids": [admitted_branch_id],
             "child_results": [_child_result(admitted_branch_id)],
             "child_results_truncated": False,
             "rejection_feedback": None,

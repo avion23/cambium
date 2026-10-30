@@ -202,6 +202,7 @@ def test_resume_at_turn_two_restores_no_progress_history(tmp_path: Path) -> None
         resume={
             "checkpoint_ref": checkpoint.checkpoint_ref,
             "epoch": checkpoint.epoch,
+            "child_ids": [],
             "child_results": [],
             "child_results_truncated": False,
             "rejection_feedback": None,

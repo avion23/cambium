@@ -319,6 +319,7 @@ def test_validate_resume_strict() -> None:
     payload = {
         "checkpoint_ref": _REF,
         "epoch": 1,
+        "child_ids": ["child-a"],
         "child_results": [_strict_child_envelope()],
         "child_results_truncated": False,
         "rejection_feedback": None,
@@ -327,6 +328,8 @@ def test_validate_resume_strict() -> None:
     assert worker._validate_resume(payload) == payload
     assert worker._validate_resume(None) is None
 
+    with pytest.raises(ContextForkError, match="missing keys"):
+        worker._validate_resume({k: v for k, v in payload.items() if k != "child_ids"})
     with pytest.raises(ContextForkError, match="unknown keys"):
         worker._validate_resume({**payload, "transcript": []})
     with pytest.raises(ContextForkError, match="epoch"):
@@ -339,6 +342,14 @@ def test_validate_resume_strict() -> None:
         worker._validate_resume({**payload, "child_results": [{}] * 100})
     with pytest.raises(ContextForkError, match="not a strict envelope"):
         worker._validate_resume({**payload, "child_results": [{"status": "succeeded"}]})
+    with pytest.raises(ContextForkError, match="child_ids"):
+        worker._validate_resume({**payload, "child_ids": "x"})
+    with pytest.raises(ContextForkError, match="child_ids"):
+        worker._validate_resume({**payload, "child_ids": ["ok", ""]})
+    with pytest.raises(ContextForkError, match="cover every child result"):
+        worker._validate_resume({**payload, "child_ids": []})
+    with pytest.raises(ContextForkError, match="item cap"):
+        worker._validate_resume({**payload, "child_ids": ["a"] * 100})
     with pytest.raises(ContextForkError, match="child_results_truncated"):
         worker._validate_resume({**payload, "child_results_truncated": "yes"})
     bounded_feedback = "Delegation feedback: all 2 children were rejected." + "x" * (
@@ -712,6 +723,7 @@ def test_resume_seeds_transcript_and_usage_epoch(tmp_path: Path) -> None:
         resume={
             "checkpoint_ref": checkpoint.checkpoint_ref,
             "epoch": checkpoint.epoch,
+            "child_ids": ["child-a"],
             "child_results": [_strict_child_envelope()],
             "child_results_truncated": False,
             "rejection_feedback": None,
@@ -754,6 +766,7 @@ def test_resume_rejection_feedback_reaches_parent_context_once(tmp_path: Path) -
         resume={
             "checkpoint_ref": checkpoint.checkpoint_ref,
             "epoch": checkpoint.epoch,
+            "child_ids": [],
             "child_results": [],
             "child_results_truncated": False,
             "workspace_changed": False,
@@ -788,6 +801,7 @@ def test_resume_without_rejection_feedback_adds_no_correction(tmp_path: Path) ->
         resume={
             "checkpoint_ref": checkpoint.checkpoint_ref,
             "epoch": checkpoint.epoch,
+            "child_ids": [],
             "child_results": [],
             "child_results_truncated": False,
             "workspace_changed": False,
@@ -827,6 +841,7 @@ def test_resume_continuation_guard_preserves_checkpoint_prefix(
         resume={
             "checkpoint_ref": checkpoint.checkpoint_ref,
             "epoch": checkpoint.epoch,
+            "child_ids": ["child-a"],
             "child_results": [_strict_child_envelope()],
             "child_results_truncated": False,
             "rejection_feedback": None,
@@ -885,6 +900,7 @@ def test_resume_missing_checkpoint_fails_closed(tmp_path: Path) -> None:
         resume={
             "checkpoint_ref": "epoch-agent/epoch-001-missing.json",
             "epoch": 1,
+            "child_ids": [],
             "child_results": [],
             "child_results_truncated": False,
             "rejection_feedback": None,
@@ -910,6 +926,7 @@ def test_rolling_compact_fold_advances_epoch_and_preserves_head(
     resume = {
         "checkpoint_ref": checkpoint.checkpoint_ref,
         "epoch": checkpoint.epoch,
+        "child_ids": ["child-a", "child-b"],
         "child_results": [
             _strict_child_envelope(summary="a" * 140),
             _strict_child_envelope(summary="b" * 140),
@@ -976,6 +993,7 @@ def test_rolling_compact_fold_advances_epoch_and_preserves_head(
         resume={
             "checkpoint_ref": folded.checkpoint_ref,
             "epoch": folded.epoch,
+            "child_ids": [],
             "child_results": [],
             "child_results_truncated": False,
             "rejection_feedback": None,
@@ -1000,6 +1018,7 @@ def test_rolling_compact_does_not_refold_below_high(
     resume = {
         "checkpoint_ref": checkpoint.checkpoint_ref,
         "epoch": checkpoint.epoch,
+        "child_ids": ["child-a", "child-b"],
         "child_results": [
             _strict_child_envelope(summary="a" * 500),
             _strict_child_envelope(summary="b" * 500),
@@ -1052,6 +1071,7 @@ def test_rolling_compact_failure_is_fail_closed_and_preserves_checkpoint(
     resume = {
         "checkpoint_ref": checkpoint.checkpoint_ref,
         "epoch": checkpoint.epoch,
+        "child_ids": ["child-a", "child-b"],
         "child_results": [_strict_child_envelope(summary="x" * 300)] * 2,
         "child_results_truncated": False,
         "rejection_feedback": None,
@@ -1109,6 +1129,7 @@ def test_rolling_compact_internal_opt_out_keeps_existing_epoch_path(
     resume = {
         "checkpoint_ref": checkpoint.checkpoint_ref,
         "epoch": checkpoint.epoch,
+        "child_ids": ["child-a", "child-b"],
         "child_results": [_strict_child_envelope(summary="x" * 300)] * 2,
         "child_results_truncated": False,
         "rejection_feedback": None,
@@ -1381,6 +1402,7 @@ def test_redacted_resume_fails_without_seeding_transcript(tmp_path: Path) -> Non
         resume={
             "checkpoint_ref": checkpoint.checkpoint_ref,
             "epoch": checkpoint.epoch,
+            "child_ids": ["child-a"],
             "child_results": [_strict_child_envelope()],
             "child_results_truncated": False,
             "rejection_feedback": None,
@@ -1610,6 +1632,7 @@ def test_child_results_for_resume_order_and_synthesis(tmp_path: Path) -> None:
     )
     assert payload["checkpoint_ref"] == "ref"
     assert payload["epoch"] == 2
+    assert payload["child_ids"] == ["c1", "c2"]
     assert payload["child_results_truncated"] is False
     assert len(payload["child_results"]) == 2
     assert payload["child_results"][0]["status"] == "failed"
@@ -1624,6 +1647,7 @@ def test_child_results_for_resume_order_and_synthesis(tmp_path: Path) -> None:
     )
     assert many["child_results_truncated"] is True
     assert len(many["child_results"]) == worker.MAX_ENVELOPE_ITEMS
+    assert many["child_ids"] == [f"c{i}" for i in range(worker.MAX_ENVELOPE_ITEMS)]
 
 
 # ---------------------------------------------------------------------------

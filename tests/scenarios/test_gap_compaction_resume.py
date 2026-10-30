@@ -223,6 +223,7 @@ def test_compaction_deferral_count_survives_generation_boundary(tmp_path: Path) 
         resume={
             "checkpoint_ref": f"{first_config.task_id}/turn-001.json",
             "epoch": 1,
+            "child_ids": [],
             "child_results": [],
             "child_results_truncated": False,
             "rejection_feedback": None,

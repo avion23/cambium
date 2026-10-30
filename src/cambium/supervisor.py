@@ -5155,7 +5155,10 @@ class _Runtime:
     ) -> dict[str, Any]:
         """One bounded resume payload: every admitted child's strict envelope.
 
-        Children are ordered by admission (deterministic); a child with no
+        Children are ordered by admission (deterministic); ``child_ids``
+        carries those admitted identities parallel to ``child_results`` (same
+        order, same truncation) so the worker attributes each envelope by
+        admission, never by proposal order. A child with no
         terminal envelope yet synthesizes a bounded failure envelope so the
         resume never blocks on a missing result. Every envelope is normalized
         to the strict parent-envelope caps (the worker re-validates each
@@ -5165,6 +5168,7 @@ class _Runtime:
         correction for a fully-rejected delegate batch (None otherwise).
         """
         child_results: list[dict[str, Any]] = []
+        emitted_child_ids: list[str] = []
         truncated = False
         workspace_changed = False
         for child_id in child_ids:
@@ -5201,9 +5205,11 @@ class _Runtime:
                 truncated = True
                 continue
             child_results.append(_bounded_resume_envelope(envelope))
+            emitted_child_ids.append(child_id)
         return {
             "checkpoint_ref": checkpoint_ref,
             "epoch": epoch,
+            "child_ids": emitted_child_ids,
             "child_results": child_results,
             "child_results_truncated": truncated,
             "workspace_changed": workspace_changed,

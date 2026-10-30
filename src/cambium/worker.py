@@ -471,6 +471,7 @@ _RESUME_KEYS = frozenset(
     {
         "checkpoint_ref",
         "epoch",
+        "child_ids",
         "child_results",
         "child_results_truncated",
         "workspace_changed",
@@ -723,6 +724,18 @@ def _validate_resume(value: Any) -> dict[str, Any] | None:
         if validated is None:
             raise ContextForkError(f"resume 'child_results[{index}]' must be a strict envelope")
         validated_results.append(validated)
+    child_ids = value.get("child_ids")
+    if not isinstance(child_ids, list):
+        raise ContextForkError("resume 'child_ids' must be a list")
+    if len(child_ids) > MAX_ENVELOPE_ITEMS:
+        raise ContextForkError("resume 'child_ids' exceeds the item cap")
+    for index, child_id in enumerate(child_ids):
+        if not isinstance(child_id, str) or not child_id:
+            raise ContextForkError(
+                f"resume 'child_ids[{index}]' must be a non-empty string"
+            )
+    if len(child_ids) < len(validated_results):
+        raise ContextForkError("resume 'child_ids' must cover every child result")
     truncated = value.get("child_results_truncated")
     if type(truncated) is not bool:
         raise ContextForkError("resume 'child_results_truncated' must be a boolean")
@@ -742,6 +755,7 @@ def _validate_resume(value: Any) -> dict[str, Any] | None:
     return {
         "checkpoint_ref": checkpoint_ref,
         "epoch": epoch,
+        "child_ids": child_ids,
         "child_results": validated_results,
         "child_results_truncated": truncated,
         "workspace_changed": workspace_changed,
@@ -4069,7 +4083,11 @@ def _initial_situation_events(
 
 
 def _resume_child_task_ids(messages: Sequence[Mapping[str, Any]]) -> list[str]:
-    """Recover admitted child identities from the immutable delegate actions."""
+    """Recover proposed child identities from the immutable delegate actions.
+
+    The supervisor owns admission; these transcript-derived identities only
+    seed checkpoint bookkeeping and never attribute resume results.
+    """
     child_ids: list[str] = []
     for message in messages:
         if message.get("role") != "assistant" or not isinstance(message.get("content"), str):
@@ -4092,17 +4110,21 @@ def _append_resume_situation_events(
     events: list[dict[str, Any]],
     config: AgentConfig,
     child_results: Sequence[Mapping[str, Any]],
-    checkpoint_messages: Sequence[Mapping[str, Any]],
-    admitted_child_task_ids: Sequence[str] = (),
+    admitted_child_task_ids: Sequence[str],
 ) -> None:
-    """Project bounded resume results into the local child-state event prefix."""
-    child_ids = list(admitted_child_task_ids) or _resume_child_task_ids(checkpoint_messages)
+    """Project bounded resume results into the local child-state event prefix.
+
+    The supervisor owns admission identity: ``admitted_child_task_ids``
+    arrives in the resume payload parallel to ``child_results``, and each
+    result is attributed to the admitted child at the same index. A result
+    beyond the admitted ids is a producer bug and fails loudly instead of
+    inventing a fallback identity.
+    """
+    child_ids = list(admitted_child_task_ids)
+    if len(child_ids) < len(child_results):
+        raise ContextForkError("resume child results exceed admitted child ids")
     for index, child_result in enumerate(child_results):
-        child_id = (
-            child_ids[index]
-            if index < len(child_ids)
-            else f"{config.task_id}:resume-child-{index + 1}"
-        )
+        child_id = child_ids[index]
         _append_situation_event(
             events,
             "child_admitted",
@@ -6940,7 +6962,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 situation_events,
                 config,
                 resume["child_results"],
-                transcript,
+                resume["child_ids"],
             )
             for child_result in resume["child_results"]:
                 transcript.append({"role": "user", "content": _child_result_lines(child_result)})
@@ -7018,8 +7040,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
             situation_events,
             config,
             resume["child_results"],
-            resume_checkpoint.full_messages,
-            resume_checkpoint.admitted_child_task_ids,
+            resume["child_ids"],
         )
     required_context_mode = config.required_context_mode
     # A resumed task has already loaded its own checkpoint.  The supervisor

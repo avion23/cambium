@@ -492,6 +492,7 @@ def test_turn_resume_fallback_note_survives_delegate_checkpoint(tmp_path: Path) 
         {
             "checkpoint_ref": "loop-agent/turn-001.json",
             "epoch": 1,
+            "child_ids": [],
             "child_results": [],
             "child_results_truncated": False,
             "workspace_changed": False,
@@ -717,6 +718,7 @@ def test_semantic_delegate_fold_failure_does_not_suspend_stale_checkpoint(
         resume={
             "checkpoint_ref": prior_checkpoint.checkpoint_ref,
             "epoch": prior_checkpoint.epoch,
+            "child_ids": [],
             "child_results": [],
             "child_results_truncated": False,
             "rejection_feedback": None,
@@ -1667,6 +1669,7 @@ def test_turn_checkpoint_restart_preserves_no_progress_streak(
         {
             "checkpoint_ref": "loop-agent/turn-002.json",
             "epoch": 2,
+            "child_ids": [],
             "child_results": [],
             "child_results_truncated": False,
             "workspace_changed": False,
