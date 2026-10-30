@@ -239,7 +239,7 @@ def test_success_reason_is_advisory_not_cancellation(tmp_path: Path) -> None:
     assert result.failure_reason is None
 
 
-@pytest.mark.parametrize("score", [1.5, float("nan")])
+@pytest.mark.parametrize("score", [1.5, float("nan"), float("inf")])
 def test_metric_score_out_of_contract_range_is_rejected(tmp_path: Path, score: float) -> None:
     with pytest.raises(ValueError):
         _root(tmp_path, status="succeeded", metric_score=score)
