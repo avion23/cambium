@@ -4013,7 +4013,7 @@ class _Runtime:
         return result.stdout.strip() or None
 
     async def _git_diff_bytes(self, worktree: Path, base_commit: str) -> bytes:
-        """Return the raw tracked diff used by salvage artifacts."""
+        """Return tracked and untracked non-cache edits for salvage artifacts."""
         result = await asyncio.to_thread(
             subprocess.run,
             [
@@ -4033,7 +4033,39 @@ class _Runtime:
         )
         if result.returncode != 0:
             raise WorktreeRecoveryError(f"git diff failed during salvage (rc={result.returncode})")
-        return result.stdout
+        diffs = [result.stdout]
+        untracked = await self._git(
+            worktree, "ls-files", "--others", "--exclude-standard", "-z", check=False
+        )
+        if untracked.returncode != 0:
+            raise WorktreeRecoveryError("git ls-files failed during salvage")
+        for path in untracked.stdout.split("\0"):
+            if not path or _status_line_is_fence(f"?? {path}"):
+                continue
+            added = await asyncio.to_thread(
+                subprocess.run,
+                [
+                    "git",
+                    "diff",
+                    "--no-index",
+                    "--no-ext-diff",
+                    "--no-color",
+                    "--binary",
+                    "--",
+                    "/dev/null",
+                    path,
+                ],
+                cwd=worktree,
+                capture_output=True,
+                env=_strip_sensitive_env(scrub_environment(), worktree=worktree),
+                start_new_session=True,
+            )
+            if added.returncode not in {0, 1}:
+                raise WorktreeRecoveryError(
+                    f"git diff failed during untracked salvage (rc={added.returncode})"
+                )
+            diffs.append(added.stdout)
+        return b"".join(diffs)
 
     async def _snapshot_primary_worktree(self, repo: Path) -> dict[str, Any] | None:
         """Capture caller-owned primary-main state before ref publication."""

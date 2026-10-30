@@ -33,8 +33,6 @@ _CACHE_ARTIFACT_COMPONENTS = frozenset(
         ".coverage",
         ".cache",
         ".venv",
-        ".mise",
-        ".python-version",
     }
 )
 
