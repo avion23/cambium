@@ -28,10 +28,18 @@ def test_queued_tui_prompts_run_as_successive_turns(monkeypatch, tmp_path: Path)
     calls: list[tuple[Path, dict, dict]] = []
 
     async def fake_run_plan(session_dir, plan, on_event=None, **kwargs):
-        del on_event
         calls.append((Path(session_dir), plan, kwargs))
         if len(calls) == 1:
             await asyncio.sleep(0.1)
+        assert on_event is not None
+        prompt = plan["tasks"][0]["task"]
+        on_event(
+            {
+                "kind": "tool_output_delta",
+                "task_id": plan["tasks"][0]["task_id"],
+                "payload": {"tool": "read_batch", "delta": f"event-for-{prompt}\n"},
+            }
+        )
         return PlanResult(
             tuple(
                 TaskResult(task_id=task["task_id"], status="succeeded", exit_code=0)
@@ -66,3 +74,7 @@ def test_queued_tui_prompts_run_as_successive_turns(monkeypatch, tmp_path: Path)
         "turn-0003",
     ]
     assert all(kwargs["max_concurrent_tasks"] == 2 for _session, _plan, kwargs in calls)
+    rendered = output.getvalue()
+    assert "event-for-first" in rendered
+    assert "event-for-second" in rendered
+    assert "event-for-third" in rendered

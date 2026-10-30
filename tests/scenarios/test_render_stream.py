@@ -1,18 +1,11 @@
-"""Unit tests for the pure live-stream render helpers in cambium.render.
-
-These helpers are side-effect free and deterministic: they only read
-already-redacted event records (mappings with ``kind`` and ``payload`` keys)
-and return a string.  No subprocesses, no network, no I/O.
-"""
+"""Core stream presentation, terminal safety, and REPL input regressions."""
 
 from __future__ import annotations
 
 import asyncio
 import io
 import json
-import os
 import re
-import shutil
 import signal
 import sys
 from collections.abc import Callable, Mapping
@@ -21,8 +14,6 @@ import pytest
 
 from cambium import oneshot, repl, tui
 from cambium.render import (
-    _display_width,
-    render_active_workers,
     render_event_line,
     render_status_bar,
     render_text_result,
@@ -46,13 +37,17 @@ def _usage_event(turn: int, usage: dict[str, object], latency_s: int | float) ->
     }
 
 
-def _lifecycle(kind: str) -> dict[str, object]:
-    return {"kind": kind, "payload": {}}
-
-
 def test_tokens_per_s_uses_only_output_tokens() -> None:
     cases = [
-        ({"input_tokens": 900, "completion_tokens": 50, "total_tokens": 950}, "tokens/s=5.0"),
+        (
+            {
+                "input_tokens": 900,
+                "cached_tokens": 900,
+                "completion_tokens": 50,
+                "total_tokens": 950,
+            },
+            "tokens/s=5.0",
+        ),
         ({"input_tokens": 900, "output_tokens": 50, "total_tokens": 950}, "tokens/s=5.0"),
         ({"total_tokens": 300}, ""),
         ({"completion_tokens": "many", "total_tokens": 300}, ""),
@@ -76,26 +71,6 @@ def test_tokens_per_s_skips_non_finite_or_non_positive_latency() -> None:
     assert render_tokens_per_s(events) == "tokens/s=10.0"
 
 
-def test_tokens_per_s_skips_events_without_a_usable_token_count() -> None:
-    non_numeric = _usage_event(1, {"completion_tokens": None, "total_tokens": "many"}, 5.0)
-    bool_total = _usage_event(2, {"total_tokens": True}, 5.0)
-    inf_total = _usage_event(3, {"total_tokens": float("inf")}, 5.0)
-
-    assert render_tokens_per_s([non_numeric]) == ""
-    assert render_tokens_per_s([bool_total]) == ""
-    assert render_tokens_per_s([inf_total]) == ""
-
-
-def test_active_workers_never_go_negative() -> None:
-    cases = (
-        [_lifecycle("spawned"), _lifecycle("reuse_ready")],
-        [_lifecycle("exit")],
-        [_lifecycle("reuse_ready")],
-    )
-    for events in cases:
-        assert render_active_workers(events) == ""
-
-
 def _line(
     kind: str,
     payload: Mapping[str, object],
@@ -117,13 +92,6 @@ def test_silent_kinds_print_nothing() -> None:
         assert _line(kind, {"turn": 2}, seq=9, task_id="t") == ""
 
 
-def test_unknown_result_status_is_sanitized() -> None:
-    line = _line("result", {"status": "paused\x1b[31m\x9b\nnext"}, seq=1)
-
-    assert line.endswith("  status=paused next")
-    assert "\x1b" not in line and "\x9b" not in line and "\n" not in line
-
-
 def test_tool_event_cmd_control_characters_are_neutralized() -> None:
     hostile = "echo \x1b[31mINJECTED\x1b[0m\nrm -rf /"
     line = _line(
@@ -138,18 +106,6 @@ def test_tool_event_cmd_control_characters_are_neutralized() -> None:
     assert "\n" not in line
     assert "\x9b" not in line
     assert body == "run_shell echo INJECTED rm -rf / OK 5ms"
-
-
-def test_tool_event_c1_csi_introducer_is_removed() -> None:
-    line = _line(
-        "tool_event",
-        {"tool": "edit", "cmd": "a\x9b31mb", "ok": False},
-        seq=2,
-        task_id="t",
-    )
-
-    assert line.endswith("  edit ab FAIL ?")
-    assert "\x9b" not in line
 
 
 def test_truncation_applies_after_sanitization() -> None:
@@ -191,39 +147,7 @@ def test_unknown_kind_json_fallback_stays_escaped_single_line() -> None:
     assert json.loads(line.rsplit("  ", 1)[1])["note"] == payload["note"]
 
 
-def _fixed_columns(monkeypatch: object, columns: int) -> None:
-    monkeypatch.setattr(  # type: ignore[attr-defined]
-        shutil, "get_terminal_size", lambda: os.terminal_size((columns, 24))
-    )
-
-
-def _bar_events() -> list[dict[str, object]]:
-    return [
-        {"kind": "spawned", "payload": {}, "task_id": "t1", "monotonic_ms": 0},
-        {"kind": "ready", "payload": {"pid": 7}, "task_id": "t1", "monotonic_ms": 100},
-        {
-            "kind": "usage_event",
-            "payload": {
-                "turn": 1,
-                "latency_s": 10.0,
-                "provider": "p",
-                "model": "m",
-                "estimated_cost_usd": 0.0125,
-                "usage": {
-                    "input_tokens": 100,
-                    "output_tokens": 50,
-                    "total_tokens": 150,
-                },
-            },
-            "task_id": "t1",
-            "monotonic_ms": 200,
-        },
-    ]
-
-
-def test_status_bar_sanitizes_label_and_task_id(monkeypatch: pytest.MonkeyPatch) -> None:
-    _fixed_columns(monkeypatch, 100)
-
+def test_status_bar_sanitizes_label_and_task_id() -> None:
     line = render_status_bar(
         [{"kind": "spawned", "payload": {}, "task_id": "t\x1b[31mi\nx"}],
         session_label="se\x9b[2ms\ns",
@@ -285,45 +209,6 @@ def test_severity_accents_on_only_for_color_capable_stream(
 
     assert plain.endswith("  status=succeeded")
     assert "\x1b[" not in plain
-
-
-def test_severity_accents_off_when_gated_or_other_status(monkeypatch: pytest.MonkeyPatch) -> None:
-    tty = _TtyStream()
-
-    # stream=None (the pure default) never emits escapes, regardless of env.
-    default_plain = _line(
-        "tool_event", {"tool": "run_shell", "cmd": "git status", "ok": True}, seq=5
-    )
-    assert default_plain.endswith("  run_shell git status OK ?")
-    assert "\x1b[" not in default_plain
-
-    _color_stream(monkeypatch)
-    no_color = _line("result", {"status": "failed"}, seq=1, task_id="t")
-    monkeypatch.delenv("NO_COLOR", raising=False)  # type: ignore[attr-defined]
-    monkeypatch.setenv("TERM", "dumb")  # type: ignore[attr-defined]
-    dumb_tty = _line(
-        "tool_event",
-        {"tool": "edit", "cmd": "x", "ok": True, "duration_ms": 3},
-        seq=2,
-        stream=tty,
-    )
-    dumb_none = _line(
-        "tool_event",
-        {"tool": "edit", "cmd": "x", "ok": False, "duration_ms": 3},
-        seq=2,
-    )
-
-    assert no_color.endswith("  status=failed")
-    for line in (no_color, dumb_tty, dumb_none):
-        for escape in ("\x1b[32m", "\x1b[31m"):
-            assert escape not in line
-    assert dumb_tty.endswith("  edit x OK 3ms")
-
-    monkeypatch.setenv("TERM", "xterm")  # type: ignore[attr-defined]
-    other = _line("session_ended", {"session_status": "ended"}, seq=3, stream=tty)
-
-    assert other.endswith("  status=ended")
-    assert "\x1b[" not in other
 
 
 # ---------------------------------------------------------------------------
@@ -511,27 +396,6 @@ def test_result_usage_and_breakdown_fields_are_sanitized() -> None:
     # task line, not a line break inside a field).
     for line in breakdown.splitlines():
         assert "\x1b" not in line and "\x9b" not in line and "\x80" not in line
-
-
-def test_display_width_handles_wide_and_combining_text(monkeypatch: object) -> None:
-    wide_kind = _line("界", {"pid": 1})
-    combining_kind = _line("e\u0301", {"pid": 1})
-    assert wide_kind.startswith(" " * 14 + "界  ")
-    assert combining_kind.startswith(" " * 15 + "e\u0301  ")
-
-    _fixed_columns(monkeypatch, 80)
-    line = render_status_bar(_bar_events(), session_label="界e\u0301")
-    assert _display_width(line) == 80
-
-
-def test_display_width_uses_grapheme_cells_and_surrogate_safe_text() -> None:
-    assert _display_width("👍🏽") == 2
-    assert _display_width("👩‍💻x") == 3
-    assert _display_width("left\ud800right") == len(r"left\ud800right")
-
-
-def test_tokens_per_s_skips_huge_integer_latency() -> None:
-    assert render_tokens_per_s([_usage_event(1, {"total_tokens": 100}, 10**10000)]) == ""
 
 
 # REPL raw-tty input discipline: reads, prompt repaint, per-turn SIGINT

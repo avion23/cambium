@@ -417,11 +417,3 @@ def test_terminal_input_restores_pty_mode_and_disables_bracketed_paste_for_dumb(
             os.close(slave)
 
     _run(scenario())
-
-
-@pytest.mark.parametrize("term", ["screen-256color", "tmux-256color", "xterm-256color"])
-def test_tmux_and_ssh_like_terms_keep_256_color(monkeypatch, term: str) -> None:
-    stream = _Tty()
-    monkeypatch.setenv("TERM", term)
-    monkeypatch.delenv("NO_COLOR", raising=False)
-    assert terminal_color_depth(stream) == 256

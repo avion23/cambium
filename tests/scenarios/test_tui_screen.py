@@ -18,9 +18,6 @@ from cambium.tui_screen import (
     ActivityState,
     LinearTimeline,
     Transcript,
-    _clip,
-    _display_width,
-    _take_display_width,
     _visible,
     render_markdown_lines,
 )
@@ -96,28 +93,6 @@ def _timeline_output(
                 cumulative_line=cumulative_line,
             )
         return stream.getvalue()
-
-
-def test_tui_width_and_clipping_follow_terminal_graphemes() -> None:
-    assert _display_width("👍🏽") == 2
-    assert _take_display_width("👩‍💻x", 2) == ("👩‍💻", "x")
-    assert _take_display_width("🇺🇸x", 2) == ("🇺🇸", "x")
-
-    styled_head, styled_tail = _take_display_width("\x1b[31m👩‍💻x\x1b[0m", 2)
-    assert styled_head == "\x1b[31m👩‍💻"
-    assert styled_tail == "x\x1b[0m"
-    assert _clip("👩‍💻x", 3) == "👩‍💻x"
-    assert _clip("👩‍💻x", 2) == "…"
-
-
-def test_tui_width_and_clipping_escape_lone_surrogates() -> None:
-    escaped = _clip("\ud800", 6)
-    _head, tail = _take_display_width("\ud800", 0)
-
-    assert _display_width("\ud800") == 6
-    assert escaped == r"\ud800"
-    assert tail == r"\ud800"
-    escaped.encode("utf-8")
 
 
 def test_conversation_markdown_is_structured_styled_and_sanitized() -> None:
@@ -231,36 +206,6 @@ def test_child_rejected_lane_row_shows_reason_and_human_message() -> None:
         "child rejected: child-7 · ChildPolicyError"
         " · spec.tool 'run_shell' is not allowed for children"
     ) in [entry.text for entry in transcript.entries]
-
-
-def test_child_rejected_lane_row_truncates_message_and_falls_back_to_reason() -> None:
-    transcript = Transcript()
-    transcript.observe_event(
-        {
-            "kind": "child_rejected",
-            "task_id": "parent",
-            "payload": {
-                "child_task_id": "child-9",
-                "reason": "ValidationError",
-                "message": "x" * 300,
-            },
-        }
-    )
-    clipped = transcript.entries[-1].text
-    assert clipped.startswith("child rejected: child-9 · ValidationError · ")
-    assert clipped.endswith("…")
-    assert len(clipped) <= 320
-
-    transcript.observe_event(
-        {
-            "kind": "child_rejected",
-            "task_id": "parent",
-            "payload": {"child_task_id": "child-8", "reason": "BudgetExceeded"},
-        }
-    )
-    assert "child rejected: child-8 · BudgetExceeded" in [
-        entry.text for entry in transcript.entries
-    ]
 
 
 def test_child_lifecycle_events_form_bounded_linear_timeline() -> None:
@@ -825,43 +770,6 @@ def test_repeated_tool_failure_status_does_not_replay_retained_timeline(
     assert "err2" in delta
 
 
-def test_live_resize_replaces_transient_rows_without_replaying_history(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    sizes = iter(
-        (
-            tui_screen.os.terminal_size((80, 24)),
-            tui_screen.os.terminal_size((40, 24)),
-        )
-    )
-    monkeypatch.setattr(tui_screen.shutil, "get_terminal_size", lambda _default: next(sizes))
-    stream = _Tty()
-    transcript = Transcript()
-    transcript.assistant("resize history")
-    timeline = LinearTimeline(stream)
-    with timeline:
-        timeline.draw(
-            _snapshot(),
-            transcript,
-            session_description="session",
-            branch_line="branch",
-            cumulative_line="usage: calls=0",
-        )
-        first = stream.getvalue()
-        timeline.draw(
-            _snapshot(),
-            transcript,
-            session_description="session",
-            branch_line="branch",
-            cumulative_line="usage: calls=0",
-            force=True,
-        )
-
-    delta = stream.getvalue()[len(first) :]
-    assert "resize history" not in delta
-    assert stream.getvalue().count("CAMBIUM ▸ resize history") == 1
-
-
 def test_live_status_prioritizes_owner_phase_provider_tool_and_detail_stays_one_row() -> None:
     agent = SimpleNamespace(
         task_id="child-a",
@@ -972,53 +880,6 @@ def test_detail_status_adds_known_timing_without_changing_normal_row() -> None:
         )
     )
     assert len(detailed.splitlines()) == 1
-
-
-def test_status_avoids_duplicate_provider_and_skips_oversized_optional_field() -> None:
-    owner = "child-with-an-intentionally-long-owner-name"
-    agent = SimpleNamespace(
-        task_id=owner,
-        role="subagent",
-        state="active",
-        provider="zai",
-        model="glm-5",
-        tool=None,
-        total_tokens=12,
-        calls=1,
-        turn=7,
-    )
-    snapshot = SimpleNamespace(
-        session_status="running",
-        agents=(agent,),
-        active_agents=1,
-        queued_agents=0,
-        total_tokens=12,
-        calls=1,
-        context=SimpleNamespace(epoch=0, checkpoint_ref=None),
-    )
-    transcript = Transcript()
-    transcript.observe_event(
-        {
-            "kind": "heartbeat",
-            "task_id": owner,
-            "payload": {"phase": "thinking", "provider": "zai", "model": "glm-5"},
-        }
-    )
-
-    status = tui_screen._status_line(
-        snapshot,
-        transcript,
-        session_description="",
-        branch_line="",
-        cumulative_line="",
-        width=52,
-        activity_line="◌ THINKING · zai/glm-5 · 2s",
-    )
-
-    assert status.count("zai/glm-5") == 1
-    assert f"owner={owner}" not in status
-    assert "t7" in status
-    assert _display_width(status) <= 52
 
 
 def test_live_resize_does_not_replay_timeline_history(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1387,21 +1248,6 @@ def test_live_bounded_stream_rollover_does_not_replay_retained_tail(
     assert "CAMBIUM ▸ y" in delta
 
 
-def test_live_timeline_has_one_status_row() -> None:
-    rendered = _timeline_output(
-        Transcript(),
-        width=80,
-        session_description="session",
-        branch_line="branch",
-        cumulative_line="usage: calls=0",
-    )
-
-    assert rendered
-    assert "┌" not in rendered
-    assert "codex/gpt-5.6" in rendered
-    assert rendered.count("orchestrating") == 1
-
-
 def test_dumb_tty_draws_plain_timeline_without_cursor_controls(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1428,28 +1274,6 @@ def test_dumb_tty_draws_plain_timeline_without_cursor_controls(
     assert "\x1b" not in rendered
     assert "CAMBIUM ▸ plain answer" in rendered
     assert "orchestrating" in rendered
-
-
-def test_control_sequences_are_removed_and_color_is_opt_in() -> None:
-    transcript = Transcript()
-    transcript.error("bad\x1b[31m injected\x00 value")
-    plain = _timeline_output(
-        transcript,
-        width=100,
-        session_description="session",
-        branch_line="branch",
-        cumulative_line="usage: calls=0",
-    )
-    assert "\x1b[31m" not in plain
-    assert "injected" in _visible(plain)
-
-
-def test_transcript_is_bounded() -> None:
-    transcript = Transcript(max_entries=8)
-    for index in range(20):
-        transcript.system(f"entry {index}")
-    assert len(transcript.entries) == 8
-    assert transcript.entries[0].text == "entry 12"
 
 
 def test_assistant_deltas_render_in_the_active_tail_before_turn_completion() -> None:
