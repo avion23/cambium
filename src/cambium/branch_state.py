@@ -1628,6 +1628,9 @@ def _reduce_task_assigned(state: BranchState, values: Mapping[str, Any]) -> Bran
         resources = replace(resources, remaining_wall_s=max_wall)
     if provider is not None or model is not None:
         resources = _update_assignment_resources(resources, provider, model)
+    alternative = _optional_bool(values.get("alternative_lane_available"))
+    if alternative is not None:
+        resources = replace(resources, alternative_lane_available=alternative)
 
     artifacts = state.artifacts
     base_head = _optional_string(_value(contract, "base_commit", "base_head"))

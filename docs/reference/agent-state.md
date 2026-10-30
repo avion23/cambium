@@ -81,7 +81,9 @@ completed children when space is tight; omitted detail points to
 
 CHILDREN rows carry recorded per-child usage evidence (calls, token counts,
 estimated cost) once a child has served a provider call; a child with no
-recorded usage keeps its compact row.
+recorded usage keeps its compact row. Within RESOURCES, recorded values are
+ordered before unknown placeholders so measured evidence survives the
+per-section item cap.
 
 The header carries projection version, source watermark, frame digest,
 branch/generation, context epoch, and artifact identity. The frame is a

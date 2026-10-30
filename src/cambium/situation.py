@@ -304,24 +304,35 @@ def _children_rows(state: BranchState) -> list[str]:
 def _resources_rows(state: BranchState) -> list[str]:
     resources = state.resources
     usage = state.usage
-    return [
-        _scalar("remaining_turns", resources.remaining_turns),
-        _scalar("remaining_wall_s", resources.remaining_wall_s),
-        _scalar("context_pressure", resources.context_pressure),
-        _scalar("uncached_token_pressure", resources.uncached_token_pressure),
-        _scalar("provider_lease", resources.provider_lease),
-        _scalar("cache_affinity", resources.cache_affinity),
-        _scalar("cache_warmth", resources.cache_warmth),
-        _scalar("quota_pressure", resources.quota_pressure),
-        _scalar("cash_pressure", resources.cash_pressure),
-        _scalar("delegation_overhead", resources.delegation_overhead),
-        _scalar("alternative_lane_available", resources.alternative_lane_available),
-        _scalar("calls", usage.calls),
-        _scalar("input_tokens", usage.input_tokens),
-        _scalar("output_tokens", usage.output_tokens),
-        _scalar("cached_tokens", usage.cached_tokens),
-        _scalar("estimated_cost_usd", usage.estimated_cost_usd),
+    pairs: list[tuple[str, Any]] = [
+        ("remaining_turns", resources.remaining_turns),
+        ("remaining_wall_s", resources.remaining_wall_s),
+        ("context_pressure", resources.context_pressure),
+        ("uncached_token_pressure", resources.uncached_token_pressure),
+        ("provider_lease", resources.provider_lease),
+        ("cache_affinity", resources.cache_affinity),
+        ("cache_warmth", resources.cache_warmth),
+        ("quota_pressure", resources.quota_pressure),
+        ("cash_pressure", resources.cash_pressure),
+        ("delegation_overhead", resources.delegation_overhead),
+        ("alternative_lane_available", resources.alternative_lane_available),
+        ("calls", usage.calls),
+        ("input_tokens", usage.input_tokens),
+        ("output_tokens", usage.output_tokens),
+        ("cached_tokens", usage.cached_tokens),
+        ("estimated_cost_usd", usage.estimated_cost_usd),
     ]
+
+    def _recorded(pair: tuple[str, Any]) -> bool:
+        _label, value = pair
+        return value is not None and value != "unknown"
+
+    # Recorded values lead so measured evidence survives per-section item
+    # caps; unknown placeholders follow instead of displacing it.
+    ordered = [pair for pair in pairs if _recorded(pair)] + [
+        pair for pair in pairs if not _recorded(pair)
+    ]
+    return [_scalar(label, value) for label, value in ordered]
 
 
 def _anchors_rows(state: BranchState) -> list[str]:

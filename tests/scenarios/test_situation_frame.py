@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from cambium.branch_state import BranchState, inspect_state
+from cambium.branch_state import BranchState, Usage, inspect_state
 from cambium.situation import SECTION_ORDER, render_situation_frame
 
 
@@ -122,3 +122,40 @@ def test_child_row_omits_usage_before_any_recorded_call() -> None:
         line for line in frame.splitlines() if "branch_id=review-1" in line
     )
     assert row.endswith("model=unknown")
+
+
+def test_resources_recorded_values_survive_item_cap() -> None:
+    state = BranchState(
+        usage=Usage(
+            calls=9,
+            input_tokens=5000,
+            output_tokens=800,
+            cached_tokens=2000,
+            estimated_cost_usd=0.013,
+        )
+    )
+
+    frame = render_situation_frame(state)
+
+    assert "  input_tokens: 5000" in frame
+    assert "  output_tokens: 800" in frame
+    assert "  cached_tokens: 2000" in frame
+    assert "  estimated_cost_usd: 0.013" in frame
+    # Unknown placeholders still render after recorded values.
+    assert "  remaining_wall_s: unknown" in frame
+
+
+def test_assignment_lane_availability_reaches_frame_without_usage() -> None:
+    state = inspect_state(
+        [
+            {
+                "seq": 1,
+                "kind": "task_assigned",
+                "task_id": "root",
+                "payload": {"task": "repair", "alternative_lane_available": True},
+            }
+        ]
+    )
+
+    assert state.resources.alternative_lane_available is True
+    assert "alternative_lane_available: true" in render_situation_frame(state)
