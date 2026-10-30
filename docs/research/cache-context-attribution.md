@@ -176,16 +176,24 @@ structural context evidence, but not a complete per-attempt request identity.
 **DERIVATION:** the remaining causal question cannot be solved by another
 aggregate hit-rate or static-prefix-length report.
 
-**PROPOSAL (not implemented; hot-loop owners must authorize):** extend existing
-usage events, not a new store, with one content-free attempt identifier shared
-with the provider-bound request, complete compatibility identity/digest, exact
-canonical full/trunk/raw/suffix request digests and byte counts, and the producing
-checkpoint reference. Record explicit `append`, `fold`, `k0`, `resume`, `fork`
-transitions and predecessor attempt identity on that same evidence path. Include
-retry/fallback and provider/model identity; pair each served attempt with its
-existing provider usage. Retain no prompt text or credential/account material.
-Hashes establish structural identity only; provider-reported usage still owns
-cache outcomes. Even these fields establish associations, not provider eviction
-causes: true cold/expiry/eviction attribution needs provider evidence or a
-same-task/same-identity controlled experiment. First validate request linkage
-offline, then obtain authorization for a quality-scored paid comparison.
+**PROPOSAL (not implemented):** link a logical request identifier to actual
+transport-attempt ordinals, dispatch/outcome state, retry/fallback identity and
+the existing provider usage. Capture protocol, normalization recipe and byte
+length at the transport's existing serialization boundary; canonical worker
+messages are not the normalized request. Preserve attempt metadata through
+errors without double-charging existing routing debt or inventing missing usage.
+
+Attach explicit successful `fold`, `k0`, `resume` and `fork` transitions,
+checkpoint provenance and already-available canonical head/tool descriptors.
+Keep any credential comparison private; expose only same/changed/unknown, never
+credential/account fingerprints. Use bounded predecessor state and the existing
+events, not a second store or blanket per-request content hashing. Transport
+threads may outlive timeouts, so mutable router "last request" state is not a
+safe attribution source.
+
+These descriptors establish observed associations and declared compatibility,
+not exact normalized-content equality, provider cache hits, cold starts, TTL
+expiry or eviction. Those require provider evidence or controlled experiments
+with the same task and compatible identity. Validate linkage offline before a
+quality-scored provider comparison; no threshold tuning follows from these
+historical measurements alone.
