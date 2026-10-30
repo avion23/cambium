@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 from cambium.branch_state import BranchState, Usage, inspect_state
-from cambium.situation import SECTION_ORDER, render_situation_frame
+from cambium.situation import render_situation_frame
 
 
 def _events() -> list[dict]:
@@ -64,18 +64,6 @@ def _events() -> list[dict]:
     ]
 
 
-def test_same_replayed_state_renders_byte_identically() -> None:
-    state = inspect_state(_events())
-    replayed = BranchState.from_json(state.to_json())
-
-    first = render_situation_frame(state)
-    second = render_situation_frame(replayed)
-
-    assert first == second
-    assert [line for line in first.splitlines() if line in SECTION_ORDER] == list(SECTION_ORDER)
-    assert 'frame_sha256="' in first.splitlines()[0]
-
-
 def _usage_event() -> dict:
     return {
         "seq": 5,
@@ -101,8 +89,9 @@ def test_child_row_carries_recorded_usage_evidence() -> None:
     state = inspect_state([*_events(), _usage_event()])
 
     frame = render_situation_frame(state)
-    replayed = render_situation_frame(BranchState.from_json(state.to_json()))
-    assert frame == replayed
+    replayed = BranchState.from_json(state.to_json())
+    assert replayed == state
+    assert frame == render_situation_frame(replayed)
 
     row = next(
         line

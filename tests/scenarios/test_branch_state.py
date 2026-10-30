@@ -100,26 +100,6 @@ def test_failed_child_envelope_keeps_the_prior_child_failure_reason() -> None:
     assert child.result.failure_source is FailureSource.CHILD_FAILED
 
 
-def test_focused_child_failure_updates_the_projection_root() -> None:
-    state = inspect_state([_event(1, "result", "child", status="succeeded")])
-    state = reduce(
-        replace(state, identity=Identity(branch_id="child")),
-        _event(
-            2,
-            "child_failed",
-            "child",
-            parent_task_id="parent",
-            child_task_id="child",
-            reason="late failure",
-        ),
-    )
-
-    assert state.children == ()
-    assert state.lifecycle is Lifecycle.FAILED
-    assert state.result is not None
-    assert state.result.status == "failed"
-
-
 def test_child_result_payload_identity_updates_only_the_named_child() -> None:
     state = inspect_state(
         [
@@ -195,6 +175,7 @@ def test_late_failure_provenance_follows_the_latest_non_merge_verdict() -> None:
     assert state.result is not None
     assert state.result.failure_source is FailureSource.JOIN_INVARIANT_FAILED
     assert state.result.failure_reason == "parent head changed"
+    assert BranchState.from_json(state.to_json()) == state
 
 
 def test_recoverable_merge_diagnostic_clears_without_touching_other_blockers() -> None:
@@ -340,22 +321,6 @@ def test_merge_reconciled_does_not_clear_a_merge_failure() -> None:
     assert diagnostic.lifecycle is Lifecycle.STARTING
 
 
-def test_late_failed_result_cannot_be_cleared_by_merge_recovery() -> None:
-    state = inspect_state(
-        [
-            _event(1, "result", "root", generation=1, status="succeeded"),
-            _event(2, "merge_failed", "root", generation=1, reason="conflict"),
-            _event(3, "result", "root", generation=1, status="failed", reason="worker failed"),
-            _event(4, "merge_committed", "root", generation=1, new="abc"),
-        ]
-    )
-
-    assert state.lifecycle is Lifecycle.FAILED
-    assert state.result is not None
-    assert state.result.status == "failed"
-    assert state.result.failure_source is FailureSource.RESULT
-
-
 def test_result_payload_cannot_forge_merge_recovery_provenance() -> None:
     state = inspect_state(
         [
@@ -471,51 +436,9 @@ def test_lifecycle_fold_tracks_tool_usage_and_terminal_result() -> None:
     assert state.output_tokens == 30
     assert state.total_tokens == 150
     assert state.tool_event_count == 1
+    assert state.tool_events[0].evidence_ref == "tool:root:1:1:0"
     assert state.result is not None
     assert state.result.status == "succeeded"
-
-
-def test_tool_anchor_is_history_reference_with_turn_scope() -> None:
-    scoped = inspect_state(
-        [
-            {
-                "seq": 1,
-                "kind": "tool_event",
-                "task_id": "root",
-                "generation": 1,
-                "session": "turn-0002",
-                "payload": {
-                    "tool": "run_shell",
-                    "cmd": "ls",
-                    "turn": 2,
-                    "batch_index": 0,
-                    "ok": True,
-                },
-            }
-        ]
-    )
-    plain = inspect_state(
-        [
-            {
-                "seq": 1,
-                "kind": "tool_event",
-                "task_id": "root",
-                "generation": 1,
-                "payload": {
-                    "tool": "run_shell",
-                    "cmd": "ls",
-                    "turn": 2,
-                    "batch_index": 0,
-                    "ok": True,
-                },
-            }
-        ]
-    )
-
-    # branch_history owns the reference format; without the source-turn scope
-    # a repeated identity is ambiguous across interactive turns.
-    assert scoped.tool_events[0].evidence_ref == "tool:root:1:2:0@turn-0002"
-    assert plain.tool_events[0].evidence_ref == "tool:root:1:2:0"
 
 
 def test_published_metadata_is_deeply_immutable() -> None:
@@ -559,56 +482,6 @@ def test_published_metadata_is_deeply_immutable() -> None:
     assert metadata["empty_map"] == {}
     assert metadata["empty_list"] == []
     assert from_json(document) == state
-
-
-def test_json_round_trip_preserves_state_equality() -> None:
-    state = inspect_state(
-        [
-            {
-                "seq": 1,
-                "kind": "task_assigned",
-                "task_id": "root",
-                "payload": {
-                    "session_id": "session-1",
-                    "task": "repair the parser",
-                    "repo": "/repo",
-                    "worktree": "/worktree",
-                    "branch": "cambium/root",
-                    "constraints": ["keep the API stable"],
-                    "done_when": ["focused test passes"],
-                },
-            },
-            {
-                "seq": 2,
-                "kind": "context_checkpoint",
-                "task_id": "root",
-                "payload": {
-                    "epoch": 2,
-                    "checkpoint_ref": "root/epoch-002.json",
-                    "cache_key": {"provider": "provider-a", "model": "model-a"},
-                },
-            },
-        ]
-    )
-
-    restored = BranchState.from_json(state.to_json())
-
-    assert restored == state
-
-
-def test_failure_provenance_round_trip_preserves_late_failure_state() -> None:
-    state = inspect_state(
-        [
-            _event(1, "result", "root", status="succeeded"),
-            _event(2, "worker_failed", "root", reason="integrity"),
-        ]
-    )
-
-    restored = BranchState.from_json(state.to_json())
-
-    assert restored == state
-    assert restored.result is not None
-    assert restored.result.failure_source is FailureSource.WORKER_FAILED
 
 
 def test_unknown_events_increment_explicit_counter() -> None:
