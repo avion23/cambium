@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 
 import pytest
@@ -12,6 +13,7 @@ from cambium.branch_state import (
     Identity,
     Lifecycle,
     ResultEnvelope,
+    from_json,
     inspect_state,
     reduce,
 )
@@ -514,6 +516,49 @@ def test_tool_anchor_is_history_reference_with_turn_scope() -> None:
     # a repeated identity is ambiguous across interactive turns.
     assert scoped.tool_events[0].evidence_ref == "tool:root:1:2:0@turn-0002"
     assert plain.tool_events[0].evidence_ref == "tool:root:1:2:0"
+
+
+def test_published_metadata_is_deeply_immutable() -> None:
+    state = inspect_state(
+        [
+            {
+                "seq": 1,
+                "kind": "result_envelope",
+                "task_id": "root",
+                "payload": {
+                    "status": "succeeded",
+                    "summary": "done",
+                    "provider_metadata": {
+                        "provider": "p1",
+                        "usage": {"input_tokens": 12, "nested": {"cache": True}},
+                        "tags": ["a", {"b": 2}],
+                        "empty_map": {},
+                        "empty_list": [],
+                    },
+                },
+            }
+        ]
+    )
+
+    fields = dict(state.result.provider_metadata)
+    # Nested mappings and arrays are frozen: no dict or list is reachable
+    # from the published state to mutate.
+    assert isinstance(fields["usage"], tuple)
+    assert isinstance(fields["tags"], tuple)
+    with pytest.raises(AttributeError):
+        fields["tags"].append("x")  # type: ignore[attr-defined]
+
+    # Serialization thaws the same JSON back out, byte-stable, and the
+    # round trip preserves state equality (including empty containers).
+    document = state.to_json()
+    assert state.to_json() == document
+    data = json.loads(document)
+    metadata = data["result"]["provider_metadata"]
+    assert metadata["usage"] == {"input_tokens": 12, "nested": {"cache": True}}
+    assert metadata["tags"] == ["a", {"b": 2}]
+    assert metadata["empty_map"] == {}
+    assert metadata["empty_list"] == []
+    assert from_json(document) == state
 
 
 def test_json_round_trip_preserves_state_equality() -> None:

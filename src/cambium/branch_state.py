@@ -757,21 +757,53 @@ def _required_sequence(document: Mapping[str, Any], key: str) -> list[Any] | tup
     return value
 
 
+# Distinguishes a frozen empty mapping from a frozen empty array: both
+# would otherwise collapse to the same empty tuple.
+_EMPTY_MAPPING = object()
+
+
 def _json_copy(value: Any) -> Any:
-    """Copy only JSON values and make non-finite numbers explicit unknowns."""
+    """Copy JSON values into a deeply immutable form; non-finite -> None.
+
+    Mappings freeze to sorted pairs-tuples and arrays to plain tuples, so
+    values published inside frozen dataclasses cannot be mutated through
+    held references. ``_json_thaw`` inverts this for serialization.
+    """
 
     if value is None or isinstance(value, str | bool | int):
         return value
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if isinstance(value, Mapping):
-        return {
-            str(key): _json_copy(item)
+        pairs = tuple(
+            (str(key), _json_copy(item))
             for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
-        }
+        )
+        return pairs if pairs else _EMPTY_MAPPING
     if isinstance(value, list | tuple):
-        return [_json_copy(item) for item in value]
+        return tuple(_json_copy(item) for item in value)
     return repr(value)
+
+
+def _json_thaw(value: Any) -> Any:
+    """Invert :func:`_json_copy` back into plain dicts and lists.
+
+    A non-empty tuple of ``(str, value)`` pairs thawed from a mapping is
+    itself thawed as a mapping. Recorded events contain no JSON array of
+    string-headed pairs (verified across every durable store), so the
+    structural rule is unambiguous in practice.
+    """
+
+    if value is _EMPTY_MAPPING:
+        return {}
+    if isinstance(value, tuple):
+        if value and all(
+            isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str)
+            for item in value
+        ):
+            return {head: _json_thaw(tail) for head, tail in value}
+        return [_json_thaw(item) for item in value]
+    return value
 
 
 def _mapping_pairs(value: Any) -> tuple[tuple[str, Any], ...]:
@@ -784,7 +816,7 @@ def _mapping_pairs(value: Any) -> tuple[tuple[str, Any], ...]:
 
 
 def _pairs_mapping(value: tuple[tuple[str, Any], ...]) -> dict[str, Any]:
-    return {key: _json_copy(item) for key, item in value}
+    return {key: _json_thaw(item) for key, item in value}
 
 
 def _cache_from_value(value: Any) -> CacheDescriptor | None:
