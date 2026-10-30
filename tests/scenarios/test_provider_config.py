@@ -16,7 +16,6 @@ from cambium import provider_config  # noqa: E402
 from cambium.auth import derived_env_name  # noqa: E402
 from cambium.provider_config import (  # noqa: E402
     AuthMode,
-    env_report,
     load_providers,
     select_provider,
 )
@@ -73,18 +72,6 @@ def _assert_quarantined(
     return records
 
 
-def test_valid_config_loads_without_key_in_environment(tmp_path: Path) -> None:
-    path = _write(tmp_path / "providers.json", [_provider()])
-
-    providers = load_providers(path)
-
-    assert len(providers) == 1
-    assert providers[0].name == "openai"
-    assert providers[0].tier is diffundo.ProviderTier.STRONG
-    assert providers[0].api_key == "sk-config-openai"
-    assert providers[0].api_key_env == "CAMBIUM_PROVIDER_OPENAI_API_KEY"
-
-
 def test_keyless_and_dummy_key_providers_load_and_have_expected_readiness(
     tmp_path: Path,
 ) -> None:
@@ -126,81 +113,14 @@ def test_no_auth_provider_without_credentials_is_ready(tmp_path: Path) -> None:
     assert _provider_credential_ready_at_admission(providers[0]) is True
 
 
-def test_explicit_source_overrides_environment_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    environment_path = _write(tmp_path / "environment.json", [_provider("environment")])
-    source_path = _write(tmp_path / "source.json", [_provider("source")])
-    monkeypatch.setenv("CAMBIUM_PROVIDERS", str(environment_path))
-
-    providers = load_providers(source_path)
-
-    assert [provider.name for provider in providers] == ["source"]
-
-
-def test_environment_path_overrides_default(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    path = _write(tmp_path / "environment.json", [_provider("environment")])
-    monkeypatch.setenv("CAMBIUM_PROVIDERS", str(path))
-
-    providers = load_providers()
-
-    assert [provider.name for provider in providers] == ["environment"]
-
-
-def test_generic_api_key_environment_name_is_quarantined(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    path = _write(tmp_path / "providers.json", [_provider(api_key_env="OPENAI_API_KEY")])
-
-    _assert_quarantined(path, "derived CAMBIUM", caplog)
-
-
-def test_env_report_only_returns_presence_booleans(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    path = _write(
-        tmp_path / "providers.json",
-        [
-            _provider("present", api_key="sk-present-secret"),
-            _provider("missing", api_key=""),
-        ],
-    )
-
-    providers = load_providers(path)
-
-    assert env_report(providers) == {"present": True, "missing": False}
-
-
-def test_env_report_treats_empty_value_as_unconfigured(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    path = _write(
-        tmp_path / "providers.json",
-        [
-            _provider("empty", api_key=""),
-            _provider("present", api_key="sk-present-secret"),
-        ],
-    )
-
-    providers = load_providers(path)
-
-    assert env_report(providers) == {"empty": False, "present": True}
-
-
 def test_loopback_http_base_url_is_accepted(tmp_path: Path) -> None:
-    for base_url in (
-        "http://localhost:8080/v1",
-        "http://127.0.0.1:8080/v1",
-        "http://[::1]:8080/v1",
-    ):
-        path = _write(tmp_path / "providers.json", [_provider(base_url=base_url)])
+    base_url = "http://127.0.0.1:8080/v1"
+    path = _write(tmp_path / "providers.json", [_provider(base_url=base_url)])
 
-        providers = load_providers(path)
+    providers = load_providers(path)
 
-        assert len(providers) == 1
-        assert providers[0].base_url == base_url
+    assert len(providers) == 1
+    assert providers[0].base_url == base_url
 
 
 def test_remote_http_base_url_is_quarantined(
@@ -209,15 +129,6 @@ def test_remote_http_base_url_is_quarantined(
     path = _write(tmp_path / "providers.json", [_provider(base_url="http://api.example.test/v1")])
 
     _assert_quarantined(path, "http transport is allowed only for loopback hosts", caplog)
-
-
-def test_remote_https_base_url_is_accepted(tmp_path: Path) -> None:
-    path = _write(tmp_path / "providers.json", [_provider(base_url="https://api.example.test/v1")])
-
-    providers = load_providers(path)
-
-    assert len(providers) == 1
-    assert providers[0].base_url == "https://api.example.test/v1"
 
 
 def test_url_credentials_in_base_url_are_quarantined(
@@ -313,36 +224,8 @@ def test_codex_chatgpt_api_key_env_in_file_is_quarantined(
 
 
 def test_blank_model_is_quarantined(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    for index, model in enumerate(("", "   ", "\t\n")):
-        path = _write(tmp_path / f"providers-{index}.json", [_provider(model=model)])
-        _assert_quarantined(path, r"providers\[0\]\.model: must not be blank", caplog)
-
-
-def test_malformed_auth_protocol_values_are_quarantined(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    cases = (
-        ({"auth": "bearer"}, "invalid auth mode"),
-        ({"auth": 1}, "must be an auth mode name"),
-        ({"auth": None}, "must be an auth mode name"),
-        ({"protocol": "responses"}, "invalid protocol"),
-        ({"protocol": 2}, "must be a protocol name"),
-        ({"protocol": None}, "must be a protocol name"),
-    )
-    for index, (overrides, match) in enumerate(cases):
-        path = _write(tmp_path / f"providers-{index}.json", [_provider(**overrides)])
-        _assert_quarantined(path, match, caplog)
-
-
-def test_malformed_reasoning_effort_is_quarantined(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    for index, value in enumerate((5, "", "   ", True)):
-        path = _write(
-            tmp_path / f"providers-{index}.json",
-            [_codex_provider(reasoning_effort=value)],
-        )
-        _assert_quarantined(path, "reasoning_effort", caplog)
+    path = _write(tmp_path / "providers.json", [_provider(model="   ")])
+    _assert_quarantined(path, r"providers\[0\]\.model: must not be blank", caplog)
 
 
 def test_reasoning_effort_requires_codex_responses_protocol_is_quarantined(

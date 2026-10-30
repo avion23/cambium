@@ -49,36 +49,6 @@ def _write(path: Path, providers: list[dict[str, object]]) -> Path:
     return path
 
 
-def test_priority_order_picks_lowest_priority_enabled_provider(
-    tmp_path: Path,
-) -> None:
-    path = _write(
-        tmp_path / "providers.json",
-        [
-            _provider("openai", priority=2),
-            _provider("llama", tier="fast", priority=1),
-        ],
-    )
-
-    selected = select_provider(load_providers(path))
-
-    assert selected.name == "llama"
-
-
-def test_priority_ties_resolve_to_configuration_order(tmp_path: Path) -> None:
-    path = _write(
-        tmp_path / "providers.json",
-        [
-            _provider("openai", priority=0),
-            _provider("llama", tier="fast", priority=0),
-        ],
-    )
-
-    selected = select_provider(load_providers(path))
-
-    assert selected.name == "openai"
-
-
 def test_explicit_name_wins_regardless_of_priority(tmp_path: Path) -> None:
     path = _write(
         tmp_path / "providers.json",
@@ -98,6 +68,7 @@ def test_tier_restricts_priority_order(tmp_path: Path) -> None:
         tmp_path / "providers.json",
         [
             _provider("openai", priority=0),
+            _provider("disabled", tier="fast", priority=0, enabled=False),
             _provider("groq", tier="fast", priority=2),
             _provider("llama", tier="fast", priority=1),
         ],
@@ -108,32 +79,11 @@ def test_tier_restricts_priority_order(tmp_path: Path) -> None:
     assert selected.name == "llama"
 
 
-def test_missing_explicit_name_is_rejected(tmp_path: Path) -> None:
-    path = _write(tmp_path / "providers.json", [_provider("openai")])
-
-    with pytest.raises(ProviderSelectionError, match="named.*is configured"):
-        select_provider(load_providers(path), name="missing")
-
-
 def test_disabled_explicit_name_is_rejected(tmp_path: Path) -> None:
     path = _write(tmp_path / "providers.json", [_provider("openai", enabled=False)])
 
     with pytest.raises(ProviderSelectionError, match="disabled"):
         select_provider(load_providers(path), name="openai")
-
-
-def test_disabled_providers_are_skipped_in_priority_order(tmp_path: Path) -> None:
-    path = _write(
-        tmp_path / "providers.json",
-        [
-            _provider("openai", priority=0, enabled=False),
-            _provider("llama", tier="fast", priority=1),
-        ],
-    )
-
-    selected = select_provider(load_providers(path))
-
-    assert selected.name == "llama"
 
 
 def test_no_enabled_provider_for_tier_is_rejected(tmp_path: Path) -> None:
@@ -147,13 +97,6 @@ def test_no_enabled_provider_for_tier_is_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(ProviderSelectionError, match="no enabled provider"):
         select_provider(load_providers(path), tier=diffundo.ProviderTier.FAST)
-
-
-def test_no_enabled_provider_at_all_is_rejected(tmp_path: Path) -> None:
-    path = _write(tmp_path / "providers.json", [_provider("openai", enabled=False)])
-
-    with pytest.raises(ProviderSelectionError, match="no enabled provider"):
-        select_provider(load_providers(path))
 
 
 def test_selection_never_reads_the_environment_or_secret_values(

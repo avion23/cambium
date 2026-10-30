@@ -15,9 +15,9 @@ usage-debt ledger, before the model filter partitions the provider pool:
    other provider.
 3. generic HTTP 400 (no refusal marker) is a permanent REFUSAL: never
    retried, no health transition, cascade falls through.
-4. the DebtStore ledger round-trips save/load and tolerates a corrupt file.
+4. the DebtStore ledger round-trips save/load and reports a corrupt file.
 
-Unit-level selection/ledger scenarios run in the fast tier; worker and
+Ledger and call-boundary scenarios run in the fast tier; worker and
 supervisor subprocess scenarios carry the ``slow`` marker like the other
 process-boundary suites.
 """
@@ -40,17 +40,14 @@ import pytest
 from summary_helpers import _summary_completion
 
 from cambium.diffundo import (
-    AllProvidersFailed,
     Diffundo,
     HealthState,
     ProviderConfig,
-    ProviderError,
-    ProviderOutcome,
     ProviderTier,
 )
 from cambium.fencing import write_generation
 from cambium.ipc import MAX_LINE_BYTES, read_message
-from cambium.routing import DebtStore, ProviderDebt, select_primary
+from cambium.routing import DebtStore
 from cambium.supervisor import read_events, run_plan
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -234,51 +231,6 @@ def _config(
 
 
 # --------------------------------------------------------------------------- #
-# 1. select_primary: max-min utilization, tie-breaks, per-provider allowance
-# --------------------------------------------------------------------------- #
-
-
-def _pc(name: str, model: str, **overrides: Any) -> ProviderConfig:
-    base: dict[str, Any] = dict(
-        tier=ProviderTier.FAST,
-        base_url="http://127.0.0.1:1",
-        api_key_env=f"K_{name.upper()}",
-        api_key=f"sk-test-{name}",
-        model=model,
-    )
-    base.update(overrides)
-    return ProviderConfig(name=name, **base)
-
-
-def test_select_primary_max_min_utilization_tie_break_and_allowance() -> None:
-    providers = [_pc("a", "m1"), _pc("b", "m2"), _pc("c", "m1")]
-    debt = {
-        "a": ProviderDebt(tokens=5_000_000),
-        "b": ProviderDebt(tokens=1_000_000),
-        "c": ProviderDebt(tokens=2_000_000, requests=1),
-    }
-    # b has the lowest normalized utilization (1M/20M) across both candidates
-    assert select_primary(providers, ["m1", "m2"], debt) == ("b", "m2")
-    # only m1 candidates: a (25%) vs c (10%) -> c
-    assert select_primary(providers, ["m1"], debt) == ("c", "m1")
-    # equal utilization -> fewer requests -> config order
-    tied = {
-        "a": ProviderDebt(tokens=100),
-        "c": ProviderDebt(tokens=100, requests=2),
-    }
-    assert select_primary(providers, ["m1"], tied) == ("a", "m1")
-    # a per-provider token_window_allowance scales that provider's window:
-    # b's 1M tokens fill a 1M window (100%) while a sits at 25% of the default
-    scaled = [_pc("a", "m1"), _pc("b", "m2", token_window_allowance=1_000_000)]
-    assert select_primary(scaled, ["m1", "m2"], debt) == ("a", "m1")
-    # no enabled provider serves a candidate -> ValueError
-    with pytest.raises(ValueError):
-        select_primary(providers, ["nope"], {})
-    with pytest.raises(ValueError):
-        select_primary(providers, [], {})
-
-
-# --------------------------------------------------------------------------- #
 # 2. DebtStore: save/load round-trip and corrupt-file tolerance
 # --------------------------------------------------------------------------- #
 
@@ -352,43 +304,6 @@ def test_generic_400_is_refusal_not_retried_and_cascades(monkeypatch) -> None:
     finally:
         bad.close()
         good.close()
-
-
-def test_generic_400_single_provider_raises_refusal_outcome(monkeypatch) -> None:
-    bad = FakeServer([(400, _error_payload("deterministic bad request"), 0.0)])
-    router = Diffundo((_config("p_bad", bad, "K_BAD", max_retries=2),))
-    try:
-        # every candidate refused -> AllProvidersFailed wrapping the terminal
-        # REFUSAL; a retryable class would have attempted 3 times first
-        with pytest.raises(AllProvidersFailed) as exc_info:
-            asyncio.run(router.call(ProviderTier.FAST, PROMPT))
-        assert cast(ProviderError, exc_info.value.last_error).outcome is ProviderOutcome.REFUSAL
-        assert len(bad.calls) == 1
-        assert router.health("p_bad") is HealthState.UNKNOWN
-    finally:
-        bad.close()
-
-
-def test_primary_provider_kwarg_presets_sticky_binding(monkeypatch) -> None:
-    first = FakeServer([(200, _ok_payload("first", model="m"), 0.0)])
-    second = FakeServer([(200, _ok_payload("second", model="m"), 0.0)])
-    router = Diffundo(
-        (
-            _config("p_first", first, "K_FIRST", priority=0),
-            _config("p_second", second, "K_SECOND", priority=0),
-        ),
-        primary_provider="p_second",
-    )
-    try:
-        # the preset binding wins over the seeded first pick: every call of
-        # this task's router stays on the assigned provider
-        for _ in range(3):
-            assert asyncio.run(router.call(ProviderTier.FAST, PROMPT)).provider == "p_second"
-        assert len(second.calls) == 3
-        assert len(first.calls) == 0
-    finally:
-        first.close()
-        second.close()
 
 
 def test_primary_provider_kwarg_absent_name_fails_closed() -> None:

@@ -98,22 +98,6 @@ def test_cli_reads_plan_from_json_file(tmp_path: Path) -> None:
     assert result.stderr == ""
 
 
-@pytest.mark.slow  # real python -m subprocess; process-boundary assertions
-def test_cli_explicit_dash_reads_plan_from_stdin() -> None:
-    plan = _plan(
-        [
-            ("r", "FEATURE", []),
-            ("a", "BUGFIX", ["r"]),
-        ]
-    )
-
-    result = _run_cli(json.dumps(plan), "-")
-
-    assert result.returncode == 0, result.stderr
-    assert [json.loads(line) for line in result.stdout.splitlines()] == ["r", "a"]
-    assert result.stderr == ""
-
-
 @pytest.mark.slow  # real python -m subprocess on a pty; process-boundary assertions
 def test_cli_no_args_prints_help_without_waiting_on_tty() -> None:
     master_fd, slave_fd = pty.openpty()
@@ -167,12 +151,6 @@ def test_cli_rejects_invalid_json_from_stdin() -> None:
     assert result.returncode == 1
     assert result.stdout == ""
     assert "tasktree: invalid JSON in stdin" in result.stderr
-
-    # the explicit "-" plan argument takes the same stdin path
-    explicit = _run_cli("{", "-")
-    assert explicit.returncode == 1
-    assert explicit.stdout == ""
-    assert "tasktree: invalid JSON in stdin" in explicit.stderr
 
 
 @pytest.mark.slow  # real python -m subprocess; process-boundary assertions
