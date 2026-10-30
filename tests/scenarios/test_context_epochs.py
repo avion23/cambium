@@ -1793,6 +1793,7 @@ def _write_suspend_worker(path: Path) -> None:
         "          'cache_key': {\n"
         "              'provider': os.environ.get('FAKE_EPOCH_PROVIDER', 'fake-provider'),\n"
         "              'model': os.environ.get('FAKE_EPOCH_MODEL', 'fake-model'),\n"
+        "              'cache_identity': '',\n"
         "              'protocol': 'loopback',\n"
         "              'reasoning_effort': None,\n"
         "              'system_sha256': os.environ.get('FAKE_SYSTEM_SHA', 'a' * 64),\n"

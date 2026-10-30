@@ -58,6 +58,7 @@ def _context_checkpoint_message(task_id: str = "task") -> dict[str, Any]:
         "cache_key": {
             "provider": "fake-provider",
             "model": "fake-model",
+            "cache_identity": "",
             "protocol": "loopback",
             "reasoning_effort": None,
             "system_sha256": digest,
@@ -376,6 +377,7 @@ def test_compaction_events_are_strictly_validated_and_durable(tmp_path: Path) ->
     fork_fields = (
         "provider",
         "model",
+        "cache_identity",
         "system_sha256",
         "tools_sha256",
         "prefix_sha256",
