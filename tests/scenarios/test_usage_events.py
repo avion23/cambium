@@ -62,6 +62,25 @@ CACHED_USAGE = {
 }
 
 
+@pytest.mark.parametrize("field", ["cache_read_input_tokens", "cache_creation_input_tokens"])
+@pytest.mark.parametrize("invalid", [-1, float("nan"), float("inf"), True, "50"])
+def test_invalid_split_count_rejects_completion_before_cumulative_charge(field, invalid) -> None:
+    usage = {
+        "input_tokens": 100,
+        "output_tokens": 5,
+        "total_tokens": 105,
+        "cache_read_input_tokens": 50,
+        "cache_creation_input_tokens": 0,
+        field: invalid,
+    }
+    cumulative = {"input_tokens": 17, "output_tokens": 9, "total_tokens": 26}
+    before = cumulative.copy()
+
+    assert _usage_total(usage) is None
+    assert _accumulate_usage(cumulative, usage) == before
+    assert cumulative == before
+
+
 def _reset_server() -> None:
     with REQUEST_LOCK:
         REQUESTS.clear()

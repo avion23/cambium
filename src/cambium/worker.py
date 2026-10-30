@@ -2127,7 +2127,7 @@ def _invalid_usage_fields(usage: dict[str, Any] | None) -> tuple[str, ...]:
     """Return recognized provider usage fields with unsafe numeric values.
 
     Unknown provider usage fields remain omitted as before; the worker only
-    accepts the scalar token-count fields in ``_USAGE_COUNT_FIELDS``.
+    accepts the scalar token-count fields in ``_USAGE_EVIDENCE_COUNT_FIELDS``.
     """
     if not isinstance(usage, dict):
         return ()
@@ -2135,7 +2135,7 @@ def _invalid_usage_fields(usage: dict[str, Any] | None) -> tuple[str, ...]:
         sorted(
             key
             for key, value in usage.items()
-            if key in _USAGE_COUNT_FIELDS and not _valid_usage_count(value)
+            if key in _USAGE_EVIDENCE_COUNT_FIELDS and not _valid_usage_count(value)
         )
     )
 
