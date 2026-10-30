@@ -13,19 +13,18 @@ Fix the cause at its owner. Do not add a planner, reviewer, approval gate,
 compatibility layer, fallback, memory database or scheduler merely to conceal
 a failed call or incomplete integration.
 
-Use a short plan when the work needs one, not a mandatory template before every
-read. Make the smallest complete change and explain remaining uncertainty.
-
 ## Parallel work and publication
 
 Work in an isolated worktree based on freshly fetched `origin/main`. Reuse it
 for continued work. Preserve other checkouts, uncommitted changes and active
 parallel branches. Do not reset, clean or force-push shared work.
 
-Inspect the diff, commit the actual changes, integrate with current `main`, and
-verify the remote ref after pushing. Do not claim a merge, publication or test
-run without observing it. A task handoff states the commit, checks performed
-and remaining limitations; it need not create another status ledger.
+Inspect the diff and commit only task-owned changes. Before local integration,
+recheck the target HEAD and affected files; preserve concurrent edits and hand
+off the commit if they overlap. Push only with explicit user approval, then
+verify the remote ref. Never open or offer pull requests for this private fork.
+A handoff states the commit, checks actually executed and remaining limitations;
+do not claim a merge, publication or test run without observing it.
 
 ## Runtime owners
 
@@ -46,8 +45,16 @@ identity and accepted Git state separate.
 The active tools are defined once in `schemas.py` and dispatched in `tools.py`.
 Navigation and history are live read-only tools; do not duplicate their roster
 in a source-pinning test. A direct name/arguments tool request is unambiguous
-without an extra type tag. Actual arguments and tool ownership are validated
-at their execution boundary.
+without an extra type tag. Validate actual arguments and tool ownership at the
+execution boundary, including argument-dependent effects: a nominally read-only
+operation is not proof that every invocation is read-only. History retrieval
+reads existing artifacts; it must not rerun tools or mutate execution state.
+
+Keep repository artifacts, durable session evidence and disposable caches
+distinct. Trace an artifact's producer and consumers before changing cache
+classification, publication filters or cleanup. A hidden path or toolchain
+configuration is not disposable merely because it resembles runtime state.
+Check recovery and publication together; local survival alone proves neither.
 
 ## Context and resources
 
@@ -64,8 +71,11 @@ before releasing their integration workspace. Preserve unrelated local work.
 Provider admission belongs to routing/supervisor; call-time attempts belong to
 Diffundo; account windows and cache capabilities have their existing owners.
 Unknown quota or tariff stays unknown. Prompt tokens are not output throughput.
-Keep credentials out of source, prompts, tool output and durable logs. Preserve
-redaction, terminal sanitization and Git ownership boundaries.
+Keep credentials out of source, prompts, tool output and durable logs. Check
+redaction at persistence and historical retrieval boundaries, not just display;
+terminal sanitization is not secret redaction. These are required boundaries,
+not a claim that every current path enforces them. Do not change credentials,
+authentication or network exposure without explicit user approval.
 
 DSPy optimizes policy text offline. [Prompt replacement](docs/architecture/optimization.md)
 applies to new sessions; it does not rewrite an active prefix or add an online
@@ -83,14 +93,17 @@ Useful commands, in the repository's installed environment:
 ```sh
 ruff check src tests
 python -m pytest -o addopts='' tests/scenarios/<affected-file>.py -q
-python -m pytest -o addopts='' -n 2 -m 'not acceptance' -q
+python -m pytest -o addopts='' -n 2 -m 'not slow and not acceptance' -q
+python -m pytest -o addopts='' -n 0 -m slow tests/scenarios/test_tui_live_pty.py -q
 python -m pytest -o addopts='' -m acceptance tests/acceptance/test_live_frontends.py -q
 git diff --check
 ```
 
-Live tests use configured providers and consume quota. Report failed trials as
-well as passing reruns. Do not manufacture success when a budget ends, and do
-not delete a meaningful regression simply to get a green run. Consolidate
+Commands are verification options, not evidence they ran. Record the actual
+command, scope and result; distinguish offline, process/PTY and live-provider
+coverage. Live tests use configured providers and consume quota. Report failed
+trials as well as passing reruns. Do not manufacture success when a budget ends
+or delete a meaningful regression simply to get a green run. Consolidate
 repeated fixtures and tests that pin implementation trivia; retain checks for
 actual effects, data loss, cancellation, replay and publication.
 
