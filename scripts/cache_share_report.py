@@ -304,6 +304,46 @@ def report(root):
     }
 
 
+def print_text(data):
+    aggregate = data["aggregate"]
+    stores = aggregate["stores"]
+    kinds = aggregate["call_kind"]
+    print(
+        f"Stores {stores['known']}/{stores['eligible']} readable | "
+        f"Calls {aggregate['calls']} "
+        f"(agent {kinds.get('agent', 0)}, summary {kinds.get('summary', 0)}, "
+        f"unknown {kinds.get('unknown', 0)})"
+    )
+    print("Byte columns: observed peaks in KiB. Coverage: known/calls.")
+    print(
+        f"{'STORE':<12} {'CALLS':>6} {'CACHE%':>7} {'COV':>11} "
+        f"{'HIT%':>7} {'COV':>11} {'PEAK':>8} {'TRUNK':>8} {'TAIL':>8}"
+    )
+    for store in [*data["stores"], {"store": "TOTAL", **aggregate}]:
+        if "read_error" in store:
+            print(f"{store['store']:<12} SKIPPED: {store['read_error']}")
+            continue
+        cache, hit = store["cached_share"], store["cache_hit"]
+        rates = [
+            "?" if rate is None else f"{rate * 100:.1f}" for rate in (cache["ratio"], hit["rate"])
+        ]
+        sizes = [
+            "?"
+            if (size := store["byte_observations"][key]["max"]) is None
+            else f"{size / 1024:.1f}"
+            for key in BYTE_FIELDS[:3]
+        ]
+        print(
+            f"{store['store']:<12} {store['calls']:>6} {rates[0]:>7} "
+            f"{cache['known']:>5}/{cache['eligible']:<5} {rates[1]:>7} "
+            f"{hit['known']:>5}/{hit['eligible']:<5} "
+            f"{sizes[0]:>8} {sizes[1]:>8} {sizes[2]:>8}"
+        )
+    print("? = unknown; missing evidence is not zero. See --json for byte-field coverage.")
+    print("Equal prefix lengths do not prove byte identity or cache reuse.")
+    print("Zero cost estimates do not establish billing or free service.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sessions", nargs="?", type=Path, default=Path(".cambium/sessions"))
@@ -315,11 +355,7 @@ def main():
     if args.json:
         print(json.dumps(data, indent=2, allow_nan=False))
     else:
-        for note in NOTES:
-            print(note)
-        print("aggregate:", json.dumps(data["aggregate"], allow_nan=False))
-        for store in data["stores"]:
-            print(json.dumps(store, allow_nan=False))
+        print_text(data)
 
 
 if __name__ == "__main__":
