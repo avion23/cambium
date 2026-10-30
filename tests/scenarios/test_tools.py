@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import shlex
 import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
@@ -36,6 +38,141 @@ from cambium.tools import (
 
 def _run(name: str, args: dict, ctx: ToolContext):
     return asyncio.run(run_tool(name, args, ctx))
+
+
+async def _persist_tool_deltas(
+    tmp_path: Path, messages: list[dict], redactor: Redactor
+) -> list[dict]:
+    from cambium.store import EventStore, read_events_file
+    from cambium.supervisor import _Runtime
+
+    store = EventStore(tmp_path / "events.db", redactor=redactor)
+    # Exercise only the existing message/persistence boundary, without starting
+    # a session or loading any provider configuration or credentials.
+    runtime = _Runtime.__new__(_Runtime)
+    runtime._redactor = redactor
+    runtime._store = store
+    runtime._event_append_lock = asyncio.Lock()
+    runtime._on_event = None
+    state = SimpleNamespace(task_id="synthetic", generation=1, turn=0)
+    try:
+        for message in messages:
+            await runtime._handle_tool_or_pong_message(state, message)
+    finally:
+        store.close()
+    return read_events_file(tmp_path / "events.db")
+
+
+@pytest.mark.slow
+def test_completed_process_is_not_held_by_an_async_progress_observer(tmp_path: Path) -> None:
+    async def blocked_progress(stream: str, text: str) -> None:
+        await asyncio.Event().wait()
+
+    async def exercise() -> None:
+        result = await asyncio.wait_for(
+            run_tool(
+                "run_shell",
+                {"cmd": [sys.executable, "-c", "print('diagnostic')"], "timeout_s": 1},
+                ToolContext(tmp_path, progress=blocked_progress),
+            ),
+            3,
+        )
+        assert result.ok and result.output == "diagnostic\n"
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("completion", ["success", "timeout", "cancel"])
+@pytest.mark.parametrize("padding", [0, 100_000])
+def test_process_output_fragments_cannot_reassemble_secrets_in_durable_deltas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, completion: str, padding: int
+) -> None:
+    from cambium.worker import _tool_progress_callback
+
+    monkeypatch.setenv("CAMBIUM_SESSION_ID", str(tmp_path))
+    shaped = "sk-" + "SYNTHETICONLY" * 3
+    registered = "SYNTHETIC-REGISTERED-ONLY-93827"
+    redactor = Redactor(secret_values=[registered])
+    parts = [
+        shaped[:8],
+        shaped[8:] + "\n",
+        registered[:10],
+        registered[10:] + "\ntail-diagnostic\n",
+    ]
+    ready = tmp_path / "ready"
+    prefix = "head-diagnostic\n" + "x" * padding + "\n"
+    script = (
+        "import json,os,sys,time\n"
+        "os.write(1,sys.argv[1].encode())\n"
+        "for part in json.loads(sys.argv[2]):\n"
+        " os.write(1,part.encode());time.sleep(.12)\n"
+        "open(sys.argv[3],'w').write(str(os.getpid()))\n"
+        "if sys.argv[4]!='success': time.sleep(60)\n"
+    )
+    messages = []
+    writer = SimpleNamespace(write=lambda data: messages.append(json.loads(data)))
+    progress = _tool_progress_callback(
+        writer, SimpleNamespace(task_id="synthetic", generation=1), "run_shell", 1
+    )
+
+    async def exercise() -> None:
+        task = asyncio.create_task(
+            run_tool(
+                "run_shell",
+                {
+                    "cmd": [
+                        sys.executable,
+                        "-u",
+                        "-c",
+                        script,
+                        prefix,
+                        json.dumps(parts),
+                        str(ready),
+                        completion,
+                    ],
+                    "timeout_s": 1 if completion == "timeout" else 10,
+                },
+                ToolContext(tmp_path, redactor=redactor, progress=progress),
+            )
+        )
+        result = None
+        try:
+            if completion == "cancel":
+                async with asyncio.timeout(5):
+                    while not ready.exists():
+                        await asyncio.sleep(0.01)
+                assert not messages  # Process text is withheld until capture completes.
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 5)
+            else:
+                result = await asyncio.wait_for(task, 5)
+                assert result.ok is (completion == "success")
+                assert "tail-diagnostic" in result.output
+                assert shaped not in result.output and registered not in result.output
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        await progress.flush()
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(ready.read_text()), 0)
+        events = await _persist_tool_deltas(tmp_path, messages, redactor)
+        joined = "".join(event["payload"]["delta"] for event in events)
+        assert shaped not in joined and registered not in joined
+        assert "tail-diagnostic" in joined
+        assert len(events) == 1 and len(joined.encode()) <= 2048
+        if padding:
+            spills = list((tmp_path / ".cambium/spill").glob("*.txt"))
+            assert len(spills) == 1
+            expected = redactor.redact_escaped(prefix + "".join(parts)).encode()
+            assert spills[0].read_bytes() == expected
+            if result is not None:
+                assert result.output_bytes == len(expected)
+                assert result.output_sha256 == hashlib.sha256(expected).hexdigest()
+
+    asyncio.run(exercise())
 
 
 def _git(repo: Path, *args: str, input: str | None = None) -> str:
@@ -66,6 +203,38 @@ def inspection_repo(tmp_path: Path) -> Path:
         (repo / name).write_text("new\n")
     (repo / "b").write_text("different\n")
     return repo
+
+
+@pytest.mark.slow
+def test_git_output_uses_complete_redaction_before_bounded_progress_and_spill(
+    tmp_path: Path, inspection_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CAMBIUM_SESSION_ID", str(tmp_path))
+    shaped = "sk-" + "SYNTHETICONLY" * 3
+    registered = "SYNTHETIC-REGISTERED-ONLY-93827"
+    (inspection_repo / "a").write_text(
+        "x" * (MAX_OUTPUT_BYTES - 8) + "\n" + shaped + "\n" + registered + "\ntail-diagnostic\n"
+    )
+    deltas = []
+    result = _run(
+        "git_op",
+        {"op": "diff", "args": "-- a"},
+        ToolContext(
+            inspection_repo,
+            redactor=Redactor(secret_values=[registered]),
+            progress=lambda stream, text: deltas.append(text),
+        ),
+    )
+    assert result.ok and result.output_ref is not None
+    persisted = (tmp_path / result.output_ref).read_bytes()
+    assert result.output_sha256 == hashlib.sha256(persisted).hexdigest()
+    assert result.output_bytes == len(persisted)
+    assert len(deltas) == 1 and len(deltas[0].encode()) <= 2048
+    assert "tail-diagnostic" in deltas[0]
+    for marker in (shaped, registered):
+        assert marker not in "".join(deltas)
+        assert marker not in result.output
+        assert marker.encode() not in persisted
 
 
 @pytest.mark.slow

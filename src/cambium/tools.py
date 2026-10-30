@@ -518,7 +518,7 @@ _PROCESS_PROGRESS_MAX_LINES = 2
 
 
 def _bounded_process_delta(raw: bytes) -> str:
-    """Return only a small, terminal-safe tail of one process read."""
+    """Return a small, terminal-safe tail of already-redacted process output."""
     text = sanitize_terminal_text(raw.decode("utf-8", errors="replace"))
     lines = text.splitlines()
     if len(lines) > _PROCESS_PROGRESS_MAX_LINES:
@@ -542,7 +542,7 @@ async def _notify_progress(
     try:
         result = progress(stream_name, delta)
         if isawaitable(result):
-            await result
+            await asyncio.wait_for(result, _PROCESS_DRAIN_TIMEOUT_S)
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -639,7 +639,7 @@ def _write_spill(
 
 
 def _shell_output(
-    stdout: Any, stderr: Any, ctx: ToolContext
+    stdout: Any, stderr: Any, ctx: ToolContext, output_limit: int = SHELL_OUTPUT_MAX_BYTES
 ) -> tuple[str, str | None, str | None, int | None]:
     stdout.seek(0, os.SEEK_END)
     stdout_size = stdout.tell()
@@ -659,7 +659,7 @@ def _shell_output(
     stderr = io.BytesIO()
     stdout_size, stderr_size, separator = len(safe), 0, b""
     total = len(safe)
-    if total <= SHELL_OUTPUT_MAX_BYTES:
+    if total <= output_limit:
         return (
             _read_logical_slice(
                 stdout, stdout_size, separator, stderr, stderr_size, 0, total
@@ -705,10 +705,16 @@ def _shell_output(
 
 
 async def _run_shell_process(
-    command: list[str], cwd: Path, timeout_s: int, ctx: ToolContext
+    command: list[str],
+    cwd: Path,
+    timeout_s: int,
+    ctx: ToolContext,
+    output_limit: int = SHELL_OUTPUT_MAX_BYTES,
 ) -> subprocess.CompletedProcess[str]:
-    # Keep the complete result file-backed while reading pipes incrementally so
-    # long-running commands can report bounded progress before they exit.
+    # Drain incrementally into the existing spool, but withhold process TEXT
+    # until complete-output redaction. Independently redacted chunks can expose
+    # a credential split across reads. Worker activity/heartbeats are unchanged;
+    # completion, timeout and cancellation emit one bounded, combined-output tail.
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
         process = await asyncio.create_subprocess_exec(
             *command,
@@ -719,12 +725,8 @@ async def _run_shell_process(
             start_new_session=True,
             limit=_PROCESS_CAPTURE_BYTES,
         )
-        stdout_task = asyncio.create_task(
-            _capture_process_stream(process.stdout, stdout, "stdout", ctx.progress)
-        )
-        stderr_task = asyncio.create_task(
-            _capture_process_stream(process.stderr, stderr, "stderr", ctx.progress)
-        )
+        stdout_task = asyncio.create_task(_capture_process_stream(process.stdout, stdout))
+        stderr_task = asyncio.create_task(_capture_process_stream(process.stderr, stderr))
         wait_task = asyncio.create_task(process.wait())
         completion = asyncio.gather(wait_task, stdout_task, stderr_task)
         try:
@@ -737,7 +739,12 @@ async def _run_shell_process(
             await _bounded_process_drain(completion)
             stdout.flush()
             stderr.flush()
-            output, output_ref, output_sha256, output_bytes = _shell_output(stdout, stderr, ctx)
+            output, output_ref, output_sha256, output_bytes = _shell_output(
+                stdout, stderr, ctx, output_limit
+            )
+            await _notify_progress(
+                ctx.progress, "stdout", output.encode("utf-8")[-_PROCESS_PROGRESS_MAX_BYTES:]
+            )
             if isinstance(exc, asyncio.CancelledError):
                 raise
             timeout = subprocess.TimeoutExpired(command, timeout_s, output=output)
@@ -748,7 +755,12 @@ async def _run_shell_process(
 
         stdout.flush()
         stderr.flush()
-        output, output_ref, output_sha256, output_bytes = _shell_output(stdout, stderr, ctx)
+        output, output_ref, output_sha256, output_bytes = _shell_output(
+            stdout, stderr, ctx, output_limit
+        )
+        await _notify_progress(
+            ctx.progress, "stdout", output.encode("utf-8")[-_PROCESS_PROGRESS_MAX_BYTES:]
+        )
         returncode = process.returncode
         if returncode is None:  # the process has exited; None would mean still running
             timeout = subprocess.TimeoutExpired(command, timeout_s, output=output)
@@ -763,37 +775,12 @@ async def _run_shell_process(
         return completed
 
 
-async def _capture_process_stream(
-    stream: Any,
-    target: Any,
-    stream_name: str,
-    progress: ToolProgressSink | None,
-) -> None:
+async def _capture_process_stream(stream: Any, target: Any) -> None:
     while True:
         chunk = await stream.read(_PROCESS_READ_CHUNK_BYTES)
         if not chunk:
             return
         target.write(chunk)
-        await _notify_progress(progress, stream_name, chunk)
-
-
-async def _read_process_stream(
-    stream: Any,
-    chunks: list[bytes],
-    stream_name: str | None = None,
-    progress: ToolProgressSink | None = None,
-) -> None:
-    captured = 0
-    while True:
-        chunk = await stream.read(_PROCESS_READ_CHUNK_BYTES)
-        if not chunk:
-            return
-        if captured < _PROCESS_CAPTURE_BYTES:
-            kept = chunk[: _PROCESS_CAPTURE_BYTES - captured]
-            chunks.append(kept)
-            captured += len(kept)
-        if stream_name is not None:
-            await _notify_progress(progress, stream_name, chunk)
 
 
 async def _bounded_process_drain(completion: asyncio.Future[Any]) -> None:
@@ -802,60 +789,6 @@ async def _bounded_process_drain(completion: asyncio.Future[Any]) -> None:
     except (TimeoutError, asyncio.CancelledError):
         completion.cancel()
         await asyncio.gather(completion, return_exceptions=True)
-
-
-async def _run_process(
-    command: list[str],
-    cwd: Path,
-    timeout_s: int,
-    progress: ToolProgressSink | None = None,
-) -> subprocess.CompletedProcess[str]:
-    process = await asyncio.create_subprocess_exec(
-        *command,
-        cwd=cwd,
-        env=scrub_environment(),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,
-        limit=_PROCESS_CAPTURE_BYTES,
-    )
-    stdout_chunks: list[bytes] = []
-    stderr_chunks: list[bytes] = []
-    stdout_task = asyncio.create_task(
-        _read_process_stream(process.stdout, stdout_chunks, "stdout", progress)
-    )
-    stderr_task = asyncio.create_task(
-        _read_process_stream(process.stderr, stderr_chunks, "stderr", progress)
-    )
-    wait_task = asyncio.create_task(process.wait())
-    completion = asyncio.gather(wait_task, stdout_task, stderr_task)
-    try:
-        await asyncio.wait_for(asyncio.shield(completion), timeout_s)
-    except (TimeoutError, asyncio.CancelledError) as exc:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        await _bounded_process_drain(completion)
-        stdout = b"".join(stdout_chunks)
-        stderr = b"".join(stderr_chunks)
-        if isinstance(exc, asyncio.CancelledError):
-            raise
-        raise subprocess.TimeoutExpired(
-            command,
-            timeout_s,
-            output=stdout.decode("utf-8", errors="replace"),
-            stderr=stderr.decode("utf-8", errors="replace"),
-        ) from exc
-
-    stdout = b"".join(stdout_chunks)
-    stderr = b"".join(stderr_chunks)
-    return subprocess.CompletedProcess(
-        command,
-        cast(int, process.returncode),
-        stdout.decode("utf-8", errors="replace"),
-        stderr.decode("utf-8", errors="replace"),
-    )
 
 
 def _git_schema_ops() -> frozenset[str]:
@@ -915,21 +848,37 @@ async def _git_op(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
         ]
 
     try:
-        result = await _run_process(command, Path(ctx.cwd), GIT_TIMEOUT_S, ctx.progress)
+        result = await _run_shell_process(
+            command, Path(ctx.cwd), GIT_TIMEOUT_S, ctx, MAX_OUTPUT_BYTES
+        )
     except subprocess.TimeoutExpired as exc:
         output = _truncate_text(
             _process_output(exc.stdout, exc.stderr), MAX_OUTPUT_BYTES, OUTPUT_TRUNCATION_MARKER
         )
-        return _Outcome(False, output, f"git {op} timed out after {GIT_TIMEOUT_S}s")
+        return _Outcome(
+            False,
+            output,
+            f"git {op} timed out after {GIT_TIMEOUT_S}s",
+            output_ref=getattr(exc, "output_ref", None),
+            output_sha256=getattr(exc, "output_sha256", None),
+            output_bytes=getattr(exc, "output_bytes", None),
+        )
     except OSError as exc:
         raise _ToolFailure(f"could not run git {op}: {exc}") from exc
 
     output = _truncate_text(
         _process_output(result.stdout, result.stderr), MAX_OUTPUT_BYTES, OUTPUT_TRUNCATION_MARKER
     )
+    artifact = {
+        "output_ref": getattr(result, "output_ref", None),
+        "output_sha256": getattr(result, "output_sha256", None),
+        "output_bytes": getattr(result, "output_bytes", None),
+    }
     if result.returncode != 0:
-        return _Outcome(False, output, f"git {op} exited with status {result.returncode}")
-    return _Outcome(True, output)
+        return _Outcome(
+            False, output, f"git {op} exited with status {result.returncode}", **artifact
+        )
+    return _Outcome(True, output, **artifact)
 
 
 async def _run_shell(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
