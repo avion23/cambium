@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -151,10 +152,9 @@ def _git(repo: Path, *args: str, input: str | None = None) -> str:
     ).stdout.strip()
 
 
-@pytest.fixture
-def inspection_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / "repo"
-    repo.mkdir()
+@pytest.fixture(scope="module")
+def _inspection_seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    repo = tmp_path_factory.mktemp("inspection-seed")
     _git(repo, "init", "-q")
     for name in ("a", "--output", "--ext"):
         (repo / name).write_text("old\n")
@@ -173,6 +173,12 @@ def inspection_repo(tmp_path: Path) -> Path:
         (repo / name).write_text("new\n")
     (repo / "b").write_text("different\n")
     return repo
+
+
+@pytest.fixture
+def inspection_repo(tmp_path: Path, _inspection_seed: Path) -> Path:
+    # Copy the complete standalone repository, never a shared worktree or index.
+    return Path(shutil.copytree(_inspection_seed, tmp_path / "repo"))
 
 
 @pytest.mark.slow
