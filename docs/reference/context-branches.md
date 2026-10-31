@@ -163,7 +163,7 @@ artifact; see [prompt optimization](../architecture/optimization.md). A small
 task may start with a tool or a valid finish; a plan is optional.
 
 Model `inspect_state`, TUI `/inspect`, and CLI `inspect-state` share the
-recorded BranchState reader; see [agent-state inspection](agent-state.md#inspect_state-tool).
+recorded BranchState reader; see [agent-state inspection](agent-state.md#inspect_state).
 Future state ideas are research topics, not additional wire contracts.
 
 ## Executable anchors
@@ -171,5 +171,6 @@ Future state ideas are research topics, not additional wire contracts.
 [Schema](../../src/cambium/schemas.py), [dispatch](../../src/cambium/tools.py),
 [repository query](../../src/cambium/code_index.py),
 [history query](../../src/cambium/branch_history.py),
-[navigation scenarios](../../tests/scenarios/test_navigation_tools.py),
-[history scenarios](../../tests/scenarios/test_branch_history.py).
+[history redaction contract](../../tests/scenarios/test_branch_history.py).
+Broader navigation scenarios were removed from the
+[minimal test portfolio](../research/test-runtime.md).

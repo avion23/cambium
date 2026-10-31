@@ -198,11 +198,13 @@ unbounded. The same read-only path serves `cambium quota status`.
 
 ## Test the terminal, not only strings
 
-Pure row tests cover cell width, terminal states, resource visibility, and
-replay. PTY tests cover input, immediate resize while editing, paste, F6 with an
-unfinished draft, Ctrl-C, and active `/cancel` through a real process boundary. Provider-backed tests run actual coding and read-only
-follow-up tasks and check events plus Git artifacts. A canned provider is useful
-for deterministic rendering, not proof that the agent can code.
+Cell width, resize while editing, paste, F6, Ctrl-C and active `/cancel` need
+checks that exercise those exact interactions through a real terminal. Their
+standalone offline row/PTY portfolios were removed from the
+[minimal contract suite](../research/test-runtime.md); a green default run is
+not evidence for them. Opt-in provider-backed frontend checks exercise coding,
+historical retrieval and accepted Git artifacts. A scripted loopback provider
+is useful for deterministic contracts, not proof of autonomous coding quality.
 
 The overhead profiler primes a long session through the production event
 projection and `LinearTimeline`/`Transcript` path. It then measures one durable
@@ -213,12 +215,11 @@ exists; they never persist or replay a rendered screen image.
 Run focused checks before broader changes:
 
 ```sh
-python -m pytest -o addopts='' tests/scenarios/test_tui_screen.py tests/scenarios/test_resource_projection.py
-python -m pytest -o addopts='' tests/scenarios/test_tui_live_pty.py
+python -m pytest -q
 python -m pytest -o addopts='' -m acceptance tests/acceptance/test_live_frontends.py
 ```
 
-The last command uses configured provider credentials and consumes real tokens.
+The second command uses configured provider credentials and consumes real tokens.
 Its scratch repository is outside the project checkout. It uses ordinary
 provider selection and credential handling, not a copied single-provider store.
 

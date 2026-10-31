@@ -2477,12 +2477,6 @@ def scan_external_module_files() -> tuple[AuditFinding, ...]:
         if lower in {
             "src/cambium/module_conformance.py",
             "src/cambium/cli.py",
-            "tests/scenarios/test_module_conformance.py",
-            # These scenarios intentionally import the example DSPy program and
-            # optimizer; DSPy pulls openai into sys.modules, so they cannot run inside
-            # the isolated module gate.
-            "tests/scenarios/test_dspy_program.py",
-            "tests/scenarios/test_optimize.py",
             # The optional transcript extractor intentionally uses the
             # reference module to infer candidate labels.
             "scripts/extract_pi.py",

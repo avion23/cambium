@@ -126,12 +126,14 @@ establish that a worker can use it.
 
 ## Executable checks
 
-Use focused tests for the owner being changed. The regular suite excludes
-`slow` tests; a green regular run does not prove a real terminal or provider ran.
+Use focused tests for the owner being changed. The default minimal contract
+suite includes every retained offline check, including process checks; only live
+acceptance is excluded. Deep offline PTY/reconnect coverage was intentionally
+removed; see [test scope and measurements](../research/test-runtime.md).
+A green default run does not prove a real terminal or provider ran.
 
 ```sh
-python -m pytest -n 4 -q
-python -m pytest -n 0 -m slow tests/scenarios/test_tui_live_pty.py -q
+python -m pytest -q
 python -m pytest -n 0 -m acceptance tests/acceptance/test_live_frontends.py -q
 python -m pytest -n 0 -m acceptance tests/acceptance/test_live_coding_gate.py -q
 ```

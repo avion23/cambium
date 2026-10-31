@@ -169,15 +169,15 @@ on-demand read, not a mandatory policy decision on every turn.
 
 ## Regression evidence
 
-[Resource projection tests](../../tests/scenarios/test_resource_projection.py)
-cover output-only rates, deterministic multi-provider quota replay, read-only
-inspection, and the one-line status projection.
-[Routing throughput tests](../../tests/scenarios/test_routing_throughput.py)
-cover lane capacity and measured provider scoring.
-[Observed-resource scenarios](../../tests/scenarios/test_routing_resources.py)
-check quota expiry, persisted cooldown, fallback reservation ownership, and a
-queued task waking on release. Real coding/TUI tests check accepted artifacts;
-these deterministic scenarios alone do not establish a throughput improvement.
+The [remaining HTTP containment contracts](../../tests/scenarios/test_diffundo.py)
+check proxy/redirect boundaries; the
+[worker contract](../../tests/scenarios/test_worker_provider.py) checks real
+worker publication against a scripted loopback provider. Resource projection,
+throughput scoring, quota-window replay and reservation-concurrency portfolios
+were deliberately removed; see [test scope](../research/test-runtime.md).
+Neither the minimal gate nor those historical scenarios establish a measured
+improvement in accepted tasks/hour. Real-provider behavior remains separate
+[opt-in acceptance](../../tests/acceptance/test_live_provider_matrix.py).
 
 For renderer comparisons, run the same interpreter and sample counts at each
 revision:

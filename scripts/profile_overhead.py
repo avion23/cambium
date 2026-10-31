@@ -7,9 +7,9 @@ and a small, separate ``cProfile`` pass for the in-process CPU paths.  No
 provider or network access is used.  Git and SQLite measurements use temporary
 repositories/databases.  TUI samples exercise the live primary-buffer
 renderer: incremental event draw, status-only refresh, resize, and retained
-timeline bookkeeping memory.  The prompt/TUI fixtures mirror the shapes in
-``tests/scenarios/test_diffundo_codex.py`` and
-``tests/scenarios/test_tui_screen.py``.
+timeline bookkeeping memory. Prompt/TUI fixtures exercise the production
+adapter and renderer seams; these measurements are not evidence of the
+offline regression portfolios that were removed.
 
 Run from the repository root with::
 

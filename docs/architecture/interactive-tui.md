@@ -71,5 +71,9 @@ this frontend retains a checkpoint.
 - [Interactive lifecycle](../../src/cambium/interactive.py),
   [TUI controller](../../src/cambium/tui.py)
 - [Real coding, read-only continuation and history inspection](../../tests/acceptance/test_live_frontends.py),
-  [PTY input/resize/cancel tests](../../tests/scenarios/test_tui_live_pty.py),
-  [live usage projection tests](../../tests/scenarios/test_interactive_session.py)
+  [PTY helpers used by acceptance](../../tests/scenarios/test_tui_live_pty.py)
+
+Standalone offline PTY input/resize/cancel and live usage-projection tests were
+removed from the [minimal contract suite](../research/test-runtime.md). The
+helper module is not an executable offline PTY test gate; frontend acceptance
+does not establish coverage of interactions it does not exercise.
