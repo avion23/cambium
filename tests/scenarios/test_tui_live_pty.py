@@ -192,28 +192,27 @@ def _spawn_tui(repo: Path, provider_file: Path, *args: str) -> tuple[subprocess.
     return process, master_fd
 
 
-def _read_into(fd: int, output: bytearray, timeout: float) -> None:
-    deadline = time.monotonic() + timeout
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return
-        ready, _, _ = select.select([fd], [], [], min(0.05, remaining))
-        if not ready:
-            continue
-        try:
-            output.extend(os.read(fd, 65536))
-        except OSError as exc:
-            if exc.errno != errno.EIO:
-                raise
-            return
+def _read_into(fd: int, output: bytearray, timeout: float) -> bool:
+    ready, _, _ = select.select([fd], [], [], max(0.0, timeout))
+    if not ready:
+        return False
+    try:
+        data = os.read(fd, 65536)
+    except OSError as exc:
+        if exc.errno != errno.EIO:
+            raise
+        return False
+    output.extend(data)
+    return bool(data)
 
 
-def _read_until(fd: int, output: bytearray, marker: bytes, timeout: float) -> None:
+def _read_until(
+    fd: int, output: bytearray, marker: bytes, timeout: float, *, after: int = 0
+) -> None:
     deadline = time.monotonic() + timeout
-    while marker not in output and time.monotonic() < deadline:
-        _read_into(fd, output, min(0.1, deadline - time.monotonic()))
-    assert marker in output, output[-1000:].decode("utf-8", "replace")
+    while marker not in output[after:] and time.monotonic() < deadline:
+        _read_into(fd, output, deadline - time.monotonic())
+    assert marker in output[after:], output[-1000:].decode("utf-8", "replace")
 
 
 def _wait_exit(process: subprocess.Popen[bytes], fd: int, output: bytearray, timeout: float) -> int:
@@ -222,7 +221,8 @@ def _wait_exit(process: subprocess.Popen[bytes], fd: int, output: bytearray, tim
         _read_into(fd, output, 0.05)
     if process.poll() is None:
         raise AssertionError("TUI did not exit before the deadline")
-    _read_into(fd, output, 0.1)
+    while _read_into(fd, output, 0):
+        pass
     return process.returncode
 
 
@@ -251,14 +251,16 @@ def test_inspection_and_cancel_work_while_provider_is_running(tmp_path: Path) ->
         assert server.request_started.wait(5.0)
         output.clear()
         os.write(master_fd, b"/usage\n")
-        _read_until(master_fd, output, b"usage: calls=", 2.0)
-        _read_into(master_fd, output, 0.2)
+        # Ordinary status redraws also contain usage. Only the transcript's
+        # SYSTEM entry proves this command was handled while the POST is held.
+        _read_until(master_fd, output, "SYSTEM ▸ usage: calls=".encode(), 2.0)
         assert b"queued: /usage" not in output
         os.write(master_fd, b"/cancel\n")
         _read_until(master_fd, output, b"turn cancelled;", 3.0)
-        assert b"queued: /cancel" not in output
         os.write(master_fd, b"/exit\n")
         assert _wait_exit(process, master_fd, output, 3.0) == 0
+        assert b"queued: /usage" not in output
+        assert b"queued: /cancel" not in output
     finally:
         server.close()
         if process is not None:
@@ -281,30 +283,23 @@ def test_live_tui_resize_preserves_one_input_prompt(tmp_path: Path) -> None:
 
         os.write(master_fd, b"hello\n")
         assert server.request_started.wait(5.0)
-        _read_into(master_fd, output, 0.2)
         # Paste one multiline draft, edit in its middle, and change focus.
         # None of those operations may submit or lose the draft.
         os.write(master_fd, b"\x1b[200~first\nsecond\x1b[201~\x1b[D!\x1b[17~")
-        _read_into(master_fd, output, 0.1)
+        _read_until(master_fd, output, "› 2/2 secon!d".encode(), 5.0)
         # Multiline navigation must edit lines, not recall a previous prompt.
         os.write(master_fd, b"\x1b[A\x1b[H^\x1b[F!\x1b[B\x1b[H>\x1b[F?")
-        _read_into(master_fd, output, 0.1)
-        assert b"2/2" in output
-        _set_size(master_fd, 90)
-        _set_size(master_fd, 70)
-        _read_into(master_fd, output, 0.1)
+        draft_prompt = "\x1b[2K› 2/2 >secon!d?".encode()
+        _read_until(master_fd, output, draft_prompt, 5.0)
+        for columns in (90, 70):
+            resized_at = len(output)
+            _set_size(master_fd, columns)
+            _read_until(master_fd, output, draft_prompt, 5.0, after=resized_at)
         assert process is not None and process.poll() is None
         assert len(server.requests) == 1
         streamed_at = len(output)
         server.release.set()
         _read_until(master_fd, output, b"canned response", 8.0)
-        _read_into(master_fd, output, 0.2)
-        streamed = bytes(output[streamed_at:])
-        assert b"THINKING" in streamed
-        assert b"STREAMING" in streamed
-        assert b"consider" not in streamed
-        assert b'"type":"finish"' not in streamed
-        assert b"objective_met" not in streamed
         os.write(master_fd, b"\n")
         deadline = time.monotonic() + 5
         while len(server.requests) < 2 and time.monotonic() < deadline:
@@ -316,6 +311,12 @@ def test_live_tui_resize_preserves_one_input_prompt(tmp_path: Path) -> None:
         )
         os.write(master_fd, b"/exit\n")
         assert _wait_exit(process, master_fd, output, 5) == 0
+        streamed = bytes(output[streamed_at:])
+        assert b"THINKING" in streamed
+        assert b"STREAMING" in streamed
+        assert b"consider" not in streamed
+        assert b'"type":"finish"' not in streamed
+        assert b"objective_met" not in streamed
     finally:
         server.close()
         if master_fd >= 0:
