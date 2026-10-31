@@ -100,3 +100,58 @@ the logs, not counted as successful timing samples.
 Evidence: `reports/lean-core-final-{1,2,3}.{log,xml,time}`, focused and failed
 preliminary runs under `reports/lean-*`. Source/test contents were frozen at
 `da1d31ef` for the final runs; the later changes are documentation only.
+
+## Ten further measured trials
+
+Starting at `fe1fa295`, exactly ten candidates were evaluated against the
+accepted incumbent. Acceptance required three passing full-suite runs,
+unchanged critical-function/helper AST and configuration/production guards,
+Ruff and diff checks, and a median improvement of at least max(1 second, 3%).
+All runs were serial, offline, included slow/process/PTY cases, and used the
+command above with `--durations=20 --junitxml=...`. Each pytest process group
+had a 240-second limit. Times below are process wall seconds, including launch
+and teardown, rather than pytest's internally reported duration.
+
+| Source/configuration | Three wall times (seconds) | Median |
+| --- | --- | ---: |
+| Original baseline, 1,876 cases, 8 workers | 90.121, 77.026, 71.028 | 77.026 |
+| Original baseline remeasured after final validation | 58.589, 51.615, 50.273 | 51.615 |
+| Final `98296158`, 1,837 cases, 8 workers | 47.062, 46.484, 46.360 | 46.484 |
+
+The initial-to-final observed decrease is 39.65%, but **shared-host load
+shifted substantially**. Unchanged-incumbent refreshes were recorded before
+trial 1 and after trial 3; the latter settled at 48.619 seconds. The end-of-run
+original-baseline control gives a smaller observed difference of 9.94%.
+Neither comparison is a randomized causal estimate or a global optimum claim.
+
+Trials 1, 2, 3 and 7 were accepted: remove the optional DSPy fresh-process
+state-reload repeat; remove three classifier optimizer/adapter portfolios;
+call the existing attribution JSON CLI entry point in-process for detector
+fixtures while retaining a real CLI subprocess; and remove the synthetic IPC
+fuzz/framing portfolio. The net change removes **39 cases and 1,118 test lines**
+(14 added, 1,132 removed). Lost coverage includes fresh-interpreter DSPy state
+reconstruction, classifier optimization stages/identity/label permutations,
+repeated attribution interpreter/environment checks, random IPC inputs and
+specific blank/depth/CRLF/trailing-line cases. Same-process LM JSON/state
+routing, LM credential/cache regressions, prompt deployment, durable
+attribution reads, and IPC partial/garbage/oversize resynchronization remain;
+these are maintained counterparts, not equivalent coverage.
+
+Trials 4, 6 and 9 did not meet the timing threshold. Trial 10's six-worker
+median of 46.578 seconds improved only 0.165 seconds over its incumbent and
+was rejected; eight workers remain the measured recommendation. Trial 5
+failed an unchanged protected cancellation check: existence of its readiness
+file raced with writing the PID, leaving an empty PID file after cancellation.
+Trial 8 failed the unchanged module-baseline gate because its proposed test
+file deletions invalidated baseline file references. Both candidates were
+rejected without weakening a check or changing production/configuration.
+
+All 36 designated critical functions, including parameter decorators, match
+`fe1fa295` structurally; their containing-file imports, fixtures and helpers
+are unchanged. All 36 executed successfully in each final run; all 1,837 cases
+passed with zero skips. No acceptance/live-provider run was performed.
+Detailed proposals, candidate SHAs, decisions, coverage losses, LOC deltas,
+failure traces, JUnit XML and timings are retained under
+`reports/hillclimb10/`, including `ledger.json` and `summary.md`. Rejected
+candidate branches are retained for review. The readiness-file race remains
+an observed test limitation, not a production fix or a deleted regression.
