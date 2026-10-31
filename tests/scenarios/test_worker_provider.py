@@ -392,136 +392,6 @@ def _agent_init(config_path: Path, **extra: Any) -> dict[str, Any]:
 
 
 @pytest.mark.slow
-def test_worker_agent_loop_read_edit_finish_one_fenced_commit(tmp_path, monkeypatch) -> None:
-    """read_batch -> edit_file -> run_shell -> finish: 4 model calls, one merge, no leaks.
-
-    The provider config is supplied through ``CAMBIUM_PROVIDERS`` so this
-    scenario stays isolated from the user's standard config path.
-    """
-    _reset_server()
-    server = _FakeOpenAIServer()
-    try:
-        project = tmp_path / "project"
-        project.mkdir()
-        config_path = _provider_config(project / "providers.json", server.base_url)
-        monkeypatch.chdir(project)
-        monkeypatch.setenv("CAMBIUM_PROVIDERS", str(config_path))
-        monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
-        monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
-        monkeypatch.setenv(
-            "PYTHONPATH",
-            os.pathsep.join(filter(None, [str(ROOT / "src"), os.environ.get("PYTHONPATH")])),
-        )
-        _enqueue(
-            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["notes.txt"]}}',
-            usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-        )
-        _enqueue(
-            '{"type":"tool_call","name":"edit_file","arguments":'
-            '{"path":"target.txt","old_string":"fixture\\n",'
-            '"new_string":"fixture\\n// provider-alpha\\n"}}',
-            usage={"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18},
-        )
-        _enqueue('{"type":"tool_call","name":"run_shell","arguments":{"cmd":["true"]}}')
-        _enqueue(
-            '{"type":"finish","summary":"read target.txt and appended a provider marker",'
-            '"objective_met":true}',
-            usage={"prompt_tokens": 14, "completion_tokens": 7, "total_tokens": 21},
-        )
-
-        session_dir = tmp_path / "session"
-        repo = session_dir / "repo"
-        base = _make_repo(repo)
-        task = _task(session_dir, repo, base, config_path)
-        result = asyncio.run(
-            run_plan(
-                session_dir,
-                {"tasks": [task]},
-                routing_state_path=str(tmp_path / "routing-state.json"),
-            )
-        )
-        events = read_events(session_dir)
-        merged = subprocess.run(
-            ["git", "-C", str(repo), "show", "refs/heads/main:target.txt"],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
-
-        assert result.exit_code == 0
-        assert result.results[0].status == "succeeded"
-        assert merged.endswith("// provider-alpha\n")
-
-        with REQUEST_LOCK:
-            assert len(REQUESTS) == 4
-            assert all(value == f"Bearer {PROVIDER_SECRET}" for value in REQUEST_AUTHORIZATION)
-            assert all(request["model"] == "loopback-model" for request in REQUESTS)
-
-        tool_events = [e for e in events if e["kind"] == "tool_event"]
-        assert [e["payload"]["tool"] for e in tool_events] == [
-            "read_batch",
-            "edit_file",
-            "run_shell",
-        ]
-        assert all(e["payload"]["ok"] is True for e in tool_events)
-        assert [e["payload"]["turn"] for e in tool_events] == [1, 2, 3]
-        assert all(isinstance(e["payload"]["duration_ms"], int) for e in tool_events)
-
-        checkpoints = [e for e in events if e["kind"] == "checkpoint"]
-        assert [e["payload"]["turn"] for e in checkpoints] == [1, 2, 3, 4]
-        assert checkpoints[0]["payload"]["commits_so_far"] == []
-        assert checkpoints[1]["payload"]["commits_so_far"] == []
-        assert checkpoints[2]["payload"]["commits_so_far"] == []
-        final_commits = checkpoints[3]["payload"]["commits_so_far"]
-        assert len(final_commits) == 1
-        final_sha = final_commits[0]
-        assert (
-            subprocess.run(
-                ["git", "-C", str(repo), "cat-file", "-e", f"{final_sha}^{{commit}}"],
-                check=False,
-            ).returncode
-            == 0
-        )
-        for checkpoint in checkpoints:
-            state_ref = Path(checkpoint["payload"]["state_ref"])
-            assert state_ref.exists()
-            payload = json.loads(state_ref.read_text(encoding="utf-8"))
-            assert payload["schema"] == 1
-            assert payload["turn"] == checkpoint["payload"]["turn"]
-            assert isinstance(payload["transcript"], list)
-
-        result_events = [e for e in events if e["kind"] == "result"]
-        assert len(result_events) == 1
-        assert result_events[0]["payload"]["terminal_action"] == {
-            "type": "finish",
-            "objective_met": True,
-            "summary_present": True,
-            "summary": "read target.txt and appended a provider marker",
-        }
-        metadata = result_events[0]["payload"]["provider_metadata"]
-        assert metadata == {
-            "provider": "loopback-provider",
-            "model": "loopback-model",
-            "usage": {
-                "prompt_tokens": 53,
-                "completion_tokens": 27,
-                "total_tokens": 80,
-            },
-            "latency_s": metadata["latency_s"],
-        }
-        assert isinstance(metadata["latency_s"], float)
-        assert len([e for e in events if e["kind"] == "merge_committed"]) == 1
-
-        event_text = json.dumps(events)
-        assert PROVIDER_SECRET not in event_text
-        assert "You are Cambium's autonomous coding agent." not in event_text
-        # read_batch output must never reach the durable event log
-        assert "output-sentinel-7x9q" not in event_text
-    finally:
-        server.close()
-
-
-@pytest.mark.slow
 def test_worker_advanced_head_no_change_fails_and_main_unchanged(tmp_path, monkeypatch) -> None:
     """A provider that commits directly (permitted shell) must never succeed
     as a no-op: the worktree looks clean but HEAD has advanced beyond the
@@ -1020,8 +890,10 @@ def test_worker_malformed_and_unknown_actions_never_dispatch(tmp_path) -> None:
 
 
 @pytest.mark.slow
-def test_run_shell_output_deltas_reach_supervisor_and_tui_rows(tmp_path, monkeypatch) -> None:
-    """A completely redacted process tail reaches supervisor and timeline rows."""
+def test_worker_read_edit_fenced_finish_streams_shell_to_supervisor_and_tui(
+    tmp_path, monkeypatch
+) -> None:
+    """Read/edit/verify/finish publishes once; redacted verification output reaches the TUI."""
     _reset_server()
     server = _FakeOpenAIServer()
     try:
@@ -1033,8 +905,18 @@ def test_run_shell_output_deltas_reach_supervisor_and_tui_rows(tmp_path, monkeyp
             sys.executable,
             "-u",
             "-c",
-            "import time; [print(f'delta-{i}', flush=True) or time.sleep(.02) for i in range(20)]",
+            "for i in range(20): print(f'delta-{i}', flush=True)",
         ]
+        _enqueue(
+            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["notes.txt"]}}',
+            usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        )
+        _enqueue(
+            '{"type":"tool_call","name":"edit_file","arguments":'
+            '{"path":"target.txt","old_string":"fixture\\n",'
+            '"new_string":"fixture\\n// provider-alpha\\n"}}',
+            usage={"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18},
+        )
         _enqueue(
             json.dumps(
                 {
@@ -1044,7 +926,11 @@ def test_run_shell_output_deltas_reach_supervisor_and_tui_rows(tmp_path, monkeyp
                 }
             )
         )
-        _enqueue('{"type":"finish","summary":"observed command output","objective_met":true}')
+        _enqueue(
+            '{"type":"finish","summary":"read target.txt and appended a provider marker",'
+            '"objective_met":true}',
+            usage={"prompt_tokens": 14, "completion_tokens": 7, "total_tokens": 21},
+        )
 
         session_dir = tmp_path / "session"
         repo = session_dir / "repo"
@@ -1103,8 +989,73 @@ def test_run_shell_output_deltas_reach_supervisor_and_tui_rows(tmp_path, monkeyp
             output = stream.getvalue()
 
         events = read_events(session_dir)
-        deltas = [event for event in events if event["kind"] == "tool_output_delta"]
         assert result.exit_code == 0
+        assert result.results[0].status == "succeeded"
+        assert (
+            subprocess.run(
+                ["git", "-C", str(repo), "show", "refs/heads/main:target.txt"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            == "fixture\n// provider-alpha\n"
+        )
+
+        with REQUEST_LOCK:
+            assert len(REQUESTS) == 4
+            assert all(value == f"Bearer {PROVIDER_SECRET}" for value in REQUEST_AUTHORIZATION)
+            assert all(request["model"] == "loopback-model" for request in REQUESTS)
+
+        tool_events = [e for e in events if e["kind"] == "tool_event"]
+        assert [e["payload"]["tool"] for e in tool_events] == [
+            "read_batch",
+            "edit_file",
+            "run_shell",
+        ]
+        assert all(e["payload"]["ok"] is True for e in tool_events)
+        assert [e["payload"]["turn"] for e in tool_events] == [1, 2, 3]
+        assert all(isinstance(e["payload"]["duration_ms"], int) for e in tool_events)
+
+        checkpoints = [e for e in events if e["kind"] == "checkpoint"]
+        assert [e["payload"]["turn"] for e in checkpoints] == [1, 2, 3, 4]
+        assert all(e["payload"]["commits_so_far"] == [] for e in checkpoints[:-1])
+        final_commits = checkpoints[-1]["payload"]["commits_so_far"]
+        assert len(final_commits) == 1
+        subprocess.run(
+            ["git", "-C", str(repo), "cat-file", "-e", f"{final_commits[0]}^{{commit}}"],
+            check=True,
+        )
+        for checkpoint in checkpoints:
+            state_ref = Path(checkpoint["payload"]["state_ref"])
+            assert state_ref.exists()
+            payload = json.loads(state_ref.read_text(encoding="utf-8"))
+            assert payload["schema"] == 1
+            assert payload["turn"] == checkpoint["payload"]["turn"]
+            assert isinstance(payload["transcript"], list)
+
+        result_events = [e for e in events if e["kind"] == "result"]
+        assert len(result_events) == 1
+        assert result_events[0]["payload"]["terminal_action"] == {
+            "type": "finish",
+            "objective_met": True,
+            "summary_present": True,
+            "summary": "read target.txt and appended a provider marker",
+        }
+        metadata = result_events[0]["payload"]["provider_metadata"]
+        assert metadata == {
+            "provider": "loopback-provider",
+            "model": "loopback-model",
+            "usage": {"prompt_tokens": 53, "completion_tokens": 27, "total_tokens": 80},
+            "latency_s": metadata["latency_s"],
+        }
+        assert isinstance(metadata["latency_s"], float)
+        assert len([e for e in events if e["kind"] == "merge_committed"]) == 1
+        event_text = json.dumps(events)
+        assert PROVIDER_SECRET not in event_text
+        assert "You are Cambium's autonomous coding agent." not in event_text
+        assert "output-sentinel-7x9q" not in event_text
+
+        deltas = [event for event in events if event["kind"] == "tool_output_delta"]
         assert len(deltas) == 1
         assert all(event["payload"]["tool"] == "run_shell" for event in deltas)
         assert all(event["payload"]["stream"] == "stdout" for event in deltas)
