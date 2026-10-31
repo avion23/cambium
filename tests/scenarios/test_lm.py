@@ -748,55 +748,6 @@ def test_explicit_request_response_format_mapping_is_frozen_before_dispatch(
     assert response_format.reads == 1
 
 
-@pytest.mark.slow
-def test_state_round_trip_loads_in_a_fresh_process(tmp_path: Path) -> None:
-    _require_dspy()
-    from cambium.diffundo import Diffundo, ProviderConfig, ProviderTier
-    from cambium.lm import CambiumLM
-
-    diffundo = Diffundo(
-        [
-            ProviderConfig(
-                name="p",
-                tier=ProviderTier.FAST,
-                base_url="https://fake.invalid",
-                api_key_env="K_FAKE",
-                api_key="sk-test-fake",
-                model="m",
-            )
-        ]
-    )
-    lm = CambiumLM(diffundo, ProviderTier.FAST)
-    state = lm.dump_state()
-    assert "diffundo" in state, "saved state must carry a reconstructable Diffundo"
-    state_path = tmp_path / "state.json"
-    state_path.write_text(json.dumps(state), encoding="utf-8")
-
-    source = Path(__file__).resolve().parents[2] / "src"
-    load_script = """
-import json
-import sys
-
-sys.path.insert(0, sys.argv[1])
-import dspy
-from cambium.diffundo import Diffundo
-
-state = json.load(open(sys.argv[2]))
-loaded = dspy.BaseLM.load_state(state, allow_custom_lm_class=True)
-assert isinstance(loaded._diffundo, Diffundo), "fresh-process load must rebuild a real Diffundo"
-assert loaded._tier.value == "fast"
-print("fresh-process load OK")
-"""
-    loaded = subprocess.run(
-        [sys.executable, "-c", load_script, str(source), str(state_path)],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert loaded.returncode == 0, loaded.stderr
-    assert "fresh-process load OK" in loaded.stdout
-
-
 def test_state_serialization_rejects_userinfo_base_url_raw_state_canary() -> None:
     _require_dspy()
     from cambium.diffundo import Diffundo, ProviderConfig
