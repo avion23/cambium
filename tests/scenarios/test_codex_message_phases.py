@@ -9,8 +9,7 @@ from cambium.diffundo import (
     _CodexRawResponse,
     _parse_codex_sse,
 )
-from cambium.summary_trunk import raw_tail_sha256
-from cambium.worker import _context_message, _parse_provider_action
+from cambium.worker import _parse_provider_action
 
 
 def _provider() -> ProviderConfig:
@@ -69,35 +68,6 @@ def test_codex_selects_final_text_but_worker_executes_first_action() -> None:
     assert "phase" not in _codex_input_item({"role": "user", "content": "next"})
 
 
-def test_sparse_completion_keeps_per_message_output() -> None:
-    events = [
-        {"type": "response.output_text.delta", "item_id": "one", "delta": "First"},
-        {"type": "response.output_text.delta", "item_id": "two", "delta": "Second"},
-        {
-            "type": "response.output_item.done",
-            "item": {
-                "id": "one",
-                **_message("commentary", "First"),
-            },
-        },
-        {
-            "type": "response.output_item.done",
-            "item": {
-                "id": "two",
-                **_message("final_answer", "Second"),
-            },
-        },
-        {"type": "response.completed", "response": {}},
-    ]
-    _, text, error = _parse_codex_sse(
-        _provider(),
-        "\n".join("data: " + json.dumps(e) for e in events),
-        "unused",
-    )
-    assert error is None
-    assert text == "Second"
-
-
 def test_native_function_items_reach_the_existing_tool_dispatch(tmp_path) -> None:
     import asyncio
 
@@ -142,9 +112,3 @@ def test_native_function_items_reach_the_existing_tool_dispatch(tmp_path) -> Non
     observed = asyncio.run(execute())
     assert observed.ok and "exact observed content" in observed.output
     assert result.usage["total_tokens"] == 5
-
-
-def test_phase_survives_context_and_is_part_of_its_identity() -> None:
-    message = {"role": "assistant", "content": "{}", "phase": "commentary"}
-    assert _context_message(message, "test") == message
-    assert raw_tail_sha256([message]) != raw_tail_sha256([{**message, "phase": "final_answer"}])

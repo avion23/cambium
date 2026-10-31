@@ -1,4 +1,4 @@
-"""Soak coverage for supervisor cancellation, deadlines, and hard crashes.
+"""Supervisor terminal cleanup across success, cancellation and deadlines.
 
 These scenarios deliberately use real worker processes and real Git worktrees.
 The assertions are about the two resources a failed turn must not leave behind:
@@ -8,13 +8,9 @@ the worker process (including its process group) and the session-owned worktree.
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import re
-import signal
-import sqlite3
 import subprocess
-import sys
 import time
 from pathlib import Path
 
@@ -221,89 +217,3 @@ def test_terminal_turn_prunes_worktree_and_reaps_worker(tmp_path: Path, mode: st
             event["kind"] == "timeout" and event["payload"].get("phase") == "wall"
             for event in events
         )
-
-
-def test_hard_supervisor_crash_is_reclaimed_on_session_resume(tmp_path: Path) -> None:
-    session_dir = tmp_path / "crash"
-    repo = session_dir / "repo"
-    base = _make_repo(repo)
-    state = tmp_path / "crash-worker.pid"
-    worker = _hanging_worker(tmp_path / "crash-worker.py", state_path=state)
-    task_spec = _task(session_dir, repo, base, "t-crash", worker, max_wall_s=30.0)
-    plan_path = session_dir / "plan.json"
-    session_dir.mkdir(exist_ok=True)
-    plan_path.write_text(json.dumps({"tasks": [task_spec]}), encoding="utf-8")
-    environment = dict(os.environ)
-    environment["PYTHONPATH"] = os.pathsep.join(
-        filter(
-            None,
-            [str(Path(__file__).resolve().parents[2] / "src"), environment.get("PYTHONPATH")],
-        )
-    )
-    command = [
-        sys.executable,
-        "-m",
-        "cambium.supervisor",
-        "--session-dir",
-        str(session_dir),
-        "--plan",
-        str(plan_path),
-    ]
-    first = subprocess.Popen(
-        command,
-        cwd=Path(__file__).resolve().parents[2],
-        env=environment,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        deadline = time.monotonic() + 45.0
-        while time.monotonic() < deadline and not state.exists():
-            time.sleep(0.02)
-        assert state.exists(), "crash worker never started"
-        worker_pid = int(state.read_text(encoding="ascii"))
-        deadline = time.monotonic() + 45.0
-        while time.monotonic() < deadline:
-            events_db = session_dir / ".cambium" / "events.db"
-            if events_db.exists():
-                with sqlite3.connect(events_db) as connection:
-                    spawned = connection.execute(
-                        "SELECT COUNT(*) FROM events WHERE kind = 'spawned'"
-                    ).fetchone()[0]
-                if spawned:
-                    break
-            time.sleep(0.02)
-        assert first.poll() is None
-        os.kill(first.pid, signal.SIGKILL)
-        assert first.wait(timeout=10.0) == -signal.SIGKILL
-        assert (session_dir / "wt-t-crash").exists()
-
-        resumed = subprocess.run(
-            command,
-            cwd=Path(__file__).resolve().parents[2],
-            env=environment,
-            capture_output=True,
-            text=True,
-            timeout=60.0,
-            check=False,
-        )
-        assert resumed.returncode == 0, resumed.stdout + resumed.stderr
-        _wait_worker_gone(worker_pid, worker)
-        _assert_no_task_worktree(
-            session_dir,
-            repo,
-            str(task_spec["branch"]),
-            Path(task_spec["worktree_path"]),
-        )
-        events = read_events(session_dir)
-        terminated = [event for event in events if event["kind"] == "worker_terminated"]
-        assert len(terminated) == 1
-        assert terminated[0]["payload"]["status"] == "terminated"
-        assert terminated[0]["payload"]["reason"] == "orphaned_supervisor"
-        assert sum(event["kind"] == "worktree_pruned" for event in events) >= 2
-        assert events[-1]["kind"] == "session_ended"
-    finally:
-        if first.poll() is None:
-            first.kill()
-            first.wait(timeout=10.0)

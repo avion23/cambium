@@ -155,3 +155,50 @@ failure traces, JUnit XML and timings are retained under
 `reports/hillclimb10/`, including `ledger.json` and `summary.md`. Rejected
 candidate branches are retained for review. The readiness-file race remains
 an observed test limitation, not a production fix or a deleted regression.
+
+## Aggressive core-flow portfolio
+
+The operator next authorized physical whole-module/function deletion rather
+than another incremental reduction. Relative to `d3b694aa`, **194 offline
+cases remain: 147 scenarios and 47 unchanged packaged-module cases**, down
+from 1,837. The manifest retains all 36 previously protected functions plus
+66 named core-flow/security/storage additions. Their 102 function ASTs,
+including parameter decorators, are unchanged; they expand to 147 cases.
+All surviving helper function/class ASTs are also unchanged. This extraction
+removes 94 scenario test modules and three unused helper modules, with
+**48,377 net scenario/helper lines removed**. No tests were hidden in loops,
+skipped, reclassified or moved into another tier. Acceptance files, packaged
+tests/baseline artifacts, production code and configuration are unchanged.
+
+Same full offline command and eight-worker scheduling as above; elapsed wall
+time includes pytest launch/teardown and each process group has a 240s cap:
+
+| Scope | Wall seconds | Result |
+| --- | --- | --- |
+| Reduced suite, eight workers | 16.405, 16.303, 16.692 | 194 passed each; zero skips |
+| Same scope, four workers, one comparison | 18.606 | 194 passed; zero skips |
+| Final verification after docstring/unused-helper cleanup, eight workers | 16.945 | 194 passed; zero skips |
+
+The three-sample median is **16.405s**. Against the historical 46.484s full
+suite median this is an observed **2.83x** speedup, not a same-time causal
+control and not the requested 10x/approximately 4.6s result. Eight workers
+remain the faster tested setting here. The initial focused run passed 71
+cases; final collection, manifest/AST/scope checks, Ruff and diff checks pass.
+
+Coverage is intentionally narrower: helper/parser/formatting/ranking matrices,
+independent renderer reducers, broad supervisor/IPC fault permutations, most
+optimizer/doctor/CLI branches and many storage/auth edge probes are removed.
+Retained scenarios exercise actual worker/Git publication, conflict/recovery,
+generation fencing, cancellation/PTYs, durable redaction/history, exact context
+reuse, child envelopes/usage, OAuth rotation, quotas and transactional storage.
+This is not equivalent coverage or proof of every former regression. Real
+providers remain separate acceptance work; configured LSP process integration
+is not covered by this portfolio. The default still excludes existing slow
+and acceptance cases, so its timing must not be called full-suite timing.
+
+Next costs are real subprocess/worktree/PTY flows and optional DSPy cold
+loads: sample calls reached 5.53s for the DSPy credential check, 5.07s for
+resize/queued input, and 4.05s for worker delegation. Fewer collected cases
+alone cannot establish 4.6s. Artifacts under `reports/tenfold/` include the
+explicit keepmap, actual case IDs, removed modules/functions, validation,
+all focused/full-run logs, timings and JUnit XML; no run failed in this phase.
