@@ -82,6 +82,11 @@ result. A shared provider lane can make delegation slower even when there are
 many worker slots. A different provider can help only when the work is separable
 and its capabilities and available quota fit.
 
+Delegated completion checks must preserve the user's acceptance criteria, not add
+namespace-purity or other invented restrictions. Check required public callable
+behavior rather than unrelated imported names, and verify the combined accepted
+code after joins.
+
 Do not create permanent researcher/reviewer/planner subclasses. Task text and
 explicit policy express those roles without another orchestration mechanism.
 

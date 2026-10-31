@@ -14,8 +14,9 @@ runs the existing supervisor and worker against an isolated repository.
 The checker runs against the accepted Git head, not an uncommitted worker tree
 or a model's claim of success. Reports retain changed paths, outcomes, elapsed
 time, calls, reported tokens, estimated cost, child policies and actual serving
-providers. They also distinguish summary requests, malformed actions, failed
-provider attempts, tool failures, output/cache tokens, accepted heads after each
+providers. They also distinguish summary requests, summary-contract failures
+(including recovered validation rejections), malformed actions, failed provider
+attempts, tool failures, output/cache tokens, accepted heads after each
 interactive turn, and the character/line count of the final user-facing summary.
 Execution artifacts remain in each rollout directory.
 
@@ -129,10 +130,15 @@ Its check runs outside the agent's editable worktree against accepted code.
 Read-only follow-ups must leave the accepted head unchanged. Required tool,
 child or rollover evidence is checked only in cases specifically testing those
 behaviors; ordinary coding cases do not reward extra children or extra calls.
-The parallel-utilities case also requires two overlapping sibling lifetimes
-(`required_parallel_children`): sequential one-child suspensions cannot pass as
-parallel work. `peak_pending_children` counts admitted, unfinished siblings,
-including queued work; it does not claim simultaneous provider calls or speedup.
+The parallel-utilities case also requires two overlapping executing siblings
+(`required_parallel_children`, reported as `peak_executing_children`). Execution
+starts at successful `run_task` dispatch, including reused workers, and ends at
+result, exit, failure, termination or timeout; session end clears active work.
+Late terminal events for older generations do not clear a newer dispatch.
+Admission, process launch alone and queued siblings cannot satisfy this requirement.
+`peak_pending_children` separately counts admitted, unfinished siblings, including
+queued work. Neither metric claims simultaneous provider calls, model completion
+verification or speedup.
 Provider lists report successful serving calls, not failed attempts alone.
 
 The fixtures contain only the minimum task/input/check, not credentials or

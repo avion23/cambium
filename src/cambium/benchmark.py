@@ -172,6 +172,35 @@ def _peak_pending_children(events: list[dict]) -> int:
     return peak
 
 
+def _peak_executing_children(events: list[dict]) -> int:
+    """Peak sibling dispatch overlap, not admission or model-call concurrency."""
+    parents: dict[str, str] = {}
+    active: dict[str, Any] = {}
+    peak = 0
+    terminal = {"result", "child_result", "exit", "worker_failed", "worker_terminated", "timeout"}
+    for event in events:
+        kind = event.get("kind")
+        data = event.get("payload", {})
+        task = event.get("task_id")
+        generation = event.get("generation")
+        if kind == "child_admitted":
+            parents[data["child_task_id"]] = data.get("parent_task_id") or task
+        elif kind == "run_task" and task in parents:
+            active[task] = generation
+            counts: dict[str, int] = {}
+            for child in active:
+                parent = parents[child]
+                counts[parent] = counts.get(parent, 0) + 1
+            peak = max(peak, max(counts.values(), default=0))
+        elif kind in terminal:
+            # A late exit from an older process must not clear a reused task.
+            if generation is None or active.get(task) == generation:
+                active.pop(task, None)
+        elif kind == "session_ended":
+            active.clear()
+    return peak
+
+
 def _breaker_strike(event: dict) -> bool:
     """Return whether the agent loop has already decided this rollout failed."""
     if event.get("kind") != "log":
@@ -376,7 +405,8 @@ def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact che
     }
     missing_tools = set(case.get("required_tools", [])) - observed_tools
     children = [e.get("payload", {}) for e in events if e.get("kind") == "child_admitted"]
-    peak_children = _peak_pending_children(events)
+    peak_pending_children = _peak_pending_children(events)
+    peak_children = _peak_executing_children(events)
     summary_call_count = sum(
         event.get("kind") == "usage_event"
         and event.get("payload", {}).get("call_kind") == "summary"
@@ -447,7 +477,8 @@ def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact che
         "changed": changed,
         "providers": sorted({name for names in task_providers.values() for name in names}),
         "children": len(children),
-        "peak_pending_children": peak_children,
+        "peak_pending_children": peak_pending_children,
+        "peak_executing_children": peak_children,
         "directory": str(root),
         "turn_heads": turn_heads,
         "source": case.get("source"),
@@ -460,6 +491,13 @@ def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact che
         "malformed_actions": sum(
             e.get("kind") == "log"
             and str(e.get("payload", {}).get("message", "")).startswith("invalid_action:")
+            for e in events
+        ),
+        "summary_contract_failures": sum(
+            e.get("kind") == "log"
+            and str(e.get("payload", {}).get("message", "")).startswith(
+                "summary_contract_failure:"
+            )
             for e in events
         ),
         "tool_failures": sum(
@@ -485,6 +523,7 @@ def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact che
             f"exit={exit_code}; check={checked}; scope={scope_ok}; trace={trace_ok}; "
             f"missing_tools={sorted(missing_tools)}; "
             f"parallel_children={peak_children}/{case.get('required_parallel_children', 0)}; "
+            f"pending_children={peak_pending_children}; "
             f"summary_calls={summary_call_count}/{case.get('required_summary_calls', 0)}; "
             f"{error}\n"
             f"{diagnostic}\n{json.dumps(json_finite(failures), allow_nan=False)[-3000:]}"

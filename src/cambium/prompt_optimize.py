@@ -22,9 +22,13 @@ _DIGEST_KEYS = (
     "calls",
     "tokens",
     "summary_calls",
+    "summary_contract_failures",
+    "failed_provider_calls",
     "malformed_actions",
     "tool_failures",
     "children",
+    "peak_pending_children",
+    "peak_executing_children",
     "user_summary_chars",
     "user_summary_lines",
 )
@@ -41,6 +45,10 @@ def _derailment(row: dict[str, Any]) -> list[str]:
     """Name where the rollout derailed so reflection proposals are not blind."""
     feedback = str(row.get("feedback", ""))
     flags = []
+    if row.get("summary_contract_failures"):
+        flags.append(
+            f"summary-contract-failures: {row['summary_contract_failures']} validation rejections"
+        )
     if row.get("malformed_actions"):
         flags.append(f"malformed-heavy: {row['malformed_actions']} invalid_action logs")
     if not row.get("passed") and "check=False" in feedback:

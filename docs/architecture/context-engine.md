@@ -85,6 +85,11 @@ Keeping them separate means a completed short task does not fail merely because
 an unnecessary summary provider is unavailable. Both a one-call finish and a
 blocking exact child can retain useful history without a single summary call.
 
+Each summary validation rejection emits a bounded, redacted `summary_contract_failure:`
+log before retry or deferral, without raw summary bodies or parser exception details.
+Reports count these separately from invalid actions and transport failures. Served
+but rejected responses retain successful usage accounting and budget charges.
+
 Malformed summary output leaves the prior trunk and raw tail intact while the
 bounded deferral path applies. Ordinary folds can also defer transient provider
 timeouts/errors with no HTTP status, status 408, or a server-error status. At most

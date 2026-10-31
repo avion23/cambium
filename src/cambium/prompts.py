@@ -14,13 +14,17 @@ from .summary_trunk import (
     SUMMARY_VERBATIM_FIELD,
 )
 
-PROMPTS_VERSION = 20
+PROMPTS_VERSION = 21
+
+FINISH_ACTION_EXAMPLE = '{"type":"finish","summary":"...","objective_met":true}'
 
 CODING_POLICY = (
     "Work directly and minimally. Locate with repo_query, read exact regions with read_batch, "
     "reuse existing code and the standard library, and verify relevant behavior. Treat failures "
     "as evidence instead of repeating calls. Keep small or tightly "
-    "coupled work local. "
+    "coupled work local. Preserve the user's acceptance criteria when delegating; do not "
+    "invent extra constraints such as namespace purity. Check required public callable behavior, "
+    "not unrelated imported names. "
     "After joins, inspect the accepted files and run the combined check. Use branch_history for "
     "exact old evidence. Act directly when work is ready. Finish "
     "for the operator, not for the transcript: state the result first, then only material "
@@ -43,7 +47,7 @@ _ACTION_PROTOCOL = (
     "with JSON-escaped strings:\n"
     '  {"calls":[{"name":"TOOL","arguments":{}}]}\n'
     '  {"calls":[{"name":"TOOL","arguments":{}},{"name":"TOOL","arguments":{}}]}\n'
-    '  {"type":"finish","summary":"...","objective_met":true}\n'
+    f"  {FINISH_ACTION_EXAMPLE}\n"
     "Textual tool actions always use calls. Every calls item has exactly name and arguments, with "
     "tool fields such as cmd inside arguments. Batch only independent work. "
     "The finish summary is the user-facing response. Keep it concise for the task, but include "
@@ -159,6 +163,7 @@ def coding_prompt(policy: Mapping[str, str] | None = None) -> str:
 CODING_AGENT = coding_prompt()
 
 __all__ = [
+    "FINISH_ACTION_EXAMPLE",
     "CODING_AGENT",
     "CODING_POLICY",
     "SUMMARY_POLICY",

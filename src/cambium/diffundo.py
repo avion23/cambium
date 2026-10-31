@@ -3104,14 +3104,6 @@ class Diffundo:
             pending = list(candidates)
             while pending:
                 provider = pending.pop(0)
-                _notify_observer(
-                    on_status,
-                    {
-                        "kind": "provider_attempt",
-                        "provider": provider.name,
-                        "model": provider.model,
-                    },
-                )
                 try:
                     self._prepare_transport_cache_identity(provider)
                     attempt_deadline = min(
@@ -4230,6 +4222,14 @@ class Diffundo:
                         )
                     )
                     try:
+                        _notify_observer(
+                            on_status,
+                            {
+                                "kind": "provider_attempt",
+                                "provider": provider.name,
+                                "model": provider.model,
+                            },
+                        )
                         raw = await self._post_with_deadline(
                             provider,
                             prompt,

@@ -158,8 +158,8 @@ from cambium.ipc import (
 )
 from cambium.jsonutil import reject_duplicate_keys, reject_json_constant
 from cambium.lint_diag import LintDiag
+from cambium.prompts import FINISH_ACTION_EXAMPLE, coding_prompt, validate_policy
 from cambium.prompts import SUMMARY_PROTOCOL_LINES as _SUMMARY_PROTOCOL_LINES
-from cambium.prompts import coding_prompt, validate_policy
 from cambium.provider_config import AuthMode, load_providers
 from cambium.redact import Redactor, build_session_redactor
 from cambium.schemas import (
@@ -2932,14 +2932,14 @@ _CONTENT_FLAGGED_RETRY_MARKER = "\n*** [redacted]"
 
 
 def _correct_summary_contract_prompt(
-    prompt: dict[str, Any], error: SummaryTrunkError
+    prompt: dict[str, Any], error: str
 ) -> dict[str, Any]:
     """Append one concise contract correction to the summary prompt.
 
     The model occasionally answers the summary request with a tool-call-
     shaped envelope (e.g. ``{"name": ..., "arguments": ...}``) instead of a
     summary entry.  Instead of immediately deferring compaction, tell the
-    model exactly which field set was invalid and retry once.
+    model the safe validation category and retry once.
     """
     retry_prompt = copy.deepcopy(prompt)
     messages = retry_prompt.get("messages")
@@ -6670,10 +6670,32 @@ async def _bound_context_continuation(
                 # prose reaching the summary parser is a contract violation:
                 # correct the model once with the concise violation, then fall
                 # through to the deferred-compaction path.
+                # Exception details may contain model-owned keys/body fragments.
+                # Persist only a bounded category, never the raw parser error.
+                reason = "summary response violates the summary contract"
+                if str(exc).startswith("summary response field set is invalid:"):
+                    reason = "summary response contains unknown fields"
+                elif str(exc) == "summary response must be exactly one JSON object":
+                    reason = "summary response must be exactly one JSON object"
+                elif str(exc) == "summary response must be non-empty JSON":
+                    reason = "summary response must be non-empty JSON"
+                redactor = config.redactor or _checkpoint_redactor(config.provider_env_keys)
+                reason = _bounded_text(redactor.redact(reason), 256)
+                if writer is not None:
+                    await send(
+                        writer,
+                        {
+                            "type": "log",
+                            "task_id": config.task_id,
+                            "generation": config.generation,
+                            "message": f"summary_contract_failure: attempt={summary_attempt + 1}; "
+                            f"{reason}",
+                        },
+                    )
                 if summary_attempt == 0:
-                    summary_prompt = _correct_summary_contract_prompt(summary_prompt, exc)
+                    summary_prompt = _correct_summary_contract_prompt(summary_prompt, reason)
                     continue
-                deferred_reason = str(exc).strip() or exc.__class__.__name__
+                deferred_reason = reason
                 break
         if time.monotonic() >= wall_deadline:
             raise ContextForkError("wall budget exceeded during summary flush")
@@ -7681,8 +7703,10 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             "actions use "
                             '{"calls":[{"name":"TOOL","arguments":{}}]}; put every tool '
                             "field inside arguments. Batch only independent work. JSON-escape "
-                            "string values. For completion, use the finish shape. No prose or "
-                            "markdown.",
+                            "string values. For completion, use the native finish control when "
+                            "present (summary and objective_met arguments); otherwise return "
+                            f"exactly {FINISH_ACTION_EXAMPLE}, not a tool call or calls envelope. "
+                            "No prose or markdown.",
                             MAX_OBSERVATION_BYTES,
                         ),
                     },
