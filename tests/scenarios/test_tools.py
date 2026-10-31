@@ -78,7 +78,8 @@ def test_process_output_fragments_cannot_reassemble_secrets_in_durable_deltas(
         "os.write(1,sys.argv[1].encode())\n"
         "for part in json.loads(sys.argv[2]):\n"
         " os.write(1,part.encode());time.sleep(.12)\n"
-        "open(sys.argv[3],'w').write(str(os.getpid()))\n"
+        "with open(sys.argv[3]+'.tmp','w') as ready: ready.write(str(os.getpid()))\n"
+        "os.replace(sys.argv[3]+'.tmp',sys.argv[3])\n"
         "if sys.argv[4]!='success': time.sleep(60)\n"
     )
     messages = []
