@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
+import runpy
 import sqlite3
 import subprocess
 import sys
@@ -161,15 +164,17 @@ def _epoch_checkpoint(
 
 
 def _report(session: Path) -> dict:
-    result = subprocess.run(
-        [sys.executable, str(SCRIPT), "--json", str(session)],
-        cwd=ROOT,
-        env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return json.loads(result.stdout)
+    # Keep one real CLI subprocess below; detector cases need the durable
+    # SQLite/checkpoint reads and JSON entry point, not a new interpreter.
+    output = io.StringIO()
+    original_path = sys.path[:]
+    try:
+        with contextlib.redirect_stdout(output):
+            main = runpy.run_path(str(SCRIPT))["main"]
+            assert main(["--json", str(session)]) == 0
+    finally:
+        sys.path[:] = original_path
+    return json.loads(output.getvalue())
 
 
 def _detectors(report: dict) -> list[str]:
