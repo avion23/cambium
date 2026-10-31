@@ -141,10 +141,6 @@ def _ok_payload(
     return payload
 
 
-def _error_payload(message: str) -> dict[str, Any]:
-    return {"error": {"message": message, "type": "test_error", "code": "test"}}
-
-
 PROMPT = {"messages": [{"role": "user", "content": "hello"}]}
 
 

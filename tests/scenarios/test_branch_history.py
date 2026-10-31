@@ -157,19 +157,3 @@ def test_history_redacts_legacy_artifacts_before_pagination(
         assert page == expected[offset : offset + 7].decode()
     # Retrieval redacts its projection without rewriting historical evidence.
     assert spill.read_bytes() == raw
-
-
-def test_worker_can_reopen_exact_evidence_without_mutating_history(
-    tmp_path: Path, monkeypatch
-) -> None:
-    session = _write_session(tmp_path)
-    monkeypatch.setenv("CAMBIUM_SESSION_ID", str(session))
-    before = {path: path.read_bytes() for path in session.rglob("*") if path.is_file()}
-    ctx = ToolContext(tmp_path)
-    listing = asyncio.run(run_tool("branch_history", {"action": "tools"}, ctx))
-    assert listing.ok and "tool:child:1:2:0" in listing.output
-    detail = asyncio.run(
-        run_tool("branch_history", {"action": "tool", "ref": "tool:child:1:2:0"}, ctx)
-    )
-    assert detail.ok and "parser evidence" in detail.output
-    assert before == {path: path.read_bytes() for path in session.rglob("*") if path.is_file()}

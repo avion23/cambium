@@ -1,20 +1,17 @@
-"""Real event-store crash durability, nonblocking appends, drain and deadline."""
+"""Real event-store crash durability, nonblocking appends and close draining."""
 
 from __future__ import annotations
 
 import sqlite3
 import subprocess
 import sys
-import threading
 import time
-from typing import cast
 
 import pytest
 
 from cambium.store import (
     CRITICAL_KINDS,
     EventStore,
-    StoreTimeout,
 )
 
 
@@ -25,7 +22,7 @@ def _open(path):
 @pytest.mark.slow
 def test_crash_durability_critical_events_survive(tmp_path) -> None:
     path = tmp_path / "crash" / "events.db"
-    n = 50
+    n = 10  # Two complete repetitions of the five critical event kinds.
     critical_kinds = ("result", "checkpoint", "usage_event", "child_result", "child_failed")
     script = (
         "import os, sys\n"
@@ -114,42 +111,3 @@ def test_close_drains_pending_appends(tmp_path) -> None:
         assert [e["payload"]["i"] for e in events] == list(range(100))
     finally:
         reopened.close()
-
-
-@pytest.mark.slow
-def test_critical_append_hard_deadline_raises_store_timeout(tmp_path, monkeypatch) -> None:
-    store = EventStore(tmp_path / "events.db", fsync_interval_s=60.0, critical_timeout_s=0.4)
-    release = threading.Event()
-    recovered = threading.Event()
-    real_fsync = EventStore._fsync_now
-
-    def stuck_fsync(self) -> None:
-        release.wait(30.0)
-        real_fsync(self)
-        recovered.set()
-
-    monkeypatch.setattr(EventStore, "_fsync_now", stuck_fsync)
-    try:
-        start = time.monotonic()
-        with pytest.raises(StoreTimeout):
-            store.append({"kind": "result", "payload": {"ok": True}})
-        elapsed = time.monotonic() - start
-        assert 0.3 <= elapsed < 5.0  # bounded by the hard deadline, no hang
-        # Store stays alive: a non-critical append is unaffected while the
-        # writer is stalled.  The recovery append gets a fresh scheduling
-        # budget after the deliberately timed-out fsync has completed.
-        assert cast(int, store.append({"kind": "log", "payload": {}})) > 0
-        monkeypatch.setattr(store, "_critical_timeout_s", 5.0)
-        release.set()
-        assert recovered.wait(5.0)
-        seq = store.append({"kind": "result", "payload": {"ok": True}})
-        assert cast(int, seq) > 0
-    finally:
-        release.set()
-        store.close()
-
-    events = store.events_after(0)
-    # the timed-out event was still written once the writer recovered — it was
-    # never acknowledged before fsync, but the pending row is not dropped.
-    assert [e["seq"] for e in events] == [1, 2, 3]
-    assert len([e for e in events if e["kind"] == "result"]) == 2

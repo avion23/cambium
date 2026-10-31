@@ -16,14 +16,6 @@ HEAD = [
     {"role": "system", "content": "stable system"},
     {"role": "user", "content": "<cambium-task>task</cambium-task>"},
 ]
-TAIL_1 = [
-    {"role": "assistant", "content": '{"type":"plan","steps":["inspect"]}'},
-    {"role": "user", "content": "tool read_batch ok=True\nlarge output"},
-]
-TAIL_2 = [
-    {"role": "assistant", "content": '{"type":"tool_call","name":"edit_file"}'},
-    {"role": "user", "content": "tool edit_file ok=True\nchanged a.py"},
-]
 
 
 def test_corrections_and_closed_work_survive_folds_and_k0() -> None:

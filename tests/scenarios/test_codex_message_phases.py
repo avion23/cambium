@@ -5,11 +5,9 @@ import json
 from cambium.diffundo import (
     ProviderConfig,
     ProviderTier,
-    _codex_input_item,
     _CodexRawResponse,
     _parse_codex_sse,
 )
-from cambium.worker import _parse_provider_action
 
 
 def _provider() -> ProviderConfig:
@@ -19,53 +17,6 @@ def _provider() -> ProviderConfig:
         base_url="https://example.invalid",
         api_key_env="CODEX_KEY",
     )
-
-
-def _message(phase: str, text: str) -> dict:
-    return {
-        "type": "message",
-        "phase": phase,
-        "content": [
-            {
-                "type": "output_text",
-                "text": text,
-            }
-        ],
-    }
-
-
-def test_codex_selects_final_text_but_worker_executes_first_action() -> None:
-    provider = _provider()
-    action = '{"type":"tool_call","name":"read_batch","arguments":{"paths":["calc.py"]}}'
-    finish = '{"type":"finish","summary":"done","objective_met":true}'
-    events = [
-        {"type": "response.output_text.delta", "item_id": "comment", "delta": action},
-        {"type": "response.output_text.delta", "item_id": "answer", "delta": finish},
-        {
-            "type": "response.completed",
-            "response": {
-                "output": [
-                    _message("commentary", action),
-                    _message("final_answer", finish),
-                ]
-            },
-        },
-    ]
-    payload, text, error = _parse_codex_sse(
-        provider,
-        "\n".join("data: " + json.dumps(e) for e in events),
-        "unused",
-    )
-    assert error is None
-    assert text == finish  # General clients such as DSPy still get the final answer.
-    result = _CodexRawResponse(payload, 1.0, text).to_result(provider, {})
-    selected, parsed = _parse_provider_action(result)
-    assert parsed["type"] == "tool_call"
-    assert selected.assistant_phase == "commentary"
-    assert selected.usage == result.usage
-    item = _codex_input_item({"role": "assistant", "content": action, "phase": "commentary"})
-    assert item["phase"] == "commentary"
-    assert "phase" not in _codex_input_item({"role": "user", "content": "next"})
 
 
 def test_native_function_items_reach_the_existing_tool_dispatch(tmp_path) -> None:

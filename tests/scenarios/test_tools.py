@@ -10,16 +10,13 @@ import shlex
 import shutil
 import subprocess
 import sys
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from cambium.lint_diag import LintDiag
 from cambium.redact import Redactor
 from cambium.tools import (
-    MAX_OUTPUT_BYTES,
     ToolContext,
     ToolPermissionPolicy,
     run_tool,
@@ -54,10 +51,8 @@ async def _persist_tool_deltas(
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("completion", ["success", "timeout", "cancel"])
-@pytest.mark.parametrize("padding", [0, 100_000])
 def test_process_output_fragments_cannot_reassemble_secrets_in_durable_deltas(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, completion: str, padding: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from cambium.worker import _tool_progress_callback
 
@@ -72,7 +67,7 @@ def test_process_output_fragments_cannot_reassemble_secrets_in_durable_deltas(
         registered[10:] + "\ntail-diagnostic\n",
     ]
     ready = tmp_path / "ready"
-    prefix = "head-diagnostic\n" + "x" * padding + "\n"
+    prefix = "head-diagnostic\n" + "x" * 100_000 + "\n"
     script = (
         "import json,os,sys,time\n"
         "os.write(1,sys.argv[1].encode())\n"
@@ -80,7 +75,6 @@ def test_process_output_fragments_cannot_reassemble_secrets_in_durable_deltas(
         " os.write(1,part.encode());time.sleep(.12)\n"
         "with open(sys.argv[3]+'.tmp','w') as ready: ready.write(str(os.getpid()))\n"
         "os.replace(sys.argv[3]+'.tmp',sys.argv[3])\n"
-        "if sys.argv[4]!='success': time.sleep(60)\n"
     )
     messages = []
     writer = SimpleNamespace(write=lambda data: messages.append(json.loads(data)))
@@ -101,28 +95,17 @@ def test_process_output_fragments_cannot_reassemble_secrets_in_durable_deltas(
                         prefix,
                         json.dumps(parts),
                         str(ready),
-                        completion,
                     ],
-                    "timeout_s": 1 if completion == "timeout" else 10,
+                    "timeout_s": 10,
                 },
                 ToolContext(tmp_path, redactor=redactor, progress=progress),
             )
         )
-        result = None
         try:
-            if completion == "cancel":
-                async with asyncio.timeout(5):
-                    while not ready.exists():
-                        await asyncio.sleep(0.01)
-                assert not messages  # Process text is withheld until capture completes.
-                task.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await asyncio.wait_for(task, 5)
-            else:
-                result = await asyncio.wait_for(task, 5)
-                assert result.ok is (completion == "success")
-                assert "tail-diagnostic" in result.output
-                assert shaped not in result.output and registered not in result.output
+            result = await asyncio.wait_for(task, 5)
+            assert result.ok
+            assert "tail-diagnostic" in result.output
+            assert shaped not in result.output and registered not in result.output
         finally:
             if not task.done():
                 task.cancel()
@@ -135,14 +118,12 @@ def test_process_output_fragments_cannot_reassemble_secrets_in_durable_deltas(
         assert shaped not in joined and registered not in joined
         assert "tail-diagnostic" in joined
         assert len(events) == 1 and len(joined.encode()) <= 2048
-        if padding:
-            spills = list((tmp_path / ".cambium/spill").glob("*.txt"))
-            assert len(spills) == 1
-            expected = redactor.redact_escaped(prefix + "".join(parts)).encode()
-            assert spills[0].read_bytes() == expected
-            if result is not None:
-                assert result.output_bytes == len(expected)
-                assert result.output_sha256 == hashlib.sha256(expected).hexdigest()
+        spills = list((tmp_path / ".cambium/spill").glob("*.txt"))
+        assert len(spills) == 1
+        expected = redactor.redact_escaped(prefix + "".join(parts)).encode()
+        assert spills[0].read_bytes() == expected
+        assert result.output_bytes == len(expected)
+        assert result.output_sha256 == hashlib.sha256(expected).hexdigest()
 
     asyncio.run(exercise())
 
@@ -180,38 +161,6 @@ def _inspection_seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def inspection_repo(tmp_path: Path, _inspection_seed: Path) -> Path:
     # Copy the complete standalone repository, never a shared worktree or index.
     return Path(shutil.copytree(_inspection_seed, tmp_path / "repo"))
-
-
-@pytest.mark.slow
-def test_git_output_uses_complete_redaction_before_bounded_progress_and_spill(
-    tmp_path: Path, inspection_repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("CAMBIUM_SESSION_ID", str(tmp_path))
-    shaped = "sk-" + "SYNTHETICONLY" * 3
-    registered = "SYNTHETIC-REGISTERED-ONLY-93827"
-    (inspection_repo / "a").write_text(
-        "x" * (MAX_OUTPUT_BYTES - 8) + "\n" + shaped + "\n" + registered + "\ntail-diagnostic\n"
-    )
-    deltas = []
-    result = _run(
-        "git_op",
-        {"op": "diff", "args": "-- a"},
-        ToolContext(
-            inspection_repo,
-            redactor=Redactor(secret_values=[registered]),
-            progress=lambda stream, text: deltas.append(text),
-        ),
-    )
-    assert result.ok and result.output_ref is not None
-    persisted = (tmp_path / result.output_ref).read_bytes()
-    assert result.output_sha256 == hashlib.sha256(persisted).hexdigest()
-    assert result.output_bytes == len(persisted)
-    assert len(deltas) == 1 and len(deltas[0].encode()) <= 2048
-    assert "tail-diagnostic" in deltas[0]
-    for marker in (shaped, registered):
-        assert marker not in "".join(deltas)
-        assert marker not in result.output
-        assert marker.encode() not in persisted
 
 
 @pytest.mark.slow
@@ -342,73 +291,3 @@ def test_mutating_tools_stay_inside_normal_worktree_files(
     assert "mutation path must stay inside the assigned worktree" in (result.error or "")
     assert outside.read_text(encoding="utf-8") == "one\n"
     assert not (tmp_path / ".git/config").exists()
-
-
-@pytest.mark.slow
-def test_run_shell_timeout_kills_background_grandchild(tmp_path: Path) -> None:
-    pid_file = tmp_path / "grandchild.pid"
-    script = (
-        "import os, sys, time\n"
-        "pid = os.fork()\n"
-        "if pid == 0:\n"
-        "    pid = os.fork()\n"
-        "    if pid == 0:\n"
-        "        open(sys.argv[1], 'w').write(str(os.getpid()))\n"
-        "        time.sleep(60)\n"
-        "    os._exit(0)\n"
-        "os.waitpid(pid, 0)\n"
-        "time.sleep(60)\n"
-    )
-
-    result = _run(
-        "run_shell",
-        {"cmd": [sys.executable, "-c", script, str(pid_file)], "timeout_s": 1},
-        ToolContext(tmp_path),
-    )
-
-    assert not result.ok
-    assert "timed out" in (result.error or "")
-    grandchild_pid = int(pid_file.read_text())
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        try:
-            os.kill(grandchild_pid, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.05)
-    else:
-        pytest.fail(f"grandchild {grandchild_pid} survived the process-group kill")
-
-
-@pytest.mark.slow
-def test_tool_subprocess_boundaries_do_not_leak_provider_credentials(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("CAMBIUM_PROVIDER_OPENAI_API_KEY", "provider-secret")
-    shell = _run(
-        "run_shell",
-        {
-            "cmd": [
-                sys.executable,
-                "-c",
-                "import os; print(os.environ.get('CAMBIUM_PROVIDER_OPENAI_API_KEY', 'clean'))",
-            ]
-        },
-        ToolContext(tmp_path),
-    )
-    lint_script = (
-        "import json, os, sys\n"
-        "secret = os.environ.get('CAMBIUM_PROVIDER_OPENAI_API_KEY', 'clean')\n"
-        "print(json.dumps([{'code': 'E001', 'message': secret, "
-        "'filename': sys.argv[1], 'location': {'row': 1, 'column': 1}}]))\n"
-    )
-    lint = _run(
-        "write_file",
-        {"path": "new.py", "content": "ok\n"},
-        ToolContext(tmp_path, lint=LintDiag(lint_cmd=[sys.executable, "-c", lint_script])),
-    )
-
-    assert shell.ok and shell.output == "clean\n"
-    assert lint.ok
-    assert "provider-secret" not in lint.output
-    assert "clean" in lint.output

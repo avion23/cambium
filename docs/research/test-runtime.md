@@ -202,3 +202,55 @@ resize/queued input, and 4.05s for worker delegation. Fewer collected cases
 alone cannot establish 4.6s. Artifacts under `reports/tenfold/` include the
 explicit keepmap, actual case IDs, removed modules/functions, validation,
 all focused/full-run logs, timings and JUnit XML; no run failed in this phase.
+
+## Operator-selected minimal contract suite
+
+The operator explicitly accepted losing most deep subprocess, PTY, reconnect
+and race guarantees to pursue a **4.6s full remaining offline suite**. The old
+36-function floor and the 147-scenario portfolio are no longer requirements.
+Starting from `c6e67cbf`, physical deletion leaves **25 scenario functions / 48
+scenario cases plus 47 unchanged packaged-module cases: 95 offline cases**.
+It removes 31 test modules, 11 unused helper/worker-fixture files and 7,647 net
+test/helper lines. Acceptance files, packaged tests/baselines, production and
+configuration/conftests are unchanged relative to that candidate.
+
+Full-scope command (including every remaining slow case, not the default tier):
+
+```sh
+python -m pytest -o addopts='' -n 4 --dist=loadgroup -m 'not acceptance' -q --durations=0 --junitxml=reports/minimal-contract/run.xml
+```
+
+Serial execution-profile sweep, one run each: zero/two/four workers took
+**3.65 / 3.33 / 3.06s process wall** (pytest: 3.08 / 2.82 / 2.55s).
+Three subsequent four-worker runs passed the identical 95 cases with zero
+skips: **3.17 / 3.13 / 2.94s wall**, versus **2.65 / 2.62 / 2.44s pytest**.
+Wall median **3.13s**, range **2.94–3.17s**: the 4.6s target was met in all
+three repeats. GNU time measured the entire bounded pytest invocation,
+including interpreter/plugin startup and teardown. Compared with the historical
+46.484s median, the observed ratio is **14.85x**, with deliberately different
+coverage; this is not a same-time causal comparison or a portable guarantee.
+
+Retained effects include one real worker/loopback HTTP read-edit-verify-fenced
+publication flow and renderer tail, actual Git callback/write containment,
+large fragmented shell-output redaction with spill/durable history, immutable
+state, corrected summary folds, bounded child envelopes/admission-scoped usage,
+AuthStore replacement and HTTP containment. Crash durability still uses a real
+abrupt process exit and SQLite reopen, reduced from 50 to ten events (two
+repetitions of each of five critical kinds). Fragment coverage is now only
+large/success and registered spill/history coverage only serial. LM coverage
+is one public credential-rejection-before-SDK contract, not SDK serialization.
+
+Lost guarantees include offline real PTY input/resize/cancel, deep restart and
+salvage, stale-worker fencing, toolchain-file recovery, exact fork/reconnect,
+fanout/conflict/resolver races, OAuth rotation, quota concurrency,
+cancellation/timeout/grandchild matrices, detailed replay fault/assistant-chunk
+redaction and actual optional-SDK state round trips. Native tool parsing still
+reads a real file, but Codex HTTP/SSE transport fallback is no longer
+covered. Real-provider acceptance remains separate and unexecuted. The existing
+PTY module now contains only helpers needed by unchanged acceptance imports.
+
+Initial collection exposed that acceptance-helper dependency; retaining only
+the required helper bodies fixed it without restoring any offline PTY tests.
+All six full samples passed; Ruff, collection, scope and Git whitespace checks
+pass. Manifests, exact case IDs, coverage losses, the collection failure and
+all raw timing/JUnit evidence are retained in `reports/minimal-contract/`.

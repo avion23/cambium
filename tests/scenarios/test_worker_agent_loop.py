@@ -1,4 +1,4 @@
-"""Real tool evidence/redaction, served summary calls, budgets and cancellation."""
+"""Real shell spill/history redaction and served-summary usage accounting."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import json
 import subprocess
 import sys
 import threading
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -15,7 +14,6 @@ from typing import Any, cast
 import pytest
 
 from cambium import worker
-from cambium.branch_history import query_branch_history
 from cambium.diffundo import (
     ProviderTier,
 )
@@ -271,47 +269,8 @@ async def _persist_loop_history(session: Path, writer: _FakeWriter) -> None:
         store.close()
 
 
-@pytest.mark.parametrize("timeout", [False, True])
-def test_failed_shell_diagnostics_survive_request_checkpoint_and_history(
-    tmp_path: Path, timeout: bool
-) -> None:
-    worktree = _make_worktree(tmp_path / "repo")
-    diagnostic = "FAILED test_add: expected2 got3"
-    (worktree / "check.py").write_text(
-        f"import sys,time\nprint({diagnostic!r}, flush=True)\n"
-        "print('assertion stderr detail', file=sys.stderr, flush=True)\n"
-        + ("time.sleep(5)\n" if timeout else "sys.exit(1)\n")
-    )
-    config = _agent_config(worktree, checkpoint_root=tmp_path / ".cambium/checkpoints")
-    router = _ScriptedRouter(
-        [
-            json.dumps(
-                {
-                    "name": "run_shell",
-                    "arguments": {"cmd": [sys.executable, "check.py"], "timeout_s": 1},
-                }
-            ),
-            '{"type":"finish","summary":"check failed","objective_met":false}',
-        ]
-    )
-    writer = _FakeWriter()
-    asyncio.run(_drive_loop(config, worktree, router, writer))
-    asyncio.run(_persist_loop_history(tmp_path, writer))
-
-    error = "run_shell timed out after 1s" if timeout else "run_shell exited with status 1"
-    checkpoint = (tmp_path / ".cambium/checkpoints/loop-agent/turn-001.json").read_text()
-    history = query_branch_history(tmp_path, {"action": "tool", "ref": "tool:loop-agent:1:1:0"})
-    transcript = query_branch_history(tmp_path, {"action": "transcript", "task_id": "loop-agent"})
-    for text in (json.dumps(router.prompts[1]), checkpoint, history, transcript):
-        assert diagnostic in text
-        assert "assertion stderr detail" in text
-        assert error in text
-    assert not list((tmp_path / ".cambium/spill").glob("*.txt"))
-
-
-@pytest.mark.parametrize("parallel", [False, True])
 def test_session_redactor_reaches_shell_spills_and_history(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parallel: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     worktree = _make_worktree(tmp_path / "repo")
     monkeypatch.setenv("CAMBIUM_SESSION_ID", str(tmp_path))
@@ -330,7 +289,6 @@ def test_session_redactor_reaches_shell_spills_and_history(
         "name": "run_shell",
         "arguments": {
             "cmd": [sys.executable, "-m", "unittest", "emit_check"],
-            "parallel": parallel,
         },
     }
     writer = _FakeWriter()
@@ -369,7 +327,7 @@ def test_session_redactor_reaches_shell_spills_and_history(
 
     router = HistoryRouter(
         [
-            json.dumps({"type": "tool_call", "calls": [call, call] if parallel else [call]}),
+            json.dumps({"type": "tool_call", "calls": [call]}),
             json.dumps(
                 {
                     "name": "branch_history",
@@ -383,7 +341,7 @@ def test_session_redactor_reaches_shell_spills_and_history(
 
     assert outcome["status"] == "succeeded", outcome
     artifacts = list((tmp_path / ".cambium/spill").glob("*.txt"))
-    assert len(artifacts) == (2 if parallel else 1)
+    assert len(artifacts) == 1
     for artifact in artifacts:
         raw = artifact.read_bytes()
         assert marker.encode() not in raw
@@ -467,157 +425,9 @@ def test_summary_retry_records_every_served_call(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_three_turn_budget_allows_edit_verify_finish(tmp_path: Path) -> None:
-    repo = tmp_path / "repo"
-    worktree = _make_worktree(repo)
-    config = _agent_config(worktree, max_turns=3)
-    router = _ScriptedRouter(
-        [
-            json.dumps(
-                {
-                    "type": "tool_call",
-                    "name": "write_file",
-                    "arguments": {"path": "alpha.txt", "content": "changed"},
-                }
-            ),
-            json.dumps(
-                {
-                    "type": "tool_call",
-                    "name": "run_shell",
-                    "arguments": {
-                        "cmd": [
-                            "python3",
-                            "-c",
-                            "from pathlib import Path; "
-                            "assert Path('alpha.txt').read_text() == 'changed'",
-                        ]
-                    },
-                }
-            ),
-            '{"type":"finish","summary":"changed and verified alpha.txt","objective_met":true}',
-        ]
-    )
-
-    outcome = asyncio.run(_drive_loop(config, worktree, router))
-
-    assert outcome["status"] == "succeeded"
-    assert outcome["failure_reason"] is None
-    assert len(router.prompts) == 3
-    assert not any(
-        message.get("content") == worker.FINAL_SYNTHESIS_DIRECTIVE
-        for prompt in router.prompts[:2]
-        for message in prompt["messages"]
-    )
-    assert any(
-        message.get("content") == worker.FINAL_SYNTHESIS_DIRECTIVE
-        for message in router.prompts[2]["messages"]
-    )
-
-
-def test_cancellation_mid_batch_persists_remaining_calls_as_unexecuted(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repo = tmp_path / "repo"
-    worktree = _make_worktree(repo)
-    checkpoint_root = tmp_path / "checkpoints"
-    config = _agent_config(worktree, checkpoint_root=checkpoint_root)
-    stop = threading.Event()
-    calls: list[str] = []
-
-    async def run_tool(name: str, _arguments: dict[str, Any], _ctx: Any) -> worker.ToolResult:
-        calls.append(name)
-        stop.set()
-        return worker.ToolResult(ok=True, output="first result", duration_ms=1)
-
-    monkeypatch.setattr(worker, "run_tool", run_tool)
-    router = _ScriptedRouter(
-        [
-            json.dumps(
-                {
-                    "type": "tool_call",
-                    "calls": [
-                        {"name": "write_file", "arguments": {"path": "one", "content": "1"}},
-                        {"name": "write_file", "arguments": {"path": "two", "content": "2"}},
-                        {"name": "run_shell", "arguments": {"cmd": ["echo", "three"]}},
-                    ],
-                }
-            )
-        ]
-    )
-    writer = _FakeWriter()
-
-    outcome = asyncio.run(
-        worker._run_agent_loop(
-            config=config,
-            router=router,  # type: ignore[arg-type]
-            tier=ProviderTier.FAST,
-            model="loopback-model",
-            worktree=worktree,
-            writer=writer,  # type: ignore[arg-type]
-            stop=stop,
-            progress=worker.AgentProgress(),
-        )
-    )
-
-    assert outcome["status"] == "cancelled"
-    assert outcome["turn"] == 0
-    assert calls == ["write_file"]
-    assert [message["content"] for message in outcome["transcript"][-3:]] == [
-        "tool write_file ok=True\nfirst result",
-        "not executed: batch cancelled",
-        "not executed: batch cancelled",
-    ]
-    checkpoint = checkpoint_root / "loop-agent" / "turn-001.json"
-    assert checkpoint.exists()
-    persisted = json.loads(checkpoint.read_text(encoding="utf-8"))
-    assert persisted["transcript"] == outcome["transcript"]
-    tool_events = [message for message in writer.messages() if message["type"] == "tool_event"]
-    assert len(tool_events) == 1
-    assert tool_events[0]["batch_index"] == 0
-
-
 # ---------------------------------------------------------------------------
 # Transcript summarization (pure function)
 # ---------------------------------------------------------------------------
-
-
-def test_agent_loop_bounds_transcript_before_every_provider_call(tmp_path: Path) -> None:
-    repo = tmp_path / "repo"
-    worktree = _make_worktree(repo)
-    (worktree / "large.txt").write_text("x" * 20_000, encoding="utf-8")
-    budget = 5_000
-    config = replace(_agent_config(worktree, max_turns=20), max_transcript_chars=budget)
-    # Distinct contents keep every action novel while still growing the
-    # transcript past the budget.
-    for index in range(8):
-        (worktree / f"large{index}.txt").write_text(
-            f"file-{index}\n" + "x" * 20_000, encoding="utf-8"
-        )
-    router = _ScriptedRouter(
-        ['{"type":"tool_call","name":"read_batch","arguments":{"paths":["large0.txt"]}}']
-        + [
-            '{"type":"tool_call","name":"read_batch","arguments":{"paths":'
-            f'["large{index}.txt"]}}}}'
-            for index in range(7)
-        ]
-        + ['{"type":"finish","summary":"bounded transcript","objective_met":true}']
-    )
-
-    outcome = asyncio.run(_drive_loop(config, worktree, router))
-
-    assert outcome["status"] == "succeeded"
-    assert len(router.prompts) == 9
-    for prompt in router.prompts:
-        transcript = prompt["messages"][1:]
-        # The task text is fixed user-role data added at build time; the
-        # budget bounds the growing transcript, not the static task block.
-        if transcript and transcript[0].get("content", "").startswith("<cambium-task>"):
-            transcript = transcript[1:]
-        if transcript and transcript[-1].get("content") in {"Begin.", "Continue."}:
-            transcript = transcript[:-1]
-        if transcript and str(transcript[-1].get("content", "")).startswith("<cambium-loop-state>"):
-            transcript = transcript[:-1]
-        assert worker._transcript_chars(transcript) <= budget
 
 
 # ---------------------------------------------------------------------------
