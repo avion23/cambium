@@ -12,7 +12,9 @@ from cambium.lm import CambiumLM
 if TYPE_CHECKING:
     dspy: Any
 
-pytestmark = pytest.mark.slow
+# Both cases exercise the real lazy DSPy boundary. Reuse one worker's import
+# instead of loading the optional stack concurrently in separate interpreters.
+pytestmark = [pytest.mark.slow, pytest.mark.xdist_group("dspy-runtime")]
 
 
 def _require_dspy() -> None:
@@ -68,8 +70,13 @@ def _call(lm: Any, prompt: str = "same prompt") -> list[str]:
     return output
 
 
-def test_credential_marker_variants_cannot_reach_dump_state() -> None:
-    _require_dspy()
+def test_credential_marker_variants_cannot_reach_dump_state(monkeypatch) -> None:
+    import cambium.lm as lm_module
+
+    def reject_sdk_load():
+        pytest.fail("invalid credential arguments must fail before loading DSPy")
+
+    monkeypatch.setattr(lm_module, "_implementation_class", reject_sdk_load)
     keys = (
         "auth",
         "AUTH",

@@ -392,6 +392,7 @@ class CambiumLM(_DspyLMType):
         _require_exact_keyword_keys(kwargs)
         if cls is not CambiumLM:
             return super().__new__(cls)
+        _reject_unknown_keyword_keys(kwargs, _CONSTRUCTOR_FIELDS)
         del args, kwargs
         return object.__new__(_implementation_class())
 
