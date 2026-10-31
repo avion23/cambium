@@ -186,6 +186,7 @@ from cambium.summary_trunk import (
     partition_summary_trunk,
     rollover_summary_trunk,
     semantic_summary_messages,
+    summary_contract_reason,
     summary_entries,
     summary_trunk_tokens,
 )
@@ -2939,7 +2940,7 @@ def _correct_summary_contract_prompt(
     The model occasionally answers the summary request with a tool-call-
     shaped envelope (e.g. ``{"name": ..., "arguments": ...}``) instead of a
     summary entry.  Instead of immediately deferring compaction, tell the
-    model the safe validation category and retry once.
+    model the safe schema/rule diagnosis and retry once.
     """
     retry_prompt = copy.deepcopy(prompt)
     messages = retry_prompt.get("messages")
@@ -6666,19 +6667,10 @@ async def _bound_context_continuation(
                 summary_entry = parse_summary_response(summary_result.content, expectation)
                 break
             except SummaryTrunkError as exc:
-                # A tool-call-shaped envelope (e.g. {"name", "arguments"}) or
-                # prose reaching the summary parser is a contract violation:
-                # correct the model once with the concise violation, then fall
-                # through to the deferred-compaction path.
-                # Exception details may contain model-owned keys/body fragments.
-                # Persist only a bounded category, never the raw parser error.
-                reason = "summary response violates the summary contract"
-                if str(exc).startswith("summary response field set is invalid:"):
-                    reason = "summary response contains unknown fields"
-                elif str(exc) == "summary response must be exactly one JSON object":
-                    reason = "summary response must be exactly one JSON object"
-                elif str(exc) == "summary response must be non-empty JSON":
-                    reason = "summary response must be non-empty JSON"
+                # Share the validator's allowlisted schema/rule diagnosis with
+                # durable logging and the existing one-correction retry. Never
+                # expose raw exception text or rejected model content.
+                reason = summary_contract_reason(exc)
                 redactor = config.redactor or _checkpoint_redactor(config.provider_env_keys)
                 reason = _bounded_text(redactor.redact(reason), 256)
                 if writer is not None:

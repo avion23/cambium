@@ -79,6 +79,76 @@ class SummaryTrunkError(ValueError):
     """A summary trunk, control block, or model-produced entry is invalid."""
 
 
+def summary_contract_reason(error: SummaryTrunkError) -> str:
+    """Expose only known validation facts to durable logs and model repair.
+
+    Never forward exception text wholesale: unknown keys and future validator
+    errors may contain model-owned values. Exact rules and canonical schema
+    locations are allowlisted here; unrecognized errors remain fail-closed.
+    """
+    fallback = "summary response violates the summary contract"
+    message = str(error)
+    if len(message) > 512:
+        return fallback
+    safe_messages = {
+        "summary response must be non-empty JSON",
+        "summary response must be exactly one JSON object",
+        "summary response contains unknown fields; use only the requested schema fields",
+        "summary entry contains unknown fields; use only the requested schema fields",
+        "summary entry must be a JSON object",
+        "summary entry type must be 'summary_entry'",
+        "summary entry source_sha256 must be lowercase sha256 hex",
+        "summary entry verbatim_evidence requires the supplied raw tail",
+        "summary data is not canonical JSON",
+        "supplied raw tail does not match the summary expectation",
+        "summary response could not be normalized",
+    }
+    if message in safe_messages:
+        return message
+    missing_prefix = "summary entry is missing required fields: "
+    if message.startswith(missing_prefix):
+        missing = set(message.removeprefix(missing_prefix).split(", "))
+        if missing <= SUMMARY_ENTRY_FIELDS - set(SUMMARY_LIST_FIELDS):
+            # Reconstruct only canonical names, never arbitrary exception text.
+            return missing_prefix + ", ".join(sorted(missing))
+        return fallback
+    prefix = "summary entry "
+    if not message.startswith(prefix):
+        return fallback
+    location, _, rule = message.removeprefix(prefix).partition(" ")
+    match = re.fullmatch(r"([a-z_]+)(?:\[([0-9]{1,2})\])?", location)
+    if match is None or match[1] not in SUMMARY_ENTRY_FIELDS:
+        return fallback
+    field, index = match.groups()
+    if index is not None and (
+        field not in SUMMARY_LIST_FIELDS or int(index) >= SUMMARY_MAX_ITEMS
+    ):
+        return fallback
+    safe_rules = {
+        "must be a string",
+        "must be non-empty",
+        "must be valid UTF-8",
+        "must be a list",
+        "must be a positive integer",
+        "must be a non-negative integer",
+        "is not present in the raw tail",
+        "cannot fit the truncation marker within the byte cap",
+    }
+    if rule in safe_rules:
+        return f"{prefix}{location} {rule}"
+    if rule == "exceeds the item cap":
+        cap = SUMMARY_MAX_VERBATIM_ITEMS if field == SUMMARY_VERBATIM_FIELD else SUMMARY_MAX_ITEMS
+        return f"{prefix}{location} exceeds the item cap ({cap} items)"
+    if rule == "exceeds the byte cap" and field == SUMMARY_VERBATIM_FIELD:
+        cap = SUMMARY_MAX_VERBATIM_ITEM_BYTES if index is not None else SUMMARY_MAX_VERBATIM_BYTES
+        return f"{prefix}{location} exceeds the byte cap ({cap} UTF-8 bytes)"
+    if rule in {
+        f"must not contain the reserved marker {marker!r}" for marker in _SUMMARY_FORBIDDEN_MARKERS
+    }:
+        return f"{prefix}{location} must not contain reserved summary markers"
+    return fallback
+
+
 @dataclass(frozen=True, slots=True)
 class SummaryEntry:
     """One immutable semantic delta over one exact raw message range.
@@ -423,13 +493,13 @@ def _entry_from_mapping(value: Any) -> SummaryEntry:
         raise SummaryTrunkError("summary entry must be a JSON object")
     missing = sorted(SUMMARY_ENTRY_FIELDS - set(SUMMARY_LIST_FIELDS) - set(value))
     unknown = sorted(set(value) - SUMMARY_ENTRY_FIELDS)
-    if missing or unknown:
-        details: list[str] = []
-        if missing:
-            details.append(f"missing={missing}")
-        if unknown:
-            details.append(f"unknown={unknown}")
-        raise SummaryTrunkError("summary entry field set is invalid: " + "; ".join(details))
+    if unknown:
+        raise SummaryTrunkError(
+            "summary entry contains unknown fields; use only the requested schema fields"
+        )
+    if missing:
+        # Missing names are canonical schema fields, never model-owned keys.
+        raise SummaryTrunkError(f"summary entry is missing required fields: {', '.join(missing)}")
     entry_type = value.get("type")
     if entry_type != "summary_entry":
         raise SummaryTrunkError("summary entry type must be 'summary_entry'")
@@ -1203,7 +1273,7 @@ def parse_summary_response(
         unknown = set(decoded) - SUMMARY_ENTRY_FIELDS
         if unknown:
             raise SummaryTrunkError(
-                f"summary response field set is invalid: unknown={sorted(unknown)}"
+                "summary response contains unknown fields; use only the requested schema fields"
             )
 
         normalized = dict(decoded)
@@ -1284,6 +1354,7 @@ __all__ = [
     "render_summary_message",
     "rollover_summary_trunk",
     "semantic_summary_messages",
+    "summary_contract_reason",
     "summary_entries",
     "summary_trunk_tokens",
 ]

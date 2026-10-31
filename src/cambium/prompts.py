@@ -11,6 +11,10 @@ from pathlib import Path
 from .summary_trunk import (
     SUMMARY_FINDING_PRESERVATION_CONTRACT,
     SUMMARY_LIST_FIELDS,
+    SUMMARY_MAX_ITEMS,
+    SUMMARY_MAX_VERBATIM_BYTES,
+    SUMMARY_MAX_VERBATIM_ITEM_BYTES,
+    SUMMARY_MAX_VERBATIM_ITEMS,
     SUMMARY_VERBATIM_FIELD,
 )
 
@@ -84,8 +88,10 @@ _SUMMARY_PROTOCOL = (
     + ", ".join(field for field in SUMMARY_LIST_FIELDS if field != SUMMARY_VERBATIM_FIELD)
     + ". No other fields except optional verbatim_evidence. The harness supplies identity, "
     "sequence, and source metadata. Do not put summary tags inside values. Limit ordinary "
-    "lists to 32 items. verbatim_evidence is limited to 4 exact snippets, 512 UTF-8 bytes "
-    "each and 2048 bytes total; each item must be copied byte-for-byte from one new raw "
+    f"lists to {SUMMARY_MAX_ITEMS} items. verbatim_evidence is limited to "
+    f"{SUMMARY_MAX_VERBATIM_ITEMS} exact snippets, {SUMMARY_MAX_VERBATIM_ITEM_BYTES} UTF-8 bytes "
+    f"each and {SUMMARY_MAX_VERBATIM_BYTES} bytes total; each item must be copied byte-for-byte "
+    "from one new raw "
     "message. Omit it when unsure and never invent or truncate an item.",
 )
 SUMMARY_PROTOCOL_LINES = (*_SUMMARY_PROTOCOL, SUMMARY_POLICY)
