@@ -153,8 +153,9 @@ passed with zero skips. No acceptance/live-provider run was performed.
 Detailed proposals, candidate SHAs, decisions, coverage losses, LOC deltas,
 failure traces, JUnit XML and timings are retained under
 `reports/hillclimb10/`, including `ledger.json` and `summary.md`. Rejected
-candidate branches are retained for review. The readiness-file race remains
-an observed test limitation, not a production fix or a deleted regression.
+candidate branches are retained for review. The readiness-file race remained
+an observed test limitation at the end of this batch; later fixture work fixed
+publication at its producer, before the operator-selected coverage reduction.
 
 ## Aggressive core-flow portfolio
 
@@ -298,6 +299,12 @@ that move and passes without asking for an SDK implementation afterward.
 Live acceptance files and packaged-module code/tests/baseline data are
 unchanged; live-provider acceptance was not executed. Intermediate cost-order
 and native-sharding experiments were not shipped.
+
+Fixture work reused pristine Git seeds while keeping mutable repositories
+independent, published complete readiness PIDs atomically, and combined the
+positive publication/timeline assertions into one real worker flow. PTY reads
+were made event-driven before the deep offline PTY tests were deliberately
+removed; unchanged acceptance files still use those helpers and were not run.
 
 Parent evidence: `reports/minimal-normal-{1,2,3}.{log,xml,time}`,
 `reports/minimal-controlled-{1,2,3}.{log,xml,time}`,
