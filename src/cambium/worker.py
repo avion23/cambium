@@ -1790,7 +1790,12 @@ class AgentProgress:
         kind = event.get("kind")
         provider = event.get("provider")
         model = event.get("model")
-        if kind not in {"provider_attempt", "provider_failed", "provider_succeeded"}:
+        if kind not in {
+            "provider_attempt",
+            "provider_failed",
+            "provider_succeeded",
+            "provider_backoff",
+        }:
             return
         with self._phase_lock:
             if isinstance(provider, str) and provider:
@@ -1802,7 +1807,14 @@ class AgentProgress:
                 self.provider_cache_hit = cache_hit
             identity = "/".join(part for part in (self.provider, self.model) if part)
             outcome = event.get("outcome")
-            if kind == "provider_failed" and isinstance(outcome, str) and outcome:
+            if kind == "provider_backoff":
+                delay = event.get("retry_after_s")
+                self.tail = (
+                    f"{identity} · retry in {delay:.1f}s"
+                    if isinstance(delay, int | float)
+                    else identity
+                )
+            elif kind == "provider_failed" and isinstance(outcome, str) and outcome:
                 self.tail = f"{identity} · {outcome}" if identity else outcome
             elif identity:
                 self.tail = identity

@@ -86,6 +86,24 @@ worker starts: context compatibility is not permission to exceed provider
 capacity. A failed attempt does not move that reservation. Persisted Retry-After
 timestamps expire naturally; a past 429 is not a permanent ban.
 
+Request throttling is `rate_limited`, not exhausted usage/billing `quota`.
+HTTP 429 defaults to throttling unless its structured code identifies another
+cause; ZAI `1302` is throttling and `1308` is usage exhaustion. Throttles honor
+`Retry-After` (seconds/date or structured reset). Without a positive reset, retry
+`n` waits at least `max(cooldown_s, 60/rpm) * 2**n`, plus transport jitter; the
+default first wait is therefore about 60 seconds, not milliseconds. Existing
+`max_retries` and the logical/task wall deadline still bound the sequence. A
+reset that cannot fit fails with retry evidence rather than sleeping past the
+deadline. Waiting is cancellable and the heartbeat shows `retry in ...s`.
+
+An exhausted quota without a positive reported reset is not immediately retried.
+A known positive reset may be retried within the same retry/deadline bounds. Auth/config
+failures remain non-retryable. Terminal throttle/quota errors export the effective
+local cooldown, even without a server header, through the existing usage event
+and routing `retry_at` path. This makes later admission respect that cooldown;
+it does not turn a locally chosen cooldown into a known account-window reset.
+Already-running workers do not receive a new cross-process backoff broadcast.
+
 OpenAI-compatible Chat Completions use SSE streaming when the endpoint returns
 `text/event-stream`; Codex Responses uses the same bounded SSE reader. Reasoning
 and visible text deltas update worker progress without changing the final

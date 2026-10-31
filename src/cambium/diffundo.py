@@ -326,11 +326,13 @@ class ProviderOutcome(Enum):
     provider exactly like ``AUTH_ERROR`` (disable, never retry), it just names
     the cause (codex responses adapter). ``SANDBOX_RESTRICTED`` is an
     environment-level, caller-recoverable signal and never changes provider
-    health.
+    health. ``RATE_LIMITED`` waits for request capacity; ``QUOTA`` requires an
+    observed reset before retrying exhausted usage/billing.
     """
 
     TIMEOUT = "timeout"
     ERROR = "error"
+    RATE_LIMITED = "rate_limited"
     QUOTA = "quota"
     REFUSAL = "refusal"
     CONTENT_FLAGGED = "content_flagged"
@@ -418,7 +420,11 @@ _STRUCTURED_HTTP_OUTCOMES = {
     "unauthorized": ProviderOutcome.AUTH_ERROR,
     "insufficient_quota": ProviderOutcome.QUOTA,
     "quota_exceeded": ProviderOutcome.QUOTA,
-    "rate_limit_error": ProviderOutcome.QUOTA,
+    "usage_limit_reached": ProviderOutcome.QUOTA,
+    "rate_limit_error": ProviderOutcome.RATE_LIMITED,
+    "rate_limit_exceeded": ProviderOutcome.RATE_LIMITED,
+    "1302": ProviderOutcome.RATE_LIMITED,
+    "1308": ProviderOutcome.QUOTA,
     "billing_hard_limit": ProviderOutcome.QUOTA,
     "payment_required": ProviderOutcome.QUOTA,
     "model_not_found": ProviderOutcome.CONFIG_ERROR,
@@ -1644,7 +1650,7 @@ def _parse_retry_after(headers: Any) -> float | None:
         return None
     if value.isascii() and value.isdecimal():
         delay = float(value)
-        if delay >= 0:
+        if math.isfinite(delay) and delay >= 0:
             return delay
         return None
     comma_count = value.count(",")
@@ -2463,6 +2469,14 @@ def _classify_http_403(
             retry_after_s=retry_after_s,
         )
     lowered = _error_message_text(message).casefold()
+    if structured_http is ProviderOutcome.RATE_LIMITED:
+        return ProviderError(
+            provider.name,
+            ProviderOutcome.RATE_LIMITED,
+            f"HTTP 403 request rate limit: {message}",
+            cause,
+            retry_after_s=retry_after_s,
+        )
     if structured_http is ProviderOutcome.QUOTA or any(
         marker in lowered for marker in _HTTP_403_QUOTA_MARKERS
     ):
@@ -3106,7 +3120,11 @@ class Diffundo:
                         + _attempt_budget(float(effective_call_budget_s), provider),
                     )
                     result = await self._attempt(
-                        provider, prompt, deadline=attempt_deadline, on_delta=on_delta
+                        provider,
+                        prompt,
+                        deadline=attempt_deadline,
+                        on_delta=on_delta,
+                        on_status=on_status,
                     )
                 except ProviderError as exc:
                     _notify_observer(
@@ -3988,6 +4006,7 @@ class Diffundo:
         *,
         deadline: float | None = None,
         on_delta: Callable[[str, str], None] | None = None,
+        on_status: Callable[[Mapping[str, Any]], None] | None = None,
     ) -> CallResult:
         policy = provider
         ledger = self._quota_ledger
@@ -4053,7 +4072,7 @@ class Diffundo:
                 raise self._quota_timeout(policy)
         try:
             result = await self._quota_wrapped_attempt(
-                provider, prompt, deadline=deadline, on_delta=on_delta
+                provider, prompt, deadline=deadline, on_delta=on_delta, on_status=on_status
             )
         except BaseException:
             if reservation is not None and ledger is not None:
@@ -4117,6 +4136,7 @@ class Diffundo:
         *,
         deadline: float | None = None,
         on_delta: Callable[[str, str], None] | None = None,
+        on_status: Callable[[Mapping[str, Any]], None] | None = None,
     ) -> CallResult:
         """One provider attempt: the full retry sequence, then health bookkeeping.
 
@@ -4144,7 +4164,12 @@ class Diffundo:
                     probe_already_in_flight=True,
                 )
             if not runtime.bucket.try_take():
-                raise ProviderError(provider.name, ProviderOutcome.QUOTA, "token bucket empty")
+                raise ProviderError(
+                    provider.name,
+                    ProviderOutcome.RATE_LIMITED,
+                    "token bucket empty",
+                    retry_after_s=60.0 / provider.rpm,
+                )
             if probing:
                 runtime.probe_in_flight = True
             try:
@@ -4176,7 +4201,10 @@ class Diffundo:
                                 "call budget exhausted",
                                 last_exc.cause,
                                 budget_exhausted=True,
-                                retry_after_s=last_retry_after,
+                                retry_after_s=self._failure_retry_after(provider, last_retry_after)
+                                if last_exc.outcome
+                                in (ProviderOutcome.RATE_LIMITED, ProviderOutcome.QUOTA)
+                                else last_retry_after,
                                 request_rate_status=request_rate_status,
                                 account_quota_owner=last_quota_owner,
                             ) from last_exc
@@ -4217,6 +4245,14 @@ class Diffundo:
                         )
                     except ProviderError as exc:
                         last_exc = exc
+                        if exc.outcome is ProviderOutcome.RATE_LIMITED and not exc.retry_after_s:
+                            # A request throttle is not a transient socket error.
+                            # Without a provider reset, back off from the configured
+                            # cooldown/request spacing, not the millisecond transport jitter.
+                            base = max(provider.cooldown_s, 60.0 / provider.rpm)
+                            exc.retry_after_s = base * (2.0**attempt_no) + self._retry_delay(
+                                attempt_no
+                            )
                         if exc.retry_after_s is not None:
                             last_retry_after = exc.retry_after_s
                         if exc.account_quota_owner is not None:
@@ -4248,6 +4284,10 @@ class Diffundo:
                         # cascade IS the retry: fall through immediately.
                         if exc.outcome is ProviderOutcome.TIMEOUT:
                             break
+                        if exc.outcome is ProviderOutcome.QUOTA and not exc.retry_after_s:
+                            # Exhausted usage/billing needs an observed reset;
+                            # do not guess a short transport retry can cure it.
+                            break
                         if attempt_no >= provider.max_retries:
                             break
                         delay = (
@@ -4259,7 +4299,18 @@ class Diffundo:
                         # call deadline check below skips it without jitter.
                         remaining = self._remaining(deadline)
                         if remaining is not None and remaining <= delay:
+                            exc.budget_exhausted = True
                             break
+                        _notify_observer(
+                            on_status,
+                            {
+                                "kind": "provider_backoff",
+                                "provider": provider.name,
+                                "model": provider.model,
+                                "outcome": exc.outcome.value,
+                                "retry_after_s": delay,
+                            },
+                        )
                         await asyncio.sleep(delay)
                         continue
                     request_rate_status = self._record_success(provider)
@@ -4292,16 +4343,34 @@ class Diffundo:
                     last_exc.message,
                     last_exc.cause,
                     budget_exhausted=last_exc.budget_exhausted,
-                    retry_after_s=last_exc.retry_after_s,
+                    retry_after_s=self._failure_retry_after(provider, last_exc.retry_after_s)
+                    if last_exc.outcome in (ProviderOutcome.RATE_LIMITED, ProviderOutcome.QUOTA)
+                    else last_exc.retry_after_s,
                     request_rate_status=request_rate_status,
                     account_quota_owner=last_exc.account_quota_owner,
                 ) from last_exc
+            except asyncio.CancelledError:
+                if last_exc is not None and last_exc.outcome in (
+                    ProviderOutcome.RATE_LIMITED,
+                    ProviderOutcome.QUOTA,
+                ):
+                    self._record_failure(provider, retry_after_s=last_retry_after)
+                raise
             finally:
                 runtime.probe_in_flight = False
 
     def _retry_delay(self, attempt_no: int) -> float:
         # Full jitter (mirrors arch §7.4): uniform(0, base * backoff ** n).
         return random.uniform(0.0, self._retry_base_delay_s * (2.0**attempt_no))
+
+    def _failure_retry_after(self, provider: ProviderConfig, reset: float | None) -> float:
+        """Export the effective local cooldown, including failures without a server hint."""
+        runtime = self._runtime(provider.name)
+        return max(
+            reset or 0.0,
+            runtime.cooldown_until - time.monotonic(),
+            runtime.open_until - time.monotonic(),
+        )
 
     @staticmethod
     def _remaining(deadline: float | None) -> float | None:
@@ -4450,7 +4519,7 @@ class Diffundo:
                 retry_after_s = _body_retry_after(message)
             return ProviderError(
                 provider.name,
-                ProviderOutcome.QUOTA,
+                structured_http or ProviderOutcome.RATE_LIMITED,
                 f"HTTP 429: {message}",
                 cause,
                 retry_after_s=retry_after_s,
