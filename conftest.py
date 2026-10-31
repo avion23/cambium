@@ -23,7 +23,6 @@ if _SRC not in os.environ.get("PYTHONPATH", "").split(os.pathsep):
 _PROVIDER_TIMING_FILES = frozenset(
     {
         "tests/scenarios/test_diffundo.py",
-        "tests/scenarios/test_provider_storm.py",
     }
 )
 

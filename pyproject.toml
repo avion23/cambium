@@ -22,24 +22,19 @@ dspy = ["dspy>=3.3.0,<3.4"]
 # ast: focused alias for consumers that need only the optional tree-sitter
 # Python parser; the stdlib ast backend remains the core fallback.
 ast = ["tree-sitter>=0.26", "tree-sitter-python>=0.25"]
-# test: what the local test harness runs, including commands that use the pytest-based harness.
-# dspy is pinned here (and in dev) so the default isolated test install runs
-# the CambiumLM scenarios instead of skipping 113 tests.
+# The minimal contract suite needs only pytest/xdist beyond the core install.
+# Optional SDK and AST integrations remain available through dspy, ast and dev.
 test = [
     "pytest>=9",
     "pytest-xdist>=3.6",
-    "tree-sitter>=0.26",
-    "tree-sitter-python>=0.25",
-    "dspy>=3.3.0,<3.4",
 ]
-# dev: superset of test — everything a contributor needs locally. Keep the
-# AST dependencies here as well so `--extra dev` exercises the same backend.
+# dev: superset of test, including the optional SDK and native AST integrations.
 # ruff>=0.12, not ruff>=0.9: ruff<0.12 rejects `target-version = "py314"`
 # (verified 0.9.10/0.11.0: "unknown variant `py314`"); 0.12.0 accepts it.
 # Ruff 0.15+ formatter corrupts valid `except (A, B):` into syntactically-invalid
 # Python 2 syntax (canary-verified against fresh PyPI wheels; 0.12.0 is clean).
-# pytest-xdist powers `pytest -n auto` for the parallel tiers (verified: the
-# whole suite is xdist-safe; slow tier 92s -> ~35s on 4 cores).
+# pytest-xdist powers the compact parallel contract gate; measured profiles
+# and intentionally reduced coverage are recorded in docs/research/test-runtime.md.
 dev = [
     "pytest>=9",
     "ruff>=0.12,<0.15",
@@ -52,16 +47,17 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests", "src"]
 pythonpath = ["src"]
-# Default run is the fast offline tier: subprocess/process-boundary integration
-# and live-provider acceptance scenarios are explicit opt-ins.
+# Default run includes every retained offline contract, including process checks.
+# Live-provider acceptance remains an explicit opt-in.
 # The suite uses tmp_path for filesystem state and ephemeral loopback ports.
-# The two provider timing modules are kept together by the root conftest hook:
+# Provider timing scenarios are kept together by the root conftest hook:
 # their sub-second deadline assertions can be starved by load scheduling even
 # though their state is otherwise hermetic.  loadgroup preserves that boundary
 # while keeping the remaining tests distributed across workers.
-addopts = "-m 'not slow and not acceptance' -n auto --dist=loadgroup"
+# Load only the required external plugin, not ambient environment integrations.
+addopts = "--disable-plugin-autoload -p xdist.plugin -m 'not acceptance' -n 4 --dist=loadgroup"
 markers = [
-    "slow: subprocess/process-boundary or optional-framework integration; run with -m slow",
+    "slow: process-boundary contract, included by default; select alone with -m slow",
     "acceptance: opt-in live-provider acceptance; requires explicit credentials and config",
     "xdist_group(name): keep timing-sensitive provider scenarios on one worker",
 ]

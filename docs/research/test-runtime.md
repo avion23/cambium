@@ -20,7 +20,7 @@ Unmodified tests, one serial benchmark per setting:
 
 Eight workers was the best tested point; more concurrency regressed. This is
 a host-specific result, not a global optimum or a portable worker-count rule.
-The default fast-tier `-n auto` configuration remains unchanged.
+The default fast-tier `-n auto` configuration was left unchanged in that phase.
 
 ## Small fixture change
 
@@ -50,7 +50,7 @@ parameter IDs. Benchmarks did not run concurrently. Existing provider-timing
 and DSPy groups, routing-state isolation, durability checks and real subprocess/
 PTY boundaries were retained; no tests were removed or reclassified.
 
-Recommended full-suite command **on this measured host**:
+Historical full-suite command for the 2,030-case phase on this host:
 
 ```sh
 PYTHONPATH=src python -m pytest -o addopts='' -n 8 --dist=loadgroup -m 'not acceptance' -q
@@ -254,3 +254,52 @@ the required helper bodies fixed it without restoring any offline PTY tests.
 All six full samples passed; Ruff, collection, scope and Git whitespace checks
 pass. Manifests, exact case IDs, coverage losses, the collection failure and
 all raw timing/JUnit evidence are retained in `reports/minimal-contract/`.
+
+## Parent verification and normal command
+
+The normal `python -m pytest -q` command now includes **all 95 retained offline
+cases**, even those still labelled `slow`; only existing live acceptance is
+excluded. There is no hidden fast subset or custom sharding runner. Native
+xdist uses the measured four-worker profile by default; `-n` remains overridable.
+The obsolete provider-storm group entry and the contributor notes' now-empty
+offline PTY command were removed.
+
+Before controlling plugin autoload, parent runs with no `PYTHONPATH` override
+passed the identical 95 case IDs with zero skips:
+**4.13 / 4.13 / 4.25s process wall**, median **4.13s**
+(pytest: 3.67 / 3.72 / 3.83s). This meets the requested 4.6s **median** target,
+an observed historical ratio of **11.26x** against 46.484s, with explicitly
+different coverage. Earlier parent environment-prefixed probes ranged
+4.12–4.88s; this is not a per-run latency guarantee on a shared host.
+
+The final default uses pytest's native `--disable-plugin-autoload` and explicitly
+loads the required `xdist.plugin`, rather than scanning/loading ambient external
+integrations. Built-in assertion rewriting, fixtures, isolation and diagnostics
+remain enabled; all 95 case IDs still execute. The minimal dependency check also
+established that no additional external plugin is needed.
+
+Three final normal-command runs passed all 95 cases with zero skips:
+**3.88 / 3.62 / 3.73s wall**, median **3.73s** (pytest: 3.52 / 3.30 / 3.41s).
+All three were below 4.6s. The observed historical ratio is **12.46x**, with
+deliberately reduced tested guarantees, not equivalent coverage or a portable
+latency guarantee.
+
+The `[test]` extra now adds only pytest/xdist beyond core runtime dependencies;
+optional SDK/AST dependencies remain in their dedicated extras and `[dev]`.
+A separate isolated environment containing only Rich, pytest/xdist and their
+dependency closure passed all 95 cases with zero skips. DSPy and both
+tree-sitter packages were verified absent. Existing shared environments were
+not altered and no packages were downloaded for that check.
+
+Relative to `d3b694aa`, the only production-source change is the separately
+authorized one-line `CambiumLM.__new__` call to the existing keyword validator
+before optional SDK loading. The real constructor regression failed before
+that move and passes without asking for an SDK implementation afterward.
+Live acceptance files and packaged-module code/tests/baseline data are
+unchanged; live-provider acceptance was not executed. Intermediate cost-order
+and native-sharding experiments were not shipped.
+
+Parent evidence: `reports/minimal-normal-{1,2,3}.{log,xml,time}`,
+`reports/minimal-controlled-{1,2,3}.{log,xml,time}`,
+`reports/minimal-dependencies{,-final}.{log,xml}`, and
+`reports/tenfold-lm-{before,after}.log`.

@@ -92,16 +92,17 @@ Useful commands, in the repository's installed environment:
 
 ```sh
 ruff check src tests
+python -m pytest -q
 python -m pytest -o addopts='' tests/scenarios/<affected-file>.py -q
-python -m pytest -o addopts='' -n 2 -m 'not slow and not acceptance' -q
-python -m pytest -o addopts='' -n 0 -m slow tests/scenarios/test_tui_live_pty.py -q
 python -m pytest -o addopts='' -m acceptance tests/acceptance/test_live_frontends.py -q
 git diff --check
 ```
 
 Commands are verification options, not evidence they ran. Record the actual
 command, scope and result; distinguish offline, process/PTY and live-provider
-coverage. Live tests use configured providers and consume quota. Report failed
+coverage. Default pytest runs every retained offline contract, not a fast subset;
+coverage tradeoffs and timings are in [test-runtime research](docs/research/test-runtime.md).
+Live tests use configured providers and consume quota. Report failed
 trials as well as passing reruns. Do not manufacture success when a budget ends
 or delete a meaningful regression simply to get a green run. Consolidate
 repeated fixtures and tests that pin implementation trivia; retain checks for
