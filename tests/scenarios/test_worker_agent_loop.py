@@ -330,6 +330,21 @@ async def _persist_loop_history(session: Path, writer: _FakeWriter) -> None:
         store.close()
 
 
+def test_context_redactor_reaches_secret_fields_in_nested_containers() -> None:
+    cases = (
+        ('access_token = "assignment-secret"', 'access_token = "***"'),
+        ('{"refresh_token": "quoted-key-secret"}', '{"refresh_token": "***"}'),
+        ('PROBE = {"id_token": "container-secret"}', 'PROBE = {"id_token": "***"}'),
+        (
+            'PROBE = ["safe", {"metadata": {"refresh_token": "list-secret"}}]',
+            'PROBE = ["safe", {"metadata": {"refresh_token": "***"}}]',
+        ),
+    )
+    redactor = Redactor()
+    for source, expected in cases:
+        assert redactor.redact_escaped(source) == expected
+
+
 def test_session_redactor_reaches_shell_spills_and_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
