@@ -5181,6 +5181,7 @@ def _write_epoch_checkpoint(
     cumulative_usage: Mapping[str, int] | None = None,
     wall_deadline: float | None = None,
     created_at: float | None = None,
+    inherited_redacted: bool = False,
 ) -> ContextCheckpoint | None:
     """Write one immutable content-addressed epoch checkpoint (plan §5.2-5.3).
 
@@ -5275,7 +5276,7 @@ def _write_epoch_checkpoint(
         full_sha256=full_sha256,
         prefix_bytes=prompt_prefix_bytes({"messages": provider_messages}) or 0,
         message_count=len(provider_messages),
-        redacted=False,
+        redacted=inherited_redacted,
         provider_boundary=boundary,
     )
     checkpoint = ContextCheckpoint(
@@ -6255,6 +6256,7 @@ async def _bound_context_continuation(
     base_messages: tuple[dict[str, Any], ...] | None,
     context_continuation: list[dict[str, Any]],
     current_epoch_checkpoint: ContextCheckpoint | None,
+    inherited_redacted: bool,
     epoch_count: int,
     compaction_deferred: bool,
     consecutive_compaction_deferrals: int,
@@ -6813,6 +6815,7 @@ async def _bound_context_continuation(
             cache_identity=coding_cache_identity,
             provider_compat=provider_compat,
             provider_boundary=checkpoint_boundary,
+            inherited_redacted=inherited_redacted,
             code_changed=code_changed,
             verified_after_change=verified_after_change,
             verification_failed=verification_failed,
@@ -6995,6 +6998,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
     first_turn = 1
     last_provider: str | None = None
     turn_checkpoint_resumed = False
+    inherited_redacted = False
     last_turn_checkpoint: int | None = None
     provider_compat = provider_compat or {}
     provider_boundaries = provider_boundaries or {}
@@ -7063,6 +7067,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
             )
             if resume["epoch"] != resume_checkpoint.epoch:
                 raise ContextForkError("resume epoch does not match checkpoint")
+            inherited_redacted = resume_checkpoint.cache_key.redacted
             if resume_checkpoint.cache_key.redacted:
                 # Its persisted text is safe for semantic continuation, but
                 # its original provider prefix cannot be restored exactly.
@@ -7370,6 +7375,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         base_messages=base_messages,
                         context_continuation=context_continuation,
                         current_epoch_checkpoint=current_epoch_checkpoint,
+                        inherited_redacted=inherited_redacted,
                         epoch_count=epoch_count,
                         compaction_deferred=compaction_deferred,
                         consecutive_compaction_deferrals=consecutive_compaction_deferrals,
@@ -7904,6 +7910,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         ),
                         "provider_compat": terminal_compat,
                         "provider_boundary": terminal_boundary,
+                        "inherited_redacted": inherited_redacted,
                         "code_changed": code_changed,
                         "verified_after_change": verified_after_change,
                         "verification_failed": verification_failed,
@@ -8481,6 +8488,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             cache_identity=_router_cache_identity(router),
                             provider_compat=provider_compat,
                             provider_boundary=provider_boundaries.get(result.provider),
+                            inherited_redacted=inherited_redacted,
                             code_changed=code_changed,
                             verified_after_change=verified_after_change,
                             verification_failed=verification_failed,
