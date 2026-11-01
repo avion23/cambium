@@ -8,6 +8,7 @@ vocabulary.
 
 | Kind | Emit site | Meaning |
 | --- | --- | --- |
+| `task_queued` | `supervisor.py` | Records a task waiting for provider capacity before provider-lane assignment. |
 | `task_assigned` | `supervisor.py` | Records validated task admission, branch/base, provider assignment, requirements, and admission-time alternative-lane availability when that fact is provable. |
 | `child_admitted` | `supervisor.py` | Records a validated child revision before its task is created/spawned. |
 | `child_rejected` | `supervisor.py` | Records a rejected child proposal; validation, persistence, or child creation failed. |
@@ -25,7 +26,10 @@ vocabulary.
 | `parse_error` | `supervisor.py` | Records an undecodable worker stdout line with a truncated message. |
 | `log` | `supervisor.py` | Records a bounded worker log/diagnostic line (stderr tail, worker log/error messages, EOF lifecycle notes). |
 | `heartbeat` | `worker.py`; forwarded by `supervisor.py` | Worker liveness/progress: `turn`, current `tool`, status, provider phase (`waiting`, `thinking`, `streaming`) and a monotonic `phase_revision`. Only visible streaming may carry a bounded tail; private reasoning text is not emitted. |
+| `tool_started` | `supervisor.py` | Records the start of an effectful-tool invocation with its tool id, batch, tool, turn, and batch position. |
+| `tool_finished` | `supervisor.py` | Records the finish of an effectful-tool invocation, including its outcome and duration. |
 | `tool_event` | `worker.py`; forwarded by `supervisor.py` | Redacted bounded tool invocation/result with turn, outcome, command, and duration. |
+| `tool_output_artifact` | `supervisor.py` | Records a durable pointer to the stored tool-output artifact, with its SHA-256 digest and byte count. |
 | `tool_output_delta` | `worker.py`; forwarded by `supervisor.py` | Records a bounded, terminal-safe tool-output tail after complete-output redaction, with tool, turn, and stream name. Process text waits for completion, timeout or cancellation so secrets split across reads cannot escape; activity/heartbeats remain live. Full safe output remains in the tool result or spill artifact. |
 | `usage_event` | `worker.py`; forwarded by `supervisor.py` | Redacted provider call usage, cost, latency, rate, quota, and context accounting. |
 | `provider_boundary_degraded` | `supervisor.py` (worker message in `worker.py`) | Records a provider call that failed at the worker boundary with its typed `error_type`. |
