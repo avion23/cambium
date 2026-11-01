@@ -129,6 +129,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from dataclasses import field as dataclass_field
 from enum import IntEnum, StrEnum
+from itertools import count
 from pathlib import Path
 from typing import Any, TypeGuard, cast
 
@@ -1545,7 +1546,9 @@ class AgentConfig:
             authorized_providers=authorized_providers,
             authorized_providers_explicit=authorized_explicit,
             debt=debt or None,
-            max_turns=_positive_int(init.get("max_turns"), "init max_turns", DEFAULT_MAX_TURNS),
+            max_turns=_positive_int(
+                init.get("max_turns"), "init max_turns", DEFAULT_MAX_TURNS, allow_zero=True
+            ),
             max_tokens=_positive_int(
                 init.get("max_tokens"), "init max_tokens", DEFAULT_MAX_TOKENS, allow_zero=True
             ),
@@ -1585,7 +1588,9 @@ def _merge_task_config(
     """Fill execution fields from run_task only when init omitted them (init authoritative)."""
     max_turns = config.max_turns
     if "max_turns" not in init:
-        max_turns = _positive_int(run.get("max_turns"), "run_task max_turns", DEFAULT_MAX_TURNS)
+        max_turns = _positive_int(
+            run.get("max_turns"), "run_task max_turns", DEFAULT_MAX_TURNS, allow_zero=True
+        )
     max_tokens = config.max_tokens
     if "max_tokens" not in init:
         max_tokens = _positive_int(
@@ -1719,7 +1724,9 @@ def _config_from_run(run: dict[str, Any]) -> AgentConfig:
         authorized_providers=_provider_env_keys(run.get("authorized_providers")),
         authorized_providers_explicit=authorized_explicit,
         debt=None,
-        max_turns=_positive_int(run.get("max_turns"), "run_task max_turns", DEFAULT_MAX_TURNS),
+        max_turns=_positive_int(
+            run.get("max_turns"), "run_task max_turns", DEFAULT_MAX_TURNS, allow_zero=True
+        ),
         max_tokens=_positive_int(
             run.get("max_tokens"), "run_task max_tokens", DEFAULT_MAX_TOKENS, allow_zero=True
         ),
@@ -4273,7 +4280,9 @@ def _worker_situation_state(
     )
     resources = replace(
         state.resources,
-        remaining_turns=max(0, config.max_turns - turn + 1),
+        remaining_turns=(
+            max(0, config.max_turns - turn + 1) if config.max_turns > 0 else None
+        ),
         remaining_wall_s=max(0.0, wall_deadline - time.monotonic()),
         provider=last_provider or state.resources.provider,
         model=model,
@@ -6160,7 +6169,7 @@ def _finalization_due(
     return (
         finalized
         or (soft_cap is not None and budget_new_tokens >= soft_cap)
-        or turn >= config.max_turns - 1
+        or (config.max_turns > 0 and turn >= config.max_turns - 1)
     )
 
 
@@ -6188,7 +6197,7 @@ def _arm_finalization(
         )
     # Reserve one final answer, not two: small tasks still need room to verify.
     if (soft_cap is None or budget_new_tokens < soft_cap) and (
-        not turn_limit or turn < config.max_turns - 1
+        not turn_limit or config.max_turns == 0 or turn < config.max_turns - 1
     ):
         return (
             finalized,
@@ -7326,11 +7335,15 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
 
     wall_deadline = time.monotonic() + max(0.0, absolute_wall_deadline - time.time())
     try:
-        # ``max_turns`` is a hard provider-call limit.  The loop used to
-        # reserve two extra iterations for finalization retries, which let a
-        # task issue calls after its declared budget.  Finalization must fit
-        # within the same bounded turns.
-        for turn in range(first_turn, config.max_turns + 1):
+        # ``max_turns`` is a hard provider-call limit unless zero requests
+        # an unbounded turn count. Finalization must fit within the same
+        # bounded turns when a positive limit is configured.
+        turn_range = (
+            count(first_turn)
+            if config.max_turns == 0
+            else range(first_turn, config.max_turns + 1)
+        )
+        for turn in turn_range:
             progress.turn = turn
             progress.status = "working"
             final_synthesis_call = finalized
@@ -8561,14 +8574,16 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         }
                 continue
 
-        return _loop_result(
-            outcome,
-            "failed",
-            f"no terminal action before turn limit ({config.max_turns})",
-            progress.turn,
-            cumulative_usage,
-            transcript,
-        )
+        if config.max_turns > 0:
+            return _loop_result(
+                outcome,
+                "failed",
+                f"no terminal action before turn limit ({config.max_turns})",
+                progress.turn,
+                cumulative_usage,
+                transcript,
+            )
+        raise AssertionError("unbounded agent loop exited without a terminal condition")
     except ContextForkError as exc:
         reason = str(exc).strip() or "context continuation failed"
         return _loop_result(

@@ -811,4 +811,40 @@ def test_zero_token_budget_is_unlimited_and_positive_budget_still_stops(
     assert capped["status"] == "failed", capped
     assert "token budget exceeded" in capped["failure_reason"]
     assert len(capped_router.prompts) == 1
+
+
+def test_zero_turn_limit_is_unbounded_and_positive_limit_still_stops(
+    tmp_path: Path,
+) -> None:
+    worktree = _make_worktree(tmp_path / "repo")
+    read_alpha = json.dumps(
+        {
+            "type": "tool_call",
+            "calls": [{"name": "read_batch", "arguments": {"paths": ["alpha.txt"]}}],
+        }
+    )
+    read_beta = json.dumps(
+        {
+            "type": "tool_call",
+            "calls": [{"name": "read_batch", "arguments": {"paths": ["beta.txt"]}}],
+        }
+    )
+    finish = '{"type":"finish","summary":"done","objective_met":true}'
+
+    unbounded_router = _ScriptedRouter([read_alpha, read_beta, finish])
+    unbounded = asyncio.run(
+        _drive_loop(_agent_config(worktree, max_turns=0), worktree, unbounded_router)
+    )
+
+    assert unbounded["status"] == "succeeded", unbounded
+    assert len(unbounded_router.prompts) == 3
+
+    capped_router = _ScriptedRouter([read_alpha, finish])
+    capped = asyncio.run(
+        _drive_loop(_agent_config(worktree, max_turns=1), worktree, capped_router)
+    )
+
+    assert capped["status"] == "failed", capped
+    assert "no terminal action before turn limit (1)" in capped["failure_reason"]
+    assert len(capped_router.prompts) == 1
 # ---------------------------------------------------------------------------
