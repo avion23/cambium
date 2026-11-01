@@ -742,4 +742,39 @@ def test_redacted_checkpoint_suspends_and_resumes_semantically(tmp_path: Path) -
 # ---------------------------------------------------------------------------
 # Tool progress delivery: a backpressured consumer never blocks or fails
 # the tool, and the newest tail is always the last emitted delta
+
+
+def test_zero_token_budget_is_unlimited_and_positive_budget_still_stops(
+    tmp_path: Path,
+) -> None:
+    worktree = _make_worktree(tmp_path / "repo")
+    responses = [
+        json.dumps(
+            {
+                "type": "tool_call",
+                "calls": [
+                    {"name": "read_batch", "arguments": {"paths": ["alpha.txt"]}}
+                ],
+            }
+        ),
+        '{"type":"finish","summary":"done","objective_met":true}',
+    ]
+
+    unlimited_router = _ScriptedRouter(responses)
+    unlimited = asyncio.run(
+        _drive_loop(_agent_config(worktree, max_tokens=0), worktree, unlimited_router)
+    )
+
+    assert unlimited["status"] == "succeeded", unlimited
+    assert len(unlimited_router.prompts) == 2
+    assert unlimited["usage"]["total_tokens"] > 1
+
+    capped_router = _ScriptedRouter(responses)
+    capped = asyncio.run(
+        _drive_loop(_agent_config(worktree, max_tokens=9), worktree, capped_router)
+    )
+
+    assert capped["status"] == "failed", capped
+    assert "token budget exceeded" in capped["failure_reason"]
+    assert len(capped_router.prompts) == 1
 # ---------------------------------------------------------------------------

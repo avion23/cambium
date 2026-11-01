@@ -1324,11 +1324,15 @@ def _provider_router(
     )
 
 
-def _positive_int(value: Any, name: str, default: int) -> int:
+def _positive_int(
+    value: Any, name: str, default: int, *, allow_zero: bool = False
+) -> int:
     if value is None:
         return default
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError(f"{name} must be a positive integer")
+    minimum = 0 if allow_zero else 1
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        qualifier = "non-negative" if allow_zero else "positive"
+        raise ValueError(f"{name} must be a {qualifier} integer")
     return value
 
 
@@ -1542,7 +1546,9 @@ class AgentConfig:
             authorized_providers_explicit=authorized_explicit,
             debt=debt or None,
             max_turns=_positive_int(init.get("max_turns"), "init max_turns", DEFAULT_MAX_TURNS),
-            max_tokens=_positive_int(init.get("max_tokens"), "init max_tokens", DEFAULT_MAX_TOKENS),
+            max_tokens=_positive_int(
+                init.get("max_tokens"), "init max_tokens", DEFAULT_MAX_TOKENS, allow_zero=True
+            ),
             shell_permission=shell_permission,
             network_permission=network_permission,
             heartbeat_interval_s=_positive_float(
@@ -1582,7 +1588,9 @@ def _merge_task_config(
         max_turns = _positive_int(run.get("max_turns"), "run_task max_turns", DEFAULT_MAX_TURNS)
     max_tokens = config.max_tokens
     if "max_tokens" not in init:
-        max_tokens = _positive_int(run.get("max_tokens"), "run_task max_tokens", DEFAULT_MAX_TOKENS)
+        max_tokens = _positive_int(
+            run.get("max_tokens"), "run_task max_tokens", DEFAULT_MAX_TOKENS, allow_zero=True
+        )
     max_wall_s = config.max_wall_s
     init_budget = init.get("budget")
     init_provided_wall = isinstance(init_budget, dict) and "max_wall_s" in init_budget
@@ -1712,7 +1720,9 @@ def _config_from_run(run: dict[str, Any]) -> AgentConfig:
         authorized_providers_explicit=authorized_explicit,
         debt=None,
         max_turns=_positive_int(run.get("max_turns"), "run_task max_turns", DEFAULT_MAX_TURNS),
-        max_tokens=_positive_int(run.get("max_tokens"), "run_task max_tokens", DEFAULT_MAX_TOKENS),
+        max_tokens=_positive_int(
+            run.get("max_tokens"), "run_task max_tokens", DEFAULT_MAX_TOKENS, allow_zero=True
+        ),
         shell_permission=False,
         network_permission=False,
         heartbeat_interval_s=HEARTBEAT_INTERVAL_S,
@@ -6143,10 +6153,14 @@ def _finalization_due(
     turn: int,
     finalized: bool,
     budget_new_tokens: int,
-    soft_cap: int,
+    soft_cap: int | None,
     config: AgentConfig,
 ) -> bool:
-    return finalized or budget_new_tokens >= soft_cap or turn >= config.max_turns - 1
+    return (
+        finalized
+        or (soft_cap is not None and budget_new_tokens >= soft_cap)
+        or turn >= config.max_turns - 1
+    )
 
 
 def _arm_finalization(
@@ -6158,7 +6172,7 @@ def _arm_finalization(
     transcript: list[dict[str, Any]],
     config: AgentConfig,
     budget_new_tokens: int,
-    soft_cap: int,
+    soft_cap: int | None,
     finalized: bool,
     forced_finalization: bool,
     finalization_grace_used: bool,
@@ -6172,7 +6186,9 @@ def _arm_finalization(
             transcript,
         )
     # Reserve one final answer, not two: small tasks still need room to verify.
-    if budget_new_tokens < soft_cap and (not turn_limit or turn < config.max_turns - 1):
+    if (soft_cap is None or budget_new_tokens < soft_cap) and (
+        not turn_limit or turn < config.max_turns - 1
+    ):
         return (
             finalized,
             forced_finalization,
@@ -6270,8 +6286,8 @@ async def _bound_context_continuation(
     verification_failed: bool,
     provider_compat: Mapping[str, tuple[str, str | None]],
     provider_boundaries: Mapping[str, Mapping[str, Any]],
-    finalization_cap: int,
-    soft_cap: int,
+    finalization_cap: int | None,
+    soft_cap: int | None,
     finalized: bool,
     forced_finalization: bool,
     finalization_grace_used: bool,
@@ -6655,7 +6671,11 @@ async def _bound_context_continuation(
                     forced_finalization=forced_finalization,
                     finalization_grace_used=finalization_grace_used,
                 )
-                if finalized and budget_new_tokens > finalization_cap:
+                if (
+                    finalization_cap is not None
+                    and finalized
+                    and budget_new_tokens > finalization_cap
+                ):
                     raise ContextForkError(
                         _phase_failure(
                             "token budget exceeded during summary flush", final_synthesis=True
@@ -6958,10 +6978,17 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
     budget_new_tokens = 0
     previous_prompt_tokens = 0
     previous_usage_source: tuple[str, str] | None = None
-    soft_cap = int(config.max_tokens * SOFT_TOKEN_CAP_RATIO)
-    finalization_cap = config.max_tokens + max(
-        FINAL_SYNTHESIS_MIN_HEADROOM_TOKENS,
-        int(config.max_tokens * FINAL_SYNTHESIS_HEADROOM_RATIO),
+    soft_cap = (
+        int(config.max_tokens * SOFT_TOKEN_CAP_RATIO) if config.max_tokens > 0 else None
+    )
+    finalization_cap = (
+        config.max_tokens
+        + max(
+            FINAL_SYNTHESIS_MIN_HEADROOM_TOKENS,
+            int(config.max_tokens * FINAL_SYNTHESIS_HEADROOM_RATIO),
+        )
+        if config.max_tokens > 0
+        else None
     )
     finalized = False
     forced_finalization = False
@@ -7525,7 +7552,11 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             situation_provenance=situation_provenance,
                         )
                     ]
-                budget_failure = final_synthesis_call and budget_new_tokens >= soft_cap
+                budget_failure = (
+                    soft_cap is not None
+                    and final_synthesis_call
+                    and budget_new_tokens >= soft_cap
+                )
                 wall_failure = time.monotonic() >= wall_deadline
                 failure_reason = (
                     "wall budget exceeded"
@@ -7680,7 +7711,11 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
             )
             previous_usage_source = usage_source
             budget_new_tokens += usage_charge
-            if final_synthesis_call and budget_new_tokens > finalization_cap:
+            if (
+                finalization_cap is not None
+                and final_synthesis_call
+                and budget_new_tokens > finalization_cap
+            ):
                 return _loop_result(
                     outcome,
                     "failed",
@@ -7941,7 +7976,11 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     "consecutive_compaction_deferrals": consecutive_compaction_deferrals,
                 }
             if tool_calls:
-                if not final_synthesis_call and budget_new_tokens > config.max_tokens:
+                if (
+                    config.max_tokens > 0
+                    and not final_synthesis_call
+                    and budget_new_tokens > config.max_tokens
+                ):
                     return _loop_result(
                         outcome,
                         "failed",
