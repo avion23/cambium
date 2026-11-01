@@ -707,10 +707,6 @@ def test_redacted_checkpoint_suspends_and_resumes_semantically(tmp_path: Path) -
     )
 
     assert resumed["status"] == "succeeded", resumed
-    resumed_checkpoint = worker._load_epoch_checkpoint(
-        resumed_config, resumed["checkpoint_ref"], expect_task_id=True
-    )
-    assert resumed_checkpoint.cache_key.redacted is True
     resumed_checkpoint_events = [
         message
         for message in resumed_writer.messages()
@@ -718,6 +714,16 @@ def test_redacted_checkpoint_suspends_and_resumes_semantically(tmp_path: Path) -
     ]
     assert resumed_checkpoint_events
     assert resumed_checkpoint_events[-1]["cache_key"]["redacted"] is True
+    resumed_checkpoint_refs = [
+        message["checkpoint_ref"]
+        for message in resumed_checkpoint_events
+        if message.get("checkpoint_ref")
+    ]
+    assert resumed_checkpoint_refs
+    resumed_checkpoint = worker._load_epoch_checkpoint(
+        resumed_config, resumed_checkpoint_refs[-1], expect_task_id=True
+    )
+    assert resumed_checkpoint.cache_key.redacted is True
     resumed_fork_config = _agent_config(
         worktree,
         checkpoint_root=checkpoint_root,

@@ -8390,6 +8390,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             base_messages=base_messages,
                             context_continuation=context_continuation,
                             current_epoch_checkpoint=current_epoch_checkpoint,
+                            inherited_redacted=inherited_redacted,
                             epoch_count=epoch_count,
                             compaction_deferred=compaction_deferred,
                             consecutive_compaction_deferrals=consecutive_compaction_deferrals,
