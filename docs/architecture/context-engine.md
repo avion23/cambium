@@ -271,6 +271,11 @@ continue fresh. Semantic/fresh forks do not transfer KV cache state.
 Semantic reuse can carry validated, redacted `verbatim_evidence`. Those items
 remain semantic payload and never make the fork exact or cache-compatible.
 
+A same-task epoch resume may continue from the checkpoint's already-redacted
+messages. It does not restore that checkpoint's provider cache lineage and
+resets the prompt-accounting baseline; when supported, it starts a fresh cache
+identity. This is semantic continuation, not exact prefix reuse.
+
 ## Resource economics
 
 CAST optimizes a working set, not the number of tokens produced. Measure the

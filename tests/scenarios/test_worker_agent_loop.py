@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 import threading
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -180,6 +181,40 @@ class _SummaryFlushRouter:
             model="dead-model",
             provider="dead-primary",
         )
+
+
+class _LineageSummaryRouter(_SummaryFlushRouter):
+    def __init__(self, responses: list[str], *, cache_identity: str = "old-lineage") -> None:
+        super().__init__(responses=responses)
+        self.cache_identity = cache_identity
+        self.provider_lease: SimpleNamespace | None = None
+        self.bindings: list[tuple[int, str, str, str]] = []
+        self.rotations = 0
+
+    def bind_provider(
+        self,
+        provider: str,
+        model: str,
+        *,
+        root_task_id: str,
+        cache_identity: str,
+    ) -> None:
+        self.bindings.append((len(self.prompts), provider, model, cache_identity))
+        self.cache_identity = cache_identity
+        self.provider_lease = SimpleNamespace(
+            provider=provider,
+            model=model,
+            cache_identity=cache_identity,
+            root_task_id=root_task_id,
+        )
+
+    def rotate_cache_identity(self) -> None:
+        self.rotations += 1
+        self.cache_identity = f"fresh-lineage-{self.rotations}"
+        if self.provider_lease is not None:
+            self.provider_lease = SimpleNamespace(
+                **{**vars(self.provider_lease), "cache_identity": self.cache_identity}
+            )
 
 
 def _make_worktree(repo: Path, branch: str = "agent-loop") -> Path:
@@ -418,6 +453,112 @@ def test_summary_retry_records_every_served_call(tmp_path: Path) -> None:
         }
     ]
     assert not any(message["type"] == "compaction_failed" for message in writer.messages())
+
+
+def test_redacted_checkpoint_suspends_and_resumes_semantically(tmp_path: Path) -> None:
+    worktree = _make_worktree(tmp_path / "repo")
+    checkpoint_root = tmp_path / ".cambium/checkpoints"
+    redactor = Redactor()
+    task = "Keep source_session=source_session in mind while inspecting the files."
+    config = _agent_config(
+        worktree,
+        task=task,
+        checkpoint_root=checkpoint_root,
+        context_reuse=True,
+        redactor=redactor,
+    )
+    delegate = json.dumps(
+        {
+            "type": "tool_call",
+            "name": "delegate",
+            "arguments": {
+                "child_task_id": "child-1",
+                "spec": {
+                    "task": "Inspect the files and report findings.",
+                    "context_mode": "semantic",
+                    "placement": "spread",
+                },
+            },
+        }
+    )
+    writer = _FakeWriter()
+    router = _LineageSummaryRouter([delegate])
+
+    suspended = asyncio.run(
+        _drive_loop(config, worktree, cast(_ScriptedRouter, router), writer)
+    )
+
+    assert suspended["status"] == "suspended", suspended
+    assert "context_suspend_failed: checkpoint redacted" != suspended["failure_reason"]
+    checkpoint = worker._load_epoch_checkpoint(
+        config, suspended["checkpoint_ref"], expect_task_id=True
+    )
+    assert checkpoint.cache_key.redacted is True
+    assert "source_session=source_session" in json.dumps(router.prompts[0])
+    persisted = json.dumps(checkpoint.full_messages)
+    assert "source_session=***" in persisted
+    assert "source_session=source_session" not in persisted
+    checkpoint_events = [
+        message
+        for message in writer.messages()
+        if message["type"] in {"context_checkpoint", "context_epoch_advanced"}
+    ]
+    assert checkpoint_events
+    assert checkpoint_events[-1]["cache_key"]["redacted"] is True
+
+    fork_config = _agent_config(
+        worktree,
+        checkpoint_root=checkpoint_root,
+        context_fork={"checkpoint_ref": checkpoint.checkpoint_ref},
+    )
+    assert worker._resolve_fork_prefix(fork_config, [], "loopback-model") == (
+        None,
+        "checkpoint redacted",
+    )
+    compatible, reason = worker._fork_cache_compatible(
+        {"fanout_config": {}},
+        {"cache_key": asdict(checkpoint.cache_key)},
+        frozenset(),
+    )
+    assert not compatible and reason == "checkpoint redacted"
+
+    resume = {
+        "checkpoint_ref": checkpoint.checkpoint_ref,
+        "epoch": checkpoint.epoch,
+        "child_ids": ["child-1"],
+        "child_usage": [None],
+        "child_results": [{"status": "succeeded", "summary": "child complete"}],
+        "child_results_truncated": False,
+        "workspace_changed": False,
+        "rejection_feedback": "",
+    }
+    resumed_config = _agent_config(
+        worktree,
+        task=task,
+        checkpoint_root=checkpoint_root,
+        redactor=redactor,
+        resume=resume,
+    )
+    resumed_router = _LineageSummaryRouter(
+        ['{"type":"finish","summary":"resumed semantically","objective_met":true}'],
+        cache_identity=checkpoint.cache_key.cache_identity,
+    )
+    resumed = asyncio.run(
+        _drive_loop(
+            resumed_config,
+            worktree,
+            cast(_ScriptedRouter, resumed_router),
+        )
+    )
+
+    assert resumed["status"] == "succeeded", resumed
+    assert resumed_router.rotations == 1
+    assert resumed_router.cache_identity != checkpoint.cache_key.cache_identity
+    assert len(resumed_router.bindings) == 1
+    assert resumed_router.bindings[0][0] == 1  # bound only after the semantic request
+    resumed_prompt = json.dumps(resumed_router.prompts[0])
+    assert "source_session=***" in resumed_prompt
+    assert "source_session=source_session" not in resumed_prompt
 
 
 # ---------------------------------------------------------------------------

@@ -7064,8 +7064,18 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
             if resume["epoch"] != resume_checkpoint.epoch:
                 raise ContextForkError("resume epoch does not match checkpoint")
             if resume_checkpoint.cache_key.redacted:
-                raise ContextForkError("checkpoint redacted")
-            _bind_router_checkpoint_lineage(router, resume_checkpoint, config.task_id)
+                # Its persisted text is safe for semantic continuation, but
+                # its original provider prefix cannot be restored exactly.
+                rotate_cache_identity = getattr(router, "rotate_cache_identity", None)
+                if callable(rotate_cache_identity):
+                    try:
+                        rotate_cache_identity()
+                    except (RuntimeError, ValueError) as exc:
+                        raise ContextForkError(
+                            f"redacted checkpoint cache lineage unavailable: {exc}"
+                        ) from exc
+            else:
+                _bind_router_checkpoint_lineage(router, resume_checkpoint, config.task_id)
         except ContextForkError as exc:
             return _loop_result(
                 outcome,
@@ -7101,11 +7111,17 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
         budget_new_tokens = resume_checkpoint.budget_new_tokens
         previous_prompt_tokens = resume_checkpoint.previous_prompt_tokens
         resume_provider = resume_checkpoint.cache_key.provider
-        previous_usage_source = (
-            (resume_provider, resume_checkpoint.cache_key.model)
-            if isinstance(resume_provider, str) and resume_provider
-            else None
-        )
+        if resume_checkpoint.cache_key.redacted:
+            # Do not charge this semantic continuation against the prior
+            # provider-prefix baseline; exact cache reuse is unavailable.
+            previous_prompt_tokens = 0
+            previous_usage_source = None
+        else:
+            previous_usage_source = (
+                (resume_provider, resume_checkpoint.cache_key.model)
+                if isinstance(resume_provider, str) and resume_provider
+                else None
+            )
         cumulative_usage = dict(resume_checkpoint.cumulative_usage)
         absolute_wall_deadline = resume_checkpoint.wall_deadline
         first_turn = resume_checkpoint.turn + 1
@@ -8475,17 +8491,9 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             wall_deadline=absolute_wall_deadline,
                         )
                     if batch_checkpoint is not None:
-                        # Suspension requires an exact resume; a redacted
-                        # snapshot can never satisfy that contract.
-                        if batch_checkpoint.cache_key.redacted:
-                            return _loop_result(
-                                outcome,
-                                "failed",
-                                "context_suspend_failed: checkpoint redacted",
-                                turn,
-                                cumulative_usage,
-                                transcript,
-                            )
+                        # The checkpoint event records whether persistence
+                        # redacted the content; exact fork/cache paths keep
+                        # rejecting that flag independently.
                         if writer is not None and not batch_checkpoint_was_emitted:
                             await _emit_context_checkpoint(
                                 writer, config, batch_checkpoint, request_id=run_request_id
