@@ -45,7 +45,8 @@ proposal is recorded:
 | Several children in one batch, neither field supplied | `semantic + spread` |
 | One read-only (`kind=investigation`) delegate, context omitted | `fresh + inherit` |
 | Several read-only delegates in one batch, context omitted | `fresh + spread` |
-| `placement=spread`, context omitted | `semantic + spread` |
+| Non-investigation child, `placement=spread`, context omitted | `semantic + spread` |
+| Investigation child, `placement=spread`, context omitted | `fresh + spread` |
 | `context_mode=semantic` or `fresh`, placement omitted | `spread` |
 | `context_mode=trunk`, placement omitted | `inherit` |
 

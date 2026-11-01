@@ -29,8 +29,9 @@ needs that slot.
    [automatic delegation defaults](context-branches.md); explicit policy wins.
 2. Tool validation checks the shape. A successful tool response means
    **proposed**, not admitted or completed.
-3. The supervisor validates parent identity, tree limits, provider feasibility,
-   and the requested context policy, then records admission before spawning.
+3. Before admission, the supervisor validates parent identity, tree limits, and
+   the requested context policy, then records the child admission. After admission
+   and before worker launch, it resolves provider feasibility and lane assignment.
 4. The child gets an isolated Git worktree and the selected context projection.
    It runs the same action loop and may delegate recursively.
 5. A context-reusing parent can checkpoint and suspend. Child results return in
