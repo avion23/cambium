@@ -94,10 +94,14 @@ class _SummaryFlushRouter:
         *,
         all_providers_dead: bool = False,
         malformed_summaries: int = 0,
+        unknown_field_summaries: int = 0,
+        unknown_field_marker: str = "UNKNOWN-FIELD-9381",
         responses: list[str] | None = None,
     ) -> None:
         self.all_providers_dead = all_providers_dead
         self.malformed_summaries = malformed_summaries
+        self.unknown_field_summaries = unknown_field_summaries
+        self.unknown_field_marker = unknown_field_marker
         self.responses = (
             list(responses)
             if responses is not None
@@ -151,6 +155,28 @@ class _SummaryFlushRouter:
                     "\n</cambium-summary-control>"
                 )
             )
+            if self.unknown_field_summaries:
+                # Model-owned extra field outside the allowlisted summary
+                # schema: summary_trunk must reject it, never strip or accept.
+                self.unknown_field_summaries -= 1
+                control.pop("repair", None)
+                return _FakeCallResult(
+                    json.dumps(
+                        {
+                            "type": "summary_entry",
+                            "sequence": control["sequence"],
+                            "source_sha256": control["source_sha256"],
+                            "source_message_count": control["source_message_count"],
+                            "through_turn": control["through_turn"],
+                            "extra_instructions": self.unknown_field_marker,
+                        },
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ),
+                    model="healthy-model",
+                    provider="healthy-substitute",
+                    fell_back_from="dead-primary",
+                )
             summary = {
                 "type": "summary_entry",
                 "sequence": control["sequence"],
@@ -393,6 +419,34 @@ def test_session_redactor_reaches_shell_spills_and_history(
     assert "tool_output_artifact:" in history_observation
 
 
+def _is_summary_prompt(prompt: dict[str, Any]) -> bool:
+    messages = prompt.get("messages")
+    if not isinstance(messages, list):
+        return False
+    return any(
+        isinstance(message, dict)
+        and isinstance(message.get("content"), str)
+        and message["content"].startswith("<cambium-summary-control>\n")
+        for message in messages
+    )
+
+
+def _summary_control(prompt: dict[str, Any]) -> dict[str, Any]:
+    messages = prompt["messages"]
+    content = next(
+        message["content"]
+        for message in reversed(messages)
+        if isinstance(message, dict)
+        and isinstance(message.get("content"), str)
+        and message["content"].startswith("<cambium-summary-control>\n")
+    )
+    return json.loads(
+        content.removeprefix("<cambium-summary-control>\n").removesuffix(
+            "\n</cambium-summary-control>"
+        )
+    )
+
+
 def test_summary_retry_records_every_served_call(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     worktree = _make_worktree(repo)
@@ -419,17 +473,6 @@ def test_summary_retry_records_every_served_call(tmp_path: Path) -> None:
 
     assert outcome["status"] == "succeeded"
 
-    def _is_summary_prompt(prompt: dict[str, Any]) -> bool:
-        messages = prompt.get("messages")
-        if not isinstance(messages, list):
-            return False
-        return any(
-            isinstance(message, dict)
-            and isinstance(message.get("content"), str)
-            and message["content"].startswith("<cambium-summary-control>\n")
-            for message in messages
-        )
-
     summary_calls = sum(1 for prompt in router.prompts if _is_summary_prompt(prompt))
     usage_events = [message for message in writer.messages() if message["type"] == "usage_event"]
     summary_usage_events = [event for event in usage_events if event.get("call_kind") == "summary"]
@@ -453,6 +496,116 @@ def test_summary_retry_records_every_served_call(tmp_path: Path) -> None:
         }
     ]
     assert not any(message["type"] == "compaction_failed" for message in writer.messages())
+
+
+def test_summary_unknown_field_retry_succeeds_after_one_correction(
+    tmp_path: Path,
+) -> None:
+    """One unknown-field summary is retried with corrective feedback, then folds."""
+    repo = tmp_path / "repo"
+    worktree = _make_worktree(repo)
+    config = _agent_config(
+        worktree,
+        context_reuse=True,
+        rolling_compact=True,
+        rolling_compact_threshold_high=1,
+        checkpoint_root=tmp_path / "checkpoints",
+        max_turns=10,
+    )
+    writer = _FakeWriter()
+    router = _SummaryFlushRouter(
+        unknown_field_summaries=1,
+        responses=[
+            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["alpha.txt"]}}',
+            '{"type":"finish","summary":"done","objective_met":true}',
+        ],
+    )
+
+    outcome = asyncio.run(
+        _drive_loop(config, worktree, router, writer, "summary-unknown-field")  # type: ignore[arg-type]
+    )
+
+    assert outcome["status"] == "succeeded", outcome
+    summary_prompts = [prompt for prompt in router.prompts if _is_summary_prompt(prompt)]
+    # Exactly one retry through the existing corrective-feedback machinery.
+    assert len(summary_prompts) == 2
+    assert "repair" not in _summary_control(summary_prompts[0])
+    assert _summary_control(summary_prompts[1])["repair"] == (
+        "Previous summary was invalid: summary response contains unknown fields; "
+        "use only the requested schema fields. Return only the requested summary JSON."
+    )
+    # Both served summary calls were paid for and recorded exactly once.
+    usage_events = [message for message in writer.messages() if message["type"] == "usage_event"]
+    summary_usage_events = [event for event in usage_events if event.get("call_kind") == "summary"]
+    assert len(summary_usage_events) == 2
+    assert len(usage_events) == len(router.prompts)
+    messages = writer.messages()
+    assert any(message["type"] == "context_checkpoint" for message in messages)
+    assert not any(message["type"] == "compaction_deferred" for message in messages)
+    assert not any(message["type"] == "compaction_failed" for message in messages)
+
+
+def test_repeated_unknown_field_summaries_defer_then_fail_closed(tmp_path: Path) -> None:
+    """Persistent unknown-field summaries are never accepted or stripped."""
+    repo = tmp_path / "repo"
+    worktree = _make_worktree(repo)
+    checkpoint_root = tmp_path / "checkpoints"
+    config = _agent_config(
+        worktree,
+        context_reuse=True,
+        rolling_compact=True,
+        rolling_compact_threshold_high=1,
+        checkpoint_root=checkpoint_root,
+        max_turns=10,
+    )
+    writer = _FakeWriter()
+    def tool_call(path: str) -> str:
+        return json.dumps(
+            {"type": "tool_call", "name": "read_batch", "arguments": {"paths": [path]}}
+        )
+
+    router = _SummaryFlushRouter(
+        # Six served summaries: two per fold across three consecutive folds.
+        unknown_field_summaries=6,
+        responses=[
+            tool_call("alpha.txt"),
+            tool_call("beta.txt"),
+            tool_call("alpha.txt"),
+        ],
+    )
+
+    outcome = asyncio.run(
+        _drive_loop(config, worktree, router, writer, "summary-unknown-field")  # type: ignore[arg-type]
+    )
+
+    assert outcome["status"] == "failed", outcome
+    allowlisted = "summary response contains unknown fields; use only the requested schema fields"
+    assert outcome["failure_reason"] == f"compaction_failed: {allowlisted}"
+    deferred = [
+        message for message in writer.messages() if message["type"] == "compaction_deferred"
+    ]
+    assert [message["reason"] for message in deferred] == [allowlisted, allowlisted]
+    failed = [message for message in writer.messages() if message["type"] == "compaction_failed"]
+    assert [message["reason"] for message in failed] == [allowlisted]
+    summary_prompts = [prompt for prompt in router.prompts if _is_summary_prompt(prompt)]
+    assert len(summary_prompts) == 6
+    # Every retried fold carries the corrective feedback for the extra field.
+    for prompt in summary_prompts[1::2]:
+        assert allowlisted in _summary_control(prompt)["repair"]
+    summary_usage_events = [
+        message
+        for message in writer.messages()
+        if message["type"] == "usage_event" and message.get("call_kind") == "summary"
+    ]
+    assert len(summary_usage_events) == 6
+    # The rejected model-owned field never reaches durable summary state.
+    assert not any(message["type"] == "context_checkpoint" for message in writer.messages())
+    persisted = (
+        path.read_text(encoding="utf-8")
+        for path in checkpoint_root.glob("**/*.json")
+        if path.is_file()
+    )
+    assert not any("UNKNOWN-FIELD-9381" in payload for payload in persisted)
 
 
 def test_redacted_checkpoint_suspends_and_resumes_semantically(tmp_path: Path) -> None:
