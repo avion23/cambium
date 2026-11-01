@@ -66,8 +66,8 @@ provider-cache identity.
 
 ## Current context-fork descriptor shape
 
-The worker's current `context_fork` descriptor uses the following exact key
-order from `_FORK_DESCRIPTOR_KEYS`:
+The worker's current `context_fork` descriptor has the following exact current
+key set from `_FORK_DESCRIPTOR_KEYS`:
 
 ```text
 checkpoint_ref
@@ -83,7 +83,7 @@ prefix_bytes
 provider_boundary
 ```
 
-Its `provider_boundary` value uses the following exact key order from
+Its `provider_boundary` value has the following exact current key set from
 `_PROVIDER_BOUNDARY_KEYS`:
 
 ```text
