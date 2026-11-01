@@ -849,11 +849,20 @@ class AllProvidersFailed(DiffundoError):
         providers_tried: Sequence[str],
         last_error: BaseException | None,
         reason: str | None = None,
+        excluded: Sequence[tuple[str, str]] = (),
     ) -> None:
-        super().__init__(
-            reason
-            or f"all providers failed: tried {list(providers_tried)}; last error: {last_error!r}"
+        self.excluded = tuple(excluded)
+        exclusions = (
+            "; excluded candidates: "
+            + ", ".join(f"{name} ({detail})" for name, detail in self.excluded)
+            if self.excluded
+            else ""
         )
+        message = reason or (
+            f"all providers failed: tried {list(providers_tried)}; "
+            f"last error: {last_error!r}"
+        )
+        super().__init__(message + exclusions)
         self.providers_tried = tuple(providers_tried)
         self.last_error = last_error
         self.reason = reason
@@ -3066,8 +3075,9 @@ class Diffundo:
             allow_model_substitution=allow_model_substitution,
             requirements=requirements,
         )
+        selection_tier = self._active_tier or tier
         if self._all_provider_failure_limit_reached():
-            raise AllProvidersFailed(
+            raise self._all_providers_failed(
                 (),
                 None,
                 reason=(
@@ -3075,11 +3085,12 @@ class Diffundo:
                     f"{MAX_CONSECUTIVE_ALL_PROVIDER_FAILURES} consecutive calls; "
                     "provider failure circuit is open"
                 ),
+                tier=selection_tier,
+                model=model,
             )
         deadline = time.monotonic() + float(effective_call_budget_s)
         tried: list[str] = []
         last_error: BaseException | None = None
-        selection_tier = self._active_tier or tier
         selection_model = None if self._fallback_origin is not None else model
         fallback_triggered = False
         fallback_origin: str | None = None
@@ -3099,7 +3110,9 @@ class Diffundo:
             fallback_origin = terminal_origin or fallback_origin
             fallback_triggered = fallback_triggered or terminal_origin is not None
             if not candidates:
-                raise self._all_providers_failed(tried, last_error)
+                raise self._all_providers_failed(
+                    tried, last_error, tier=selection_tier, model=selection_model
+                )
             probe_rejected = False
             pending = list(candidates)
             while pending:
@@ -3179,7 +3192,9 @@ class Diffundo:
                         and self._remaining(deadline) <= 0
                         and not fallback_triggered
                     ):
-                        raise AllProvidersFailed(tried, last_error) from exc
+                        raise self._all_providers_failed(
+                            tried, last_error, tier=selection_tier, model=selection_model
+                        ) from exc
                     continue
                 self._record_provider_success()
                 _notify_observer(
@@ -3202,7 +3217,9 @@ class Diffundo:
                 return result
             if probe_rejected:
                 continue
-            raise self._all_providers_failed(tried, last_error)
+            raise self._all_providers_failed(
+                tried, last_error, tier=selection_tier, model=selection_model
+            )
 
     def _summary_router(self) -> Diffundo:
         """Build a provider-neutral router without sharing mutable routing state."""
@@ -3324,9 +3341,12 @@ class Diffundo:
         self,
         providers_tried: Sequence[str],
         last_error: BaseException | None,
+        reason: str | None = None,
+        *,
+        tier: ProviderTier | None = None,
+        model: str | None = None,
     ) -> AllProvidersFailed:
         """Record an exhausted provider call without counting empty selection."""
-        reason: str | None = None
         if providers_tried:
             with self._all_provider_failure_lock:
                 self._consecutive_all_provider_failures += 1
@@ -3336,7 +3356,29 @@ class Diffundo:
                     "all providers failed for "
                     f"{count} consecutive calls; provider failure circuit is open"
                 )
-        return AllProvidersFailed(providers_tried, last_error, reason=reason)
+        return AllProvidersFailed(
+            providers_tried,
+            last_error,
+            reason=reason,
+            excluded=self._candidate_exclusions(tier, model),
+        )
+
+    def _candidate_exclusions(
+        self,
+        tier: ProviderTier | None,
+        model: str | None,
+    ) -> list[tuple[str, str]]:
+        """Report configured hard exclusions without exposing stored failure text."""
+        from .routing import _provider_exclusion_reason
+
+        debt = dict(self._debt) if self._debt is not None else None
+        return [
+            (provider.name, reason)
+            for provider in self._providers
+            if (tier is None or provider.tier is tier)
+            and (model is None or provider.model == model)
+            and (reason := _provider_exclusion_reason(provider, debt)) is not None
+        ]
 
     def _record_provider_success(self) -> None:
         with self._all_provider_failure_lock:
@@ -3683,13 +3725,18 @@ class Diffundo:
         eligible: list[ProviderConfig] = []
         model_declared = model is None
         provider_satisfies_request = None
+        from .routing import _provider_exclusion_reason
+
+        routing_debt = dict(self._debt) if self._debt is not None else None
         if request is not None:
             from .routing import provider_satisfies_request as satisfies_request
 
             provider_satisfies_request = satisfies_request
         for runtime in self._runtimes:
             provider = runtime.provider
-            if provider.tier is not tier or not provider.enabled:
+            if provider.tier is not tier:
+                continue
+            if _provider_exclusion_reason(provider, routing_debt) is not None:
                 continue
             if self._persisted_retry_blocked(provider.name):
                 continue
@@ -3741,14 +3788,7 @@ class Diffundo:
         return []
 
     def _order_candidates(self, candidates: list[ProviderConfig]) -> list[ProviderConfig]:
-        from .routing import _provider_is_quarantined
-
         routing_debt = dict(self._debt) if self._debt is not None else None
-        candidates = [
-            provider
-            for provider in candidates
-            if not _provider_is_quarantined(provider.name, routing_debt)
-        ]
         ordered = order_candidates(
             cast(Sequence[Candidate], candidates),
             debt=routing_debt,

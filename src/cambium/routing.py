@@ -639,7 +639,26 @@ def _provider_is_quarantined(provider_name: str, debt: Mapping[str, Any] | None)
         if isinstance(entry, Mapping)
         else getattr(entry, "disable_reason", None)
     )
-    return isinstance(reason, str) and reason.startswith(("auth_error:", "config_error:"))
+    return isinstance(reason, str) and reason.partition(":")[0] in {
+        "auth_error",
+        "config_error",
+    }
+
+
+def _provider_exclusion_reason(provider: Any, debt: Mapping[str, Any] | None) -> str | None:
+    """Explain the durable admission exclusions shared by every selector."""
+    if not getattr(provider, "enabled", True):
+        return "provider config has enabled=false"
+    if not _provider_is_quarantined(provider.name, debt):
+        return None
+    entry = debt.get(provider.name) if debt is not None else None
+    reason = (
+        entry.get("disable_reason")
+        if isinstance(entry, Mapping)
+        else getattr(entry, "disable_reason", None)
+    )
+    classification = reason.partition(":")[0] if isinstance(reason, str) else "provider"
+    return f"active {classification} quarantine"
 
 
 @dataclass(frozen=True)
@@ -732,6 +751,23 @@ def resolve_assignment(
         validate_requirements(requirements)
     if not candidates:
         raise ValueError("model_candidates must be a non-empty list of model ids")
+    matching = [p for p in pool if getattr(p, "model", "") in candidates]
+    if not matching:
+        raise ValueError(
+            f"model_candidates {list(candidates)!r} match no authorized configured provider"
+        )
+    exclusions = [
+        f"{provider.name}: {reason}"
+        for provider in matching
+        if (reason := _provider_exclusion_reason(provider, debt)) is not None
+    ]
+    pool = [
+        provider
+        for provider in matching
+        if _provider_exclusion_reason(provider, debt) is None
+    ]
+    if not pool and exclusions:
+        raise ValueError("no eligible provider; excluded " + ", ".join(exclusions))
     timestamp = time.time()
     pool = [
         p
@@ -794,20 +830,25 @@ def select_primary(
     if not candidates:
         raise ValueError("model_candidates must be a non-empty list of model ids")
     serving: list[tuple[int, Any]] = []
+    model_matches: list[Any] = []
     for index, provider in enumerate(providers):
-        if not getattr(provider, "enabled", True):
-            continue
         model = getattr(provider, "model", "")
-        if (
-            isinstance(model, str)
-            and model in candidates
-            and not _provider_is_quarantined(provider.name, debt)
-            and not (_retry_at((debt or {}).get(provider.name)) or 0) > time.time()
-        ):
+        if not (isinstance(model, str) and model in candidates):
+            continue
+        model_matches.append(provider)
+        if _provider_exclusion_reason(provider, debt) is not None:
+            continue
+        if not (_retry_at((debt or {}).get(provider.name)) or 0) > time.time():
             serving.append((index, provider))
     if not serving:
+        exclusions = [
+            f"{provider.name}: {reason}"
+            for provider in model_matches
+            if (reason := _provider_exclusion_reason(provider, debt)) is not None
+        ]
+        details = "; excluded " + ", ".join(exclusions) if exclusions else ""
         raise ValueError(
-            f"model_candidates {list(candidates)!r} match no enabled configured provider"
+            f"model_candidates {list(candidates)!r} match no eligible configured provider{details}"
         )
 
     def rank(item: tuple[int, Any]) -> tuple[float, int, int]:
@@ -1069,17 +1110,18 @@ def select_lane(
         raise ValueError("model_candidates must be a non-empty list of model ids")
     serving: list[tuple[int, Any]] = []
     matching = False
+    model_matches: list[Any] = []
     for index, provider in enumerate(providers):
-        if not getattr(provider, "enabled", True):
-            continue
         model = getattr(provider, "model", "")
         if not (isinstance(model, str) and model in candidates):
+            continue
+        model_matches.append(provider)
+        if _provider_exclusion_reason(provider, debt) is not None:
             continue
         matching = True
         current = debt.get(provider.name) if debt is not None else None
         if (
-            _provider_is_quarantined(provider.name, debt)
-            or (_retry_at(current) or 0) > time.time()
+            (_retry_at(current) or 0) > time.time()
             or quota_status(provider.name, quota_windows)[1] is not None
         ):
             continue
@@ -1096,8 +1138,14 @@ def select_lane(
                 continue
         serving.append((index, provider))
     if not matching:
+        exclusions = [
+            f"{provider.name}: {reason}"
+            for provider in model_matches
+            if (reason := _provider_exclusion_reason(provider, debt)) is not None
+        ]
+        details = "; excluded " + ", ".join(exclusions) if exclusions else ""
         raise ValueError(
-            f"model_candidates {list(candidates)!r} match no enabled configured provider"
+            f"model_candidates {list(candidates)!r} match no eligible provider{details}"
         )
     if not serving:
         raise LaneCapacityExhausted(
@@ -1284,20 +1332,22 @@ def score_providers(
     )
     eligible: list[Any] = []
     capability_matches = 0
+    exclusions: list[str] = []
     timestamp = time.time()
     for provider in providers:
-        if not getattr(provider, "enabled", True):
-            continue
         model = getattr(provider, "model", "")
         if not (isinstance(model, str) and model in candidates):
+            continue
+        reason = _provider_exclusion_reason(provider, debt)
+        if reason is not None:
+            exclusions.append(f"{provider.name}: {reason}")
             continue
         if not provider_satisfies_request(provider, capability_request):
             continue
         capability_matches += 1
         current = (debt or {}).get(provider.name)
         if (
-            _provider_is_quarantined(provider.name, debt)
-            or (_retry_at(current) or 0) > timestamp
+            (_retry_at(current) or 0) > timestamp
             or quota_status(provider.name, quota_windows, now=timestamp)[1] is not None
         ):
             continue
@@ -1319,6 +1369,11 @@ def score_providers(
             raise LaneCapacityExhausted(
                 f"model_candidates {list(candidates)!r} match no enabled configured "
                 "provider with a spare lane"
+            )
+        if exclusions:
+            raise ValueError(
+                f"model_candidates {list(candidates)!r} have no eligible provider; excluded "
+                + ", ".join(exclusions)
             )
         raise ValueError(
             f"model_candidates {list(candidates)!r} match no enabled configured "

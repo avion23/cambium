@@ -69,6 +69,15 @@ path; once fallback serves, the new provider remains the task's incumbent.
 Persisted cooldown evidence is excluded during admission as well as call-time
 selection.
 
+An explicit provider pin constrains initial assignment, call-time fallback,
+internal children (including spread children), and resumed generations; fallback
+may leave the pinned lane only under the existing failure rules and within the
+run's authorized provider set. Providers with `enabled=false` or an active
+`auth_error`/`config_error` quarantine are hard exclusions from initial routing
+and every fallback path. A quarantine remains active until a successful usage
+event clears its disable record; `disable_at` records when the quarantine was
+set and is not an expiry.
+
 The configured logical
 call budget is capped by the worker task's remaining wall time; summary headroom
 can lengthen the configured summary budget relative to ordinary calls, but never
