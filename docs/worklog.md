@@ -48,5 +48,6 @@ artifacts, the live result. Do not set `verified` from your own summary.
 
 6. Cambium authoring runs use exactly two lanes (operator decision
    2026-11-01): `--provider zai` (glm-5.3) first; `--provider codex`
-   (gpt-5.6-luna) as fallback when zai fails. Never unpinned routing,
-   never any other provider. Record the authoring lane per commit.
+   (gpt-6-luna, reasoning effort xhigh) as fallback when zai fails.
+   Never unpinned routing, never any other provider. Record the lane
+   per commit.
