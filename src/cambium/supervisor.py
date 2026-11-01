@@ -5549,6 +5549,8 @@ class _Runtime:
 
     def _apply_spread(self, child_spec: dict[str, Any], parent_provider: Any) -> None:
         """Prefer another feasible provider; parent remains the fallback."""
+        if child_spec.get("_provider_pinned"):
+            return
         child_spec.pop("assigned_provider", None)
         fanout = child_spec.get("fanout_config")
         if isinstance(fanout, dict):
@@ -10301,6 +10303,11 @@ def _validate_plan_task(session_dir: Path, task: dict[str, Any]) -> dict[str, An
         raise ValueError(f"task {task_id} write_marker must be a boolean")
     if "resolver_child_enabled" in spec and type(spec["resolver_child_enabled"]) is not bool:
         raise ValueError(f"task {task_id} resolver_child_enabled must be a boolean")
+    if "_provider_pinned" in spec and type(spec["_provider_pinned"]) is not bool:
+        raise ValueError(f"task {task_id} _provider_pinned must be a boolean")
+    spec.setdefault("_provider_pinned", False)
+    if spec["_provider_pinned"] and not isinstance(spec.get("assigned_provider"), str):
+        raise ValueError(f"task {task_id} provider pin requires assigned_provider")
     for key in ("resolver_max_attempts", "resolver_attempts"):
         if key in spec and (type(spec[key]) is not int or spec[key] < 0):
             raise ValueError(f"task {task_id} {key} must be a non-negative int")
@@ -10793,6 +10800,7 @@ def _child_spec(
         "model_candidates",
         "requirements",
         "fanout_config",
+        "_provider_pinned",
     ):
         if field == "fanout_config" and (
             raw.get("worker", parent_spec.get("worker")) != parent_spec.get("worker")
@@ -10802,7 +10810,7 @@ def _child_spec(
             child_spec[field] = copy.deepcopy(parent_spec[field])
     # An independent branch may use a different model/tier. Preserve explicit
     # child constraints, not the parent's incidental admission assignment.
-    if child_spec.get("placement") == "spread":
+    if child_spec.get("placement") == "spread" and not child_spec.get("_provider_pinned"):
         fanout = child_spec.get("fanout_config")
         explicit = raw.get("fanout_config", {})
         if isinstance(fanout, dict) and isinstance(explicit, dict):
@@ -10935,11 +10943,26 @@ def _child_spec(
                 raise ValueError("child fanout_config.providers would widen parent identity")
         child_spec["fanout_config"] = child_fanout
 
+    if parent_spec.get("_provider_pinned") and isinstance(parent_fanout, dict):
+        child_fanout = child_spec.get("fanout_config")
+        if isinstance(child_fanout, dict):
+            for field in ("model", "tier"):
+                pinned = parent_fanout.get(field)
+                requested = child_fanout.get(field)
+                if pinned is not None and requested is not None and requested != pinned:
+                    raise ValueError(f"child fanout_config.{field} conflicts with the run pin")
+                if pinned is not None:
+                    child_fanout[field] = pinned
+
     parent_assigned = parent_spec.get("assigned_provider")
     child_assigned = child_spec.get("assigned_provider")
     if child_assigned is not None and not isinstance(child_assigned, str):
         raise ValueError("child assigned_provider must be a provider name")
-    if isinstance(parent_assigned, str) and child_assigned is None:
+    if parent_spec.get("_provider_pinned") and isinstance(parent_assigned, str):
+        if child_assigned is not None and child_assigned != parent_assigned:
+            raise ValueError("child assigned_provider conflicts with the run's pinned provider")
+        child_spec["assigned_provider"] = parent_assigned
+    elif isinstance(parent_assigned, str) and child_assigned is None:
         child_spec["assigned_provider"] = parent_assigned
     if (
         isinstance(child_spec.get("assigned_provider"), str)

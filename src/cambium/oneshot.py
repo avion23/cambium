@@ -599,6 +599,20 @@ def _authorized_provider_names(providers: list[Any], auth_store: AuthStore) -> l
     ]
 
 
+def _routing_state_path(config: OneShotConfig, repo: Path) -> Path:
+    if config.routing_state_path is not None:
+        return Path(config.routing_state_path).expanduser().resolve()
+    return repo / ".cambium" / "routing-state.json"
+
+
+def _routing_debt(config: OneShotConfig, repo: Path) -> dict[str, Any]:
+    from .routing import DebtStore
+
+    store = DebtStore(_routing_state_path(config, repo))
+    store.load()
+    return store.as_mapping()
+
+
 def _report_provider_quarantine(providers: list[Any]) -> None:
     notice = provider_quarantine_notice(providers)
     if notice is not None:
@@ -628,6 +642,10 @@ def _resolve_provider(
     if marker_mode:
         return config, {}
 
+    from .routing import _provider_exclusion_reason
+
+    routing_debt = _routing_debt(config, repo)
+
     use_pool = (
         config.provider is None
         and config.model is None
@@ -644,7 +662,11 @@ def _resolve_provider(
             raise ValueError(f"provider selection failed: {exc}") from exc
         _report_provider_quarantine(providers)
         store = auth_store if auth_store is not None else AuthStore()
-        authorized = _authorized_provider_names(providers, store)
+        authorized = [
+            provider
+            for provider in _authorized_provider_names(providers, store)
+            if _provider_exclusion_reason(provider, routing_debt) is None
+        ]
         if config.authorized_providers:
             authorized = [p for p in authorized if p.name in config.authorized_providers]
         if config.model_candidates:
@@ -656,8 +678,15 @@ def _resolve_provider(
                 "only one is supported per run"
             )
         if not authorized:
+            exclusions = [
+                f"{provider.name} ({reason})"
+                for provider in providers
+                if (reason := _provider_exclusion_reason(provider, routing_debt)) is not None
+            ]
+            detail = "; excluded " + ", ".join(exclusions) if exclusions else ""
             raise ValueError(
-                "no enabled provider with stored credentials; configure an API key or OAuth session"
+                "no eligible provider with stored credentials; configure an API key or OAuth "
+                f"session{detail}"
             )
         environment: dict[str, str] = {}
         for candidate in authorized:
@@ -709,6 +738,18 @@ def _resolve_provider(
         ]
         if set(config.provider_env_keys) - {p.api_key_env for p in candidates}:
             raise ValueError("provider credential is not configured")
+        excluded = [
+            f"{provider.name} ({reason})"
+            for provider in candidates
+            if (reason := _provider_exclusion_reason(provider, routing_debt)) is not None
+        ]
+        if excluded:
+            raise ValueError("provider credential lane is excluded: " + ", ".join(excluded))
+        candidates = [
+            provider
+            for provider in candidates
+            if _provider_exclusion_reason(provider, routing_debt) is None
+        ]
         for candidate in candidates:
             environment.update(
                 _stored_provider_environment(
@@ -724,14 +765,34 @@ def _resolve_provider(
         providers = load_providers(config_path)
         _report_provider_quarantine(providers)
         if config.provider is None and config.model is not None:
-            matching = [
+            model_matches = [
                 candidate
                 for candidate in providers
-                if candidate.enabled and candidate.model == config.model
+                if candidate.model == config.model
             ]
+            exclusions = [
+                f"{candidate.name} ({reason})"
+                for candidate in model_matches
+                if (reason := _provider_exclusion_reason(candidate, routing_debt)) is not None
+            ]
+            matching = [
+                candidate
+                for candidate in model_matches
+                if _provider_exclusion_reason(candidate, routing_debt) is None
+            ]
+            if not matching and exclusions:
+                raise ProviderSelectionError(
+                    f"no eligible provider for model {config.model!r}; excluded "
+                    + ", ".join(exclusions)
+                )
             selected = select_provider(matching)
         else:
             selected = select_provider(providers, name=config.provider)
+        exclusion = _provider_exclusion_reason(selected, routing_debt)
+        if exclusion is not None:
+            raise ProviderSelectionError(
+                f"provider selection: provider {selected.name!r} is excluded: {exclusion}"
+            )
     except (OSError, ProviderSelectionError, ValueError) as exc:
         raise ValueError(f"provider selection failed: {exc}") from exc
 
@@ -742,7 +803,11 @@ def _resolve_provider(
     # providers are the intentional exception to the key check since their
     # credential is an OAuth document, not an api_key_env key.
     store = auth_store if auth_store is not None else AuthStore()
-    authorized = _authorized_provider_names(providers, store)
+    authorized = [
+        candidate
+        for candidate in _authorized_provider_names(providers, store)
+        if _provider_exclusion_reason(candidate, routing_debt) is None
+    ]
     if not any(candidate.name == selected.name for candidate in authorized):
         raise ValueError(
             f"selected provider {selected.name!r} is not authorized: credential is unavailable"
@@ -911,6 +976,8 @@ def build_plan(
         "max_restarts": max_restarts,
         "session_mode": config.session_mode.value,
     }
+    if config.provider is not None:
+        spec["_provider_pinned"] = True
     if config.prompt_policy is not None:
         spec["prompt_policy"] = dict(config.prompt_policy)
     if config.authorized_providers:
@@ -989,11 +1056,7 @@ async def run_oneshot(config: OneShotConfig, on_event: EventSink | None = None) 
     # The usage-debt ledger is repo-scoped by default so real runs keep
     # cross-session burn per repository without touching a user-global file;
     # tests against temporary repos are isolated automatically.
-    routing_state_path = (
-        resolved.routing_state_path
-        if resolved.routing_state_path is not None
-        else repo / ".cambium" / "routing-state.json"
-    )
+    routing_state_path = _routing_state_path(resolved, repo)
     routing_state_lock_path = Path(routing_state_path).with_name(
         f".{Path(routing_state_path).name}.lock"
     )

@@ -20,6 +20,63 @@ from cambium.diffundo import (
     ProviderTier,
 )
 
+
+@pytest.mark.parametrize("hard_exclusion", ["auth_quarantine", "disabled"])
+def test_real_death_fallback_skips_hard_excluded_lanes(hard_exclusion: str) -> None:
+    primary = FakeServer([(500, {"error": {"type": "server_error", "message": "dead"}}, 0.0)])
+    excluded = FakeServer([(200, _ok_payload("must not be called"), 0.0)])
+    fallback = FakeServer([(200, _ok_payload("fallback"), 0.0)])
+    blocked_overrides = {"enabled": False} if hard_exclusion == "disabled" else {}
+    providers = (
+        _config("pinned", primary, "PINNED", model="m", priority=0),
+        _config("excluded", excluded, "EXCLUDED", model="m", priority=1, **blocked_overrides),
+        _config("fallback", fallback, "FALLBACK", model="m", priority=2),
+    )
+    debt = (
+        {"excluded": {"disable_reason": "auth_error: stale credential"}}
+        if hard_exclusion == "auth_quarantine"
+        else None
+    )
+    router = Diffundo(
+        providers,
+        primary_provider="pinned",
+        debt=debt,
+        pause_timeout_s=0.01,
+    )
+    try:
+        result = asyncio.run(router.call(ProviderTier.FAST, PROMPT, model="m"))
+        assert result.provider == "fallback"
+        assert len(primary.calls) == 1
+        assert excluded.calls == []
+        assert len(fallback.calls) == 1
+    finally:
+        primary.close()
+        excluded.close()
+        fallback.close()
+
+
+def test_all_providers_failed_reports_hard_exclusion_reasons() -> None:
+    primary = FakeServer([(500, {"error": {"type": "server_error", "message": "dead"}}, 0.0)])
+    excluded = FakeServer([(200, _ok_payload("must not be called"), 0.0)])
+    router = Diffundo(
+        (
+            _config("pinned", primary, "PINNED", model="m", priority=0),
+            _config("excluded", excluded, "EXCLUDED", model="m", priority=1),
+        ),
+        primary_provider="pinned",
+        debt={"excluded": {"disable_reason": "auth_error: stale credential"}},
+        pause_timeout_s=0.01,
+    )
+    try:
+        with pytest.raises(AllProvidersFailed) as exc:
+            asyncio.run(router.call(ProviderTier.FAST, PROMPT, model="m"))
+        assert exc.value.excluded == (("excluded", "active auth_error quarantine"),)
+        assert "excluded candidates: excluded (active auth_error quarantine)" in str(exc.value)
+        assert excluded.calls == []
+    finally:
+        primary.close()
+        excluded.close()
+
 # --------------------------------------------------------------------------- #
 # 1. cascade fallback
 # --------------------------------------------------------------------------- #
