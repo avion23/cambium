@@ -45,3 +45,8 @@ artifacts, the live result. Do not set `verified` from your own summary.
    evidence too.
 5. Implementation of Cambium source changes runs through Cambium itself; the
    orchestrator reviews, verifies and integrates.
+
+6. Cambium authoring runs use exactly two lanes (operator decision
+   2026-11-01): `--provider zai` (glm-5.3) first; `--provider codex`
+   (gpt-5.6-luna) as fallback when zai fails. Never unpinned routing,
+   never any other provider. Record the authoring lane per commit.
