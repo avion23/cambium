@@ -64,6 +64,46 @@ normal persistence redactor applies to this field before reuse, so
 secret-shaped content is scrubbed; it never grants exact lineage or
 provider-cache identity.
 
+## Current context-fork descriptor shape
+
+The worker's current `context_fork` descriptor uses the following exact key
+order from `_FORK_DESCRIPTOR_KEYS`:
+
+```text
+checkpoint_ref
+provider
+model
+cache_identity
+system_sha256
+tools_sha256
+prefix_sha256
+suffix_sha256
+full_sha256
+prefix_bytes
+provider_boundary
+```
+
+Its `provider_boundary` value uses the following exact key order from
+`_PROVIDER_BOUNDARY_KEYS`:
+
+```text
+provider
+endpoint
+authmode
+api_key_env
+provider_env_keys
+authorized_providers
+authorized_providers_explicit
+protocol
+model
+tier
+reasoning_effort
+provider_config_path
+```
+
+The cache-lineage and lifetime contract for these shapes is owned by
+[CAST](../architecture/context-engine.md#cache-lineage-and-lifetime).
+
 | `placement` | Meaning |
 | --- | --- |
 | `inherit` | Preserve parent provider/model affinity when known and feasible |

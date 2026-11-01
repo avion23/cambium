@@ -26,6 +26,47 @@ system message includes the model identity and tool catalogue. `M` is task
 data, not an instruction interpolated into the system head. An exact child
 keeps that head and appends its own task in the continuation.
 
+## Cache lineage and lifetime
+
+CAST defines a provider-cache lineage as the tuple of the actual provider,
+model, endpoint/auth boundary, `cache_identity`, and the exact provider-sent
+request prefix. A provider or model change always starts a new lineage. An
+endpoint/auth-boundary change likewise cannot continue the prior local
+compatibility claim.
+
+An exact trunk child intentionally does not receive an independent cache
+namespace. `supervisor._apply_exact_fork` copies the parent epoch's provider,
+model, `cache_identity`, and provider boundary into the child descriptor, while
+`Diffundo.bind_provider` preserves an inherited lease root and cache identity
+and rejects provider/model movement. The child then appends its task as one
+user message to the checkpoint's full messages. Only the unchanged, eligible
+exact prefix before that appended task can be shared; compatible hashes and
+checkpoints establish eligibility, not a hit. The exact descriptor shape is in
+the [context-branch reference](../reference/context-branches.md#current-context-fork-descriptor-shape).
+
+`Diffundo` returns `cache_identity=""` when the transport exposes no supported
+identity. The current supported identity cases are Codex ChatGPT
+authentication and OpenCode destinations. An identity is opaque transport
+lineage; its absence is not evidence that a remote cache is absent.
+
+Local compatibility invalidators are:
+
+- a provider or model change, or an endpoint/auth-boundary change;
+- `cache_identity` rotation; and
+- divergence in the exact provider-sent prefix.
+
+These are local eligibility invalidators, not observations about remote
+residency. Local code cannot observe provider cache eviction, TTL expiry, or
+whether the prefix is actually resident remotely: each is **UNKNOWN** unless
+the provider reports evidence.
+
+Only provider-reported usage is evidence of a cache hit: a
+`provider_cache_hit` result or cached-token usage. A matching hash, compatible
+checkpoint, warm worker process, cache-capability or TTL prediction, or zero
+cost estimate is not a hit. If provider usage does not report hit evidence, the
+outcome is **UNKNOWN**. Rotating `cache_identity` starts a new local lineage; it
+does not claim to delete or evict any provider cache.
+
 The semantic trunk is an **accumulation of useful changes in knowledge**, not a
 running prose summary rewritten on every turn. Preserve decisions, findings,
 changed artifacts, check outcomes, relevant failed approaches and open work.
