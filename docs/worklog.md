@@ -1,0 +1,47 @@
+# worklog.csv
+
+`worklog.csv` at the repository root is the shared queue of solvable work items.
+It is the coordination record, not a status report: edit it while you work, not
+only at the end.
+
+## Columns
+
+| Column | Meaning |
+| --- | --- |
+| `id` | Stable identifier. Reuse it when you update the row; never renumber. |
+| `title` | One line, independently solvable. |
+| `status` | One of the values below. |
+| `rank` | Lower runs first. Re-rank only when the ordering reason is in `notes`. |
+| `source` | Where the item came from (`operator`, `astra-adr §7.2`, `agent:<id>`). |
+| `owner` | Who is working it now, `-` when unclaimed. Put your session id here. |
+| `depends` | Space-separated ids that must reach `verified` first. |
+| `acceptance` | The evidence that counts as solved. Model claims are not evidence. |
+| `notes` | Assumptions, traps, and the next items you add. |
+| `updated` | `YYYY-MM-DD` of the last change to the row. |
+
+## Status values
+
+`new` → `open` → `in-progress` → `review` → `done` → `verified`
+
+- `blocked` — waiting on another id or on the operator; say what in `notes`.
+- `unverified-candidate` — an implementation exists but its acceptance evidence
+  has not been independently checked.
+- `rejected` — decided not to do; keep the row and the reason.
+- `deferred` — deliberately later; keep the reason.
+
+`done` means the change exists. `verified` means someone other than the author
+observed the acceptance evidence: the command actually run, the accepted Git
+artifacts, the live result. Do not set `verified` from your own summary.
+
+## Rules
+
+1. Claim a row by writing your session id into `owner` before starting, and set
+   `status` to `in-progress`.
+2. Add your own next items as new rows with a fresh `id` (`IPC-2`, `ADR-6`,
+   `agent-<short>-1`, ...), `status: new`, and a concrete `acceptance`.
+3. One owner per row. If you hand a row over, write both ids in `notes`.
+4. Update `status` and `updated` at every transition; leave the reasoning in
+   `notes`. Never delete a row that was worked: rejected and failed attempts are
+   evidence too.
+5. Implementation of Cambium source changes runs through Cambium itself; the
+   orchestrator reviews, verifies and integrates.
