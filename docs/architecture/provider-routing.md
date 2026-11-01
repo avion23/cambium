@@ -146,10 +146,7 @@ not assumed exempt from token limits.
 alone does not prove a free service. Explicit free/subscription billing labels
 are separate from the estimate and from tokens already consumed.
 
-**Cache:** matching request prefixes indicate compatibility, not a hit. Only
-provider usage is hit evidence. Cache capability/TTL can inform a prediction;
-they cannot replace observed usage. See [CAST cache lineage and lifetime](context-engine.md#cache-lineage-and-lifetime)
-for the lineage and lifetime contract.
+**Cache:** see [CAST cache lineage and lifetime](context-engine.md#cache-lineage-and-lifetime).
 
 ## Inspection must not consume or mutate capacity
 

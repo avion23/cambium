@@ -31,14 +31,17 @@ keeps that head and appends its own task in the continuation.
 CAST defines a provider-cache lineage as the tuple of the actual provider,
 model, endpoint/auth boundary, `cache_identity`, and the exact provider-sent
 request prefix. A provider or model change always starts a new lineage. An
-endpoint/auth-boundary change likewise cannot continue the prior local
-compatibility claim.
+endpoint/auth-boundary change is recorded in the checkpoint and fork
+descriptor, but current exact-fork checks do not compare the recorded boundary
+against the active route; it is not an enforced invalidator today.
 
 An exact trunk child intentionally does not receive an independent cache
 namespace. `supervisor._apply_exact_fork` copies the parent epoch's provider,
 model, `cache_identity`, and provider boundary into the child descriptor, while
-`Diffundo.bind_provider` preserves an inherited lease root and cache identity
-and rejects provider/model movement. The child then appends its task as one
+`Diffundo.bind_provider` rejects provider/model movement. The exact-fork path
+binds with `root_task_id=task_id` and no inherited lease, so it creates a
+child-rooted lease; inherited-root preservation holds only for callers that
+pass an inherited lease. The child then appends its task as one
 user message to the checkpoint's full messages. Only the unchanged, eligible
 exact prefix before that appended task can be shared; compatible hashes and
 checkpoints establish eligibility, not a hit. The exact descriptor shape is in
@@ -51,7 +54,7 @@ lineage; its absence is not evidence that a remote cache is absent.
 
 Local compatibility invalidators are:
 
-- a provider or model change, or an endpoint/auth-boundary change;
+- a provider or model change;
 - `cache_identity` rotation; and
 - divergence in the exact provider-sent prefix.
 
@@ -61,11 +64,17 @@ whether the prefix is actually resident remotely: each is **UNKNOWN** unless
 the provider reports evidence.
 
 Only provider-reported usage is evidence of a cache hit: a
-`provider_cache_hit` result or cached-token usage. A matching hash, compatible
-checkpoint, warm worker process, cache-capability or TTL prediction, or zero
-cost estimate is not a hit. If provider usage does not report hit evidence, the
-outcome is **UNKNOWN**. Rotating `cache_identity` starts a new local lineage; it
-does not claim to delete or evict any provider cache.
+`provider_cache_hit` result or cached-token usage. An explicit
+`provider_cache_hit=false`, or reported usage with zero cached tokens, is a
+reported miss: no hit. A matching hash, compatible checkpoint, warm worker
+process, cache-capability or TTL prediction, or zero cost estimate is not a
+hit. **UNKNOWN** is reserved for absent cache evidence, where usage reports
+neither `provider_cache_hit` nor cached-token usage; present usage that reports
+no hit is a miss. Rotating `cache_identity` starts a new local lineage only on
+a supported transport that has a non-empty identity and an active lease; an
+identityless transport has no identity value to rotate, and a changed request
+prefix can independently change lineage. Rotation does not claim to delete or
+evict any provider cache.
 
 The semantic trunk is an **accumulation of useful changes in knowledge**, not a
 running prose summary rewritten on every turn. Preserve decisions, findings,
