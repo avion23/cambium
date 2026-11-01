@@ -1144,7 +1144,9 @@ def select_lane(
             if (reason := _provider_exclusion_reason(provider, debt)) is not None
         ]
         details = "; excluded " + ", ".join(exclusions) if exclusions else ""
-        raise ValueError(f"model_candidates {list(candidates)!r} match no eligible provider{details}")
+        raise ValueError(
+            f"model_candidates {list(candidates)!r} match no eligible provider{details}"
+        )
     if not serving:
         raise LaneCapacityExhausted(
             f"model_candidates {list(candidates)!r} match no enabled configured "

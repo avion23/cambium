@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from cambium.oneshot import OneShotConfig, build_plan
-from cambium.supervisor import _Runtime, _child_spec
+from cambium.supervisor import _child_spec, _Runtime
 
 
 def test_pinned_run_child_keeps_provider_even_when_placement_spreads(tmp_path) -> None:

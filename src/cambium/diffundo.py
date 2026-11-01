@@ -858,10 +858,11 @@ class AllProvidersFailed(DiffundoError):
             if self.excluded
             else ""
         )
-        super().__init__(
-            (reason or f"all providers failed: tried {list(providers_tried)}; last error: {last_error!r}")
-            + exclusions
+        message = reason or (
+            f"all providers failed: tried {list(providers_tried)}; "
+            f"last error: {last_error!r}"
         )
+        super().__init__(message + exclusions)
         self.providers_tried = tuple(providers_tried)
         self.last_error = last_error
         self.reason = reason
