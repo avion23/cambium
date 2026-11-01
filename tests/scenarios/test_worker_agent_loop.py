@@ -543,15 +543,43 @@ def test_redacted_checkpoint_suspends_and_resumes_semantically(tmp_path: Path) -
         ['{"type":"finish","summary":"resumed semantically","objective_met":true}'],
         cache_identity=checkpoint.cache_key.cache_identity,
     )
+    resumed_writer = _FakeWriter()
     resumed = asyncio.run(
         _drive_loop(
             resumed_config,
             worktree,
             cast(_ScriptedRouter, resumed_router),
+            resumed_writer,
         )
     )
 
     assert resumed["status"] == "succeeded", resumed
+    resumed_checkpoint = worker._load_epoch_checkpoint(
+        resumed_config, resumed["checkpoint_ref"], expect_task_id=True
+    )
+    assert resumed_checkpoint.cache_key.redacted is True
+    resumed_checkpoint_events = [
+        message
+        for message in resumed_writer.messages()
+        if message["type"] in {"context_checkpoint", "context_epoch_advanced"}
+    ]
+    assert resumed_checkpoint_events
+    assert resumed_checkpoint_events[-1]["cache_key"]["redacted"] is True
+    resumed_fork_config = _agent_config(
+        worktree,
+        checkpoint_root=checkpoint_root,
+        context_fork={"checkpoint_ref": resumed_checkpoint.checkpoint_ref},
+    )
+    assert worker._resolve_fork_prefix(resumed_fork_config, [], "loopback-model") == (
+        None,
+        "checkpoint redacted",
+    )
+    compatible, reason = worker._fork_cache_compatible(
+        {"fanout_config": {}},
+        {"cache_key": asdict(resumed_checkpoint.cache_key)},
+        frozenset(),
+    )
+    assert not compatible and reason == "checkpoint redacted"
     assert resumed_router.rotations == 1
     assert resumed_router.cache_identity != checkpoint.cache_key.cache_identity
     assert len(resumed_router.bindings) == 1
