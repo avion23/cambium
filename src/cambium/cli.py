@@ -216,19 +216,19 @@ def _add_routing_budget_arguments(parser: argparse.ArgumentParser) -> None:
         "--max-wall-s",
         type=_positive_float,
         metavar="SECONDS",
-        help="per-task wall-clock budget in seconds (default 300)",
+        help="per-task wall-clock budget in seconds (default 18000)",
     )
     parser.add_argument(
         "--max-tokens",
-        type=_positive_int,
+        type=lambda value: _positive_int(value, allow_zero=True),
         metavar="N",
-        help="total token budget across the run (default 200000)",
+        help="total token budget across the run (default 10000000; 0 disables the budget)",
     )
     parser.add_argument(
         "--max-turns",
-        type=_positive_int,
+        type=lambda value: _positive_int(value, allow_zero=True),
         metavar="N",
-        help="maximum agent-loop turns (default 50)",
+        help="maximum agent-loop turns (default 2000; 0 disables the budget)",
     )
     parser.add_argument(
         "--max-restarts",

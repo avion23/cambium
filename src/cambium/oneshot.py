@@ -48,23 +48,23 @@ from .supervisor import (
     _reject_reused_session,
 )
 
-# User-facing agent-loop budget. The supervisor's own DEFAULT_MAX_TURNS (20)
+# User-facing agent-loop budget. The supervisor's own DEFAULT_MAX_TURNS (2000)
 # stays the fallback for plans that omit the field; build_plan always writes an
 # explicit max_turns, so this is the effective default for CLI/REPL/TUI runs.
-# 50 accommodates real multi-step work (read/diagnose/fix/verify plus a full
+# 2000 accommodates real multi-step work (read/diagnose/fix/verify plus a full
 # test suite) while wall/token budgets and --max-turns still bound the loop.
-DEFAULT_MAX_TURNS = 50
+DEFAULT_MAX_TURNS = 2_000
 
 # Interactive turns are deliberately more patient than a normal one-shot.
 # Their 1,800-second floor protects fresh sessions, while a first turn can use
 # the provider's static ``throughput_hint_tps`` and later turns use the durable
 # usage events from the current interactive branch.  Non-interactive turns
-# retain the supervisor's historical five-minute fallback.
+# retain the supervisor's 18,000-second fallback.
 DEFAULT_INTERACTIVE_ESTIMATED_OUTPUT_TOKENS = 12_000
 DEFAULT_INTERACTIVE_THROUGHPUT_SAFETY_FACTOR = 2.0
 # No-hint, no-history fallback for fresh interactive sessions.  A multi-turn
 # self-check on a slow free tier legitimately exceeds the non-interactive
-# five-minute budget; measured evidence refines this on later turns.
+# 18,000-second budget; measured evidence refines this on later turns.
 DEFAULT_INTERACTIVE_WALL_BUDGET_S = 1_800.0
 
 
@@ -136,7 +136,7 @@ class OneShotConfig:
     provider_env_keys: tuple[str, ...] = ()
     fanout_config: Mapping[str, Any] | None = None
     base_commit: str | None = None
-    # ``None`` means use the normal 300-second default for one-shot plans or
+    # ``None`` means use the normal 18,000-second default for one-shot plans or
     # calculate the throughput-aware default for an interactive turn.
     max_wall_s: float | None = None
     interactive: bool = False
@@ -481,7 +481,7 @@ def _interactive_wall_budget_s(
     # observed_output is float and the constant is int: max() is already float.
     estimated_output = max(DEFAULT_INTERACTIVE_ESTIMATED_OUTPUT_TOKENS, observed_output)
     max_tokens = _as_float(config.max_tokens)
-    if max_tokens is not None:
+    if max_tokens is not None and max_tokens != 0:
         estimated_output = min(max_tokens, estimated_output)
     safety = _as_float(config.interactive_throughput_safety_factor)
     scaled = estimated_output / throughput * max(2.0, safety if safety is not None else 2.0)
