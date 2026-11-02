@@ -69,6 +69,34 @@ def test_interactive_omitted_budget_uses_default_wall_budget(tmp_path: Any) -> N
     config = oneshot.OneShotConfig(interactive=True)
     assert _interactive_budget(config, tmp_path) == oneshot.DEFAULT_WALL_BUDGET_S
     assert oneshot.DEFAULT_WALL_BUDGET_S == 18_000.0
+    assert oneshot.DEFAULT_INTERACTIVE_WALL_BUDGET_S == 18_000.0
+
+
+def test_interactive_throughput_hint_keeps_default_floor(tmp_path: Any) -> None:
+    provider = SimpleNamespace(
+        name="provider",
+        interactive_wall_budget_s=None,
+        throughput_hint_tps=100.0,
+    )
+    config = oneshot.OneShotConfig(interactive=True)
+    resolved = oneshot._interactive_wall_budget_s(config, [provider], session_dir=tmp_path)
+    # 12,000 tokens / 100 tps * 2.0 is only 240 seconds; the interactive floor
+    # keeps the resolved budget at the 18,000-second default.
+    assert resolved == oneshot.DEFAULT_INTERACTIVE_WALL_BUDGET_S
+    assert resolved >= 18_000.0
+
+
+def test_interactive_provider_budget_wins_over_floor(tmp_path: Any) -> None:
+    provider = SimpleNamespace(
+        name="provider",
+        interactive_wall_budget_s=30_000.0,
+        throughput_hint_tps=100.0,
+    )
+    config = oneshot.OneShotConfig(interactive=True)
+    assert (
+        oneshot._interactive_wall_budget_s(config, [provider], session_dir=tmp_path)
+        == 30_000.0
+    )
 
 
 def test_interactive_explicit_budgets_win(tmp_path: Any) -> None:

@@ -56,16 +56,17 @@ from .supervisor import (
 DEFAULT_MAX_TURNS = 2_000
 
 # Interactive turns are deliberately more patient than a normal one-shot.
-# Their 1,800-second floor protects fresh sessions, while a first turn can use
+# Their 18,000-second floor protects fresh sessions, while a first turn can use
 # the provider's static ``throughput_hint_tps`` and later turns use the durable
 # usage events from the current interactive branch.  Non-interactive turns
 # retain the supervisor's 18,000-second fallback.
 DEFAULT_INTERACTIVE_ESTIMATED_OUTPUT_TOKENS = 12_000
 DEFAULT_INTERACTIVE_THROUGHPUT_SAFETY_FACTOR = 2.0
-# No-hint, no-history fallback for fresh interactive sessions.  A multi-turn
-# self-check on a slow free tier legitimately exceeds the non-interactive
-# 18,000-second budget; measured evidence refines this on later turns.
-DEFAULT_INTERACTIVE_WALL_BUDGET_S = 1_800.0
+# No-hint, no-history floor for fresh interactive sessions.  A multi-turn
+# self-check on a slow free tier legitimately needs the full non-interactive
+# 18,000-second budget, so the interactive floor matches it; measured evidence
+# can only raise the resolved budget above this default.
+DEFAULT_INTERACTIVE_WALL_BUDGET_S = 18_000.0
 
 
 class SessionMode(Enum):
@@ -421,7 +422,7 @@ def _interactive_wall_budget_s(
     """Resolve the effective wall budget for a one-shot or interactive turn.
 
     Explicit ``max_wall_s`` and ``interactive_wall_budget_s`` values win.  An
-    interactive default starts at the 1,800-second floor and grows when either
+    interactive default starts at the 18,000-second floor and grows when either
     the selected provider's configured throughput hint or the current branch's
     measured output rate says that the estimated output would need longer.  The
     factor is never allowed below two, protecting slow providers from a
