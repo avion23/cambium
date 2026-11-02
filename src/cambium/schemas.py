@@ -450,12 +450,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         },
                         "max_turns": {
                             "type": "integer",
-                            "minimum": 1,
+                            "minimum": 0,
                             "description": (
-                                "Optional child turn budget. For omitted budgets in a parallel "
-                                "batch, read-only investigations use 8 turns and writable "
-                                "children use 12; supervisor caps every value at the parent's "
-                                "remaining turns."
+                                "Optional child turn budget; 0 means unlimited. For omitted "
+                                "budgets in a parallel batch, read-only investigations use 8 "
+                                "turns and writable children use 12; supervisor caps every "
+                                "value at the parent's remaining turns."
                             ),
                         },
                         "max_wall_s": {

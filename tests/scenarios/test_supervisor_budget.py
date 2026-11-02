@@ -7,11 +7,16 @@ from types import SimpleNamespace
 
 import pytest
 
+from cambium.schemas import TOOL_SCHEMAS, validate_tool_call
 from cambium.supervisor import (
     _prepare_child_budget,
     _proposal_parent_budget,
     _Runtime,
 )
+
+
+def _delegate_schema() -> dict[str, object]:
+    return next(schema for schema in TOOL_SCHEMAS if schema.get("name") == "delegate")
 
 
 def test_zero_budgets_are_forwarded_by_both_worker_payload_builders(tmp_path: Path) -> None:
@@ -40,6 +45,45 @@ def test_zero_budgets_are_forwarded_by_both_worker_payload_builders(tmp_path: Pa
 
     assert run_payload["max_turns"] == run_payload["max_tokens"] == 0
     assert init_message["max_turns"] == init_message["max_tokens"] == 0
+
+
+def test_zero_max_turns_validates_and_flows_through_child_budget() -> None:
+    schema = _delegate_schema()
+    request = {
+        "name": "delegate",
+        "arguments": {
+            "child_task_id": "child-1",
+            "spec": {"task": "run", "max_turns": 0},
+        },
+    }
+    assert validate_tool_call(schema, request) == []
+
+    prepared, decision = _prepare_child_budget(
+        {"max_turns": 0},
+        {
+            "child_task_id": "child-1",
+            "spec": dict(request["arguments"]["spec"]),
+            "_parent_budget": {"max_turns": None, "max_wall_s": 120},
+        },
+    )
+    assert prepared["spec"]["max_turns"] == 0
+    assert decision is not None
+    assert decision["admitted"]["max_turns"] == 0
+    assert decision["parent_remaining"]["max_turns"] is None
+    assert decision["clamped"] == []
+
+    prepared, decision = _prepare_child_budget({"max_turns": 10}, _proposal(0, 4))
+    assert prepared["spec"]["max_turns"] == 4
+    assert decision is not None
+    assert decision["admitted"]["max_turns"] == 4
+    assert decision["parent_remaining"]["max_turns"] == 4
+    assert decision["clamped"] == ["max_turns"]
+
+    with pytest.raises(ValueError, match="child max_turns must be an integer >= 0"):
+        _prepare_child_budget(
+            {"max_turns": 0},
+            {"child_task_id": "child-1", "spec": {"task": "run", "max_turns": -1}},
+        )
 
 
 def _proposal(max_turns: int, snapshot: int | None) -> dict[str, object]:
