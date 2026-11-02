@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 import cambium.supervisor as supervisor_module
+import cambium.worker as worker_module
 from cambium.fencing import read_generation, write_generation
 from cambium.redact import Redactor
 from cambium.store import EventStore
@@ -71,6 +72,100 @@ def _git(path, *args):
     return subprocess.run(
         ["git", "-C", str(path), *args], check=True, capture_output=True, text=True
     ).stdout.strip()
+
+
+def _resume_fixture(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.name", "FP-4 Test")
+    _git(repo, "config", "user.email", "fp4@example.invalid")
+    (repo / "tracked.txt").write_text("base\n")
+    (repo / "binary.bin").write_bytes(b"base\x00binary")
+    _git(repo, "add", "tracked.txt", "binary.bin")
+    _git(repo, "commit", "-m", "base")
+    session = tmp_path / "session"
+    session.mkdir()
+    worktree = session / "worktree"
+    _git(repo, "worktree", "add", "--detach", str(worktree), "HEAD")
+    task_id = "fp4-resume"
+    checkpoint_dir = session / ".cambium" / "checkpoints" / task_id
+    checkpoint_dir.mkdir(parents=True)
+    checkpoint = checkpoint_dir / "turn-001.json"
+    checkpoint.write_text(
+        json.dumps({"turn": 1, "workspace_hash": worker_module._workspace_hash(worktree)})
+    )
+    spec = {
+        "task_id": task_id,
+        "repo": str(repo),
+        "worktree_path": str(worktree),
+        "base_commit": _git(repo, "rev-parse", "HEAD"),
+        "branch": "main",
+    }
+    return worktree, session, spec, checkpoint
+
+
+def test_workspace_hash_allows_unchanged_exact_resume(tmp_path):
+    _repo, session, spec, _checkpoint = _resume_fixture(tmp_path)
+    runtime = _Runtime(session, None, redactor=Redactor())
+
+    payload = asyncio.run(runtime._checkpoint_resume_payload(spec))
+
+    assert payload is not None
+    assert payload["workspace_changed"] is False
+
+
+def test_workspace_hash_rejects_changed_head_and_recovery_preserves_work(tmp_path):
+    repo, session, spec, _checkpoint = _resume_fixture(tmp_path)
+    runtime = _Runtime(session, None, redactor=Redactor())
+    (repo / "head-change.txt").write_text("new HEAD\n")
+    _git(repo, "add", "head-change.txt")
+    _git(repo, "commit", "-m", "advance HEAD")
+    preserved = repo / "untracked-work.bin"
+    preserved_bytes = b"preserve this binary work\x00\xff"
+    preserved.write_bytes(preserved_bytes)
+
+    assert asyncio.run(runtime._checkpoint_resume_payload(spec)) is None
+    with pytest.raises(WorktreeRecoveryError, match="changes left"):
+        asyncio.run(runtime._recover_worktree(spec, generation=2))
+
+    assert _git(repo, "rev-parse", "HEAD") != spec["base_commit"]
+    assert preserved.read_bytes() == preserved_bytes
+    assert (repo / "head-change.txt").read_text() == "new HEAD\n"
+
+
+@pytest.mark.parametrize("change", ["modified", "missing"])
+def test_workspace_hash_rejects_changed_checkpoint_untracked_file(tmp_path, change):
+    repo, session, spec, _checkpoint = _resume_fixture(tmp_path)
+    untracked = repo / "checkpoint-untracked.bin"
+    original = b"checkpoint bytes\x00\xff"
+    untracked.write_bytes(original)
+    checkpoint = session / ".cambium" / "checkpoints" / spec["task_id"] / "turn-001.json"
+    checkpoint.write_text(
+        json.dumps({"turn": 1, "workspace_hash": worker_module._workspace_hash(repo)})
+    )
+    if change == "modified":
+        untracked.write_bytes(b"changed bytes\x00\xff")
+    else:
+        untracked.unlink()
+    runtime = _Runtime(session, None, redactor=Redactor())
+
+    assert asyncio.run(runtime._checkpoint_resume_payload(spec)) is None
+
+
+def test_workspace_hash_rejects_same_path_binary_content_change(tmp_path):
+    repo, session, spec, _checkpoint = _resume_fixture(tmp_path)
+    runtime = _Runtime(session, None, redactor=Redactor())
+    (repo / "binary.bin").write_bytes(b"revision A\x00\xff")
+    _git(repo, "add", "binary.bin")
+    checkpoint = session / ".cambium" / "checkpoints" / spec["task_id"] / "turn-001.json"
+    checkpoint.write_text(
+        json.dumps({"turn": 1, "workspace_hash": worker_module._workspace_hash(repo)})
+    )
+    (repo / "binary.bin").write_bytes(b"revision B\x00\xff")
+    _git(repo, "add", "binary.bin")
+
+    assert asyncio.run(runtime._checkpoint_resume_payload(spec)) is None
 
 
 def _interrupt_before_retention_ref(runtime):
