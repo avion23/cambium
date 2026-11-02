@@ -334,16 +334,17 @@ def test_untracked_workspace_changes_refuse_checkpoint_resume(tmp_path, change):
 
 def test_same_path_binary_content_change_refuses_checkpoint_resume(tmp_path):
     _repo, session, worktree, _base, spec, *_details = _dirty_worktree(tmp_path)
-    binary = worktree / "untracked.bin"
+    binary = worktree / "tracked.bin"
+    binary.write_bytes(b"first staged binary revision\x00\xfe")
+    _git(worktree, "add", "tracked.bin")
     first = _workspace_hash(worktree)
     assert first is not None
     _write_turn_checkpoint(session, spec, first)
 
-    binary.write_bytes(b"different binary bytes at same path\x00\xff")
-
+    binary.write_bytes(b"second staged binary revision\x00\xff")
+    _git(worktree, "add", "tracked.bin")
     second = _workspace_hash(worktree)
-    assert second is not None
-    assert second != first
+    assert second is not None and second != first
     runtime = _Runtime(session, None, redactor=Redactor())
     assert asyncio.run(runtime._checkpoint_resume_payload(spec)) is None
 
