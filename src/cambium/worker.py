@@ -4052,12 +4052,17 @@ def _context_state_message(
     situation_frame: str | None = None,
 ) -> dict[str, str]:
     """Render one deterministic loop-status line as user-role tail data."""
-    budget_remaining_pct = (
-        max(0, 100 - min(100, budget_new_tokens * 100 // max_tokens)) if max_tokens > 0 else 0
-    )
+    if max_tokens > 0:
+        budget_remaining_pct = max(
+            0, 100 - min(100, budget_new_tokens * 100 // max_tokens)
+        )
+        budget_status = f"{budget_remaining_pct}%"
+    else:
+        # max_tokens == 0 means "no token limit"; say so instead of 0%.
+        budget_status = "unlimited"
     content = (
         "<cambium-loop-state>"
-        f"budget={budget_remaining_pct}% turn={turn} epoch={context_epoch} "
+        f"budget={budget_status} turn={turn} epoch={context_epoch} "
         f"code_changed={str(code_changed).lower()} "
         f"verified_after_change={str(verified_after_change).lower()} "
         f"verification_failed={str(verification_failed).lower()} "

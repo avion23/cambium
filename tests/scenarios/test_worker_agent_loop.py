@@ -809,6 +809,18 @@ def test_zero_token_budget_is_unlimited_and_positive_budget_still_stops(
         '{"type":"finish","summary":"done","objective_met":true}',
     ]
 
+    def _loop_state_budget(prompt: dict[str, Any]) -> str:
+        """Return the budget field from the prompt's loop-state tail."""
+        for message in prompt.get("messages", []):
+            content = message.get("content", "")
+            if isinstance(content, str) and content.startswith("<cambium-loop-state>"):
+                header = content.split("\n", 1)[0]
+                fields = dict(
+                    field.split("=", 1) for field in header[len("<cambium-loop-state>") :].split()
+                )
+                return fields["budget"]
+        raise AssertionError(f"no loop-state message in prompt: {json.dumps(prompt)[:400]}")
+
     unlimited_router = _ScriptedRouter(responses)
     unlimited = asyncio.run(
         _drive_loop(_agent_config(worktree, max_tokens=0), worktree, unlimited_router)
@@ -817,6 +829,10 @@ def test_zero_token_budget_is_unlimited_and_positive_budget_still_stops(
     assert unlimited["status"] == "succeeded", unlimited
     assert len(unlimited_router.prompts) == 2
     assert unlimited["usage"]["total_tokens"] > 1
+    assert [_loop_state_budget(prompt) for prompt in unlimited_router.prompts] == [
+        "unlimited",
+        "unlimited",
+    ]
 
     capped_router = _ScriptedRouter(responses)
     capped = asyncio.run(
@@ -826,6 +842,9 @@ def test_zero_token_budget_is_unlimited_and_positive_budget_still_stops(
     assert capped["status"] == "failed", capped
     assert "token budget exceeded" in capped["failure_reason"]
     assert len(capped_router.prompts) == 1
+    capped_budget = _loop_state_budget(capped_router.prompts[0])
+    assert capped_budget.endswith("%"), capped_budget
+    assert capped_budget != "unlimited", capped_budget
 
 
 def test_zero_turn_limit_is_unbounded_and_positive_limit_still_stops(
