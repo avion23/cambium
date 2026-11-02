@@ -273,7 +273,7 @@ def _agent_config(worktree: Path, **overrides: Any) -> worker.AgentConfig:
         base_commit=None,
         fanout_config={},
         max_turns=10,
-        max_tokens=200_000,
+        max_tokens=worker.DEFAULT_MAX_TOKENS,
         shell_permission=True,
         network_permission=False,
         heartbeat_interval_s=0.05,
