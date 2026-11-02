@@ -1076,7 +1076,7 @@ def _workspace_hash(worktree: Path | str | None) -> str | None:
                 identity = content.digest()
             elif stat.S_ISLNK(info.st_mode):
                 file_type = b"symlink"
-                identity = hashlib.sha256(os.fsencode(os.readlink(path))).digest()
+                identity = os.fsencode(os.readlink(path))
             else:
                 # Git's untracked-path listing should contain files, not special
                 # filesystem objects. Fail closed rather than claim an identity.

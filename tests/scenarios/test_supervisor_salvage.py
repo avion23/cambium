@@ -302,6 +302,9 @@ def test_changed_head_refuses_resume_and_recovery_preserves_work(tmp_path):
     _git(worktree, "add", "task-only.bin")
     _git(worktree, "commit", "-m", "unaccepted task work")
     changed_head = _git(worktree, "rev-parse", "HEAD")
+    untracked_file = worktree / "untracked-after-head.bin"
+    untracked_bytes = b"untracked work after changed HEAD\x00\xfe"
+    untracked_file.write_bytes(untracked_bytes)
     runtime = _Runtime(session, None, redactor=Redactor())
 
     assert asyncio.run(runtime._checkpoint_resume_payload(spec)) is None
@@ -310,6 +313,7 @@ def test_changed_head_refuses_resume_and_recovery_preserves_work(tmp_path):
 
     assert _git(worktree, "rev-parse", "HEAD") == changed_head
     assert task_file.read_bytes() == task_bytes
+    assert untracked_file.read_bytes() == untracked_bytes
 
 
 @pytest.mark.parametrize("change", ["modify", "remove"])
@@ -328,17 +332,20 @@ def test_untracked_workspace_changes_refuse_checkpoint_resume(tmp_path, change):
     assert asyncio.run(runtime._checkpoint_resume_payload(spec)) is None
 
 
-def test_same_path_binary_content_change_changes_workspace_identity(tmp_path):
-    _repo, _session, worktree, _base, _spec, *_details = _dirty_worktree(tmp_path)
+def test_same_path_binary_content_change_refuses_checkpoint_resume(tmp_path):
+    _repo, session, worktree, _base, spec, *_details = _dirty_worktree(tmp_path)
     binary = worktree / "untracked.bin"
     first = _workspace_hash(worktree)
     assert first is not None
+    _write_turn_checkpoint(session, spec, first)
 
     binary.write_bytes(b"different binary bytes at same path\x00\xff")
 
     second = _workspace_hash(worktree)
     assert second is not None
     assert second != first
+    runtime = _Runtime(session, None, redactor=Redactor())
+    assert asyncio.run(runtime._checkpoint_resume_payload(spec)) is None
 
 
 @pytest.mark.parametrize("cleanup", ["recovery", "cancellation"])
