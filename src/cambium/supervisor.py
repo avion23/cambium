@@ -303,8 +303,8 @@ def _batch_rejection_feedback(
 def _validate_child_budget_fields(spec: Mapping[str, Any]) -> None:
     """Validate optional model-requested child budget fields at admission."""
     max_turns = spec.get("max_turns")
-    if "max_turns" in spec and (type(max_turns) is not int or max_turns < 1):
-        raise ValueError("child max_turns must be an integer >= 1")
+    if "max_turns" in spec and (type(max_turns) is not int or max_turns < 0):
+        raise ValueError("child max_turns must be an integer >= 0")
     max_wall_s = spec.get("max_wall_s")
     if "max_wall_s" in spec and (type(max_wall_s) is not int or max_wall_s < 30):
         raise ValueError("child max_wall_s must be an integer >= 30")
@@ -312,23 +312,29 @@ def _validate_child_budget_fields(spec: Mapping[str, Any]) -> None:
 
 def _parent_budget_limits(
     parent_spec: Mapping[str, Any], proposal: Mapping[str, Any]
-) -> dict[str, int]:
-    """Return the parent's remaining turn and wall budgets for one proposal."""
+) -> dict[str, int | None]:
+    """Return the parent's remaining turn and wall budgets for one proposal.
+
+    ``None`` represents an unlimited turn budget; zero remains a distinct,
+    exhausted finite budget in proposal snapshots.
+    """
     configured_turns = parent_spec.get("max_turns", DEFAULT_MAX_TURNS)
-    if type(configured_turns) is not int or configured_turns < 1:
+    if type(configured_turns) is not int or configured_turns < 0:
         configured_turns = DEFAULT_MAX_TURNS
     configured_wall = _cfg_float(
         dict(parent_spec), "max_wall_s", "CAMBIUM_WALL_BUDGET_S", DEFAULT_WALL_BUDGET_S
     )
-    limits = {
-        "max_turns": configured_turns,
+    limits: dict[str, int | None] = {
+        "max_turns": configured_turns if configured_turns > 0 else None,
         "max_wall_s": max(0, math.floor(configured_wall)),
     }
     snapshot = proposal.get("_parent_budget")
     if isinstance(snapshot, dict):
         for field in limits:
             value = snapshot.get(field)
-            if type(value) is int and value >= 0:
+            if field == "max_turns" and value is None:
+                limits[field] = None
+            elif type(value) is int and value >= 0:
                 limits[field] = value
     return limits
 
@@ -354,9 +360,15 @@ def _prepare_child_budget(
     clamped: list[str] = []
     for field, value in requested.items():
         limit = limits[field]
-        if limit < 1:
+        if field == "max_turns" and limit is None:
+            # An unlimited parent neither consumes nor constrains child turns.
+            admitted[field] = value
+            continue
+        if limit is None or limit < 1:
             raise ValueError(f"child {field} has no remaining parent budget")
-        effective = min(value, limit)
+        # Zero is the public unlimited request. Under a finite parent, bound it
+        # by the remaining budget just like any other request above the limit.
+        effective = limit if field == "max_turns" and value == 0 else min(value, limit)
         if effective != value:
             clamped.append(field)
         admitted[field] = effective
@@ -370,20 +382,28 @@ def _prepare_child_budget(
     }
 
 
-def _proposal_parent_budget(state: Any) -> dict[str, int]:
-    """Snapshot a generation's remaining budget before buffering its proposal."""
+def _proposal_parent_budget(state: Any) -> dict[str, int | None]:
+    """Snapshot a generation's remaining budget before buffering its proposal.
+
+    ``None`` represents an unlimited turn budget; finite exhaustion is retained
+    as zero so child admission can distinguish it from unlimited.
+    """
     configured_turns = state.spec.get("max_turns", DEFAULT_MAX_TURNS)
-    if type(configured_turns) is not int or configured_turns < 1:
+    if type(configured_turns) is not int or configured_turns < 0:
         configured_turns = DEFAULT_MAX_TURNS
-    current_turn = state.turn
-    if type(current_turn) is not int or current_turn < 0:
-        current_turn = 0
-    if current_turn == 0 and isinstance(state.envelope, dict):
-        result_turn = state.envelope.get("turn")
-        if type(result_turn) is int and result_turn >= 0:
-            current_turn = result_turn
+    if configured_turns == 0:
+        remaining_turns = None
+    else:
+        current_turn = state.turn
+        if type(current_turn) is not int or current_turn < 0:
+            current_turn = 0
+        if current_turn == 0 and isinstance(state.envelope, dict):
+            result_turn = state.envelope.get("turn")
+            if type(result_turn) is int and result_turn >= 0:
+                current_turn = result_turn
+        remaining_turns = max(0, configured_turns - current_turn)
     return {
-        "max_turns": max(0, configured_turns - current_turn),
+        "max_turns": remaining_turns,
         "max_wall_s": max(0, math.floor(state.wall_deadline - state.loop.time())),
     }
 
