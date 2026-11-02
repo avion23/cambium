@@ -3884,8 +3884,159 @@ class _Runtime:
                         for line in listing.stdout.splitlines()
                     )
                     if not registered:
-                        await self._salvage_worktree(spec, generation=max(generations, default=1))
+                        salvage_generation = max(generations, default=1) or 1
+                        identity_verified = False
+                        status_known = False
+                        dirty = False
+                        try:
+                            await self._verify_worktree_identity(spec)
+                            identity_verified = True
+                            status = await self._git(
+                                worktree,
+                                "status",
+                                "--porcelain=v1",
+                                "--untracked-files=all",
+                                "--ignored=matching",
+                                check=False,
+                            )
+                            status_known = status.returncode == 0
+                            dirty = status_known and any(
+                                not _status_line_is_fence(line)
+                                for line in status.stdout.splitlines()
+                            )
+                        except Exception:
+                            # Unknown identity or status is never authority to
+                            # remove this path, even if Git found an ancestor.
+                            status_known = False
+
+                        if not identity_verified or not status_known or dirty:
+                            salvage_ref = (
+                                Path("salvage")
+                                / _safe_task_id(task_id)
+                                / str(salvage_generation)
+                                / "workspace.diff"
+                            ).as_posix()
+                            try:
+                                preview_ref = await self._salvage_worktree(
+                                    spec, generation=salvage_generation
+                                )
+                                if isinstance(preview_ref, str):
+                                    salvage_ref = preview_ref
+                            except Exception:
+                                # Preview capture is best effort; cleanup is not.
+                                pass
+
+                            salvage_directory = self._session_dir.resolve() / Path(
+                                salvage_ref
+                            ).parent
+                            metadata_path = salvage_directory / "salvage.json"
+                            try:
+                                metadata = json.loads(
+                                    metadata_path.read_text(encoding="utf-8")
+                                )
+                            except (OSError, ValueError, UnicodeDecodeError):
+                                metadata = {}
+                            if not isinstance(metadata, dict):
+                                metadata = {}
+                            metadata["complete_work_retained"] = False
+                            metadata["worktree_path"] = spec["worktree_path"]
+                            metadata.setdefault("task_id", task_id)
+                            metadata.setdefault("generation", salvage_generation)
+                            try:
+                                preview = (
+                                    salvage_directory / "workspace.diff"
+                                ).read_bytes()
+                            except OSError:
+                                preview = b""
+                            await asyncio.to_thread(
+                                _write_salvage_artifacts,
+                                salvage_directory,
+                                preview,
+                                metadata,
+                            )
+                            reason = (
+                                "dirty" if identity_verified and status_known else "status_unknown"
+                            )
+                            await self.emit(
+                                "worktree_cleanup_deferred",
+                                task_id=task_id,
+                                path=spec["worktree_path"],
+                                salvage_ref=salvage_ref,
+                                reason=reason,
+                            )
+                            continue
+
+                        async def defer_orphan_cleanup(
+                            reason: str,
+                            *,
+                            spec: dict = spec,
+                            task_id: str = task_id,
+                            salvage_generation: int = salvage_generation,
+                        ) -> None:
+                            spec["_defer_cleanup"] = True
+                            salvage_ref = (
+                                Path("salvage")
+                                / _safe_task_id(task_id)
+                                / str(salvage_generation)
+                                / "workspace.diff"
+                            ).as_posix()
+                            try:
+                                preview_ref = await self._salvage_worktree(
+                                    spec, generation=salvage_generation
+                                )
+                                if isinstance(preview_ref, str):
+                                    salvage_ref = preview_ref
+                            except Exception:
+                                pass
+                            self._retain_salvage_ref(task_id, salvage_ref)
+                            salvage_directory = (
+                                self._session_dir.resolve() / Path(salvage_ref).parent
+                            )
+                            metadata_path = salvage_directory / "salvage.json"
+                            try:
+                                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                            except (OSError, ValueError, UnicodeDecodeError):
+                                metadata = {}
+                            if not isinstance(metadata, dict):
+                                metadata = {}
+                            metadata["complete_work_retained"] = False
+                            metadata["worktree_path"] = spec["worktree_path"]
+                            metadata.setdefault("task_id", task_id)
+                            metadata.setdefault("generation", salvage_generation)
+                            try:
+                                preview = (salvage_directory / "workspace.diff").read_bytes()
+                            except OSError:
+                                preview = b""
+                            await asyncio.to_thread(
+                                _write_salvage_artifacts, salvage_directory, preview, metadata
+                            )
+                            await self.emit(
+                                "worktree_cleanup_deferred",
+                                task_id=task_id,
+                                path=spec["worktree_path"],
+                                salvage_ref=salvage_ref,
+                                reason=reason,
+                            )
+
+                        # A clean tree can still contain unaccepted history or an
+                        # active Git operation; validate before removing the path.
+                        history_reason = await self._worktree_history_guard(
+                            repo, worktree, spec["branch"], spec["base_commit"],
+                            base_is_published=bool(spec.get("_base_is_published", True)),
+                        )
+                        if history_reason:
+                            await defer_orphan_cleanup(history_reason)
+                            continue
                         shutil.rmtree(worktree, ignore_errors=True)
+                        await self._git(repo, "worktree", "prune", check=False)
+                        # Revalidate the task ref immediately before deletion.
+                        history_reason = await self._worktree_history_guard(
+                            repo, worktree, spec["branch"], spec["base_commit"],
+                            base_is_published=bool(spec.get("_base_is_published", True)),
+                        )
+                        if history_reason:
+                            await defer_orphan_cleanup(history_reason)
+                            continue
                         await self._git(repo, "branch", "-D", spec["branch"], check=False)
 
     async def start(self) -> None:
@@ -4037,6 +4188,248 @@ class _Runtime:
     async def _git_stdout(self, path: Path, *args: str, check: bool = True) -> str | None:
         result = await self._git(path, *args, check=check)
         return result.stdout.strip() or None
+
+    async def _verify_worktree_identity(self, spec: Mapping[str, Any]) -> None:
+        """Refuse to inspect or destroy a directory Git resolves to another worktree."""
+        try:
+            repo = Path(spec["repo"]).resolve()
+            worktree = Path(spec["worktree_path"]).resolve()
+            top = await self._git(
+                worktree,
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                check=False,
+            )
+            worktree_common = await self._git(
+                worktree,
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-common-dir",
+                check=False,
+            )
+            repo_common = await self._git(
+                repo,
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-common-dir",
+                check=False,
+            )
+            top_path = Path(top.stdout.strip()).resolve()
+            worktree_common_path = Path(worktree_common.stdout.strip()).resolve()
+            repo_common_path = Path(repo_common.stdout.strip()).resolve()
+        except (OSError, RuntimeError, ValueError, UnicodeError, subprocess.SubprocessError):
+            raise WorktreeRecoveryError(
+                f"cannot establish Git identity for worktree directory: {spec['worktree_path']}"
+            ) from None
+        if top.returncode != 0 or worktree_common.returncode != 0 or repo_common.returncode != 0:
+            raise WorktreeRecoveryError(
+                f"cannot establish Git identity for worktree directory: {worktree}"
+            )
+        if top_path != worktree or worktree_common_path != repo_common_path:
+            raise WorktreeRecoveryError(
+                f"worktree directory is not registered with the configured repository: {worktree}"
+            )
+
+    async def _worktree_history_guard(
+        self,
+        repo: Path,
+        worktree: Path,
+        branch: str,
+        base_commit: str,
+        *,
+        allow_missing_branch: bool = False,
+        base_is_published: bool = True,
+    ) -> str | None:
+        """Return why destructive cleanup is unsafe, failing closed on Git errors."""
+        markers = (
+            "rebase-merge",
+            "rebase-apply",
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "BISECT_LOG",
+            "sequencer",
+        )
+        try:
+            base_result = await self._git(
+                repo, "rev-parse", "--verify", f"{base_commit}^{{commit}}", check=False
+            )
+            if base_result.returncode != 0 or not base_result.stdout.strip():
+                return "history_unknown"
+            validated_base = base_result.stdout.strip()
+            has_worktree = worktree.exists()
+            if has_worktree:
+                git_dir_result = await self._git(
+                    worktree, "rev-parse", "--path-format=absolute", "--git-dir", check=False
+                )
+                if git_dir_result.returncode != 0 or not git_dir_result.stdout.strip():
+                    return "history_unknown"
+                git_dir = Path(git_dir_result.stdout.strip())
+                common_result = await self._git(
+                    worktree,
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-common-dir",
+                    check=False,
+                )
+                if common_result.returncode != 0 or not common_result.stdout.strip():
+                    return "history_unknown"
+                common_dir = Path(common_result.stdout.strip())
+                for marker in markers:
+                    result = await self._git(
+                        worktree,
+                        "rev-parse",
+                        "--path-format=absolute",
+                        "--git-path",
+                        marker,
+                        check=False,
+                    )
+                    if result.returncode != 0 or not result.stdout.strip():
+                        return "history_unknown"
+                    marker_path = Path(result.stdout.strip())
+                    candidates = (
+                        (marker_path,)
+                        if marker_path.is_absolute()
+                        else (
+                            marker_path,
+                            git_dir / marker_path,
+                            common_dir / marker_path,
+                            worktree / marker_path,
+                        )
+                    )
+                    if any(path.exists() for path in candidates):
+                        return "git_operation"
+
+            branch_ref = branch if branch.startswith("refs/") else f"refs/heads/{branch}"
+            commits: list[str] = []
+            if has_worktree:
+                head = await self._git(
+                    worktree, "rev-parse", "--verify", "HEAD^{commit}", check=False
+                )
+                if head.returncode != 0 or not head.stdout.strip():
+                    return "history_unknown"
+                commits.append(head.stdout.strip())
+            ref_presence = await self._git(
+                repo, "show-ref", "--verify", "--quiet", branch_ref, check=False
+            )
+            if ref_presence.returncode == 1 and allow_missing_branch:
+                # The caller may permit this only at the imminent new-branch gate.
+                return None if not commits else await self._accepted_history_reason(
+                    repo, commits, validated_base, base_is_published
+                )
+            if ref_presence.returncode != 0:
+                return "history_unknown"
+            ref = await self._git(
+                repo, "rev-parse", "--verify", f"{branch_ref}^{{commit}}", check=False
+            )
+            if ref.returncode != 0 or not ref.stdout.strip():
+                return "history_unknown"
+            commits.append(ref.stdout.strip())
+            task_spec = next(
+                (
+                    cast(dict[str, Any], entry["spec"])
+                    for entry in self._session_tasks
+                    if isinstance(entry, dict)
+                    and isinstance(entry.get("spec"), dict)
+                    and entry["spec"].get("branch") == branch
+                    and Path(str(entry["spec"].get("worktree_path", ""))).resolve()
+                    == worktree.resolve()
+                ),
+                None,
+            )
+            publication_source_head = None
+            if has_worktree and len(commits) == 2 and commits[0] == commits[1]:
+                publication_source_head = commits[0]
+            elif not has_worktree and len(commits) == 1:
+                # Prune rechecks the branch after removing its worktree. At that
+                # point the branch ref is the remaining exact source-HEAD fence.
+                publication_source_head = commits[0]
+            if (
+                task_spec is not None
+                and publication_source_head is not None
+                and await self._accepted_publication_matches(
+                    repo, task_spec, publication_source_head
+                )
+            ):
+                return None
+            return await self._accepted_history_reason(
+                repo, commits, validated_base, base_is_published
+            )
+        except (OSError, RuntimeError, ValueError, UnicodeError, subprocess.SubprocessError):
+            return "history_unknown"
+
+    async def _accepted_publication_matches(
+        self, repo: Path, task_spec: dict[str, Any], source_head: str
+    ) -> bool:
+        """Return whether durable evidence accepts this exact task branch tip."""
+        task_id = task_spec.get("task_id")
+        branch = task_spec.get("branch")
+        if not isinstance(task_id, str) or not isinstance(branch, str) or self._store is None:
+            return False
+        result = self._results.get(task_id)
+        if result is None or result.status != "succeeded" or not result.merge_sha:
+            return False
+        try:
+            events = await asyncio.to_thread(self._store.events_after, 0)
+            for event in events:
+                if event.get("task_id") != task_id:
+                    continue
+                kind = event.get("kind")
+                payload = event.get("payload")
+                if not isinstance(payload, dict) or payload.get("new") != result.merge_sha:
+                    continue
+                if kind == "merge_committed":
+                    matches = payload.get("branch") == branch
+                elif kind == "child_integrated":
+                    matches = payload.get("child_branch") == branch
+                else:
+                    continue
+                if not matches or payload.get("source_head") != source_head:
+                    continue
+                if kind == "child_integrated":
+                    return True
+                ancestry = await self._git(
+                    repo,
+                    "merge-base",
+                    "--is-ancestor",
+                    result.merge_sha,
+                    "refs/heads/main",
+                    check=False,
+                )
+                if ancestry.returncode == 0:
+                    return True
+                if ancestry.returncode != 1:
+                    return False
+            return False
+        except (
+            OSError,
+            RuntimeError,
+            StoreError,
+            TypeError,
+            ValueError,
+            subprocess.SubprocessError,
+        ):
+            return False
+
+    async def _accepted_history_reason(
+        self,
+        repo: Path,
+        commits: Sequence[str],
+        base_commit: str,
+        base_is_published: bool = True,
+    ) -> str | None:
+        for commit in commits:
+            if commit == base_commit and base_is_published:
+                continue
+            ancestry = await self._git(
+                repo, "merge-base", "--is-ancestor", commit, "refs/heads/main", check=False
+            )
+            if ancestry.returncode == 1:
+                return "unaccepted_commit"
+            if ancestry.returncode != 0:
+                return "history_unknown"
+        return None
 
     async def _git_diff_bytes(self, worktree: Path, base_commit: str) -> bytes:
         """Return tracked and untracked non-cache edits for salvage artifacts."""
@@ -4275,6 +4668,12 @@ class _Runtime:
             return existing
         if not worktree.is_dir():
             return None
+        # This helper is also called directly by recovery/cleanup paths. Do not
+        # let Git's ancestor discovery turn an unrelated directory into an
+        # apparently clean worktree and thereby bless its later deletion.
+        await self._verify_worktree_identity(spec)
+        salvage_ref = Path("salvage") / _safe_task_id(task_id) / str(generation) / "workspace.diff"
+        directory = self._session_dir.resolve() / salvage_ref.parent
         status = await self._git(
             worktree,
             "status",
@@ -4283,16 +4682,19 @@ class _Runtime:
             "--ignored=matching",
             check=False,
         )
-        if status.returncode != 0 or not any(
-            not _status_line_is_fence(line) for line in status.stdout.splitlines()
-        ):
+        if status.returncode != 0:
+            return None
+        dirty = any(not _status_line_is_fence(line) for line in status.stdout.splitlines())
+        if not dirty:
             return None
         base_commit = spec.get("base_commit")
         base = base_commit if isinstance(base_commit, str) and base_commit else "HEAD"
         diff = await self._git_diff_bytes(worktree, base)
+        redactor = self._redactor if self._redactor is not None else Redactor()
+        diff = redactor.redact_escaped(
+            diff.decode("utf-8", errors="surrogateescape")
+        ).encode("utf-8", errors="surrogateescape")
         bounded, truncated = _bounded_salvage_diff(diff)
-        salvage_ref = Path("salvage") / _safe_task_id(task_id) / str(generation) / "workspace.diff"
-        directory = self._session_dir.resolve() / salvage_ref.parent
         metadata = {
             "task_id": task_id,
             "generation": generation,
@@ -4300,6 +4702,10 @@ class _Runtime:
             "branch": spec["branch"],
             "captured_at": time.time(),
             "truncated": truncated,
+            "sanitized": True,
+            "sanitization_rule_class": "Redactor registered secret values and configured patterns",
+            "complete_work_retained": False,
+            "worktree_path": spec["worktree_path"],
         }
         await asyncio.to_thread(_write_salvage_artifacts, directory, bounded, metadata)
         salvage_ref_text = salvage_ref.as_posix()
@@ -4431,17 +4837,137 @@ class _Runtime:
             raise WorktreeRecoveryError(f"worktree_path must not be the repo itself: {worktree}")
         branch = spec["branch"]
         base = spec["base_commit"]
-        await self._git(repo, "worktree", "prune", check=False)
+        if not worktree.exists():
+            await self._git(repo, "worktree", "prune", check=False)
         listing = await self._git_stdout(repo, "worktree", "list", "--porcelain", "-z") or ""
         if worktree in self._registered_worktree_paths(listing):
             return await self._recover_worktree_locked(spec, generation)
         stale_generation = 0
         if worktree.exists():
-            stale_generation = await asyncio.to_thread(read_generation, worktree)
-        if worktree.exists():
-            await self._salvage_worktree(spec, generation=stale_generation or generation)
-            # stale unregistered directory; it is session-owned, so drop it
+            salvage_generation = generation or 1
+            identity_verified = False
+            status_known = False
+            dirty = False
+            try:
+                # Git may discover the configured ancestor repo through ignored
+                # session directories. Establish that this path is the actual
+                # worktree before trusting Git's status for replacement.
+                await self._verify_worktree_identity(spec)
+                identity_verified = True
+                stale_generation = await asyncio.to_thread(read_generation, worktree)
+                salvage_generation = stale_generation or salvage_generation
+                status = await self._git(
+                    worktree,
+                    "status",
+                    "--porcelain=v1",
+                    "--untracked-files=all",
+                    "--ignored=matching",
+                    check=False,
+                )
+                status_known = status.returncode == 0
+                dirty = status_known and any(
+                    not _status_line_is_fence(line) for line in status.stdout.splitlines()
+                )
+            except Exception:
+                # Identity/status uncertainty cannot authorize deleting the path.
+                status_known = False
+
+            if not identity_verified or not status_known or dirty:
+                salvage_ref = (
+                    Path("salvage")
+                    / _safe_task_id(spec["task_id"])
+                    / str(salvage_generation)
+                    / "workspace.diff"
+                ).as_posix()
+                try:
+                    preview_ref = await self._salvage_worktree(
+                        spec, generation=salvage_generation
+                    )
+                    if isinstance(preview_ref, str):
+                        salvage_ref = preview_ref
+                except Exception:
+                    # A bounded, redacted preview is best effort; never let a
+                    # failed identity/status check turn into destructive cleanup.
+                    pass
+
+                salvage_directory = self._session_dir.resolve() / Path(salvage_ref).parent
+                metadata_path = salvage_directory / "salvage.json"
+                try:
+                    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError, UnicodeDecodeError):
+                    metadata = {}
+                if not isinstance(metadata, dict):
+                    metadata = {}
+                metadata["complete_work_retained"] = False
+                metadata["worktree_path"] = spec["worktree_path"]
+                metadata.setdefault("task_id", spec["task_id"])
+                metadata.setdefault("generation", salvage_generation)
+                try:
+                    diff = (salvage_directory / "workspace.diff").read_bytes()
+                except OSError:
+                    diff = b""
+                await asyncio.to_thread(
+                    _write_salvage_artifacts, salvage_directory, diff, metadata
+                )
+                reason = "dirty" if identity_verified and status_known else "status_unknown"
+                await self.emit(
+                    "worktree_cleanup_deferred",
+                    task_id=spec["task_id"],
+                    path=spec["worktree_path"],
+                    salvage_ref=salvage_ref,
+                    reason=reason,
+                )
+                raise WorktreeRecoveryError(
+                    f"worktree replacement deferred ({reason}); changes left in {worktree}"
+                )
+
+            # Only a safe task history may be replaced; force never bypasses this.
+            # A confirmed absent ref is acceptable only at this creation gate.
+            history_reason = await self._worktree_history_guard(
+                repo, worktree, branch, base, allow_missing_branch=True,
+                base_is_published=bool(spec.get("_base_is_published", True)),
+            )
+            if history_reason:
+                spec["_defer_cleanup"] = True
+                salvage_ref = (
+                    Path("salvage")
+                    / _safe_task_id(spec["task_id"])
+                    / str(salvage_generation)
+                    / "workspace.diff"
+                ).as_posix()
+                try:
+                    preview_ref = await self._salvage_worktree(
+                        spec, generation=salvage_generation
+                    )
+                    if isinstance(preview_ref, str):
+                        salvage_ref = preview_ref
+                except Exception:
+                    pass
+                self._retain_salvage_ref(spec["task_id"], salvage_ref)
+                await self.emit(
+                    "worktree_cleanup_deferred",
+                    task_id=spec["task_id"],
+                    path=spec["worktree_path"],
+                    salvage_ref=salvage_ref,
+                    reason=history_reason,
+                )
+                raise WorktreeRecoveryError(
+                    f"worktree replacement deferred ({history_reason}); changes left in {worktree}"
+                )
             shutil.rmtree(worktree, ignore_errors=True)
+        await self._git(repo, "worktree", "prune", check=False)
+        # Recheck the branch tip immediately before deletion. This also guards
+        # the absent-path case, where there is no worktree HEAD to inspect; a
+        # confirmed absent ref is safe here because the next step creates it.
+        history_reason = await self._worktree_history_guard(
+            repo, worktree, branch, base, allow_missing_branch=True,
+            base_is_published=bool(spec.get("_base_is_published", True)),
+        )
+        if history_reason:
+            spec["_defer_cleanup"] = True
+            raise WorktreeRecoveryError(
+                f"worktree replacement deferred ({history_reason}); branch was retained"
+            )
         await self._git(repo, "branch", "-D", branch, check=False)
         result = await self._git(
             repo, "worktree", "add", "-b", branch, str(worktree), base, check=False
@@ -4469,15 +4995,222 @@ class _Runtime:
         await self._git(repo, "worktree", "prune", check=False)
         if not worktree.exists():
             return await self._ensure_worktree_locked(spec, generation)
-        await self._salvage_worktree(spec, generation=read_generation(worktree) or generation)
-        # Advance the durable token before touching the worktree, then exclude
-        # the supervisor-owned fence directory from the destructive clean.
-        # A supervisor crash after clean must leave this generation durable.
-        persisted_generation = await asyncio.to_thread(next_generation, worktree)
-        new_generation = max(persisted_generation, generation or 0)
-        await asyncio.to_thread(write_generation, worktree, new_generation)
-        for op in ("rebase", "merge", "cherry-pick"):
-            await self._git(worktree, op, "--abort", check=False)
+
+        salvage_generation = read_generation(worktree) or generation or 1
+        clean = False
+        status_known = False
+        try:
+            await self._verify_worktree_identity(spec)
+            status = await self._git(
+                worktree,
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+                "--ignored=matching",
+                check=False,
+            )
+            status_known = status.returncode == 0
+            clean = status_known and all(
+                _status_line_is_fence(line) for line in status.stdout.splitlines()
+            )
+        except Exception:
+            # An identity or status failure cannot authorize destructive recovery.
+            status_known = False
+
+        async def defer_recovery(status_known: bool, *, reason: str | None = None) -> None:
+            salvage_ref = (
+                Path("salvage")
+                / _safe_task_id(spec["task_id"])
+                / str(salvage_generation)
+                / "workspace.diff"
+            ).as_posix()
+            try:
+                preview_ref = await self._salvage_worktree(
+                    spec, generation=salvage_generation
+                )
+                if isinstance(preview_ref, str):
+                    salvage_ref = preview_ref
+            except Exception:
+                # A failed identity/status/salvage attempt still produces an
+                # incomplete diagnostic and must never authorize destructive recovery.
+                pass
+
+            salvage_directory = self._session_dir.resolve() / Path(salvage_ref).parent
+            metadata_path = salvage_directory / "salvage.json"
+            try:
+                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, UnicodeDecodeError):
+                metadata = {}
+            if not isinstance(metadata, dict):
+                metadata = {}
+            metadata["complete_work_retained"] = False
+            metadata["worktree_path"] = spec["worktree_path"]
+            metadata.setdefault("task_id", spec["task_id"])
+            metadata.setdefault("generation", salvage_generation)
+            try:
+                diff = (salvage_directory / "workspace.diff").read_bytes()
+            except OSError:
+                diff = b""
+            await asyncio.to_thread(
+                _write_salvage_artifacts, salvage_directory, diff, metadata
+            )
+            deferred_reason = reason or ("status_unknown" if not status_known else "dirty")
+            if deferred_reason in {
+                "head_unknown",
+                "unaccepted_commit",
+                "git_operation",
+                "history_unknown",
+                "unsafe_history",
+            }:
+                spec["_defer_cleanup"] = True
+                self._retain_salvage_ref(spec["task_id"], salvage_ref)
+            await self.emit(
+                "worktree_cleanup_deferred",
+                task_id=spec["task_id"],
+                path=spec["worktree_path"],
+                salvage_ref=salvage_ref,
+                reason=deferred_reason,
+            )
+            raise WorktreeRecoveryError(
+                f"worktree recovery deferred ({deferred_reason}); changes left in {worktree}"
+            )
+
+        history_reason = await self._worktree_history_guard(
+            repo, worktree, spec["branch"], spec["base_commit"],
+            base_is_published=bool(spec.get("_base_is_published", True)),
+        )
+        if history_reason:
+            await defer_recovery(status_known, reason=history_reason)
+
+        if not status_known or not clean:
+            await defer_recovery(status_known)
+
+        # Invalidate before quiescing writers so cooperative helpers cannot
+        # publish through the old generation while they are being terminated.
+        # next_generation advances the durable fence; preserve a newer caller
+        # generation as well. A failed fence write always fails closed.
+        try:
+            persisted_generation = await asyncio.to_thread(next_generation, worktree)
+            new_generation = max(persisted_generation, generation or 0)
+            await asyncio.to_thread(write_generation, worktree, new_generation)
+        except (OSError, RuntimeError, ValueError):
+            await defer_recovery(False, reason="status_unknown")
+
+        quiescent = True
+        handle = self._handles.get(spec["task_id"])
+        if handle is not None and handle.proc is not None:
+            # The task's worker owns a process group and can write anywhere in
+            # its worktree; kill and reap it before the cwd-based descendant sweep.
+            await _kill_worker(handle.proc)
+            try:
+                await asyncio.wait_for(handle.proc.wait(), WORKER_EXIT_WAIT_S)
+            except (TimeoutError, ProcessLookupError, OSError):
+                quiescent = False
+
+        # The sweep catches detached helpers with cwd inside this worktree. On
+        # Linux it uses /proc; it cannot discover writers whose cwd is elsewhere,
+        # and on platforms without /proc its coverage is unavailable. Preserve
+        # unrelated warm-pool workers: their idle cwd may still be this tree.
+        pooled_pgids = frozenset(
+            entry.proc.pid
+            for entry in self._pool
+            if entry.proc.returncode is None
+            and (handle is None or handle.proc is None or entry.proc.pid != handle.proc.pid)
+        )
+        try:
+            await asyncio.to_thread(_kill_worktree_process_groups, worktree, pooled_pgids)
+        except Exception:
+            quiescent = False
+
+        # The sweep sends SIGKILL but does not itself wait for detached groups
+        # to exit. On Linux, poll the same cwd-based process set until gone so
+        # the final status check follows actual quiescence, not just signal send.
+        # Outside /proc systems the sweep is best-effort only, so fail closed.
+        def worktree_processes_remain() -> bool | None:
+            if os.name != "posix":
+                return None
+            proc_root = Path("/proc")
+            try:
+                entries = tuple(proc_root.iterdir())
+            except OSError:
+                return None
+            own_group = os.getpgrp()
+            for entry in entries:
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    pid = int(entry.name)
+                    cwd = Path(os.readlink(entry / "cwd")).resolve()
+                    if cwd != worktree and not cwd.is_relative_to(worktree):
+                        continue
+                    pgid = os.getpgid(pid)
+                except (FileNotFoundError, PermissionError, OSError, ValueError):
+                    continue
+                if pgid != own_group and pgid not in pooled_pgids:
+                    return True
+            return False
+
+        if quiescent:
+            deadline = asyncio.get_running_loop().time() + WORKER_EXIT_WAIT_S
+            while True:
+                try:
+                    remaining_writers = await asyncio.to_thread(worktree_processes_remain)
+                except Exception:
+                    remaining_writers = None
+                if remaining_writers is None:
+                    quiescent = False
+                    break
+                if not remaining_writers:
+                    break
+                if asyncio.get_running_loop().time() >= deadline:
+                    quiescent = False
+                    break
+                await asyncio.sleep(0.01)
+
+        # Never abort an operator-owned Git operation. Recheck after quiescing
+        # writers and defer before the final status gate/reset if one is active.
+        history_reason = await self._worktree_history_guard(
+            repo, worktree, spec["branch"], spec["base_commit"],
+            base_is_published=bool(spec.get("_base_is_published", True)),
+        )
+        if history_reason:
+            await defer_recovery(status_known and quiescent, reason=history_reason)
+
+        final_status_known = False
+        final_clean = False
+        try:
+            await self._verify_worktree_identity(spec)
+            final_status = await self._git(
+                worktree,
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+                "--ignored=matching",
+                check=False,
+            )
+            final_status_known = final_status.returncode == 0
+            final_clean = final_status_known and all(
+                _status_line_is_fence(line) for line in final_status.stdout.splitlines()
+            )
+        except Exception:
+            # Identity/status failure after quiescence cannot authorize reset.
+            final_status_known = False
+
+        if not final_status_known or not final_clean or not quiescent:
+            await defer_recovery(final_status_known and quiescent)
+
+        # Revalidate history after the final status and immediately before
+        # reset. Any HEAD/ref commit explicitly proven to be on main is safe,
+        # even when it is not byte-for-byte equal to the original base.
+        history_reason = await self._worktree_history_guard(
+            repo, worktree, spec["branch"], spec["base_commit"],
+            base_is_published=bool(spec.get("_base_is_published", True)),
+        )
+        if history_reason:
+            await defer_recovery(final_status_known and quiescent, reason=history_reason)
+
+        # The final identity/status/history checks above are deliberately after
+        # writer quiescence and immediately precede the destructive reset/clean.
         for args in (
             ("reset", "--hard", spec["base_commit"]),
             ("clean", "-fd", "-e", ".cambium/"),
@@ -4501,8 +5234,8 @@ class _Runtime:
         """Remove a terminal task's worker worktree and branch.
 
         Ordinary failures retain dirty trees as evidence. Cancellation is the
-        explicit force path: no caller can safely consume partial edits after
-        the worker has lost ownership of its generation.
+        explicit force path: invalidate the generation before killing the worker,
+        then retain dirty worktrees in place as evidence.
         """
         task_id = spec["task_id"]
         repo = Path(spec["repo"]).resolve()
@@ -4512,7 +5245,6 @@ class _Runtime:
         deferred: list[tuple[dict[str, Any], bool]] = []
         try:
             async with self._worktree_lock:
-                await self._git(repo, "worktree", "prune", check=False)
                 listing = await self._git(repo, "worktree", "list", "--porcelain", check=False)
                 if listing.returncode != 0:
                     await self.emit(
@@ -4529,6 +5261,7 @@ class _Runtime:
                 )
                 if not registered:
                     return
+                await self._git(repo, "worktree", "prune", check=False)
                 if worktree == repo:
                     await self.emit(
                         "worktree_cleanup_deferred",
@@ -4560,18 +5293,96 @@ class _Runtime:
                 cleanup_generation = (
                     handle.generation if handle is not None else read_generation(worktree)
                 )
-                await self._salvage_worktree(
-                    spec,
-                    generation=cleanup_generation or 1,
-                    deferred_observers=deferred,
-                )
+                salvage_generation = cleanup_generation or 1
+                salvage_ref = None
+
+                async def defer_history(reason: str) -> None:
+                    spec["_defer_cleanup"] = True
+                    expected_ref = (
+                        Path("salvage")
+                        / _safe_task_id(task_id)
+                        / str(salvage_generation)
+                        / "workspace.diff"
+                    ).as_posix()
+                    retained_ref = expected_ref
+                    try:
+                        preview_ref = await self._salvage_worktree(
+                            spec,
+                            generation=salvage_generation,
+                            deferred_observers=deferred,
+                        )
+                        if isinstance(preview_ref, str):
+                            retained_ref = preview_ref
+                    except (
+                        OSError,
+                        RuntimeError,
+                        TypeError,
+                        ValueError,
+                        subprocess.SubprocessError,
+                    ):
+                        pass
+                    self._retain_salvage_ref(task_id, retained_ref)
+                    salvage_directory = self._session_dir.resolve() / Path(retained_ref).parent
+                    metadata_path = salvage_directory / "salvage.json"
+                    try:
+                        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError, UnicodeDecodeError):
+                        metadata = {}
+                    if not isinstance(metadata, dict):
+                        metadata = {}
+                    metadata["complete_work_retained"] = False
+                    metadata["worktree_path"] = spec["worktree_path"]
+                    metadata.setdefault("task_id", task_id)
+                    metadata.setdefault("generation", salvage_generation)
+                    try:
+                        preview = (salvage_directory / "workspace.diff").read_bytes()
+                    except OSError:
+                        preview = b""
+                    await asyncio.to_thread(
+                        _write_salvage_artifacts, salvage_directory, preview, metadata
+                    )
+                    await self.emit(
+                        "worktree_cleanup_deferred",
+                        task_id=task_id,
+                        path=spec["worktree_path"],
+                        salvage_ref=retained_ref,
+                        reason=reason,
+                        _deferred_observers=deferred,
+                    )
+
+                if not force:
+                    history_reason = await self._worktree_history_guard(
+                        repo,
+                        worktree,
+                        branch,
+                        spec["base_commit"],
+                        base_is_published=bool(spec.get("_base_is_published", True)),
+                    )
+                    if history_reason:
+                        await defer_history(history_reason)
+                        return
+                    salvage_ref = await self._salvage_worktree(
+                        spec,
+                        generation=salvage_generation,
+                        deferred_observers=deferred,
+                    )
+                    history_reason = await self._worktree_history_guard(
+                        repo,
+                        worktree,
+                        branch,
+                        spec["base_commit"],
+                        base_is_published=bool(spec.get("_base_is_published", True)),
+                    )
+                    if history_reason:
+                        await defer_history(history_reason)
+                        return
+
                 generation_invalidated = False
                 if force:
                     try:
-                        # Cancellation has no useful evidence contract. Move
-                        # the durable fence first, before killing descendants
-                        # or deleting anything, so a detached child that wins
-                        # a process-group race cannot write with its old token.
+                        # Cancellation invalidates the durable fence before
+                        # killing descendants, so a detached child that wins a
+                        # process-group race cannot write with its old token.
                         await asyncio.to_thread(next_generation, worktree)
                         generation_invalidated = True
                     except (OSError, RuntimeError, ValueError):
@@ -4584,9 +5395,11 @@ class _Runtime:
                         return
                 if handle is not None and handle.proc is not None:
                     await _kill_worker(handle.proc)
+                    # SIGKILL was sent above; reap the owned worker before
+                    # any history decision or worktree cleanup can proceed.
                     try:
-                        await asyncio.wait_for(handle.proc.wait(), WORKER_EXIT_WAIT_S)
-                    except (TimeoutError, ProcessLookupError):
+                        await handle.proc.wait()
+                    except (ProcessLookupError, OSError):
                         pass
                 # Pooled workers keep their cwd inside their finished
                 # worktree; killing them here would silently disable reuse
@@ -4612,6 +5425,68 @@ class _Runtime:
                     )
                     return
                 status_lines = status.stdout.splitlines()
+                dirty_paths = [
+                    line for line in status_lines if not _status_line_is_fence(line)
+                ]
+                if force and dirty_paths:
+                    expected_salvage_ref = (
+                        Path("salvage")
+                        / _safe_task_id(task_id)
+                        / str(salvage_generation)
+                        / "workspace.diff"
+                    ).as_posix()
+                    try:
+                        salvage_ref = await self._salvage_worktree(
+                            spec,
+                            generation=salvage_generation,
+                            deferred_observers=deferred,
+                        )
+                        if not isinstance(salvage_ref, str):
+                            salvage_ref = expected_salvage_ref
+                        salvage_directory = self._session_dir.resolve() / Path(salvage_ref).parent
+                        metadata_path = salvage_directory / "salvage.json"
+                        try:
+                            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                        except (OSError, ValueError, UnicodeDecodeError):
+                            metadata = {}
+                        if not isinstance(metadata, dict):
+                            metadata = {}
+                        metadata["complete_work_retained"] = False
+                        metadata["worktree_path"] = spec["worktree_path"]
+                        metadata.setdefault("task_id", task_id)
+                        metadata.setdefault("generation", salvage_generation)
+                        try:
+                            diff = (salvage_directory / "workspace.diff").read_bytes()
+                        except OSError:
+                            diff = b""
+                        await asyncio.to_thread(
+                            _write_salvage_artifacts, salvage_directory, diff, metadata
+                        )
+                    except (
+                        OSError,
+                        RuntimeError,
+                        TypeError,
+                        ValueError,
+                        subprocess.SubprocessError,
+                    ):
+                        await self.emit(
+                            "worktree_cleanup_deferred",
+                            task_id=task_id,
+                            path=spec["worktree_path"],
+                            salvage_ref=expected_salvage_ref,
+                            reason="salvage_failed",
+                            _deferred_observers=deferred,
+                        )
+                        return
+                    await self.emit(
+                        "worktree_cleanup_deferred",
+                        task_id=task_id,
+                        path=spec["worktree_path"],
+                        salvage_ref=salvage_ref,
+                        reason="dirty",
+                        _deferred_observers=deferred,
+                    )
+                    return
                 if not force and (
                     spec.get("_defer_cleanup") is True
                     or any(not _status_line_is_fence(line) for line in status_lines)
@@ -4623,7 +5498,15 @@ class _Runtime:
                         _deferred_observers=deferred,
                     )
                     return
-
+                # Writers are quiescent and the tree is clean; validate history
+                # again immediately before advancing its fence or removing it.
+                history_reason = await self._worktree_history_guard(
+                    repo, worktree, branch, spec["base_commit"],
+                    base_is_published=bool(spec.get("_base_is_published", True)),
+                )
+                if history_reason:
+                    await defer_history(history_reason)
+                    return
                 if not generation_invalidated:
                     try:
                         # Invalidate the durable token while the tree is still
@@ -4660,6 +5543,26 @@ class _Runtime:
                     )
                     return
                 if branch != "main":
+                    history_reason = await self._worktree_history_guard(
+                        repo, worktree, branch, spec["base_commit"],
+                        base_is_published=bool(spec.get("_base_is_published", True)),
+                    )
+                    if history_reason:
+                        restored = await self._git(
+                            repo, "worktree", "add", str(worktree), branch, check=False
+                        )
+                        if restored.returncode != 0:
+                            restored = await self._git(
+                                repo,
+                                "worktree",
+                                "add",
+                                "--detach",
+                                str(worktree),
+                                branch,
+                                check=False,
+                            )
+                        await defer_history(history_reason)
+                        return
                     deleted = await self._git(repo, "branch", "-D", branch, check=False)
                     if deleted.returncode != 0:
                         restored = await self._git(
@@ -9402,14 +10305,96 @@ class _Runtime:
             if not integration_head:
                 raise RuntimeError("no refs/heads/main to seed resolver staging")
             spec["base_commit"] = integration_head
-            await self._salvage_worktree(
-                spec,
-                generation=read_generation(worktree) or 1,
+            salvage_generation = read_generation(worktree) or 1
+            identity_verified = False
+            status_known = False
+            dirty = False
+            try:
+                await self._verify_worktree_identity(spec)
+                identity_verified = True
+                status = await self._git(
+                    worktree,
+                    "status",
+                    "--porcelain=v1",
+                    "--untracked-files=all",
+                    "--ignored=matching",
+                    check=False,
+                )
+                status_known = status.returncode == 0
+                dirty = status_known and any(
+                    not _status_line_is_fence(line) for line in status.stdout.splitlines()
+                )
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                status_known = False
+
+            history_reason = await self._worktree_history_guard(
+                repo, worktree, spec["branch"], spec["base_commit"],
+                base_is_published=bool(spec.get("_base_is_published", True)),
             )
+            if history_reason:
+                status_known = False
+                dirty = False
+            if not status_known or dirty:
+                salvage_ref = (
+                    Path("salvage")
+                    / _safe_task_id(spec["task_id"])
+                    / str(salvage_generation)
+                    / "workspace.diff"
+                ).as_posix()
+                if identity_verified:
+                    try:
+                        preview_ref = await self._salvage_worktree(
+                            spec, generation=salvage_generation
+                        )
+                        if isinstance(preview_ref, str):
+                            salvage_ref = preview_ref
+                    except Exception:
+                        pass
+                salvage_directory = self._session_dir.resolve() / Path(salvage_ref).parent
+                try:
+                    metadata = json.loads(
+                        (salvage_directory / "salvage.json").read_text(encoding="utf-8")
+                    )
+                except (OSError, ValueError, UnicodeDecodeError):
+                    metadata = {}
+                if not isinstance(metadata, dict):
+                    metadata = {}
+                metadata["complete_work_retained"] = False
+                metadata["worktree_path"] = spec["worktree_path"]
+                metadata.setdefault("task_id", spec["task_id"])
+                metadata.setdefault("generation", salvage_generation)
+                try:
+                    diff = (salvage_directory / "workspace.diff").read_bytes()
+                except OSError:
+                    diff = b""
+                await asyncio.to_thread(
+                    _write_salvage_artifacts, salvage_directory, diff, metadata
+                )
+                reason = history_reason or ("dirty" if status_known else "status_unknown")
+                await self.emit(
+                    "worktree_cleanup_deferred",
+                    task_id=spec["task_id"],
+                    path=spec["worktree_path"],
+                    salvage_ref=salvage_ref,
+                    reason=reason,
+                )
+                raise WorktreeRecoveryError(
+                    f"resolver worktree reseed deferred ({reason}); changes left in {worktree}"
+                )
+
             reset = await self._git(worktree, "reset", "--hard", integration_head, check=False)
             if reset.returncode != 0:
                 raise RuntimeError(
                     f"resolver worktree reset failed: {(reset.stderr + reset.stdout).strip()[:512]}"
+                )
+            history_reason = await self._worktree_history_guard(
+                repo, worktree, spec["branch"], spec["base_commit"],
+                base_is_published=bool(spec.get("_base_is_published", True)),
+            )
+            if history_reason:
+                raise WorktreeRecoveryError(
+                    f"resolver worktree reseed deferred ({history_reason}); "
+                    f"changes left in {worktree}"
                 )
             clean = await self._git(worktree, "clean", "-fd", "-e", ".cambium/", check=False)
             if clean.returncode != 0:
@@ -9762,11 +10747,18 @@ class _Runtime:
         merge_failed = False
         staging_tip: str | None = None
         parent_head: str | None = None
+        source_head: str | None = None
+        branch_ref = branch if branch.startswith("refs/") else f"refs/heads/{branch}"
         try:
             async with self._merge_lock:
                 integrity = await self._worker_success_integrity(parent_spec, parent_worktree)
                 if integrity is not None:
                     raise RuntimeError(f"parent integration precondition failed: {integrity}")
+                source_head = await self._git_stdout(
+                    repo, "rev-parse", "--verify", f"{branch_ref}^{{commit}}", check=False
+                )
+                if source_head is None:
+                    raise RuntimeError("child source branch has no commit to integrate")
                 parent_head = await self._git_stdout(
                     parent_worktree,
                     "rev-parse",
@@ -9783,6 +10775,11 @@ class _Runtime:
                 if hasattr(seq, "ensure_staging_clean"):
                     await asyncio.to_thread(seq.ensure_staging_clean, repo)
                     await self._flush_sequencer_events(seq, deferred_observers=deferred)
+                current_source_head = await self._git_stdout(
+                    repo, "rev-parse", "--verify", f"{branch_ref}^{{commit}}", check=False
+                )
+                if current_source_head != source_head:
+                    raise RuntimeError("child source branch changed during integration staging")
                 await self.emit(
                     "child_integration_prepared",
                     task_id=task_id,
@@ -9821,6 +10818,13 @@ class _Runtime:
                 integrity = await self._worker_success_integrity(parent_spec, parent_worktree)
                 if integrity is not None:
                     raise RuntimeError(f"parent integration postcondition failed: {integrity}")
+                current_source_head = await self._git_stdout(
+                    repo, "rev-parse", "--verify", f"{branch_ref}^{{commit}}", check=False
+                )
+                if current_source_head != source_head:
+                    raise RuntimeError(
+                        "child source branch changed before integration was accepted"
+                    )
                 await self.emit(
                     "child_integrated",
                     task_id=task_id,
@@ -9830,6 +10834,7 @@ class _Runtime:
                     repo=str(repo),
                     parent_branch=parent_spec["branch"],
                     child_branch=branch,
+                    source_head=source_head,
                     generation=handle.generation,
                     recovered=False,
                     _deferred_observers=deferred,
@@ -9942,6 +10947,8 @@ class _Runtime:
         merge_failed = False
         staging_tip: str | None = None
         current_main: str | None = None
+        source_head: str | None = None
+        branch_ref = branch if branch.startswith("refs/") else f"refs/heads/{branch}"
         self._merge_conflicts.pop(task_id, None)
         try:
             async with self._merge_lock:  # Unio single-writer: serialized merges
@@ -9950,6 +10957,11 @@ class _Runtime:
                 )
                 if not current_main:
                     raise RuntimeError("no refs/heads/main to publish onto")
+                source_head = await self._git_stdout(
+                    repo, "rev-parse", "--verify", f"{branch_ref}^{{commit}}", check=False
+                )
+                if source_head is None:
+                    raise RuntimeError("task source branch has no commit to publish")
                 if spec.get("_resolver_child"):
                     parent_task_id = spec.get("parent_task_id")
                     parent_spec = (
@@ -9999,9 +11011,19 @@ class _Runtime:
                 if hasattr(seq, "ensure_staging_clean") and not spec.get("_resolver_child"):
                     await asyncio.to_thread(seq.ensure_staging_clean, repo)
                     await self._flush_sequencer_events(seq, deferred_observers=deferred)
+                source_head_before_publish = await self._git_stdout(
+                    repo, "rev-parse", "--verify", f"{branch_ref}^{{commit}}", check=False
+                )
+                if source_head_before_publish != source_head:
+                    raise RuntimeError("task source branch changed during publication staging")
                 primary_snapshot = await self._snapshot_primary_worktree(repo)
                 await asyncio.to_thread(seq.publish_merge, repo, staging_tip, current_main)
                 ref_published = True
+                source_head_after_publish = await self._git_stdout(
+                    repo, "rev-parse", "--verify", f"{branch_ref}^{{commit}}", check=False
+                )
+                if source_head_after_publish != source_head:
+                    raise RuntimeError("task source branch changed before publication was accepted")
                 await self.emit(
                     "merge_committed",
                     task_id=task_id,
@@ -10009,6 +11031,7 @@ class _Runtime:
                     new=staging_tip,
                     repo=str(repo),
                     branch=branch,
+                    source_head=source_head,
                     generation=handle.generation,
                     _deferred_observers=deferred,
                 )
