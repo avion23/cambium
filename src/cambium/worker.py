@@ -1020,27 +1020,75 @@ def git(*args: str, cwd: str | Path | None = None) -> tuple[int, str, str]:
 
 
 def _workspace_hash(worktree: Path | str | None) -> str | None:
-    """Hash the exact tracked workspace diff used for checkpoint reuse."""
+    """Return a versioned identity for all non-ignored workspace content."""
     if worktree is None:
         return None
-    try:
-        proc = subprocess.run(
-            [
-                "git",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "diff",
-                "HEAD",
-                "--no-ext-diff",
-                "--no-color",
-            ],
-            cwd=worktree,
-            capture_output=True,
-            env=scrub_environment(),
-        )
-    except OSError:
+
+    def git_bytes(*args: str) -> bytes | None:
+        try:
+            proc = subprocess.run(
+                ["git", "-c", "core.hooksPath=/dev/null", *args],
+                cwd=worktree,
+                capture_output=True,
+                env=scrub_environment(),
+            )
+        except OSError:
+            return None
+        return proc.stdout if proc.returncode == 0 else None
+
+    head = git_bytes("rev-parse", "--verify", "HEAD")
+    diff = git_bytes(
+        "diff", "HEAD", "--no-ext-diff", "--no-color", "--binary", "--full-index"
+    )
+    untracked = git_bytes("ls-files", "--others", "--exclude-standard", "-z")
+    if head is None or diff is None or untracked is None:
         return None
-    return _sha256_hex(proc.stdout) if proc.returncode == 0 else None
+    head = head.strip()
+    if len(head) not in {40, 64} or any(byte not in b"0123456789abcdefABCDEF" for byte in head):
+        return None
+
+    paths = untracked.split(b"\0")
+    if paths[-1:] == [b""]:
+        paths.pop()
+    paths = sorted(set(paths))
+    if any(not path for path in paths):
+        return None
+
+    digest = hashlib.sha256()
+
+    def add_field(value: bytes) -> None:
+        digest.update(len(value).to_bytes(8, "big"))
+        digest.update(value)
+
+    add_field(b"cambium-workspace-v2")
+    add_field(head)
+    add_field(diff)
+    for raw_path in paths:
+        path = Path(worktree) / os.fsdecode(raw_path)
+        try:
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode):
+                file_type = b"regular"
+                content = hashlib.sha256()
+                with path.open("rb") as stream:
+                    while chunk := stream.read(1024 * 1024):
+                        content.update(chunk)
+                identity = content.digest()
+            elif stat.S_ISLNK(info.st_mode):
+                file_type = b"symlink"
+                identity = hashlib.sha256(os.fsencode(os.readlink(path))).digest()
+            else:
+                # Git's untracked-path listing should contain files, not special
+                # filesystem objects. Fail closed rather than claim an identity.
+                return None
+        except (OSError, ValueError):
+            return None
+        add_field(raw_path)
+        add_field(file_type)
+        add_field(stat.S_IMODE(info.st_mode).to_bytes(4, "big"))
+        add_field(info.st_size.to_bytes(8, "big"))
+        add_field(identity)
+    return digest.hexdigest()
 
 
 def _fenced_git(

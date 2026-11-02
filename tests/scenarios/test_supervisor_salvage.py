@@ -11,6 +11,7 @@ from cambium.fencing import read_generation, write_generation
 from cambium.redact import Redactor
 from cambium.store import EventStore
 from cambium.supervisor import MAX_SALVAGE_BYTES, TaskResult, WorktreeRecoveryError, _Runtime
+from cambium.worker import _workspace_hash
 
 
 @pytest.mark.parametrize("force", [False, True])
@@ -262,6 +263,82 @@ def _dirty_worktree(tmp_path):
         untracked_credential,
         large_content,
     )
+
+
+def _write_turn_checkpoint(session, spec, workspace_hash):
+    checkpoint_dir = session / ".cambium" / "checkpoints" / spec["task_id"]
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint = checkpoint_dir / "turn-003.json"
+    checkpoint.write_text(
+        json.dumps({"turn": 3, "workspace_hash": workspace_hash}), encoding="utf-8"
+    )
+    return checkpoint
+
+
+def test_workspace_checkpoint_resumes_when_identity_is_unchanged(tmp_path):
+    _repo, session, worktree, _base, spec, *_details = _dirty_worktree(tmp_path)
+    workspace_hash = _workspace_hash(worktree)
+    assert workspace_hash is not None
+    _write_turn_checkpoint(session, spec, workspace_hash)
+    runtime = _Runtime(session, None, redactor=Redactor())
+
+    resume = asyncio.run(runtime._checkpoint_resume_payload(spec))
+
+    assert resume is not None
+    assert resume["epoch"] == 3
+    assert resume["checkpoint_ref"].endswith("turn-003.json")
+
+
+def test_changed_head_refuses_resume_and_recovery_preserves_work(tmp_path):
+    _repo, session, worktree, base_commit, spec, *_details = _dirty_worktree(tmp_path)
+    _git(worktree, "reset", "--hard", base_commit)
+    _git(worktree, "clean", "-fd")
+    before_hash = _workspace_hash(worktree)
+    assert before_hash is not None
+    _write_turn_checkpoint(session, spec, before_hash)
+    task_file = worktree / "task-only.bin"
+    task_bytes = b"unaccepted changed HEAD\x00\xff"
+    task_file.write_bytes(task_bytes)
+    _git(worktree, "add", "task-only.bin")
+    _git(worktree, "commit", "-m", "unaccepted task work")
+    changed_head = _git(worktree, "rev-parse", "HEAD")
+    runtime = _Runtime(session, None, redactor=Redactor())
+
+    assert asyncio.run(runtime._checkpoint_resume_payload(spec)) is None
+    with pytest.raises(WorktreeRecoveryError, match="unaccepted_commit"):
+        asyncio.run(runtime._recover_worktree(spec, generation=1))
+
+    assert _git(worktree, "rev-parse", "HEAD") == changed_head
+    assert task_file.read_bytes() == task_bytes
+
+
+@pytest.mark.parametrize("change", ["modify", "remove"])
+def test_untracked_workspace_changes_refuse_checkpoint_resume(tmp_path, change):
+    _repo, session, worktree, _base, spec, *_details = _dirty_worktree(tmp_path)
+    untracked = worktree / "untracked.bin"
+    workspace_hash = _workspace_hash(worktree)
+    assert workspace_hash is not None
+    _write_turn_checkpoint(session, spec, workspace_hash)
+    if change == "modify":
+        untracked.write_bytes(b"changed same file path\x00\xfe")
+    else:
+        untracked.unlink()
+    runtime = _Runtime(session, None, redactor=Redactor())
+
+    assert asyncio.run(runtime._checkpoint_resume_payload(spec)) is None
+
+
+def test_same_path_binary_content_change_changes_workspace_identity(tmp_path):
+    _repo, _session, worktree, _base, _spec, *_details = _dirty_worktree(tmp_path)
+    binary = worktree / "untracked.bin"
+    first = _workspace_hash(worktree)
+    assert first is not None
+
+    binary.write_bytes(b"different binary bytes at same path\x00\xff")
+
+    second = _workspace_hash(worktree)
+    assert second is not None
+    assert second != first
 
 
 @pytest.mark.parametrize("cleanup", ["recovery", "cancellation"])
