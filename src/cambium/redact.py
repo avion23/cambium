@@ -901,6 +901,10 @@ def _context_edits(text: str, replacement: str) -> list[tuple[int, int, str]]:
             stop_chars = _VALUE_STOP_CHARS
 
         if text[value_start] in _DELIMITED_VALUE_ENDS:
+            if not relevant:
+                position = value_start + 1
+                field_chain = False
+                continue
             value_end = _delimited_value_end(text, value_start)
         elif cookie_field:
             value_end = _record_stop(text, value_start, stop_chars)
