@@ -472,11 +472,10 @@ def _interactive_wall_budget_s(
         throughput = min(hints)
     if throughput is None or throughput <= 0:
         # A fresh interactive session has no throughput hint and no observed
-        # history.  A multi-turn self-check or inspection task legitimately
-        # needs many tool turns on slow providers; the non-interactive 300s
-        # floor kills healthy work, so interactive turns get a generous
-        # default until measured evidence can refine it.
-        return DEFAULT_INTERACTIVE_WALL_BUDGET_S
+        # history.  Until measured evidence can refine it, an omitted
+        # interactive wall budget uses the same generous 18,000-second
+        # ceiling as a non-interactive turn rather than a shorter floor.
+        return DEFAULT_WALL_BUDGET_S
 
     # observed_output is float and the constant is int: max() is already float.
     estimated_output = max(DEFAULT_INTERACTIVE_ESTIMATED_OUTPUT_TOKENS, observed_output)

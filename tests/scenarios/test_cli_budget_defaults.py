@@ -50,3 +50,40 @@ def test_cli_budget_zero_is_forwarded_and_omitted_values_use_defaults(monkeypatc
         oneshot.DEFAULT_MAX_TOKENS,
         oneshot.DEFAULT_MAX_TURNS,
     )
+
+
+def _interactive_budget(config: oneshot.OneShotConfig, tmp_path: Any) -> float:
+    provider = SimpleNamespace(
+        name="provider",
+        interactive_wall_budget_s=None,
+        throughput_hint_tps=0.0,
+    )
+    return oneshot._interactive_wall_budget_s(
+        config,
+        [provider],
+        session_dir=tmp_path,
+    )
+
+
+def test_interactive_omitted_budget_uses_default_wall_budget(tmp_path: Any) -> None:
+    config = oneshot.OneShotConfig(interactive=True)
+    assert _interactive_budget(config, tmp_path) == oneshot.DEFAULT_WALL_BUDGET_S
+    assert oneshot.DEFAULT_WALL_BUDGET_S == 18_000.0
+
+
+def test_interactive_explicit_budgets_win(tmp_path: Any) -> None:
+    explicit_interactive = oneshot.OneShotConfig(
+        interactive=True,
+        interactive_wall_budget_s=1_234.0,
+    )
+    assert _interactive_budget(explicit_interactive, tmp_path) == 1_234.0
+
+    explicit_wall = oneshot.OneShotConfig(interactive=True, max_wall_s=999.0)
+    assert _interactive_budget(explicit_wall, tmp_path) == 999.0
+
+    both = oneshot.OneShotConfig(
+        interactive=True,
+        max_wall_s=999.0,
+        interactive_wall_budget_s=1_234.0,
+    )
+    assert _interactive_budget(both, tmp_path) == 999.0
