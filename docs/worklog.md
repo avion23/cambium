@@ -6,6 +6,11 @@ The queue is local operational state and is intentionally Git-ignored. Keep it
 on disk for coordination, but do not commit its private notes, machine addresses,
 session references, or raw execution evidence. Publish sanitized findings in the
 owning documentation instead; a fresh checkout creates its own local queue.
+
+Repository history was purged on 2026-11-03. Pre-purge clones and recovery copies
+can still contain private data: do not merge or push their old histories back.
+Use a clean checkout and reapply only the needed source patches. Preserved old
+sessions may need explicit reconciliation because their commit IDs changed.
 It is the coordination record, not a status report: edit it while you work, not
 only at the end.
 
