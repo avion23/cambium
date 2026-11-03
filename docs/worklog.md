@@ -1,6 +1,11 @@
 # worklog.csv
 
 `worklog.csv` at the repository root is the shared queue of solvable work items.
+
+The queue is local operational state and is intentionally Git-ignored. Keep it
+on disk for coordination, but do not commit its private notes, machine addresses,
+session references, or raw execution evidence. Publish sanitized findings in the
+owning documentation instead; a fresh checkout creates its own local queue.
 It is the coordination record, not a status report: edit it while you work, not
 only at the end.
 

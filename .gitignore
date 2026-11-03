@@ -57,6 +57,7 @@ htmlcov/
 /optimized/
 /reports/
 /scorecard.png
+/worklog.csv
 
 # Session-derived candidates are local; only explicit synthetic fixture splits ship
 /src/cambium/modules/example/datasets/transcript_candidates.jsonl
@@ -66,8 +67,8 @@ htmlcov/
 !/src/cambium/modules/should_review/datasets/canaries.jsonl
 !/src/cambium/modules/should_review/datasets/meta.json
 
-# GitHub workflow files are intentionally not tracked in this repository
-/.github/workflows/
+# GitHub automation and vendored agent tooling are intentionally local
+/.github/
 
 # Runtime logs and local databases (including SQLite sidecars)
 *.log
