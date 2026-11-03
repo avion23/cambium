@@ -198,11 +198,17 @@ Distinguish the storage objects:
 | Provider cache | Optional reuse of request processing, not durable agent memory |
 
 An automatically generated SituationFrame is a transient view, not new evidence.
-An explicit `inspect_state` call is different: its returned view is a recorded
-tool observation and remains in history and the raw tail. Checkpoint cleanup
-removes only the generated loop-state frame; it must not delete similarly
-formatted tool results or user text. The same bounded renderer serves model and
-operator inspection without creating a second state store.
+The worker sends the full bounded frame on its first request (including after a
+resume) and the first request in each context epoch. Routine requests carry the
+compact loop-status suffix instead; it retains the live budget, turn, epoch,
+code-change, verification, progress and token-accounting constraints without
+accumulating generated frames in raw history. Frame provenance is attached only
+to requests that include the frame. An explicit `inspect_state` call is
+different: its returned view is a recorded tool observation and remains in
+history and the raw tail. Checkpoint cleanup removes only the generated
+loop-state frame; it must not delete similarly formatted tool results or user
+text. The same bounded renderer serves model and operator inspection without
+creating a second state store.
 
 A retained summary is not proof that a check passed. A passing check describes
 the code it ran against, not a later merged tree. The current runtime retains
