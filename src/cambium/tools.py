@@ -110,6 +110,7 @@ _PARALLEL_MUTATION_FLAGS = frozenset(
         "--init",
         "--install",
         "--install-types",
+        "--junit-xml",
         "--junitxml",
         "--json-report-file",
         "--out-dir",
