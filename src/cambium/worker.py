@@ -7188,6 +7188,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
             progress_detector.no_progress_actions = no_progress_actions
             outcome["no_progress_actions"] = no_progress_actions
             first_turn = turn_checkpoint["turn"] + 1
+            last_turn_checkpoint = turn_checkpoint["turn"]
             turn_checkpoint_resumed = True
             _append_resume_situation_events(
                 situation_events,

@@ -652,13 +652,30 @@ def test_repeated_invalid_summaries_pause_with_resumable_work(
             "rejection_feedback": None,
         },
     )
+    # A resumed fold can fail before making any agent call. It must update
+    # usage on the same completed-turn checkpoint, not invent a completed turn.
+    still_invalid = _SummaryFlushRouter(**{invalid_field: 2}, responses=[])
+    paused_again = asyncio.run(
+        _drive_loop(resumed_config, worktree, still_invalid, _FakeWriter())
+    )
+    assert paused_again["status"] == "suspended", paused_again
+    assert all(_is_summary_prompt(prompt) for prompt in still_invalid.prompts)
+    assert len(still_invalid.prompts) == 2
+    assert paused_again["turn"] == outcome["turn"]
+    assert paused_again["checkpoint_ref"] == outcome["checkpoint_ref"]
+    assert paused_again["usage"]["total_tokens"] == outcome["usage"]["total_tokens"] + 20
+    repeated_checkpoint = worker._load_turn_checkpoint(config, outcome["checkpoint_ref"])
+    assert repeated_checkpoint["turn"] == checkpoint["turn"]
+    assert repeated_checkpoint["transcript"] == checkpoint["transcript"]
+    assert repeated_checkpoint["usage"] == paused_again["usage"]
     resumed_router = _SummaryFlushRouter()
     resumed = asyncio.run(
         _drive_loop(resumed_config, worktree, resumed_router, _FakeWriter())
     )
     assert resumed["status"] == "succeeded", resumed
+    assert resumed["turn"] == outcome["turn"] + 1
     assert len(resumed_router.prompts) == 2  # One successful fold, then finish.
-    assert resumed["usage"]["total_tokens"] == outcome["usage"]["total_tokens"] + 20
+    assert resumed["usage"]["total_tokens"] == paused_again["usage"]["total_tokens"] + 20
     assert worker._workspace_hash(worktree) == identity
     # The rejected model-owned field never reaches durable summary state.
     assert not any(message["type"] == "context_checkpoint" for message in writer.messages())
