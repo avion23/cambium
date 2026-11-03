@@ -7,7 +7,7 @@
     "eval": "00bcf206a255fd9a52d3edb6cbe13cbefaa57f1c08af936145d99b198932aa1b",
     "canaries": "f7f6675b4fcf23495e4fc7a903feb3cba1794f4c58eba2c4e2eca097d5406ab5"
   },
-  "git_sha": "eb294903b1e66912557fcee7726e10f17f0e4bcd",
+  "git_sha": "3df3579dfe9f8b86c3e47b674bcc7652ad165a53",
   "date": "2026-11-03T16:24:13Z",
   "python": "3.14.7",
   "pytest": "9.1.1",
