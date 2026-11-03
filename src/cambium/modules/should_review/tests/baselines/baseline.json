@@ -7,8 +7,8 @@
     "eval": "00bcf206a255fd9a52d3edb6cbe13cbefaa57f1c08af936145d99b198932aa1b",
     "canaries": "f7f6675b4fcf23495e4fc7a903feb3cba1794f4c58eba2c4e2eca097d5406ab5"
   },
-  "git_sha": "42a8670a9f94a738869a693922b533bbaa74b02e",
-  "date": "2026-11-03T16:16:50Z",
+  "git_sha": "eb294903b1e66912557fcee7726e10f17f0e4bcd",
+  "date": "2026-11-03T16:24:13Z",
   "python": "3.14.7",
   "pytest": "9.1.1",
   "metric": {
@@ -50,21 +50,21 @@
   "tests": {
     "count": 10,
     "wall_seconds": {
-      "p50": 0.000639,
-      "p90": 0.002249,
-      "max": 0.002281
+      "p50": 0.000607,
+      "p90": 0.00226,
+      "max": 0.002309
     },
     "by_nodeid": {
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_evaluate_uses_review_metric": 0.000587,
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_preserves_should_review_context_rule": 0.000691,
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_wires_review_output": 0.001004,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_baseline_matches_exact_content_and_current_metrics": 0.002281,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_committed_splits_are_synthetic_and_follow_the_loader_contract": 0.002245,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_hand_chosen_labels_cover_clear_review_and_low_risk_behaviors": 0.001548,
-      "src/cambium/modules/should_review/tests/test_review_module.py::test_decompose_mirror_must_agree_with_review": 0.000546,
-      "src/cambium/modules/should_review/tests/test_review_module.py::test_each_fixture_has_explicit_synthetic_provenance_and_mirrored_labels": 0.000421,
-      "src/cambium/modules/should_review/tests/test_review_module.py::test_engine_tolerates_leading_separators": 0.00014,
-      "src/cambium/modules/should_review/tests/test_review_module.py::test_loader_maps_review_label_to_domain_decision": 0.00044
+      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_evaluate_uses_review_metric": 0.000622,
+      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_preserves_should_review_context_rule": 0.000589,
+      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_wires_review_output": 0.000877,
+      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_baseline_matches_exact_content_and_current_metrics": 0.002309,
+      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_committed_splits_are_synthetic_and_follow_the_loader_contract": 0.002255,
+      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_hand_chosen_labels_cover_clear_review_and_low_risk_behaviors": 0.001595,
+      "src/cambium/modules/should_review/tests/test_review_module.py::test_decompose_mirror_must_agree_with_review": 0.000593,
+      "src/cambium/modules/should_review/tests/test_review_module.py::test_each_fixture_has_explicit_synthetic_provenance_and_mirrored_labels": 0.000427,
+      "src/cambium/modules/should_review/tests/test_review_module.py::test_engine_tolerates_leading_separators": 0.000206,
+      "src/cambium/modules/should_review/tests/test_review_module.py::test_loader_maps_review_label_to_domain_decision": 0.000423
     }
   },
   "drift_thresholds": {
