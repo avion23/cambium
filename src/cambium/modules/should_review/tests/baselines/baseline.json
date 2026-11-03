@@ -1,116 +1,70 @@
 {
   "schema_version": 1,
   "module": "should_review",
-  "dataset_version": "2.0.0",
+  "dataset_version": "3.0.0",
   "split_digests": {
-    "train": "a37ee38cff6b47af8ef92711c61edbf9f738f688db70346f947680e298495127",
-    "eval": "00d9ba400082fd5ff246adec426b58f4fc9bc77397cc94f82d4f69ce72273137",
-    "canaries": "caa5ec8de48bea08647326a067cfe8795aa3402d24f75800783dec955cfe409d"
+    "train": "30253db1d3c93dbba3ca9a0c8522d7957433aa6a70e36ffd7a8e820cd0f6d418",
+    "eval": "00bcf206a255fd9a52d3edb6cbe13cbefaa57f1c08af936145d99b198932aa1b",
+    "canaries": "f7f6675b4fcf23495e4fc7a903feb3cba1794f4c58eba2c4e2eca097d5406ab5"
   },
-  "git_sha": "7c0bdc035e2572b92635f0b666a24e3c77dfcc75",
-  "date": "2026-09-03T20:06:20Z",
-  "python": "3.12.3",
+  "git_sha": "42a8670a9f94a738869a693922b533bbaa74b02e",
+  "date": "2026-11-03T16:16:50Z",
+  "python": "3.14.7",
   "pytest": "9.1.1",
   "metric": {
     "train": {
-      "mean": 0.35,
-      "std": 0.47697,
-      "count": 40
+      "mean": 1.0,
+      "std": 0.0,
+      "count": 6
     },
     "eval": {
-      "mean": 0.363636,
-      "std": 0.481046,
-      "count": 11
+      "mean": 1.0,
+      "std": 0.0,
+      "count": 4
     },
     "canaries": {
-      "mean": 0.5,
-      "std": 0.5,
-      "count": 6
+      "mean": 1.0,
+      "std": 0.0,
+      "count": 4
     }
   },
   "canaries": {
-    "total": 6,
+    "total": 4,
     "kinds_present": [
-      "ambiguous_calibration",
-      "must_review"
+      "credential_safety",
+      "destructive_data_change",
+      "incomplete_result",
+      "low_risk_control"
     ],
-    "taxonomy_coverage": 0.2,
-    "failed": 3
+    "taxonomy_coverage": 1.0,
+    "failed": 0
   },
   "dataset": {
-    "records": 57,
+    "records": 14,
     "duplicate_ids": 0,
     "cross_split_leaks": 0,
-    "label_true": 37,
-    "label_false": 20,
-    "canaries": 6
+    "label_true": 8,
+    "label_false": 6,
+    "canaries": 4
   },
   "tests": {
-    "count": 58,
+    "count": 10,
     "wall_seconds": {
-      "p50": 0.000959,
-      "p90": 0.005426,
-      "max": 0.376637
+      "p50": 0.000639,
+      "p90": 0.002249,
+      "max": 0.002281
     },
     "by_nodeid": {
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_applies_optional_context_default": 0.000555,
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_context_suppression": 0.000429,
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_decide_operation_requires_inputs_array": 0.00018,
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_decide_operation_returns_results_array": 0.000517,
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_evaluate_operation_returns_scores": 0.000565,
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_evaluate_record_input_error_emits_split_code": 0.00041,
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_evaluate_record_schema_error_emits_split_code": 0.000666,
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_handles_max_length_task": 0.000585,
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_handles_unicode_task": 0.000535,
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_output_is_deterministic": 0.000661,
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_rejects_duplicate_task_fields[{\"task\": \"Rename one function.\", \"context\": \"first\", \"context\": \"second\"}-context]": 0.000188,
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_rejects_duplicate_task_fields[{\"task\": \"Rename one function.\", \"context\": {\"note\": \"first\", \"note\": \"second\"}}-note]": 0.000195,
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_rejects_duplicate_task_fields[{\"task\": 42, \"task\": \"Rename one function.\"}-task]": 0.000204,
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_rejects_invalid_typed_input[payload0-unknown input field]": 0.000195,
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_rejects_invalid_typed_input[payload1-input.task is required]": 0.000185,
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_rejects_invalid_typed_input[payload2-input.task must be a string]": 0.000206,
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_rejects_invalid_typed_input[payload3-input.task must not be empty]": 0.000185,
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_rejects_invalid_typed_input[payload4-input.task must not be empty]": 0.000181,
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_rejects_invalid_typed_input[payload5-input.context must be a string]": 0.000234,
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_rejects_invalid_typed_input[payload6-input.context must be a string]": 0.000183,
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_rejects_unknown_operation": 0.00018,
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_returns_json_error_for_invalid_input_document[[]]": 0.000214,
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_returns_json_error_for_invalid_input_document[]": 0.000184,
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_returns_json_error_for_invalid_input_document[{\"task\": \"one\"} {\"task\": \"two\"}]": 0.000181,
-      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_returns_one_wire_object_and_no_diagnostics_on_success": 0.000855,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_baseline_anchors_metadata_and_content": 0.000504,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_canaries_excluded_from_train_and_eval": 0.001843,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_canary_flag_filtered_from_train_file": 0.000494,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_cross_split_collision_rejected": 0.000801,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_dataset_version_defaults_when_meta_missing": 0.000765,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_dataset_version_read_from_meta": 0.000844,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_duplicate_ids_rejected": 0.000485,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_evaluate_split_async_inside_event_loop": 0.001727,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_evaluate_split_reports_mean_std_count": 0.004761,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_invalid_meta_rejected_by_load_and_load_split": 0.000582,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_load_all_bundle": 0.002379,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_meta_directory_rejected_by_load_and_load_split": 0.000554,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_meta_json_non_object_rejected": 0.000896,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_metadata_deletion_race_cannot_disable_version_validation[load]": 0.000702,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_metadata_deletion_race_cannot_disable_version_validation[load_split]": 0.000628,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_missing_id_rejected_in_split_file": 0.000414,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_missing_split_files_are_rejected": 0.001291,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_non_finite_meta_json_constants_rejected[-Infinity]": 0.001052,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_non_finite_meta_json_constants_rejected[Infinity]": 0.000945,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_non_finite_meta_json_constants_rejected[NaN]": 0.001071,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_rule_engine_smoke_on_transcript_dataset": 0.007344,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_schema_version_mismatch_rejected": 0.001042,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_split_loads_return_expected_counts": 0.002011,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_split_record_version_drift_rejected_by_loader": 0.001159,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_split_record_versions_match_meta": 0.001013,
-      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_validation_errors_report_actual_file": 0.000438,
-      "src/cambium/modules/should_review/tests/test_review_module.py::test_dataset_is_loadable_and_schema_valid": 0.002459,
-      "src/cambium/modules/should_review/tests/test_review_module.py::test_decompose_mirror_must_agree_with_review": 0.000396,
-      "src/cambium/modules/should_review/tests/test_review_module.py::test_engine_tolerates_leading_separators": 0.000137,
-      "src/cambium/modules/should_review/tests/test_review_module.py::test_loader_maps_wire_boolean_to_decision": 0.000371,
-      "src/cambium/modules/should_review/tests/test_review_module.py::test_malformed_record_is_rejected": 0.000362,
-      "src/cambium/modules/should_review/tests/test_review_module.py::test_missing_expected_reason_is_rejected": 0.000349,
-      "src/cambium/modules/should_review/tests/test_review_module.py::test_module_rule_engine_smoke_on_its_dataset": 0.007016
+      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_evaluate_uses_review_metric": 0.000587,
+      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_preserves_should_review_context_rule": 0.000691,
+      "src/cambium/modules/should_review/tests/test_review_cli.py::test_cli_wires_review_output": 0.001004,
+      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_baseline_matches_exact_content_and_current_metrics": 0.002281,
+      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_committed_splits_are_synthetic_and_follow_the_loader_contract": 0.002245,
+      "src/cambium/modules/should_review/tests/test_review_dataset_splits.py::test_hand_chosen_labels_cover_clear_review_and_low_risk_behaviors": 0.001548,
+      "src/cambium/modules/should_review/tests/test_review_module.py::test_decompose_mirror_must_agree_with_review": 0.000546,
+      "src/cambium/modules/should_review/tests/test_review_module.py::test_each_fixture_has_explicit_synthetic_provenance_and_mirrored_labels": 0.000421,
+      "src/cambium/modules/should_review/tests/test_review_module.py::test_engine_tolerates_leading_separators": 0.00014,
+      "src/cambium/modules/should_review/tests/test_review_module.py::test_loader_maps_review_label_to_domain_decision": 0.00044
     }
   },
   "drift_thresholds": {

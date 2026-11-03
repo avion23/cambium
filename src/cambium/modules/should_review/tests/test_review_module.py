@@ -1,7 +1,8 @@
-"""Should-review invariants not covered by the shared module contracts."""
+"""Should-review invariants for the fictional local fixture corpus."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,18 @@ def test_loader_maps_review_label_to_domain_decision() -> None:
 
     assert isinstance(example.expected["review"], Decision)
     assert isinstance(example.expected["decompose"], bool)
+
+
+def test_each_fixture_has_explicit_synthetic_provenance_and_mirrored_labels() -> None:
+    for split in Split:
+        path = DATASETS_DIR / f"{split.value}.jsonl"
+        for line in path.read_text(encoding="utf-8").splitlines():
+            record = json.loads(line)
+            assert record["source"] == "synthetic-fixture"
+            assert record["added_by"] == "agent-local"
+            assert record["provenance"]["kind"] == "fictional-fixture"
+            assert record["expected"]["review"] is record["expected"]["decompose"]
+            assert record["canary"] is (split is Split.CANARIES)
 
 
 def test_decompose_mirror_must_agree_with_review(tmp_path: Path) -> None:

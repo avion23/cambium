@@ -1,12 +1,17 @@
 {
   "schema_version": 1,
-  "dataset_version": "2.0.0",
-  "eval_frozen_at": "2026-08-25",
-  "canary_frozen_at": "2026-08-25",
-  "split_digests": {
-    "train": "a37ee38cff6b47af8ef92711c61edbf9f738f688db70346f947680e298495127",
-    "eval": "00d9ba400082fd5ff246adec426b58f4fc9bc77397cc94f82d4f69ce72273137",
-    "canaries": "caa5ec8de48bea08647326a067cfe8795aa3402d24f75800783dec955cfe409d"
+  "dataset_version": "3.0.0",
+  "provenance": {
+    "kind": "fictional-fixture",
+    "source": "synthetic-fixture",
+    "added_by": "agent-local",
+    "note": "Entirely invented toy examples for local tests; contains no session records."
   },
-  "sibling_pins": {}
+  "eval_frozen_at": "2026-11-03",
+  "canary_frozen_at": "2026-11-03",
+  "split_digests": {
+    "train": "30253db1d3c93dbba3ca9a0c8522d7957433aa6a70e36ffd7a8e820cd0f6d418",
+    "eval": "00bcf206a255fd9a52d3edb6cbe13cbefaa57f1c08af936145d99b198932aa1b",
+    "canaries": "f7f6675b4fcf23495e4fc7a903feb3cba1794f4c58eba2c4e2eca097d5406ab5"
+  }
 }

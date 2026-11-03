@@ -1,34 +1,96 @@
-# Python
+# Python bytecode, builds, and packaging output
 __pycache__/
 *.py[cod]
 *.egg-info/
 *.egg
+.eggs/
 build/
 dist/
+*.whl
 
-# Test / tooling caches
+# Local Python environments and dependency state
+.venv/
+venv/
+env/
+ENV/
+/uv.lock
+
+# Test, coverage, and analysis caches
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
+.dmypy.json
+.pyre/
+.pytype/
+.hypothesis/
+.tox/
+.nox/
 .coverage
+.coverage.*
+coverage.xml
+junit.xml
 htmlcov/
-/optimized/
+.ipynb_checkpoints/
 
-# uv
-.venv/
+# Private environment, provider configuration, and key material
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+/providers.json
+/prompts.json
+/routing-state.json
+*.pem
+*.key
+*.p12
+*.pfx
 
-# Desloppify tracker: state is committed, generated/volatile artifacts are not
-scorecard.png
-.desloppify/*.lock
-.desloppify/*.bak
-
-# Cambium runtime (session state, worktrees, databases, queues, mock
-# environments, logs, checkpoints, and generated baselines)
+# Local agent state, review packets, and generated training/extraction data
 .cambium/
-
-# Committed module baselines stay tracked. Runtime benchmark copies belong
-# under .cambium/ and are covered by the rule above.
-.desloppify/query.json
-
-# Local benchmark/review evidence; retain files on disk, commit findings in docs.
+/.desloppify/
+/.agents/
+/.codex/
+/.claude/
+/.opencode/
+/artifacts/
+/optimized/
 /reports/
+/scorecard.png
+
+# Session-derived candidates are local; only explicit synthetic fixture splits ship
+/src/cambium/modules/example/datasets/transcript_candidates.jsonl
+/src/cambium/modules/should_review/datasets/*
+!/src/cambium/modules/should_review/datasets/train.jsonl
+!/src/cambium/modules/should_review/datasets/eval.jsonl
+!/src/cambium/modules/should_review/datasets/canaries.jsonl
+!/src/cambium/modules/should_review/datasets/meta.json
+
+# GitHub workflow files are intentionally not tracked in this repository
+/.github/workflows/
+
+# Runtime logs and local databases (including SQLite sidecars)
+*.log
+*.log.*
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-journal
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-shm
+*.sqlite3-wal
+
+# Editor and operating-system files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini
