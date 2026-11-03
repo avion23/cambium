@@ -92,20 +92,34 @@ _PARALLEL_CHECK_MODULES = frozenset(
 _PARALLEL_MUTATION_FLAGS = frozenset(
     {
         "--accept",
+        "--basetemp",
         "--cache",
+        "--cache-clear",
+        "--cache-dir",
         "--cache-location",
+        "--createstub",
         "--deploy",
+        "--exec",
         "--export-fixes",
+        "--ext-diff",
         "--fix",
         "--fix-errors",
         "--fix-only",
+        "--html",
         "--in-place",
+        "--init",
         "--install",
         "--install-types",
+        "--junitxml",
+        "--json-report-file",
+        "--out-dir",
         "--output",
         "--output-file",
         "--push",
+        "--sqlite-cache",
         "--snapshot-update",
+        "--target-dir",
+        "--textconv",
         "--update-snapshots",
         "--upload",
         "--write",
@@ -939,6 +953,17 @@ def _python_executable(name: str) -> bool:
     return bool(suffix) and all(character.isdigit() or character == "." for character in suffix)
 
 
+def _python_parallel_check(arguments: tuple[str, ...]) -> bool:
+    if len(arguments) < 2 or arguments[0] != "-m":
+        return False
+    module = arguments[1]
+    if module not in _PARALLEL_CHECK_MODULES:
+        return False
+    if module == "ruff":
+        return len(arguments) >= 3 and arguments[2] == "check"
+    return True
+
+
 def is_parallel_shell_command(command: object) -> bool:
     """Return whether ``command`` has a known local check/test shape.
 
@@ -966,9 +991,7 @@ def is_parallel_shell_command(command: object) -> bool:
     executable = _executable_name(tokens[0])
     arguments = tokens[1:]
     if _python_executable(executable):
-        return (
-            len(arguments) >= 2 and arguments[0] == "-m" and arguments[1] in _PARALLEL_CHECK_MODULES
-        )
+        return _python_parallel_check(arguments)
     if executable not in _PARALLEL_CHECK_EXECUTABLES:
         return False
     if executable == "git":
