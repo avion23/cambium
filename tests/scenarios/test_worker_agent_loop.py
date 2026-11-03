@@ -652,6 +652,13 @@ def test_repeated_invalid_summaries_pause_with_resumable_work(
             "rejection_feedback": None,
         },
     )
+    checkpoint_path = checkpoint_root / outcome["checkpoint_ref"]
+    saved_payload = json.loads(checkpoint_path.read_text())
+    prior_commits = [subprocess.check_output(
+        ["git", "-C", str(worktree), "rev-parse", "HEAD"], text=True
+    ).strip()]
+    saved_payload["commits_so_far"] = prior_commits
+    checkpoint_path.write_text(json.dumps(saved_payload))
     # A resumed fold can fail before making any agent call. It must update
     # usage on the same completed-turn checkpoint, not invent a completed turn.
     still_invalid = _SummaryFlushRouter(**{invalid_field: 2}, responses=[])
@@ -668,12 +675,14 @@ def test_repeated_invalid_summaries_pause_with_resumable_work(
     assert repeated_checkpoint["turn"] == checkpoint["turn"]
     assert repeated_checkpoint["transcript"] == checkpoint["transcript"]
     assert repeated_checkpoint["usage"] == paused_again["usage"]
+    assert repeated_checkpoint["commits_so_far"] == prior_commits
     resumed_router = _SummaryFlushRouter()
     resumed = asyncio.run(
         _drive_loop(resumed_config, worktree, resumed_router, _FakeWriter())
     )
     assert resumed["status"] == "succeeded", resumed
     assert resumed["turn"] == outcome["turn"] + 1
+    assert resumed["commits_so_far"] == prior_commits
     assert len(resumed_router.prompts) == 2  # One successful fold, then finish.
     assert resumed["usage"]["total_tokens"] == paused_again["usage"]["total_tokens"] + 20
     assert worker._workspace_hash(worktree) == identity

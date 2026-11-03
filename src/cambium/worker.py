@@ -6841,7 +6841,7 @@ async def _bound_context_continuation(
                 checkpoint_turn,
                 transcript,
                 cumulative_usage,
-                [],
+                outcome["commits_so_far"],
                 compaction_deferred=True,
                 consecutive_compaction_deferrals=consecutive_compaction_deferrals,
                 suspension_reason="compaction" if should_pause else None,
