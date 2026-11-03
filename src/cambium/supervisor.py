@@ -836,6 +836,10 @@ def _invalid_result_envelope_fields(msg: Mapping[str, Any]) -> list[str]:
             not isinstance(value, list) or not all(isinstance(item, str) for item in value)
         ):
             invalid.append(field)
+    if "suspension_reason" in msg and (
+        msg.get("status") != "suspended" or msg["suspension_reason"] != "compaction"
+    ):
+        invalid.append("suspension_reason")
     return sorted(set(invalid))
 
 
@@ -2983,8 +2987,8 @@ class TaskResult:
     """Outcome of one planned task."""
 
     task_id: str
-    status: str  # "succeeded" | "failed"
-    exit_code: int  # 0 succeeded; 1 failed
+    status: str  # "succeeded" | "failed" | "suspended"
+    exit_code: int  # canonical root/session exit code
     reason: str | None = None
     merge_sha: str | None = None
     restarts: int = 0
@@ -3004,6 +3008,10 @@ class PlanResult:
     def exit_code(self) -> int:
         if not self.results:
             return 1
+        if all(r.status in {"succeeded", "suspended"} for r in self.results) and any(
+            r.status == "suspended" for r in self.results
+        ):
+            return EXIT_CODES["suspended"]
         return 0 if all(r.status == "succeeded" for r in self.results) else 1
 
 
@@ -7345,7 +7353,44 @@ class _Runtime:
                     reason="resource_denied",
                 )
                 return
-        generation = await self._ensure_worktree(spec)
+        # Only a recorded compaction pause authorizes this explicit replay path.
+        # Match both its checkpoint reference and the full workspace identity;
+        # ordinary dirty/ambiguous recovery remains fail-closed under FP-2.
+        latest_checkpoint = self._latest_turn_checkpoint(spec)
+        paused_ref = (
+            latest_checkpoint[0]
+            if latest_checkpoint is not None
+            and latest_checkpoint[1].get("suspension_reason") == "compaction"
+            else None
+        )
+        for event in await asyncio.to_thread(self._store.events_after, 0):
+            if event.get("kind") == "compaction_paused" and event.get("task_id") == task_id:
+                paused_ref = event.get("payload", {}).get("checkpoint_ref")
+            elif (
+                event.get("kind") == "session_ended"
+                and event.get("payload", {}).get("results", {}).get(task_id) == "succeeded"
+            ):
+                paused_ref = None
+        if paused_ref is not None:
+            # A mismatch must not silently become a fresh run, even if the
+            # changed workspace happens to be clean (e.g. a removed untracked file).
+            spec["_retain_worktree"] = True
+            if not self._context_reuse or not worktree.exists():
+                raise WorktreeRecoveryError(
+                    "compaction pause requires its retained workspace and context reuse: "
+                    f"{worktree}"
+                )
+            await self._verify_worktree_identity(spec)
+            resume_payload = await self._checkpoint_resume_payload(spec)
+            if resume_payload is None or resume_payload["checkpoint_ref"] != paused_ref:
+                raise WorktreeRecoveryError(
+                    f"compaction pause checkpoint/workspace mismatch; retained at {worktree}"
+                )
+            spec["resume"] = resume_payload
+            generation = await self._reuse_worktree(spec, 1)
+            spec.pop("_retain_worktree", None)
+        else:
+            generation = await self._ensure_worktree(spec)
         if spec.get("_resolver_child"):
             await self._prepare_resolver_worktree(spec)
 
@@ -7470,6 +7515,58 @@ class _Runtime:
                         else {}
                     )
                     decision_failure_reason = _envelope_text(sanitized_envelope, "failure_reason")
+                    if (
+                        envelope_status == "suspended"
+                        and self._context_reuse
+                        and outcome.envelope is not None
+                        and outcome.envelope.get("suspension_reason") == "compaction"
+                    ):
+                        # This is a durable stop, not a delegate/join boundary.
+                        # Never respawn automatically or publish its unfinished work.
+                        spec["_retain_worktree"] = True
+                        resume_payload = await self._checkpoint_resume_payload(spec)
+                        checkpoint_ref = outcome.envelope.get("checkpoint_ref")
+                        if (
+                            resume_payload is None
+                            or resume_payload["checkpoint_ref"] != checkpoint_ref
+                        ):
+                            self._results[task_id] = TaskResult(
+                                task_id=task_id,
+                                status="failed",
+                                exit_code=1,
+                                reason="compaction pause checkpoint/workspace mismatch; "
+                                f"worktree retained at {worktree}",
+                                summary=worker_summary,
+                            )
+                            return
+                        await self._reject_child_proposals(
+                            task_id,
+                            outcome.proposals,
+                            reason="CompactionPaused",
+                            message="parent paused before a valid summary was available",
+                        )
+                        reason = (
+                            "compaction paused: "
+                            f"{decision_failure_reason or 'summary unavailable'}; "
+                            f"checkpoint={checkpoint_ref}; worktree={worktree}; "
+                            f"resume with: cambium session resume {self._session_dir}"
+                        )
+                        await self.emit(
+                            "compaction_paused",
+                            task_id=task_id,
+                            generation=generation,
+                            checkpoint_ref=checkpoint_ref,
+                            reason=decision_failure_reason,
+                        )
+                        self._results[task_id] = TaskResult(
+                            task_id=task_id,
+                            status="suspended",
+                            exit_code=EXIT_CODES["suspended"],
+                            reason=reason,
+                            restarts=restarts,
+                            summary=worker_summary,
+                        )
+                        return
                     if envelope_status == "suspended" and not self._context_reuse:
                         # Fail closed: without the flag a suspended verdict is
                         # an unsupported status, never a resume loop.
@@ -12054,6 +12151,8 @@ def _task_canonical_status(result: TaskResult) -> str:
     """
     if result.status == "succeeded":
         return "done"
+    if result.status == "suspended":
+        return "suspended"
     reason = result.reason or ""
     if any(phase in reason for phase in _TIMEOUT_PHASES):
         return "timeout"
@@ -12099,6 +12198,8 @@ def _build_session_result(
             status = "failed"
         elif any(item == "timeout" for item in canonical):
             status = "timeout"
+        elif any(item == "suspended" for item in canonical):
+            status = "suspended"
         else:
             status = "done"
         failure_reason = None if status == "done" else _aggregate_reason(results)

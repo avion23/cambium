@@ -66,6 +66,7 @@ EXIT_CODES: dict[str, int] = {
     "rejected": 2,
     "timeout": 3,
     "cancelled": 4,
+    "suspended": 5,
 }
 
 _MISSING = object()
@@ -366,8 +367,11 @@ def status_from_wire(
         and timeout_value is not None
         and _token(timeout_value) in _TIMEOUT_TOKENS
         or _has_marker(timeout_value, _TIMEOUT_REASON_MARKERS)
-        or _has_marker(failure_value, _TIMEOUT_REASON_MARKERS)
-        or _has_marker(reason_value, _TIMEOUT_REASON_MARKERS)
+        or raw_token != "suspended"
+        and (
+            _has_marker(failure_value, _TIMEOUT_REASON_MARKERS)
+            or _has_marker(reason_value, _TIMEOUT_REASON_MARKERS)
+        )
     ):
         return "timeout"
 
@@ -405,6 +409,8 @@ def status_from_wire(
     if merge_failed:
         return "failed"
 
+    if raw_token == "suspended":
+        return "suspended"
     if raw_token in {"done", "succeeded", "success", "complete", "completed"}:
         return "done"
     if raw_token in {"failed", "failure", "error"}:

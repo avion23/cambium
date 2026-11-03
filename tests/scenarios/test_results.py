@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from cambium.results import (
+    status_from_wire,
     wire_to_child_result,
 )
 from cambium.supervisor import MAX_ENVELOPE_FIELD_CHARS, MAX_ENVELOPE_ITEMS, _Runtime
@@ -53,6 +54,13 @@ def test_child_mapper_allowlist_and_scratchpad_canary() -> None:
         "status",
     }
     assert "CANARY" not in json.dumps(child)
+
+
+def test_compaction_suspension_keeps_status_when_reason_mentions_provider_timeout() -> None:
+    wire = _wire(status="suspended", failure_reason="summary provider timeout; work preserved")
+    assert status_from_wire(wire) == "suspended"
+    assert wire_to_child_result(wire)["status"] == "suspended"
+    assert status_from_wire({**wire, "timeout": True}) == "timeout"
 
 
 def test_child_result_producer_caps_non_ascii_resume_envelope(tmp_path: Path) -> None:

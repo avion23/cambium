@@ -95,12 +95,14 @@ class _SummaryFlushRouter:
         all_providers_dead: bool = False,
         malformed_summaries: int = 0,
         unknown_field_summaries: int = 0,
+        invalid_objective_summaries: int = 0,
         unknown_field_marker: str = "UNKNOWN-FIELD-9381",
         responses: list[str] | None = None,
     ) -> None:
         self.all_providers_dead = all_providers_dead
         self.malformed_summaries = malformed_summaries
         self.unknown_field_summaries = unknown_field_summaries
+        self.invalid_objective_summaries = invalid_objective_summaries
         self.unknown_field_marker = unknown_field_marker
         self.responses = (
             list(responses)
@@ -194,6 +196,9 @@ class _SummaryFlushRouter:
                 "relevant_failed_approaches": [],
                 "open_items": [],
             }
+            if self.invalid_objective_summaries:
+                self.invalid_objective_summaries -= 1
+                summary["objective"] = {"invalid": "not a string"}
             return _FakeCallResult(
                 json.dumps(summary, sort_keys=True, separators=(",", ":")),
                 model="healthy-model",
@@ -545,10 +550,10 @@ def test_summary_unknown_field_retry_succeeds_after_one_correction(
     # Exactly one retry through the existing corrective-feedback machinery.
     assert len(summary_prompts) == 2
     assert "repair" not in _summary_control(summary_prompts[0])
-    assert _summary_control(summary_prompts[1])["repair"] == (
-        "Previous summary was invalid: summary response contains unknown fields; "
-        "use only the requested schema fields. Return only the requested summary JSON."
-    )
+    repair = _summary_control(summary_prompts[1])["repair"]
+    assert "summary response contains unknown fields" in repair
+    assert 'non-empty string "objective" and "outcome"' in repair
+    assert '"open_items":[]' in repair
     # Both served summary calls were paid for and recorded exactly once.
     usage_events = [message for message in writer.messages() if message["type"] == "usage_event"]
     summary_usage_events = [event for event in usage_events if event.get("call_kind") == "summary"]
@@ -560,7 +565,12 @@ def test_summary_unknown_field_retry_succeeds_after_one_correction(
     assert not any(message["type"] == "compaction_failed" for message in messages)
 
 
-def test_repeated_unknown_field_summaries_defer_then_fail_closed(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "invalid_field", ["unknown_field_summaries", "invalid_objective_summaries"]
+)
+def test_repeated_invalid_summaries_pause_with_resumable_work(
+    tmp_path: Path, invalid_field: str
+) -> None:
     """Persistent unknown-field summaries are never accepted or stripped."""
     repo = tmp_path / "repo"
     worktree = _make_worktree(repo)
@@ -574,14 +584,16 @@ def test_repeated_unknown_field_summaries_defer_then_fail_closed(tmp_path: Path)
         max_turns=10,
     )
     writer = _FakeWriter()
+    (worktree / "alpha.txt").write_text("preserved tracked progress\n", encoding="utf-8")
+    (worktree / "unfinished.bin").write_bytes(b"\x00preserved-untracked\xff")
+    identity = worker._workspace_hash(worktree)
     def tool_call(path: str) -> str:
         return json.dumps(
             {"type": "tool_call", "name": "read_batch", "arguments": {"paths": [path]}}
         )
 
     router = _SummaryFlushRouter(
-        # Six served summaries: two per fold across three consecutive folds.
-        unknown_field_summaries=6,
+        **{invalid_field: 6},
         responses=[
             tool_call("alpha.txt"),
             tool_call("beta.txt"),
@@ -593,17 +605,21 @@ def test_repeated_unknown_field_summaries_defer_then_fail_closed(tmp_path: Path)
         _drive_loop(config, worktree, router, writer, "summary-unknown-field")  # type: ignore[arg-type]
     )
 
-    assert outcome["status"] == "failed", outcome
-    allowlisted = "summary response contains unknown fields; use only the requested schema fields"
-    assert outcome["failure_reason"] == f"compaction_failed: {allowlisted}"
+    assert outcome["status"] == "suspended", outcome
+    assert outcome["suspension_reason"] == "compaction"
+    allowlisted = (
+        "summary response contains unknown fields; use only the requested schema fields"
+        if invalid_field == "unknown_field_summaries"
+        else "summary entry objective must be a string"
+    )
+    assert outcome["failure_reason"] == allowlisted
     deferred = [
         message for message in writer.messages() if message["type"] == "compaction_deferred"
     ]
     assert [message["reason"] for message in deferred] == [allowlisted, allowlisted]
-    failed = [message for message in writer.messages() if message["type"] == "compaction_failed"]
-    assert [message["reason"] for message in failed] == [allowlisted]
+    assert not any(message["type"] == "compaction_failed" for message in writer.messages())
     summary_prompts = [prompt for prompt in router.prompts if _is_summary_prompt(prompt)]
-    assert len(summary_prompts) == 6
+    assert len(summary_prompts) == 4
     # Every retried fold carries the corrective feedback for the extra field.
     for prompt in summary_prompts[1::2]:
         assert allowlisted in _summary_control(prompt)["repair"]
@@ -612,7 +628,38 @@ def test_repeated_unknown_field_summaries_defer_then_fail_closed(tmp_path: Path)
         for message in writer.messages()
         if message["type"] == "usage_event" and message.get("call_kind") == "summary"
     ]
-    assert len(summary_usage_events) == 6
+    assert len(summary_usage_events) == 4
+    assert outcome["usage"]["total_tokens"] == 10 * len(router.prompts)
+    checkpoint = worker._load_turn_checkpoint(config, outcome["checkpoint_ref"])
+    assert checkpoint["consecutive_compaction_deferrals"] == 2
+    assert checkpoint["usage"] == outcome["usage"]
+    assert worker._workspace_hash(worktree) == identity
+    assert (worktree / "unfinished.bin").read_bytes() == b"\x00preserved-untracked\xff"
+    resumed_config = _agent_config(
+        worktree,
+        context_reuse=True,
+        rolling_compact=True,
+        rolling_compact_threshold_high=1,
+        checkpoint_root=checkpoint_root,
+        resume={
+            "checkpoint_ref": outcome["checkpoint_ref"],
+            "epoch": outcome["epoch"],
+            "child_results": [],
+            "child_ids": [],
+            "child_usage": [],
+            "child_results_truncated": False,
+            "workspace_changed": False,
+            "rejection_feedback": None,
+        },
+    )
+    resumed_router = _SummaryFlushRouter()
+    resumed = asyncio.run(
+        _drive_loop(resumed_config, worktree, resumed_router, _FakeWriter())
+    )
+    assert resumed["status"] == "succeeded", resumed
+    assert len(resumed_router.prompts) == 2  # One successful fold, then finish.
+    assert resumed["usage"]["total_tokens"] == outcome["usage"]["total_tokens"] + 20
+    assert worker._workspace_hash(worktree) == identity
     # The rejected model-owned field never reaches durable summary state.
     assert not any(message["type"] == "context_checkpoint" for message in writer.messages())
     persisted = (
@@ -621,6 +668,51 @@ def test_repeated_unknown_field_summaries_defer_then_fail_closed(tmp_path: Path)
         if path.is_file()
     )
     assert not any("UNKNOWN-FIELD-9381" in payload for payload in persisted)
+
+
+def test_workspace_resume_identity_excludes_only_supervisor_fence_files(tmp_path: Path) -> None:
+    worktree = _make_worktree(tmp_path / "repo")
+    identity = worker._workspace_hash(worktree)
+    write_generation(worktree, 2)
+    assert worker._workspace_hash(worktree) == identity
+    user_file = worktree / ".cambium/user.bin"
+    user_file.write_bytes(b"\x00user-state\xff")
+    changed = worker._workspace_hash(worktree)
+    assert changed != identity
+    user_file.write_bytes(b"\x00changed-state\xff")
+    assert worker._workspace_hash(worktree) != changed
+
+
+@pytest.mark.parametrize("batch_size", [1, 3])
+def test_failed_compaction_at_context_limit_pauses_before_next_agent_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, batch_size: int
+) -> None:
+    worktree = _make_worktree(tmp_path / "repo")
+    config = _agent_config(
+        worktree,
+        context_reuse=True,
+        rolling_compact=True,
+        rolling_compact_threshold_high=10_000_000,
+        checkpoint_root=tmp_path / "checkpoints",
+    )
+    monkeypatch.setattr(worker, "MAX_CONTEXT_MESSAGES", 4)
+    router = _SummaryFlushRouter(
+        invalid_objective_summaries=2,
+        responses=[json.dumps({
+            "type": "tool_call",
+            "calls": [
+                {"name": "read_batch", "arguments": {"paths": ["alpha.txt"]}}
+                for _ in range(batch_size)
+            ],
+        })],
+    )
+    writer = _FakeWriter()
+    outcome = asyncio.run(_drive_loop(config, worktree, router, writer))
+    assert outcome["status"] == "suspended", outcome
+    assert len(router.prompts) == 3  # One agent call and two summary attempts.
+    checkpoint = worker._load_turn_checkpoint(config, outcome["checkpoint_ref"])
+    assert checkpoint["usage"] == outcome["usage"]
+    assert not any(message["type"] == "compaction_failed" for message in writer.messages())
 
 
 def test_redacted_checkpoint_suspends_and_resumes_semantically(tmp_path: Path) -> None:

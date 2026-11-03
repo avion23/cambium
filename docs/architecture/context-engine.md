@@ -142,13 +142,33 @@ but rejected responses retain successful usage accounting and budget charges.
 
 Malformed summary output leaves the prior trunk and raw tail intact while the
 bounded deferral path applies. Ordinary folds can also defer transient provider
-timeouts/errors with no HTTP status, status 408, or a server-error status. At most
-two consecutive deferrals are allowed, and retaining the source must stay below
-the context-message limit. Mandatory semantic folds cannot defer transport
-failures; quota, policy/configuration errors, exhausted content-filter recovery,
-invalid or missing usable usage, and wall/token/context/deferral limits remain
-fail-closed. A failed fold cannot erase its source or authorize semantic
-delegation from a stale checkpoint.
+timeouts/errors with no HTTP status, status 408, or a server-error status. Each
+fold has at most two attempts. After two consecutive unsuccessful ordinary folds
+(or an unsuccessful fold at the context-message limit), the worker saves its
+unchanged raw range, cumulative usage, and workspace identity in a turn checkpoint
+and reports a **compaction pause**, not task success or a fatal compaction error.
+The checkpoint itself carries the pause discriminator, so a supervisor crash
+before its later pause event cannot hide the recoverable state. A final completed
+tool batch may exceed the action-message cap; the saved paused transcript permits
+only that bounded batch overshoot, and continuation summarizes it before another
+action call.
+The supervisor records critical `compaction_paused`, retains the worktree without
+staging, committing, or publishing unfinished work, and stops with root status
+`suspended` and exit code 5. It does not automatically respawn the worker. The
+reason includes the checkpoint, worktree, and `cambium session resume <session>`
+command. A changed workspace refuses checkpoint reuse and remains preserved.
+Disabling context reuse on replay is rejected rather than truncating the history.
+Explicit same-session continuation restores the raw context before any provider
+call; it retains the failure counter and usage. A failed retry pauses again,
+whereas a successful fold resets the counter. A pause is not an exact-cache claim.
+
+The correction retry states the safe validation error and the required JSON shape;
+rejected summary text is never included. Summary validation is unchanged. Mandatory
+semantic folds cannot defer invalid summaries or transport failures; quota,
+policy/configuration errors, exhausted content-filter recovery, invalid or missing
+usable usage, and wall/token limits remain fail-closed. A failed fold cannot erase
+its source or authorize semantic delegation from a stale checkpoint. This bounded
+compaction pause is not the general budget-stop implementation tracked by CAMB-3.
 
 Summary transport uses its configured logical call budget, capped by the task's
 remaining wall budget. An actively streaming summary is not cut off by the

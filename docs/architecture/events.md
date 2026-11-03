@@ -42,6 +42,7 @@ vocabulary.
 | `context_resume_failed` | `supervisor.py` | Records a parent resume after child join failing its budget/deadline checks. |
 | `compaction_failed` | `worker.py`; forwarded by `supervisor.py` | Records a context-compaction failure with its epoch and bounded reason. |
 | `compaction_deferred` | `worker.py`; forwarded by `supervisor.py` | Records a malformed summary or eligible transient ordinary-fold provider failure deferred within the bounded recovery policy; see [CAST](context-engine.md). |
+| `compaction_paused` | `supervisor.py` | Critical durable stop after bounded ordinary-fold failures or a failed fold at the context-message limit. Names the identity-bound turn checkpoint retained for explicit continuation; no automatic worker restart or publication. |
 | `worktree_salvaged` | `supervisor.py` | Records a bounded dirty-worktree evidence artifact captured before recovery or cleanup. |
 | `worktree_pruned` | `supervisor.py` | Records successful removal of a task worktree and branch. |
 | `worktree_cleanup_deferred` | `supervisor.py` | Records cleanup being retained/deferred because a safety or removal step failed. |

@@ -149,7 +149,13 @@ from cambium.diffundo import (
     prompt_prefix_bytes,
     validate_prompt_structure,
 )
-from cambium.fencing import is_cache_artifact_path, read_generation, validate_worker_generation
+from cambium.fencing import (
+    FENCE_FILE,
+    GENERATION_LOCK_FILE,
+    is_cache_artifact_path,
+    read_generation,
+    validate_worker_generation,
+)
 from cambium.ipc import (
     MAX_LINE_BYTES,
     MessageTooLong,
@@ -1053,6 +1059,10 @@ def _workspace_hash(worktree: Path | str | None) -> str | None:
     paths = sorted(set(paths))
     if any(not path for path in paths):
         return None
+    # Generation advancement is supervisor state, not a change to task work.
+    # Keep every other untracked path (including other .cambium files) bound.
+    fence_paths = {os.fsencode(FENCE_FILE), os.fsencode(GENERATION_LOCK_FILE)}
+    paths = [path for path in paths if path not in fence_paths]
 
     digest = hashlib.sha256()
 
@@ -3016,7 +3026,12 @@ def _correct_summary_contract_prompt(
         content.removeprefix(SUMMARY_CONTROL_OPEN).removesuffix(SUMMARY_CONTROL_CLOSE)
     )
     control["repair"] = (
-        f"Previous summary was invalid: {error}. Return only the requested summary JSON."
+        f"Previous summary was invalid: {error}. "
+        'Return exactly one JSON object with non-empty string "objective" and "outcome"; '
+        'optional list fields contain strings only. "verbatim_evidence" must copy exact '
+        'snippets from the raw tail. Example: {"objective":"current objective",'
+        '"outcome":"work observed","open_items":[]}. Use only the requested schema fields, '
+        "not tool calls, prose, or markdown."
     )
     messages[-1] = {
         "role": "user",
@@ -4921,6 +4936,7 @@ def _write_checkpoint_file(
     *,
     compaction_deferred: bool = False,
     consecutive_compaction_deferrals: int = 0,
+    suspension_reason: str | None = None,
     code_changed: bool = False,
     no_progress_actions: int,
 ) -> Path | None:
@@ -4941,6 +4957,10 @@ def _write_checkpoint_file(
         raise ValueError("invalid consecutive compaction deferral count")
     if compaction_deferred and consecutive_compaction_deferrals == 0:
         consecutive_compaction_deferrals = 1
+    if suspension_reason is not None and (
+        suspension_reason != "compaction" or not compaction_deferred
+    ):
+        raise ValueError("invalid checkpoint suspension reason")
     directory = config.checkpoint_root / _safe_task_id(config.task_id)
     path = directory / f"turn-{turn:03d}.json"
     payload: dict[str, Any] = {
@@ -4957,6 +4977,8 @@ def _write_checkpoint_file(
         "code_changed": code_changed,
         "no_progress_actions": no_progress_actions,
     }
+    if suspension_reason is not None:
+        payload["suspension_reason"] = suspension_reason
     redactor = config.redactor or _checkpoint_redactor(config.provider_env_keys)
     payload = cast(dict[str, Any], redactor.redact_mapping(payload))
     _atomic_json_write(path, json.dumps(payload, sort_keys=True, indent=2))
@@ -5926,6 +5948,7 @@ def _load_turn_checkpoint(config: AgentConfig, checkpoint_ref: str) -> dict[str,
         "compaction_deferred",
         "consecutive_compaction_deferrals",
         "code_changed",
+        "suspension_reason",
     }:
         raise ContextForkError("checkpoint has an invalid key set")
     if data.get("schema") != CHECKPOINT_SCHEMA:
@@ -5938,7 +5961,12 @@ def _load_turn_checkpoint(config: AgentConfig, checkpoint_ref: str) -> dict[str,
     if data.get("turn") != ref_turn:
         raise ContextForkError("checkpoint turn does not match its filename")
     raw_transcript = data.get("transcript")
-    if not isinstance(raw_transcript, list) or len(raw_transcript) > MAX_CONTEXT_MESSAGES:
+    # One last completed tool batch may cross the action-prompt message cap.
+    # A paused checkpoint retains it intact so the next call can summarize it.
+    transcript_cap = MAX_CONTEXT_MESSAGES
+    if data.get("suspension_reason") == "compaction":
+        transcript_cap += MAX_TOOL_CALLS_PER_BATCH + 3
+    if not isinstance(raw_transcript, list) or len(raw_transcript) > transcript_cap:
         raise ContextForkError("checkpoint transcript invalid")
     transcript = [
         _context_message(message, f"transcript[{index}]")
@@ -5969,6 +5997,10 @@ def _load_turn_checkpoint(config: AgentConfig, checkpoint_ref: str) -> dict[str,
     compaction_deferred = data.get("compaction_deferred", False)
     if type(compaction_deferred) is not bool:
         raise ContextForkError("checkpoint compaction_deferred invalid")
+    if "suspension_reason" in data and (
+        data["suspension_reason"] != "compaction" or not compaction_deferred
+    ):
+        raise ContextForkError("checkpoint suspension_reason invalid")
     consecutive_compaction_deferrals = data.get(
         "consecutive_compaction_deferrals",
         int(compaction_deferred),
@@ -6012,6 +6044,8 @@ def _loop_failure_outcome(loop_outcome: dict[str, Any]) -> dict[str, Any]:
     if outcome["status"] == TaskStatus.SUSPENDED.value:
         outcome["epoch"] = loop_outcome.get("epoch")
         outcome["checkpoint_ref"] = loop_outcome.get("checkpoint_ref")
+        if loop_outcome.get("suspension_reason") == "compaction":
+            outcome["suspension_reason"] = "compaction"
     terminal_action = loop_outcome.get("terminal_action")
     if isinstance(terminal_action, dict):
         outcome["terminal_action"] = dict(terminal_action)
@@ -6315,6 +6349,13 @@ def _no_progress_failure(
     )
 
 
+@dataclass(frozen=True)
+class _CompactionPause:
+    reason: str
+    checkpoint_ref: str
+    turn: int
+
+
 async def _bound_context_continuation(
     turn: int,
     *,
@@ -6357,7 +6398,7 @@ async def _bound_context_continuation(
     finalization_grace_used: bool,
     last_turn_checkpoint: int | None,
     transcript: list[dict[str, Any]],
-) -> tuple[bool, str | None, tuple[Any, ...]]:
+) -> tuple[bool, str | _CompactionPause | None, tuple[Any, ...]]:
     """Flush only the raw tail into one immutable semantic summary entry.
 
     Existing summary entries remain byte-identical and are never model
@@ -6468,7 +6509,8 @@ async def _bound_context_continuation(
                 ),
             )
         if not (
-            raw_size > config.rolling_compact_threshold_high or len(raw_tail) > MAX_CONTEXT_MESSAGES
+            raw_size > config.rolling_compact_threshold_high
+            or len(trunk_messages) + len(raw_tail) >= MAX_CONTEXT_MESSAGES
         ):
             return (
                 False,
@@ -6777,24 +6819,40 @@ async def _bound_context_continuation(
             raise ContextForkError("wall budget exceeded during summary flush")
         if summary_entry is None:
             assert deferred_reason is not None
-            if consecutive_compaction_deferrals >= MAX_CONSECUTIVE_COMPACTION_DEFERRALS:
+            if force:
+                # A semantic delegate cannot use the unflushed raw range.
                 raise ContextForkError(deferred_reason)
-            if len(trunk_messages) + len(raw_tail) >= MAX_CONTEXT_MESSAGES:
-                raise ContextForkError(f"context message limit exceeded: {deferred_reason}")
             compaction_deferred = True
-            consecutive_compaction_deferrals += 1
-            await asyncio.to_thread(
+            consecutive_compaction_deferrals = min(
+                consecutive_compaction_deferrals + 1, MAX_CONSECUTIVE_COMPACTION_DEFERRALS
+            )
+            should_pause = (
+                consecutive_compaction_deferrals >= MAX_CONSECUTIVE_COMPACTION_DEFERRALS
+                or len(trunk_messages) + len(raw_tail) >= MAX_CONTEXT_MESSAGES
+            )
+            checkpoint_turn = last_turn_checkpoint if last_turn_checkpoint is not None else turn
+            state_ref = await asyncio.to_thread(
                 _write_checkpoint_file,
                 config,
-                last_turn_checkpoint if last_turn_checkpoint is not None else turn,
+                checkpoint_turn,
                 transcript,
                 cumulative_usage,
                 [],
                 compaction_deferred=True,
                 consecutive_compaction_deferrals=consecutive_compaction_deferrals,
+                suspension_reason="compaction" if should_pause else None,
                 code_changed=code_changed,
                 no_progress_actions=no_progress_actions,
             )
+            pause = None
+            if should_pause:
+                if state_ref is None or config.checkpoint_root is None:
+                    raise ContextForkError("compaction pause has no checkpoint")
+                pause = _CompactionPause(
+                    deferred_reason,
+                    state_ref.relative_to(config.checkpoint_root).as_posix(),
+                    checkpoint_turn,
+                )
             if writer is not None:
                 await _emit_compaction_deferred(
                     writer,
@@ -6805,7 +6863,7 @@ async def _bound_context_continuation(
                 )
             return (
                 False,
-                None,
+                pause,
                 (
                     base_messages,
                     context_continuation,
@@ -7387,6 +7445,22 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
         transcript = _sync_context_transcript(base_messages, context_continuation, transcript)
 
     wall_deadline = time.monotonic() + max(0.0, absolute_wall_deadline - time.time())
+    # A deferred turn checkpoint owns the whole raw range. Restore it before
+    # the first call, rather than truncating it through the legacy prompt path.
+    base_messages, context_continuation, transcript = await _maybe_restore_turn_context(
+        turn_checkpoint_resumed=turn_checkpoint_resumed,
+        compaction_deferred=compaction_deferred,
+        base_messages=base_messages,
+        context_continuation=context_continuation,
+        transcript=transcript,
+        config=config,
+        tools=tools,
+        model_identity=model_identity,
+    )
+    if turn_checkpoint_resumed and compaction_deferred:
+        # Turn checkpoints do not carry an exact cache descriptor or a redaction
+        # flag. Never relabel their persisted text as an unredacted exact fork.
+        inherited_redacted = True
     try:
         # ``max_turns`` is a hard provider-call limit unless zero requests
         # an unbounded turn count. Finalization must fit within the same
@@ -7492,6 +7566,21 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         last_turn_checkpoint=last_turn_checkpoint,
                         transcript=transcript,
                     )
+                    if isinstance(compaction_failure, _CompactionPause):
+                        return _loop_result(
+                            {
+                                **outcome,
+                                "suspension_reason": "compaction",
+                                "checkpoint_ref": compaction_failure.checkpoint_ref,
+                                "epoch": compaction_failure.turn,
+                                "summary": "Work preserved; compaction needs a valid summary.",
+                            },
+                            "suspended",
+                            compaction_failure.reason,
+                            compaction_failure.turn,
+                            cumulative_usage,
+                            transcript,
+                        )
                     if compaction_failure is not None:
                         return _loop_result(
                             outcome,
@@ -8767,6 +8856,14 @@ async def _do_provider_work(
         lifecycle_ack_waiters=lifecycle_ack_waiters,
     )
     loop_status = loop_outcome["status"]
+    if loop_status == "suspended" and loop_outcome.get("suspension_reason") == "compaction":
+        # Do not stage/commit a partially completed task. Its checkpoint binds
+        # the intact workspace; only explicit continuation may run it again.
+        outcome = _loop_failure_outcome(loop_outcome)
+        metadata = _cumulative_provider_metadata(loop_outcome)
+        if metadata is not None:
+            outcome["provider_metadata"] = metadata
+        return outcome
     if loop_status not in {"succeeded", TaskStatus.SUSPENDED.value}:
         return _loop_failure_outcome(loop_outcome)
     outcome = await asyncio.to_thread(
@@ -9387,6 +9484,8 @@ async def _emit_result_envelope(writer: asyncio.StreamWriter, outcome: dict[str,
             envelope["epoch"] = epoch
         if checkpoint_ref is not None:
             envelope["checkpoint_ref"] = checkpoint_ref
+        if outcome.get("suspension_reason") == "compaction":
+            envelope["suspension_reason"] = "compaction"
     salvage_ref = outcome.get("salvage_ref")
     if isinstance(salvage_ref, str) and salvage_ref:
         envelope["salvage_ref"] = _cap_utf8(salvage_ref, MAX_ENVELOPE_FIELD_CHARS)

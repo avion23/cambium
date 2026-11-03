@@ -24,7 +24,7 @@ from typing import Any
 import pytest
 from summary_helpers import _summary_completion
 
-from cambium.supervisor import read_events, run_plan
+from cambium.supervisor import _Runtime, read_events, run_plan
 from cambium.terminal import sanitize_terminal_text
 from cambium.tui_screen import LinearTimeline, Transcript
 
@@ -231,6 +231,117 @@ def _set_provider_env(monkeypatch: pytest.MonkeyPatch, config_path: Path) -> Non
 # ---------------------------------------------------------------------------
 # Agent-loop happy path through the full supervisor (run_plan)
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "continuation", ["unchanged", "changed", "clean", "context-disabled", "pause-event-failure"]
+)
+def test_compaction_pause_preserves_workspace_and_explicit_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, continuation: str
+) -> None:
+    _reset_server()
+    server = _FakeOpenAIServer()
+    original_summary = _summary_completion
+    invalid_summaries = True
+
+    def summary_response(body: dict[str, Any], **kwargs: Any) -> dict[str, Any] | None:
+        response = original_summary(body, **kwargs)
+        if response is not None and invalid_summaries:
+            response["choices"][0]["message"]["content"] = '{"objective":{},"outcome":"invalid"}'
+        return response
+
+    monkeypatch.setitem(globals(), "_summary_completion", summary_response)
+    original_payload = _Runtime._run_payload
+
+    def low_compaction_threshold(self: _Runtime, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        payload = original_payload(self, *args, **kwargs)
+        payload["rolling_compact_threshold_high"] = 1
+        return payload
+
+    monkeypatch.setattr(_Runtime, "_run_payload", low_compaction_threshold)
+    original_emit = _Runtime.emit
+
+    async def fail_pause_event(self: _Runtime, kind: str, **payload: Any) -> Any:
+        if kind == "compaction_paused":
+            raise OSError("simulated stop before durable supervisor pause event")
+        return await original_emit(self, kind, **payload)
+
+    if continuation == "pause-event-failure":
+        monkeypatch.setattr(_Runtime, "emit", fail_pause_event)
+    try:
+        config_path = _provider_config(tmp_path / "providers.json", server.base_url)
+        _set_provider_env(monkeypatch, config_path)
+        session = tmp_path / "session"
+        repo = session / "repo"
+        base = _make_repo(repo)
+        task = _task(session, repo, base, config_path)
+        task["context_reuse"] = True
+        task["max_turns"] = 20
+        plan = {"tasks": [task]}
+        _enqueue(
+            '{"type":"tool_call","name":"edit_file","arguments":'
+            '{"path":"target.txt","old_string":"fixture\\n",'
+            '"new_string":"fixture\\n// provider-paused\\n"}}'
+        )
+        _enqueue('{"type":"tool_call","name":"read_batch","arguments":{"paths":["notes.txt"]}}')
+        _enqueue('{"type":"finish","summary":"resumed completed work","objective_met":true}')
+        paused = asyncio.run(run_plan(session, plan, context_reuse=True))
+        expected_status = "failed" if continuation == "pause-event-failure" else "suspended"
+        assert paused.results[0].status == expected_status, paused
+        assert paused.exit_code == (1 if expected_status == "failed" else 5)
+        result = json.loads((session / ".cambium/result.json").read_text())
+        assert result["status"] == expected_status
+        if expected_status == "suspended":
+            assert result["exit_code"] == 5
+            assert "cambium session resume" in result["failure_reason"]
+            assert str(session / "worker-wt") in result["failure_reason"]
+        assert result["commits"] == []
+        worktree = session / "worker-wt"
+        assert (worktree / "target.txt").read_text() == "fixture\n// provider-paused\n"
+        assert subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "main"], text=True
+        ).strip() == base
+        events = read_events(session)
+        assert sum(e["kind"] == "spawned" for e in events) == 1
+        assert sum(e["kind"] == "compaction_paused" for e in events) == (
+            0 if continuation == "pause-event-failure" else 1
+        )
+        assert not any(e["kind"] == "compaction_failed" for e in events)
+        assert len(SUMMARY_REQUESTS) == 4
+        assert len(REQUESTS) == 2
+        checkpoint = session / ".cambium/checkpoints/worker-provider/turn-002.json"
+        assert json.loads(checkpoint.read_text())["suspension_reason"] == "compaction"
+
+        invalid_summaries = False
+        monkeypatch.setattr(_Runtime, "emit", original_emit)
+        retained_text = (worktree / "target.txt").read_text()
+        if continuation in {"changed", "clean"}:
+            retained_text = (
+                "fixture\n" if continuation == "clean" else "new user edits after pause\n"
+            )
+            (worktree / "target.txt").write_text(retained_text)
+        resumed = asyncio.run(
+            run_plan(session, plan, context_reuse=continuation != "context-disabled")
+        )
+        if continuation in {"changed", "clean", "context-disabled"}:
+            assert resumed.results[0].status == "failed", resumed
+            assert (worktree / "target.txt").read_text() == retained_text
+            assert len(REQUESTS) == 2
+            assert len(SUMMARY_REQUESTS) == 4
+            assert subprocess.check_output(
+                ["git", "-C", str(repo), "rev-parse", "main"], text=True
+            ).strip() == base
+            return
+        assert resumed.results[0].status == "succeeded", resumed
+        assert resumed.exit_code == 0
+        assert len(REQUESTS) == 3  # Completed edit/read actions were not repeated.
+        assert len(SUMMARY_REQUESTS) == 5
+        assert (repo / "target.txt").read_text() == "fixture\n// provider-paused\n"
+        result = json.loads((session / ".cambium/result.json").read_text())
+        assert result["status"] == "done"
+        assert len(result["commits"]) == 1
+    finally:
+        server.close()
 
 
 # ---------------------------------------------------------------------------

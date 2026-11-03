@@ -106,6 +106,7 @@ CRITICAL_KINDS = frozenset(
         "context_resume_failed",
         "context_epoch_advanced",
         "compaction_failed",
+        "compaction_paused",
         "child_admitted",
         # Provider usage carries the authoritative success/failure evidence
         # used by retries, fallback, quota accounting, and replay.
