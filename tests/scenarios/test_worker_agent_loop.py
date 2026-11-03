@@ -683,6 +683,25 @@ def test_workspace_resume_identity_excludes_only_supervisor_fence_files(tmp_path
     assert worker._workspace_hash(worktree) != changed
 
 
+def test_turn_checkpoint_rejects_another_task_with_same_sanitized_id(tmp_path: Path) -> None:
+    worktree = _make_worktree(tmp_path / "repo")
+    checkpoint_root = tmp_path / "session/.cambium/checkpoints"
+    original = _agent_config(worktree, task_id="a/b", checkpoint_root=checkpoint_root)
+    other = _agent_config(worktree, task_id="a_b", checkpoint_root=checkpoint_root)
+    path = worker._write_checkpoint_file(
+        original, 1, [{"role": "user", "content": "only task a/b owns this"}], {}, [],
+        no_progress_actions=0,
+    )
+    assert path is not None
+    ref = path.relative_to(checkpoint_root).as_posix()
+    with pytest.raises(worker.ContextForkError, match="task_id mismatch"):
+        worker._load_turn_checkpoint(other, ref)
+    runtime = _Runtime(tmp_path / "session", None)
+    assert asyncio.run(runtime._checkpoint_resume_payload({
+        "task_id": "a_b", "worktree_path": str(worktree),
+    })) is None
+
+
 @pytest.mark.parametrize("batch_size", [1, 3])
 def test_failed_compaction_at_context_limit_pauses_before_next_agent_call(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, batch_size: int

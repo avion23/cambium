@@ -248,7 +248,7 @@ MAX_DIFF_BYTES = 64 * 1024  # 64 KiB bounded upward diff envelope.
 DEFAULT_MAX_TURNS = 2000
 DEFAULT_MAX_TOKENS = 10_000_000
 DEFAULT_MAX_WALL_S = 3600.0
-CHECKPOINT_SCHEMA = 1
+CHECKPOINT_SCHEMA = 2
 MAX_ACTION_CONTENT_BYTES = 16 * 1024
 # A chunk is deliberately far below the 1 MiB IPC line cap.  The provider's
 # response ingress cap is the resource guard for one finish response; it is
@@ -4965,6 +4965,7 @@ def _write_checkpoint_file(
     path = directory / f"turn-{turn:03d}.json"
     payload: dict[str, Any] = {
         "schema": CHECKPOINT_SCHEMA,
+        "task_id": config.task_id,
         "task": config.task,
         "generation": config.generation,
         "turn": turn,
@@ -5932,6 +5933,7 @@ def _load_turn_checkpoint(config: AgentConfig, checkpoint_ref: str) -> dict[str,
     expected_keys = frozenset(
         {
             "schema",
+            "task_id",
             "task",
             "generation",
             "turn",
@@ -5953,6 +5955,8 @@ def _load_turn_checkpoint(config: AgentConfig, checkpoint_ref: str) -> dict[str,
         raise ContextForkError("checkpoint has an invalid key set")
     if data.get("schema") != CHECKPOINT_SCHEMA:
         raise ContextForkError("checkpoint schema mismatch")
+    if data.get("task_id") != config.task_id:
+        raise ContextForkError("checkpoint task_id mismatch")
     if not isinstance(data.get("task"), str):
         raise ContextForkError("checkpoint task invalid")
     generation = data.get("generation")

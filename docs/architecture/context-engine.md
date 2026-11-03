@@ -152,6 +152,10 @@ before its later pause event cannot hide the recoverable state. A final complete
 tool batch may exceed the action-message cap; the saved paused transcript permits
 only that bounded batch overshoot, and continuation summarizes it before another
 action call.
+Turn checkpoint schema 2 binds the original task ID, not just its sanitized path.
+Plan and child admission reject task IDs whose checkpoint namespaces collide.
+Older turn checkpoints without that identity are not accepted for continuation;
+their source work is not migrated or discarded.
 The supervisor records critical `compaction_paused`, retains the worktree without
 staging, committing, or publishing unfinished work, and stops with root status
 `suspended` and exit code 5. It does not automatically respawn the worker. The

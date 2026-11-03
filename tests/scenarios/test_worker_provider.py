@@ -24,7 +24,7 @@ from typing import Any
 import pytest
 from summary_helpers import _summary_completion
 
-from cambium.supervisor import _Runtime, read_events, run_plan
+from cambium.supervisor import DuplicateTaskIDError, _Runtime, read_events, run_plan
 from cambium.terminal import sanitize_terminal_text
 from cambium.tui_screen import LinearTimeline, Transcript
 
@@ -231,6 +231,15 @@ def _set_provider_env(monkeypatch: pytest.MonkeyPatch, config_path: Path) -> Non
 # ---------------------------------------------------------------------------
 # Agent-loop happy path through the full supervisor (run_plan)
 # ---------------------------------------------------------------------------
+
+
+def test_plan_rejects_colliding_checkpoint_namespaces_before_creating_session(
+    tmp_path: Path,
+) -> None:
+    session = tmp_path / "session"
+    with pytest.raises(DuplicateTaskIDError, match="checkpoint namespace collision"):
+        asyncio.run(run_plan(session, {"tasks": [{"task_id": "a/b"}, {"task_id": "a_b"}]}))
+    assert not session.exists()
 
 
 @pytest.mark.parametrize(
@@ -499,7 +508,8 @@ def test_worker_read_edit_fenced_finish_streams_shell_to_supervisor_and_tui(
             state_ref = Path(checkpoint["payload"]["state_ref"])
             assert state_ref.exists()
             payload = json.loads(state_ref.read_text(encoding="utf-8"))
-            assert payload["schema"] == 1
+            assert payload["schema"] == 2
+            assert payload["task_id"] == task["task_id"]
             assert payload["turn"] == checkpoint["payload"]["turn"]
             assert isinstance(payload["transcript"], list)
 

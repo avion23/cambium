@@ -4760,7 +4760,8 @@ class _Runtime:
             turn = payload.get("turn")
             workspace_hash = payload.get("workspace_hash")
             if (
-                isinstance(turn, bool)
+                payload.get("task_id") != task_id
+                or isinstance(turn, bool)
                 or not isinstance(turn, int)
                 or turn != int(match.group("turn"))
                 or not isinstance(workspace_hash, str)
@@ -11456,6 +11457,7 @@ def _validate_plan_task(session_dir: Path, task: dict[str, Any]) -> dict[str, An
 
 def _reject_duplicate_task_ownership(specs: Sequence[Mapping[str, Any]]) -> None:
     """Reject worktree and branch aliases before any task can reset a tree."""
+    _reject_duplicate_task_ids(specs)
     worktrees: dict[Path, str] = {}
     branches: dict[tuple[Path, str], str] = {}
     for spec in specs:
@@ -12128,9 +12130,10 @@ def _child_spec(
     return validated
 
 
-def _reject_duplicate_task_ids(tasks: list[dict[str, Any]]) -> None:
+def _reject_duplicate_task_ids(tasks: Sequence[Mapping[str, Any]]) -> None:
     """Reject duplicate IDs before validation can create session side effects."""
     seen: set[str] = set()
+    namespaces: dict[str, str] = {}
     for index, task in enumerate(tasks):
         if not isinstance(task, dict):
             continue
@@ -12138,6 +12141,13 @@ def _reject_duplicate_task_ids(tasks: list[dict[str, Any]]) -> None:
         if isinstance(task_id, str) and task_id in seen:
             raise DuplicateTaskIDError(f"duplicate task_id {task_id!r} at tasks[{index}]")
         if isinstance(task_id, str):
+            namespace = _safe_task_id(task_id)
+            previous = namespaces.get(namespace)
+            if previous is not None:
+                raise DuplicateTaskIDError(
+                    f"checkpoint namespace collision for tasks {previous!r} and {task_id!r}"
+                )
+            namespaces[namespace] = task_id
             seen.add(task_id)
 
 

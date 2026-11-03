@@ -93,7 +93,10 @@ def _resume_fixture(tmp_path):
     checkpoint_dir.mkdir(parents=True)
     checkpoint = checkpoint_dir / "turn-001.json"
     checkpoint.write_text(
-        json.dumps({"turn": 1, "workspace_hash": worker_module._workspace_hash(worktree)})
+        json.dumps({
+            "task_id": task_id, "turn": 1,
+            "workspace_hash": worker_module._workspace_hash(worktree),
+        })
     )
     spec = {
         "task_id": task_id,
@@ -142,7 +145,10 @@ def test_workspace_hash_rejects_changed_checkpoint_untracked_file(tmp_path, chan
     untracked.write_bytes(original)
     checkpoint = session / ".cambium" / "checkpoints" / spec["task_id"] / "turn-001.json"
     checkpoint.write_text(
-        json.dumps({"turn": 1, "workspace_hash": worker_module._workspace_hash(repo)})
+        json.dumps({
+            "task_id": spec["task_id"], "turn": 1,
+            "workspace_hash": worker_module._workspace_hash(repo),
+        })
     )
     if change == "modified":
         untracked.write_bytes(b"changed bytes\x00\xff")
@@ -160,7 +166,10 @@ def test_workspace_hash_rejects_same_path_binary_content_change(tmp_path):
     _git(repo, "add", "binary.bin")
     checkpoint = session / ".cambium" / "checkpoints" / spec["task_id"] / "turn-001.json"
     checkpoint.write_text(
-        json.dumps({"turn": 1, "workspace_hash": worker_module._workspace_hash(repo)})
+        json.dumps({
+            "task_id": spec["task_id"], "turn": 1,
+            "workspace_hash": worker_module._workspace_hash(repo),
+        })
     )
     (repo / "binary.bin").write_bytes(b"revision B\x00\xff")
     _git(repo, "add", "binary.bin")
@@ -365,7 +374,8 @@ def _write_turn_checkpoint(session, spec, workspace_hash):
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     checkpoint = checkpoint_dir / "turn-003.json"
     checkpoint.write_text(
-        json.dumps({"turn": 3, "workspace_hash": workspace_hash}), encoding="utf-8"
+        json.dumps({"task_id": spec["task_id"], "turn": 3, "workspace_hash": workspace_hash}),
+        encoding="utf-8",
     )
     return checkpoint
 
