@@ -30,10 +30,10 @@ keeps that head and appends its own task in the continuation.
 
 CAST defines a provider-cache lineage as the tuple of the actual provider,
 model, endpoint/auth boundary, `cache_identity`, and the exact provider-sent
-request prefix. A provider or model change always starts a new lineage. An
-endpoint/auth-boundary change is recorded in the checkpoint and fork
-descriptor, but current exact-fork checks do not compare the recorded boundary
-against the active route; it is not an enforced invalidator today.
+request prefix. A provider or model change always starts a new lineage.
+Exact-fork admission compares the checkpoint boundary against the active
+enabled provider route; missing routes and endpoint/auth-boundary changes
+reject local compatibility.
 
 An exact trunk child intentionally does not receive an independent cache
 namespace. `supervisor._apply_exact_fork` copies the parent epoch's provider,
@@ -55,6 +55,7 @@ lineage; its absence is not evidence that a remote cache is absent.
 Local compatibility invalidators are:
 
 - a provider or model change;
+- a missing or disabled active route, or any changed provider boundary;
 - `cache_identity` rotation; and
 - divergence in the exact provider-sent prefix.
 

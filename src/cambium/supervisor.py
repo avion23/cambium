@@ -87,6 +87,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from dataclasses import field as dataclass_field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 from cambium.child_policy import ChildPolicyError, parse_child_policy
@@ -174,6 +175,7 @@ from .worker import (
     ContextForkError,
     _cap_utf8,
     _load_turn_checkpoint,
+    _provider_boundary,
     _provider_boundary_supports_cache_identity,
     _safe_task_id,
     _split_response_chunks,
@@ -12447,7 +12449,7 @@ def _fork_cache_compatible_supervisor(
     epoch: Mapping[str, Any],
     authorized_providers: frozenset[str],
 ) -> tuple[bool, str | None]:
-    """Check every supervisor-visible cache identity before pinning a child."""
+    """Compare the active provider boundary before pinning an exact child."""
     compatible, reason = _worker_fork_cache_compatible(child_spec, epoch, authorized_providers)
     if not compatible:
         return False, reason
@@ -12482,41 +12484,51 @@ def _fork_cache_compatible_supervisor(
     if isinstance(configured_provider, str) and configured_provider != provider:
         return False, "child provider differs from the epoch provider"
 
-    expected_protocol = cache_key.get("protocol")
-    expected_reasoning = cache_key.get("reasoning_effort")
-    actual_protocol = fanout.get("protocol")
-    actual_reasoning = fanout.get("reasoning_effort")
-    if actual_protocol is None:
-        actual_protocol = child_spec.get("protocol")
-    if actual_reasoning is None:
-        actual_reasoning = child_spec.get("reasoning_effort")
+    configured_providers = fanout.get("providers")
+    if isinstance(configured_providers, list | tuple):
+        provider_names = {
+            entry.get("name")
+            for entry in configured_providers
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+        }
+        if provider not in provider_names:
+            return False, "epoch provider is not an active child candidate"
 
-    # Provider-backed children normally carry the trusted config path. Read
-    # only that path here; marker/fake workers have no provider config and
-    # retain the first-pass compatibility behavior when no identity is
-    # available to compare.
-    config_path = child_spec.get("provider_config_path")
-    if isinstance(config_path, str) and config_path:
-        try:
-            configured = next(
-                provider_config
-                for provider_config in load_providers(Path(config_path))
-                if provider_config.name == provider
-            )
-        except (OSError, StopIteration, ValueError):
-            return False, "provider configuration is unavailable"
-        actual_protocol = configured.protocol.value
-        actual_reasoning = configured.reasoning_effort
-    if (
-        isinstance(expected_protocol, str)
-        and isinstance(actual_protocol, str)
-        and expected_protocol != actual_protocol
-    ):
-        return False, "provider protocol differs from the epoch"
-    if expected_reasoning != actual_reasoning and (
-        expected_reasoning is not None or actual_reasoning is not None
-    ):
-        return False, "reasoning effort differs from the epoch"
+    config_path = _provider_config_path(os.environ, child_spec)
+    try:
+        configured = next(
+            item for item in load_providers(Path(config_path)) if item.name == provider
+        )
+    except (OSError, StopIteration, TypeError, ValueError):
+        return False, "provider configuration is unavailable"
+    if not configured.enabled:
+        return False, "epoch provider is disabled"
+
+    try:
+        active_boundary = _provider_boundary(
+            SimpleNamespace(
+                provider_env_keys=tuple(sorted(_provider_env_keys(child_spec))),
+                authorized_providers=tuple(child_spec.get("authorized_providers", ())),
+                authorized_providers_explicit=bool(
+                    child_spec.get("authorized_providers_explicit")
+                ),
+            ),
+            configured,
+            provider_config_path=Path(config_path),
+        )
+        checkpoint_boundary = _validate_provider_boundary(
+            dict(cache_key.get("provider_boundary"))
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False, "provider boundary is unavailable"
+
+    for field, expected in checkpoint_boundary.items():
+        actual = active_boundary[field]
+        if field in {"provider_env_keys", "authorized_providers"}:
+            expected = None if expected is None else sorted(expected)
+            actual = None if actual is None else sorted(actual)
+        if actual != expected:
+            return False, f"provider boundary mismatch for {field}"
     return True, None
 
 
