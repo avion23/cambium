@@ -172,7 +172,39 @@ semantic folds cannot defer invalid summaries or transport failures; quota,
 policy/configuration errors, exhausted content-filter recovery, invalid or missing
 usable usage, and wall/token limits remain fail-closed. A failed fold cannot erase
 its source or authorize semantic delegation from a stale checkpoint. This bounded
-compaction pause is not the general budget-stop implementation tracked by CAMB-3.
+CAMB-3 budget-stop suspensions are implemented for `turn_limit`, `token_budget`,
+and `wall_clock`, alongside the existing `compaction` pause. Defaults are
+10,000,000 tokens, 2,000 turns, and 18,000 wall seconds; zero disables only
+token and turn caps.
+
+An explicit task admission or operator resume creates one budget allocation,
+independent of worker generations. Its stable allocation ID, absolute deadline
+ceilings, and token-window state persist across automatic worker restarts and
+context joins; neither renews the budget. A same-turn, summary-only continuation
+also receives a fresh allocation when explicitly resumed. Historical usage,
+completed-turn numbering, commits, and compaction-failure evidence remain
+cumulative. A suspension does not automatically respawn the task or publish
+unfinished work; resumption is explicit. These recovery checks are not a new
+mandatory publication-verification gate.
+
+For wall execution, D is the admission deadline and the default completion
+deadline is H = D + 120 seconds (up to 120 seconds of grace). Stricter
+transport/watchdog bounds and cancellation may end execution earlier;
+cancellation wins. No new model, summary, retry, or fallback request may start
+after D. An already-started request and its accepted action/batch may finish and
+checkpoint by H. Failure to reach a safe boundary by H is a genuine hard timeout:
+the root result and Plan CLI exit 3, while a generic timed-out task result is
+`failed` with its typed timeout phase. It is not a suspension and must never
+claim resumability. The worker-process suspension exit 3 remains distinct from
+the suspended root-result exit 5.
+
+The combined CAMB-3 offline check passed 176 cases in 12.54 seconds; Ruff for
+`src` and `tests`, plus the diff check, passed. Focused loopback, process and CLI
+checks and independent review also covered explicit allocation reuse, restart
+and context-join accounting, branch/workspace/checkpoint refusals, spaced resume
+paths, and the hard-H timeout without a false pause. These checks do not establish
+live-provider behavior, power-loss durability, day-scale deadline behavior, or
+provider-cache benefit.
 
 Summary transport uses its configured logical call budget, capped by the task's
 remaining wall budget. An actively streaming summary is not cut off by the

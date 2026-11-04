@@ -153,6 +153,7 @@ class ToolContext:
     progress: ToolProgressSink | None = None
     policy: ToolPermissionPolicy | None = None
     redactor: Redactor = field(default_factory=Redactor)
+    hard_deadline: float | None = None
 
     def __post_init__(self) -> None:
         self.cwd = Path(self.cwd).resolve()
@@ -730,7 +731,25 @@ async def _run_shell_process(
     # until complete-output redaction. Independently redacted chunks can expose
     # a credential split across reads. Worker activity/heartbeats are unchanged;
     # completion, timeout and cancellation emit one bounded, combined-output tail.
+    timeout = float(timeout_s)
+    hard_limited = False
+    if ctx.hard_deadline is not None:
+        remaining = ctx.hard_deadline - time.monotonic()
+        if remaining <= 0:
+            timeout_error = subprocess.TimeoutExpired(command, 0)
+            timeout_error.hard_deadline = True
+            raise timeout_error
+        hard_limited = remaining <= timeout
+        timeout = min(timeout, remaining)
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        if ctx.hard_deadline is not None:
+            remaining = ctx.hard_deadline - time.monotonic()
+            if remaining <= 0:
+                timeout_error = subprocess.TimeoutExpired(command, 0)
+                timeout_error.hard_deadline = True
+                raise timeout_error
+            hard_limited = hard_limited or remaining <= timeout
+            timeout = min(timeout, remaining)
         process = await asyncio.create_subprocess_exec(
             *command,
             cwd=cwd,
@@ -744,8 +763,16 @@ async def _run_shell_process(
         stderr_task = asyncio.create_task(_capture_process_stream(process.stderr, stderr))
         wait_task = asyncio.create_task(process.wait())
         completion = asyncio.gather(wait_task, stdout_task, stderr_task)
+        if ctx.hard_deadline is not None:
+            remaining = ctx.hard_deadline - time.monotonic()
+            if remaining <= 0:
+                hard_limited = True
+                timeout = 0.0
+            elif remaining < timeout:
+                hard_limited = True
+                timeout = remaining
         try:
-            await asyncio.wait_for(asyncio.shield(completion), timeout_s)
+            await asyncio.wait_for(asyncio.shield(completion), timeout)
         except (TimeoutError, asyncio.CancelledError) as exc:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
@@ -762,11 +789,14 @@ async def _run_shell_process(
             )
             if isinstance(exc, asyncio.CancelledError):
                 raise
-            timeout = subprocess.TimeoutExpired(command, timeout_s, output=output)
-            timeout.output_ref = output_ref
-            timeout.output_sha256 = output_sha256
-            timeout.output_bytes = output_bytes
-            raise timeout from exc
+            timeout_error = subprocess.TimeoutExpired(command, timeout, output=output)
+            timeout_error.output_ref = output_ref
+            timeout_error.output_sha256 = output_sha256
+            timeout_error.output_bytes = output_bytes
+            timeout_error.hard_deadline = hard_limited or (
+                ctx.hard_deadline is not None and time.monotonic() >= ctx.hard_deadline
+            )
+            raise timeout_error from exc
 
         stdout.flush()
         stderr.flush()
@@ -778,11 +808,14 @@ async def _run_shell_process(
         )
         returncode = process.returncode
         if returncode is None:  # the process has exited; None would mean still running
-            timeout = subprocess.TimeoutExpired(command, timeout_s, output=output)
-            timeout.output_ref = output_ref
-            timeout.output_sha256 = output_sha256
-            timeout.output_bytes = output_bytes
-            raise timeout
+            timeout_error = subprocess.TimeoutExpired(command, timeout, output=output)
+            timeout_error.output_ref = output_ref
+            timeout_error.output_sha256 = output_sha256
+            timeout_error.output_bytes = output_bytes
+            timeout_error.hard_deadline = hard_limited or (
+                ctx.hard_deadline is not None and time.monotonic() >= ctx.hard_deadline
+            )
+            raise timeout_error
         completed = subprocess.CompletedProcess(command, returncode, output, "")
         completed.output_ref = output_ref
         completed.output_sha256 = output_sha256
@@ -873,7 +906,11 @@ async def _git_op(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
         return _Outcome(
             False,
             output,
-            f"git {op} timed out after {GIT_TIMEOUT_S}s",
+            (
+                "git operation exceeded the task hard wall deadline"
+                if getattr(exc, "hard_deadline", False)
+                else f"git {op} timed out after {GIT_TIMEOUT_S}s"
+            ),
             output_ref=getattr(exc, "output_ref", None),
             output_sha256=getattr(exc, "output_sha256", None),
             output_bytes=getattr(exc, "output_bytes", None),
@@ -913,7 +950,11 @@ async def _run_shell(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
         return _Outcome(
             False,
             output,
-            f"run_shell timed out after {timeout_s}s",
+            (
+                "run_shell exceeded the task hard wall deadline"
+                if getattr(exc, "hard_deadline", False)
+                else f"run_shell timed out after {timeout_s}s"
+            ),
             output_ref=getattr(exc, "output_ref", None),
             output_sha256=getattr(exc, "output_sha256", None),
             output_bytes=getattr(exc, "output_bytes", None),

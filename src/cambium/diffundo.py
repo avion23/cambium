@@ -841,6 +841,10 @@ class DiffundoError(Exception):
     """Base class for Diffundo failures."""
 
 
+class CallAdmissionDeadlineExceeded(DiffundoError):
+    """No new provider request may start after the caller's admission deadline."""
+
+
 class AllProvidersFailed(DiffundoError):
     """Every tier candidate failed (arch §9.2, cascade-design §5.1)."""
 
@@ -3029,6 +3033,7 @@ class Diffundo:
         requirements: Mapping[str, Any] | None = None,
         call_budget_s: float | None = None,
         max_call_budget_s: float | None = None,
+        admission_deadline: float | None = None,
         on_delta: Callable[[str, str], None] | None = None,
         on_status: Callable[[Mapping[str, Any]], None] | None = None,
         on_provider_error: Callable[[ProviderError], None] | None = None,
@@ -3051,6 +3056,13 @@ class Diffundo:
         probe-admission races are excluded and observer errors never affect routing.
         """
         validate_prompt_structure(prompt)
+        if admission_deadline is not None and (
+            isinstance(admission_deadline, bool)
+            or not isinstance(admission_deadline, int | float)
+            or not math.isfinite(float(admission_deadline))
+        ):
+            raise ValueError("admission_deadline must be a finite monotonic timestamp")
+        self._ensure_admission(admission_deadline)
         effective_call_budget_s = self._call_budget_s if call_budget_s is None else call_budget_s
         if (
             isinstance(effective_call_budget_s, bool)
@@ -3106,7 +3118,9 @@ class Diffundo:
                 deadline,
                 allow_model_substitution=allow_model_substitution,
                 request=request,
+                admission_deadline=admission_deadline,
             )
+            self._ensure_admission(admission_deadline)
             fallback_origin = terminal_origin or fallback_origin
             fallback_triggered = fallback_triggered or terminal_origin is not None
             if not candidates:
@@ -3116,6 +3130,7 @@ class Diffundo:
             probe_rejected = False
             pending = list(candidates)
             while pending:
+                self._ensure_admission(admission_deadline)
                 provider = pending.pop(0)
                 try:
                     self._prepare_transport_cache_identity(provider)
@@ -3128,10 +3143,28 @@ class Diffundo:
                         provider,
                         prompt,
                         deadline=attempt_deadline,
+                        admission_deadline=admission_deadline,
                         on_delta=on_delta,
                         on_status=on_status,
                     )
+                except CallAdmissionDeadlineExceeded:
+                    raise
                 except ProviderError as exc:
+                    if admission_deadline is not None and time.monotonic() >= admission_deadline:
+                        _notify_observer(
+                            on_status,
+                            {
+                                "kind": "provider_failed",
+                                "provider": provider.name,
+                                "model": provider.model,
+                                "outcome": exc.outcome.value,
+                                "retry_after_s": exc.retry_after_s,
+                            },
+                        )
+                        _notify_provider_error(on_provider_error, exc)
+                        raise CallAdmissionDeadlineExceeded(
+                            "provider admission deadline exceeded"
+                        ) from exc
                     _notify_observer(
                         on_status,
                         {
@@ -3260,6 +3293,7 @@ class Diffundo:
         allow_model_substitution: bool = False,
         requirements: Mapping[str, Any] | None = None,
         max_call_budget_s: float | None = None,
+        admission_deadline: float | None = None,
         on_delta: Callable[[str, str], None] | None = None,
         on_status: Callable[[Mapping[str, Any]], None] | None = None,
         on_provider_error: Callable[[ProviderError], None] | None = None,
@@ -3288,6 +3322,7 @@ class Diffundo:
             requirements=requirements,
             call_budget_s=self._summary_call_budget_s,
             max_call_budget_s=max_call_budget_s,
+            admission_deadline=admission_deadline,
             on_delta=on_delta,
             on_status=on_status,
             on_provider_error=on_provider_error,
@@ -3866,6 +3901,7 @@ class Diffundo:
         *,
         allow_model_substitution: bool,
         request: Any | None,
+        admission_deadline: float | None = None,
     ) -> tuple[list[ProviderConfig], str | None, Any | None, str | None]:
         candidates = await self._await_candidates(
             tier,
@@ -3873,12 +3909,15 @@ class Diffundo:
             deadline,
             allow_model_substitution=allow_model_substitution,
             request=request,
+            admission_deadline=admission_deadline,
         )
+        self._ensure_admission(admission_deadline)
         if candidates or model is None:
             return candidates, model, request, None
         origin = self._terminal_pin_origin(tier, model, request)
         if origin is None:
             return candidates, model, request, None
+        self._ensure_admission(admission_deadline)
         relaxed_request = self._relaxed_request(request)
         candidates = await self._await_candidates(
             tier,
@@ -3886,6 +3925,7 @@ class Diffundo:
             deadline,
             allow_model_substitution=allow_model_substitution,
             request=relaxed_request,
+            admission_deadline=admission_deadline,
         )
         return candidates, None, relaxed_request, origin
 
@@ -3897,12 +3937,14 @@ class Diffundo:
         *,
         allow_model_substitution: bool = False,
         request: Any | None = None,
+        admission_deadline: float | None = None,
     ) -> list[ProviderConfig]:
         """Return candidates, pausing on exhaustion (D8f) until a provider
         recovers or the pause window / deadline is spent."""
         paused_total = 0.0
         while True:
             now = time.monotonic()
+            self._ensure_admission(admission_deadline)
             if now >= deadline:
                 return []
             candidates = self._candidates(
@@ -3915,7 +3957,10 @@ class Diffundo:
                 return candidates
             if paused_total >= self._pause_timeout_s:
                 return []
-            max_wait = min(self._pause_timeout_s - paused_total, deadline - now)
+            admission_end = (
+                deadline if admission_deadline is None else min(deadline, admission_deadline)
+            )
+            max_wait = min(self._pause_timeout_s - paused_total, admission_end - now)
             paused_total += await self._pause_for(tier, max_wait)
 
     def _is_available(self, name: str) -> bool:
@@ -4037,9 +4082,11 @@ class Diffundo:
         prompt: dict[str, Any],
         *,
         deadline: float | None = None,
+        admission_deadline: float | None = None,
         on_delta: Callable[[str, str], None] | None = None,
         on_status: Callable[[Mapping[str, Any]], None] | None = None,
     ) -> CallResult:
+        self._ensure_admission(admission_deadline)
         policy = provider
         ledger = self._quota_ledger
         reservation = None
@@ -4102,9 +4149,22 @@ class Diffundo:
                     ledger, reservation, policy.quota_windows, 0, actual_requests=0
                 )
                 raise self._quota_timeout(policy)
+            try:
+                self._ensure_admission(admission_deadline)
+            except CallAdmissionDeadlineExceeded:
+                await self._reconcile_quota(
+                    ledger, reservation, policy.quota_windows, 0, actual_requests=0
+                )
+                reservation = None
+                raise
         try:
             result = await self._quota_wrapped_attempt(
-                provider, prompt, deadline=deadline, on_delta=on_delta, on_status=on_status
+                provider,
+                prompt,
+                deadline=deadline,
+                admission_deadline=admission_deadline,
+                on_delta=on_delta,
+                on_status=on_status,
             )
         except BaseException:
             if reservation is not None and ledger is not None:
@@ -4167,6 +4227,7 @@ class Diffundo:
         prompt: dict[str, Any],
         *,
         deadline: float | None = None,
+        admission_deadline: float | None = None,
         on_delta: Callable[[str, str], None] | None = None,
         on_status: Callable[[Mapping[str, Any]], None] | None = None,
     ) -> CallResult:
@@ -4187,6 +4248,7 @@ class Diffundo:
         """
         runtime = self._runtime(provider.name)
         async with runtime.lock.get():
+            self._ensure_admission(admission_deadline)
             probing = runtime.health in (HealthState.HALF_OPEN, HealthState.COOLDOWN)
             if probing and runtime.probe_in_flight:
                 raise ProviderError(
@@ -4209,6 +4271,7 @@ class Diffundo:
                 last_retry_after: float | None = None
                 last_quota_owner: str | None = None
                 for attempt_no in range(provider.max_retries + 1):
+                    self._ensure_admission(admission_deadline)
                     remaining = self._remaining(deadline)
                     if remaining is not None and remaining <= 0:
                         if last_exc is not None:
@@ -4285,6 +4348,11 @@ class Diffundo:
                         )
                     except ProviderError as exc:
                         last_exc = exc
+                        if (
+                            admission_deadline is not None
+                            and time.monotonic() >= admission_deadline
+                        ):
+                            break
                         if exc.outcome is ProviderOutcome.RATE_LIMITED and not exc.retry_after_s:
                             # A request throttle is not a transient socket error.
                             # Without a provider reset, back off from the configured
@@ -4352,6 +4420,7 @@ class Diffundo:
                             },
                         )
                         await asyncio.sleep(delay)
+                        self._ensure_admission(admission_deadline)
                         continue
                     request_rate_status = self._record_success(provider)
                     return replace(result, request_rate_status=request_rate_status)
@@ -4418,6 +4487,11 @@ class Diffundo:
         if deadline is None:
             return None
         return deadline - time.monotonic()
+
+    @staticmethod
+    def _ensure_admission(admission_deadline: float | None) -> None:
+        if admission_deadline is not None and time.monotonic() >= admission_deadline:
+            raise CallAdmissionDeadlineExceeded("provider admission deadline exceeded")
 
     async def _post(
         self,

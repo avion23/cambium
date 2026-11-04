@@ -100,6 +100,34 @@ Workers validate snapshots and project them into child rows, never parent
 usage/budgets or immutable checkpoint prefixes. The strict nine-key child result
 envelope is unchanged.
 
+## Root results and explicit recovery
+
+The CAMB-3 root-result/recovery surface is implemented and passed combined
+offline verification; execution-window policy and evidence limits are in the
+[context engine](../architecture/context-engine.md). The canonical root `Result` adds
+`suspension_reason`, `resumable`, `checkpoint_ref`, `salvage_ref`,
+`worktree_path`, bounded `progress`, and `resume_command`. These fields do not
+expand the nine-key child result. Suspension reasons are `compaction`,
+`turn_limit`, `token_budget`, and `wall_clock`; a suspended root result exits 5,
+while a suspended worker process exits 3.
+
+`progress` has exactly `turns_used` (non-negative integer), `tokens_used`
+(non-negative integer or null), `commits_so_far` (string list), and
+`next_action` (`resume_from_checkpoint`). It is capped at 16 KiB and contains no
+prompt or transcript. The root `unified_diff` is capped at 1,000,000 bytes;
+`diff_truncated` records clipping. Text output includes the actual bounded
+salvage diff and its truncation flag. Only supervisor-validated checkpoint and
+worktree coordinates may set `resumable=true`; worker/model claims are not
+proof. The command uses the existing `cambium session resume SESSION` entrypoint
+and quotes the actual session path when needed. A suspended task resumes only
+after an explicit operator request; it is not automatically respawned or
+published.
+
+A hard wall timeout is terminal rather than resumable: the root result and Plan
+CLI exit 3, and a generic timed-out task is `failed` with its typed timeout
+phase. The result must not carry a resumability claim. See the context-engine
+reference for the allocation, cumulative-accounting, and D/H deadline rules.
+
 Within RESOURCES, recorded values are
 ordered before unknown placeholders so measured evidence survives the
 per-section item cap.

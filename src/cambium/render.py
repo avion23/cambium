@@ -27,7 +27,14 @@ from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any
 
-from .results import CHILD_RESULT_KEYS, ROOT_RESULT_KEYS, Result, result_to_dict
+from .results import (
+    CHILD_RESULT_KEYS,
+    ROOT_RESULT_KEYS,
+    Result,
+    _final_diff,
+    _validate_recovery_fields,
+    result_to_dict,
+)
 from .stats import usage_stats_from_events
 from .terminal import (
     format_human_count,
@@ -131,12 +138,62 @@ def _result_record(result: Any) -> dict[str, Any]:
         record = asdict(result)
     elif isinstance(result, Mapping):
         record = dict(result)
+        root_markers = {"session_id", "event_log_ref", "started_at", "ended_at"}
+        if root_markers.intersection(record):
+            if set(record) != set(ROOT_RESULT_KEYS):
+                raise ValueError("canonical root result has an invalid key set")
+            record = result_to_dict(Result(**record))
     else:
         raise TypeError(
             "render requires a cambium.results.Result, a supervisor result "
             "dataclass, or a JSON-like mapping"
         )
-    return _filter_safe(record)
+    filtered = _filter_safe(record)
+
+    def validate_recovery(value: Mapping[str, Any]) -> None:
+        diff = value.get("unified_diff")
+        if diff is not None:
+            if not isinstance(diff, str):
+                raise TypeError("unified_diff must be a string")
+            _final_diff(diff)
+        if "diff_truncated" in value and type(value["diff_truncated"]) is not bool:
+            raise TypeError("diff_truncated must be a boolean")
+        if set(value) == set(CHILD_RESULT_KEYS):
+            return
+        if value.get("status") == "suspended" or _RECOVERY_RESULT_FIELDS.intersection(value):
+            session_id = value.get("session_id")
+            _validate_recovery_fields(
+                status=value.get("status"),
+                suspension_reason=value.get("suspension_reason"),
+                resumable=value.get("resumable"),
+                checkpoint_ref=value.get("checkpoint_ref"),
+                salvage_ref=value.get("salvage_ref"),
+                worktree_path=value.get("worktree_path"),
+                progress=value.get("progress"),
+                resume_command=value.get("resume_command"),
+                session_id=session_id if isinstance(session_id, str) else None,
+            )
+        children = value.get("results")
+        if isinstance(children, list | tuple):
+            for child in children:
+                if isinstance(child, Mapping):
+                    validate_recovery(child)
+
+    validate_recovery(filtered)
+    return filtered
+
+
+_RECOVERY_RESULT_FIELDS = frozenset(
+    {
+        "suspension_reason",
+        "resumable",
+        "checkpoint_ref",
+        "salvage_ref",
+        "worktree_path",
+        "progress",
+        "resume_command",
+    }
+)
 
 
 def render_json_result(result: Any) -> str:
@@ -168,6 +225,41 @@ def render_text_result(result: Any) -> str:
     reason = record.get("failure_reason") or record.get("reason")
     if isinstance(reason, str) and reason:
         parts.append(f"reason={_sanitize_field(reason)!r}")
+    suspension_reason = record.get("suspension_reason")
+    if isinstance(suspension_reason, str) and suspension_reason:
+        parts.append(f"suspension={_sanitize_field(suspension_reason)}")
+    resumable = record.get("resumable")
+    if type(resumable) is bool:
+        parts.append(f"resumable={str(resumable).lower()}")
+    if record.get("diff_truncated") is True:
+        parts.append("diff_truncated=true")
+    for label, key in (
+        ("checkpoint", "checkpoint_ref"),
+        ("salvage", "salvage_ref"),
+        ("worktree", "worktree_path"),
+        ("resume", "resume_command"),
+    ):
+        value = record.get(key)
+        if isinstance(value, str) and value:
+            parts.append(f"{label}={_sanitize_field(value)}")
+    progress = record.get("progress")
+    if isinstance(progress, Mapping):
+        turns = progress.get("turns_used")
+        tokens = progress.get("tokens_used")
+        commits_so_far = progress.get("commits_so_far")
+        if (
+            type(turns) is int
+            and turns >= 0
+            and (tokens is None or (type(tokens) is int and tokens >= 0))
+            and isinstance(commits_so_far, list | tuple)
+        ):
+            token_text = "unknown" if tokens is None else str(tokens)
+            parts.append(
+                f"progress=turns:{turns},tokens:{token_text},commits:{len(commits_so_far)}"
+            )
+        next_action = progress.get("next_action")
+        if isinstance(next_action, str) and next_action:
+            parts.append(f"next_action={_sanitize_field(next_action)}")
     for label, key in (("commits", "commits"), ("files", "files_changed")):
         items = record.get(key)
         if isinstance(items, list | tuple) and items:
@@ -179,6 +271,7 @@ def render_text_result(result: Any) -> str:
     if isinstance(merge_sha, str) and merge_sha:
         parts.append(f"merge={_sanitize_field(merge_sha)[:12]}")
     results = record.get("results")
+    salvage_sections: list[str] = []
     if isinstance(results, list | tuple) and results:
         parts.append(f"plan=tasks:{len(results)}")
         statuses = ", ".join(
@@ -205,7 +298,73 @@ def render_text_result(result: Any) -> str:
         ]
         if summaries:
             parts.append(f"plan_summaries={{{', '.join(summaries)}}}")
-    return " ".join(parts)
+        for index, entry in enumerate(results):
+            if not isinstance(entry, Mapping):
+                continue
+            task = safe(entry.get("task_id") or index)
+            recovery: list[str] = []
+            suspension_reason = entry.get("suspension_reason")
+            if isinstance(suspension_reason, str):
+                recovery.append(f"{task}:suspension={_sanitize_field(suspension_reason)}")
+            if type(entry.get("resumable")) is bool:
+                recovery.append(f"resumable={str(entry['resumable']).lower()}")
+            for label, key in (
+                ("checkpoint", "checkpoint_ref"),
+                ("salvage", "salvage_ref"),
+                ("worktree", "worktree_path"),
+                ("resume", "resume_command"),
+            ):
+                value = entry.get(key)
+                if isinstance(value, str) and value:
+                    recovery.append(f"{label}={_sanitize_field(value)}")
+            progress = entry.get("progress")
+            if isinstance(progress, Mapping):
+                turns = progress.get("turns_used")
+                tokens = progress.get("tokens_used")
+                commits_so_far = progress.get("commits_so_far")
+                if type(turns) is int and turns >= 0 and (
+                    tokens is None or (type(tokens) is int and tokens >= 0)
+                ) and isinstance(commits_so_far, list | tuple):
+                    recovery.append(
+                        f"progress=turns:{turns},tokens:{'unknown' if tokens is None else tokens},"
+                        f"commits:{len(commits_so_far)}"
+                    )
+                next_action = progress.get("next_action")
+                if isinstance(next_action, str) and next_action:
+                    recovery.append(f"next_action={_sanitize_field(next_action)}")
+            if recovery:
+                parts.append(f"plan_recovery={task}:" + ",".join(recovery))
+            if not entry.get("salvage_ref"):
+                continue
+            diff = entry.get("unified_diff")
+            truncated = entry.get("diff_truncated") is True
+            suffix = "; diff_truncated=true" if truncated else ""
+            if isinstance(diff, str) and diff:
+                heading = (
+                    f"--- salvage {task} ({_sanitize_field(entry['salvage_ref'])}){suffix} ---"
+                )
+                salvage_sections.append(
+                    f"{heading}\n{sanitize_terminal_text(diff)}"
+                )
+            elif entry.get("salvage_ref"):
+                salvage_sections.append(
+                    f"--- salvage {task} ({_sanitize_field(entry['salvage_ref'])}){suffix} ---\n"
+                    "[salvage diff unavailable in result record]"
+                )
+    line = " ".join(parts)
+    salvage_diff = record.get("unified_diff")
+    if isinstance(salvage_diff, str) and salvage_diff:
+        label = "salvage" if record.get("salvage_ref") else "diff"
+        if record.get("salvage_ref"):
+            heading = f"--- {label} ({_sanitize_field(record['salvage_ref'])}) ---"
+        else:
+            heading = "--- diff ---"
+        return f"{line}\n{heading}\n{sanitize_terminal_text(salvage_diff)}"
+    if record.get("salvage_ref"):
+        return f"{line}\nsalvage diff unavailable in result record"
+    if salvage_sections:
+        return "\n".join((line, *salvage_sections))
+    return line
 
 
 def _short_worktree(worktree: str) -> str:

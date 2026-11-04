@@ -74,6 +74,7 @@ import math
 import os
 import random
 import re
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -81,6 +82,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from dataclasses import field as dataclass_field
@@ -167,7 +169,11 @@ from .worker import (
     MAX_RESPONSE_DURABLE_CHUNKS,
     MAX_RESPONSE_DURABLE_TOTAL_BYTES,
     MAX_RESPONSE_TOTAL_BYTES,
+    WALL_STOP_GRACE_S,
+    AgentConfig,
+    ContextForkError,
     _cap_utf8,
+    _load_turn_checkpoint,
     _provider_boundary_supports_cache_identity,
     _safe_task_id,
     _split_response_chunks,
@@ -312,7 +318,7 @@ def _validate_child_budget_fields(spec: Mapping[str, Any]) -> None:
 
 def _parent_budget_limits(
     parent_spec: Mapping[str, Any], proposal: Mapping[str, Any]
-) -> dict[str, int | None]:
+) -> dict[str, int | float | None]:
     """Return the parent's remaining turn and wall budgets for one proposal.
 
     ``None`` represents an unlimited turn budget; zero remains a distinct,
@@ -324,9 +330,9 @@ def _parent_budget_limits(
     configured_wall = _cfg_float(
         dict(parent_spec), "max_wall_s", "CAMBIUM_WALL_BUDGET_S", DEFAULT_WALL_BUDGET_S
     )
-    limits: dict[str, int | None] = {
+    limits: dict[str, int | float | None] = {
         "max_turns": configured_turns if configured_turns > 0 else None,
-        "max_wall_s": max(0, math.floor(configured_wall)),
+        "max_wall_s": max(0.0, configured_wall),
     }
     snapshot = proposal.get("_parent_budget")
     if isinstance(snapshot, dict):
@@ -334,7 +340,11 @@ def _parent_budget_limits(
             value = snapshot.get(field)
             if field == "max_turns" and value is None:
                 limits[field] = None
-            elif type(value) is int and value >= 0:
+            elif (
+                type(value) in (int, float)
+                and math.isfinite(value)
+                and value >= 0
+            ):
                 limits[field] = value
     return limits
 
@@ -356,7 +366,7 @@ def _prepare_child_budget(
         return prepared, None
 
     limits = _parent_budget_limits(parent_spec, proposal)
-    admitted: dict[str, int] = {}
+    admitted: dict[str, int | float] = {}
     clamped: list[str] = []
     for field, value in requested.items():
         limit = limits[field]
@@ -382,7 +392,7 @@ def _prepare_child_budget(
     }
 
 
-def _proposal_parent_budget(state: Any) -> dict[str, int | None]:
+def _proposal_parent_budget(state: Any) -> dict[str, int | float | None]:
     """Snapshot a generation's remaining budget before buffering its proposal.
 
     ``None`` represents an unlimited turn budget; finite exhaustion is retained
@@ -402,9 +412,10 @@ def _proposal_parent_budget(state: Any) -> dict[str, int | None]:
             if type(result_turn) is int and result_turn >= 0:
                 current_turn = result_turn
         remaining_turns = max(0, configured_turns - current_turn)
+    admission_deadline = getattr(state, "wall_admission_deadline", state.wall_deadline)
     return {
         "max_turns": remaining_turns,
-        "max_wall_s": max(0, math.floor(state.wall_deadline - state.loop.time())),
+        "max_wall_s": max(0.0, admission_deadline - state.loop.time()),
     }
 
 
@@ -837,9 +848,24 @@ def _invalid_result_envelope_fields(msg: Mapping[str, Any]) -> list[str]:
         ):
             invalid.append(field)
     if "suspension_reason" in msg and (
-        msg.get("status") != "suspended" or msg["suspension_reason"] != "compaction"
+        msg.get("status") != "suspended"
+        or msg["suspension_reason"] not in {
+            "compaction",
+            "turn_limit",
+            "token_budget",
+            "wall_clock",
+        }
     ):
         invalid.append("suspension_reason")
+    # A suspended worker may resume from a durable epoch checkpoint. Admit the
+    # optional resume coordinates only in canonical shape; run correlation
+    # stays enforced separately by _result_identity_note.
+    checkpoint_ref = msg.get("checkpoint_ref")
+    if "checkpoint_ref" in msg and (not isinstance(checkpoint_ref, str) or not checkpoint_ref):
+        invalid.append("checkpoint_ref")
+    epoch = msg.get("epoch")
+    if "epoch" in msg and (type(epoch) is not int or epoch < 0):
+        invalid.append("epoch")
     return sorted(set(invalid))
 
 
@@ -1785,18 +1811,16 @@ def _task_result_to_slice_result(result: TaskResult) -> SliceResult:
 
     ``TaskResult`` does not retain the worker's own exit code or wire status
     token (the supervisor verdict is authoritative); those slice fields are
-    ``None``. Timeout state is recovered from the canonical failure reason.
+    ``None``. Timeout state comes from the supervisor's typed deadline phase.
     """
-    reason = result.reason or ""
-    timeout_phase = next((phase for phase in _TIMEOUT_PHASES if phase in reason), None)
     return SliceResult(
         status=result.status,
         exit_code=result.exit_code,
         worker_exit_code=None,
         worker_status=None,
         merge_sha=result.merge_sha,
-        timed_out=timeout_phase is not None,
-        timeout_phase=timeout_phase,
+        timed_out=result.timeout_phase is not None,
+        timeout_phase=result.timeout_phase,
     )
 
 
@@ -2996,6 +3020,16 @@ class TaskResult:
     provider: str | None = None
     fell_back_from: str | None = None
     salvage_ref: str | None = None
+    suspension_reason: str | None = None
+    resumable: bool | None = None
+    checkpoint_ref: str | None = None
+    worktree_path: str | None = None
+    progress: Mapping[str, Any] | None = None
+    resume_command: str | None = None
+    unified_diff: str = ""
+    diff_truncated: bool = False
+    files_changed: tuple[str, ...] = ()
+    timeout_phase: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -3008,11 +3042,18 @@ class PlanResult:
     def exit_code(self) -> int:
         if not self.results:
             return 1
+        if any(
+            result.status not in {"succeeded", "suspended"} and result.timeout_phase is None
+            for result in self.results
+        ):
+            return EXIT_CODES["failed"]
+        if any(result.timeout_phase is not None for result in self.results):
+            return EXIT_CODES["timeout"]
         if all(r.status in {"succeeded", "suspended"} for r in self.results) and any(
             r.status == "suspended" for r in self.results
         ):
             return EXIT_CODES["suspended"]
-        return 0 if all(r.status == "succeeded" for r in self.results) else 1
+        return EXIT_CODES["done"] if all(r.status == "succeeded" for r in self.results) else 1
 
 
 def _envelope_text(envelope: Mapping[str, Any] | None, key: str) -> str | None:
@@ -3487,6 +3528,7 @@ class _GenerationState:
     worktree: Path
     generation: int
     loop: asyncio.AbstractEventLoop
+    wall_admission_deadline: float
     wall_deadline: float
     cmd: list[str]
     env: dict[str, str]
@@ -4151,6 +4193,35 @@ class _Runtime:
             salvage_ref = self._salvage_refs.get(task_id)
             if salvage_ref is not None and result.salvage_ref != salvage_ref:
                 result = replace(result, salvage_ref=salvage_ref)
+            if salvage_ref is not None:
+                root = self._session_dir.resolve()
+                relative = Path(salvage_ref)
+                preview = root / relative
+                metadata_path = preview.parent / "salvage.json"
+                if (
+                    not relative.is_absolute()
+                    and ".." not in relative.parts
+                    and preview.resolve().is_relative_to(root)
+                    and not preview.is_symlink()
+                ):
+                    try:
+                        diff = preview.read_text(encoding="utf-8", errors="replace")
+                        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError, UnicodeDecodeError):
+                        diff = ""
+                        metadata = {}
+                    if isinstance(metadata, dict):
+                        files_changed = metadata.get("files_changed", ())
+                        if not isinstance(files_changed, list) or not all(
+                            isinstance(path, str) for path in files_changed
+                        ):
+                            files_changed = ()
+                        result = replace(
+                            result,
+                            unified_diff=diff,
+                            diff_truncated=metadata.get("truncated") is True,
+                            files_changed=tuple(files_changed),
+                        )
             envelope = self._task_envelopes.get(task_id)
             metadata = envelope.get("provider_metadata") if isinstance(envelope, dict) else None
             if isinstance(metadata, dict):
@@ -4662,6 +4733,7 @@ class _Runtime:
         *,
         generation: int | None = None,
         deferred_observers: list[tuple[dict[str, Any], bool]] | None = None,
+        include_empty: bool = False,
     ) -> str | None:
         """Capture a dirty worktree before recovery or terminal cleanup."""
         task_id = spec["task_id"]
@@ -4693,12 +4765,33 @@ class _Runtime:
         if status.returncode != 0:
             return None
         dirty = any(not _status_line_is_fence(line) for line in status.stdout.splitlines())
-        if not dirty:
-            return None
         base_commit = spec.get("base_commit")
         base = base_commit if isinstance(base_commit, str) and base_commit else "HEAD"
         diff = await self._git_diff_bytes(worktree, base)
+        if not dirty and not diff and not include_empty:
+            return None
         redactor = self._redactor if self._redactor is not None else Redactor()
+        changed = await self._git(
+            worktree,
+            "diff",
+            "--name-only",
+            "--no-ext-diff",
+            "-z",
+            base,
+            "--",
+            check=False,
+        )
+        paths = set(changed.stdout.split("\0")) if changed.returncode == 0 else set()
+        paths.update(
+            path
+            for line in status.stdout.splitlines()
+            if (path := _porcelain_path(line)) and not _status_line_is_fence(line)
+        )
+        files_changed = [
+            _cap_utf8(redactor.redact_escaped(path), MAX_ENVELOPE_FIELD_CHARS)
+            for path in sorted(paths)
+            if path and not _status_line_is_fence(f"?? {path}")
+        ][:MAX_ENVELOPE_ITEMS]
         diff = redactor.redact_escaped(
             diff.decode("utf-8", errors="surrogateescape")
         ).encode("utf-8", errors="surrogateescape")
@@ -4714,6 +4807,7 @@ class _Runtime:
             "sanitization_rule_class": "Redactor registered secret values and configured patterns",
             "complete_work_retained": False,
             "worktree_path": spec["worktree_path"],
+            "files_changed": files_changed,
         }
         await asyncio.to_thread(_write_salvage_artifacts, directory, bounded, metadata)
         salvage_ref_text = salvage_ref.as_posix()
@@ -4772,6 +4866,89 @@ class _Runtime:
             return ref.as_posix(), payload
         return None
 
+    @staticmethod
+    def _checkpoint_is_exhausted_window(
+        checkpoint: Mapping[str, Any], window: Any = None
+    ) -> bool:
+        turn = checkpoint.get("turn")
+        budget_window = checkpoint.get("budget_window")
+        if (
+            type(turn) is not int
+            or not isinstance(budget_window, Mapping)
+            or type(budget_window.get("turn_limit")) is not int
+            or budget_window["turn_limit"] <= 0
+            or turn != budget_window["turn_limit"]
+            or checkpoint.get("suspension_reason")
+            not in (None, "compaction", "turn_limit")
+        ):
+            return False
+        if window is None:
+            return True
+        return (
+            isinstance(window, Mapping)
+            and budget_window.get("id") == window.get("id")
+            and budget_window.get("turn_limit") == window.get("turn_limit")
+        )
+
+    def _validated_suspended_checkpoint(
+        self,
+        spec: Mapping[str, Any],
+        checkpoint_ref: str,
+        generation: int,
+        reason: str,
+    ) -> dict[str, Any] | None:
+        """Validate the worker's complete durable pause checkpoint before replay."""
+        checkpoint = self._latest_turn_checkpoint(spec)
+        task_id = spec.get("task_id")
+        stale_exhausted = (
+            checkpoint is not None
+            and type(checkpoint[1].get("generation")) is int
+            and checkpoint[1]["generation"] < generation
+            and self._checkpoint_is_exhausted_window(
+                checkpoint[1], spec.get("_budget_window")
+            )
+        )
+        if (
+            checkpoint is None
+            or not isinstance(task_id, str)
+            or checkpoint[0] != checkpoint_ref
+            or checkpoint[1].get("task_id") != task_id
+            or checkpoint[1].get("task") != spec.get("task")
+            or (
+                checkpoint[1].get("generation") != generation
+                and not stale_exhausted
+            )
+            or (
+                checkpoint[1].get("suspension_reason") != reason
+                and not (stale_exhausted and reason == "turn_limit")
+            )
+        ):
+            return None
+        try:
+            _load_turn_checkpoint(
+                AgentConfig(
+                    task_id=task_id,
+                    generation=1,
+                    task=str(spec.get("task", "")),
+                    worktree=Path(spec["worktree_path"]),
+                    base_commit=None,
+                    fanout_config=None,
+                    max_turns=0,
+                    max_tokens=0,
+                    shell_permission=True,
+                    network_permission=False,
+                    heartbeat_interval_s=1.0,
+                    max_wall_s=1.0,
+                    checkpoint_root=(
+                        self._session_dir.resolve() / ".cambium" / "checkpoints"
+                    ),
+                ),
+                checkpoint_ref,
+            )
+        except (ContextForkError, OSError, ValueError):
+            return None
+        return checkpoint[1]
+
     async def reject_ambiguous_tool_recovery(self, specs: Sequence[Mapping[str, Any]]) -> None:
         """Block persisted tasks whose effectful tool result lacks a checkpoint."""
         events = await asyncio.to_thread(self._store.events_after, 0)
@@ -4790,14 +4967,40 @@ class _Runtime:
                 reason=reason,
             )
 
-    async def _checkpoint_resume_payload(self, spec: dict[str, Any]) -> dict[str, Any] | None:
+    async def _checkpoint_resume_payload(
+        self,
+        spec: dict[str, Any],
+        *,
+        expected_checkpoint_ref: str | None = None,
+        expected_generation: int | None = None,
+        suspension_reason: str | None = None,
+    ) -> dict[str, Any] | None:
         """Build a resume envelope only when the worktree matches its checkpoint."""
         worktree = Path(spec["worktree_path"]).resolve()
+        current_branch = await self._git_stdout(
+            worktree, "symbolic-ref", "--short", "HEAD", check=False
+        )
+        expected_branch = spec.get("branch")
+        if not isinstance(expected_branch, str) or not expected_branch:
+            return None
+        if current_branch != expected_branch:
+            return None
         current_hash = await asyncio.to_thread(_workspace_hash, worktree)
         checkpoint = self._latest_turn_checkpoint(spec)
         if current_hash is None or checkpoint is None:
             return None
         checkpoint_ref, payload = checkpoint
+        if expected_checkpoint_ref is not None and checkpoint_ref != expected_checkpoint_ref:
+            return None
+        if expected_generation is not None and (
+            payload.get("generation") != expected_generation
+            or await asyncio.to_thread(read_generation, worktree) != expected_generation
+        ):
+            return None
+        if suspension_reason is not None and payload.get("suspension_reason") != suspension_reason:
+            return None
+        if payload.get("task") != spec.get("task"):
+            return None
         if payload.get("workspace_hash") != current_hash:
             return None
         turn = payload["turn"]
@@ -7197,6 +7400,19 @@ class _Runtime:
                 self._results[task_id] = TaskResult(
                     task_id=task_id, status="failed", exit_code=1, reason=reason
                 )
+            except TimeoutError as exc:
+                reason = str(exc).strip().replace("\n", " ")[:512] or "wall admission timed out"
+                await self.emit(
+                    "timeout", task_id=task_id, phase="wall", detail=reason
+                )
+                await self.emit("worker_failed", task_id=task_id, reason=reason)
+                self._results[task_id] = TaskResult(
+                    task_id=task_id,
+                    status="failed",
+                    exit_code=EXIT_CODES["timeout"],
+                    reason=reason,
+                    timeout_phase="wall",
+                )
             except Exception as exc:
                 # Configuration, provider-routing, worktree, and spawn errors
                 # belong to this task. Never let one malformed task escape its
@@ -7252,6 +7468,22 @@ class _Runtime:
                             task_id=task_id,
                             reason=f"cleanup_exception:{exc.__class__.__name__}",
                         )
+                result = self._results.get(task_id)
+                worktree = Path(spec["worktree_path"]).resolve()
+                salvage_ref = self._salvage_refs.get(task_id)
+                if (
+                    result is not None
+                    and result.status != "succeeded"
+                    and result.resumable is not True
+                    and worktree.is_dir()
+                    and (spec.get("_retain_worktree") is True or salvage_ref is not None)
+                ):
+                    self._results[task_id] = replace(
+                        result,
+                        salvage_ref=salvage_ref or result.salvage_ref,
+                        worktree_path=str(worktree),
+                        resumable=False,
+                    )
                 # Proposals buffered but never processed are durably rejected.
                 pending = self._pending_children.pop(task_id, [])
                 pending_proposals = tuple(proposal for _generation, proposal in pending)
@@ -7305,10 +7537,11 @@ class _Runtime:
         # Cache-first: one absolute deadline accounts for every suspend/resume
         # cycle and the time spent waiting for children. The window STARTS
         # when the first generation actually runs (the task may wait through
-        # earlier dependency waves first). An explicit restart (crash/failure
-        # recovery, bounded by ``max_restarts``) grants a fresh window — see
-        # the restart block below.
-        deadline: float | None = None
+        # earlier dependency waves first). Automatic worker restarts retain
+        # this same D/H window; only a new explicit session invocation starts
+        # another budget window.
+        admission_deadline: float | None = None
+        deadline: float | None = None  # hard completion deadline H
         if spec.get("base_commit") is None:
             base = await self._git_stdout(repo, "rev-parse", "refs/heads/main", check=False)
             if not base:
@@ -7331,6 +7564,7 @@ class _Runtime:
                 f"to a commit in {repo}"
             )
         spec["base_commit"] = resolved_base
+        configured_turns = int(spec.get("max_turns", DEFAULT_MAX_TURNS))
 
         thresholds = (
             spec["resource_thresholds"]
@@ -7354,43 +7588,173 @@ class _Runtime:
                     reason="resource_denied",
                 )
                 return
-        # Only a recorded compaction pause authorizes this explicit replay path.
-        # Match both its checkpoint reference and the full workspace identity;
-        # ordinary dirty/ambiguous recovery remains fail-closed under FP-2.
-        latest_checkpoint = self._latest_turn_checkpoint(spec)
-        paused_ref = (
-            latest_checkpoint[0]
-            if latest_checkpoint is not None
-            and latest_checkpoint[1].get("suspension_reason") == "compaction"
-            else None
-        )
-        for event in await asyncio.to_thread(self._store.events_after, 0):
-            if event.get("kind") == "compaction_paused" and event.get("task_id") == task_id:
-                paused_ref = event.get("payload", {}).get("checkpoint_ref")
+        # Only a durable typed pause record authorizes explicit replay. The
+        # event, checkpoint, current task plan, exact branch, generation and
+        # workspace hash must all agree before advancing the generation fence.
+        pause_record: tuple[str, Mapping[str, Any]] | None = None
+        pause_generation: Any = None
+        completed_session = False
+        events = await asyncio.to_thread(self._store.events_after, 0)
+        for event in events:
+            if event.get("task_id") == task_id and event.get("kind") in {
+                "compaction_paused",
+                "task_suspended",
+            }:
+                payload = event.get("payload")
+                pause_record = (event["kind"], payload if isinstance(payload, Mapping) else {})
+                pause_generation = event.get("generation")
+                completed_session = False
+            elif event.get("task_id") == task_id and event.get("kind") == "result":
+                payload = event.get("payload")
+                if (
+                    isinstance(payload, Mapping)
+                    and payload.get("status") == "suspended"
+                    and payload.get("response_valid") is not False
+                    and payload.get("suspension_reason")
+                    in {"compaction", "turn_limit", "token_budget", "wall_clock"}
+                    and isinstance(payload.get("checkpoint_ref"), str)
+                ):
+                    pause_record = ("result", payload)
+                    pause_generation = event.get("generation")
+                    completed_session = False
             elif (
                 event.get("kind") == "session_ended"
                 and event.get("payload", {}).get("results", {}).get(task_id) == "succeeded"
             ):
-                paused_ref = None
-        if paused_ref is not None:
-            # A mismatch must not silently become a fresh run, even if the
-            # changed workspace happens to be clean (e.g. a removed untracked file).
+                pause_record = None
+                pause_generation = None
+                completed_session = True
+        if pause_record is None and not completed_session:
+            checkpoint = self._latest_turn_checkpoint(spec)
+            if (
+                checkpoint is not None
+                and checkpoint[1].get("suspension_reason")
+                in {"compaction", "turn_limit", "token_budget", "wall_clock"}
+            ):
+                pause = dict(checkpoint[1])
+                pause["checkpoint_ref"] = checkpoint[0]
+                pause_record = ("checkpoint_pause", pause)
+                pause_generation = pause.get("generation")
+        if pause_record is not None:
+            kind, pause = pause_record
             spec["_retain_worktree"] = True
-            if not self._context_reuse or not worktree.exists():
+            if not self._context_reuse or not worktree.is_dir():
                 raise WorktreeRecoveryError(
-                    "compaction pause requires its retained workspace and context reuse: "
+                    "durable pause requires its retained workspace and context reuse: "
                     f"{worktree}"
                 )
-            await self._verify_worktree_identity(spec)
-            resume_payload = await self._checkpoint_resume_payload(spec)
-            if resume_payload is None or resume_payload["checkpoint_ref"] != paused_ref:
+            reason = (
+                "compaction"
+                if kind == "compaction_paused"
+                else pause.get("suspension_reason")
+                if kind in {"result", "checkpoint_pause"}
+                else pause.get("reason")
+            )
+            allowed_reasons = {"compaction", "turn_limit", "token_budget", "wall_clock"}
+            checkpoint_ref = pause.get("checkpoint_ref")
+            generation_at_pause = pause.get("generation", pause_generation)
+            paused_turn = pause.get("turn")
+            branch_at_pause = pause.get("branch")
+            base_at_pause = pause.get("base")
+            worktree_at_pause = pause.get("worktree")
+            if (
+                not isinstance(reason, str)
+                or reason not in allowed_reasons
+                or (kind == "task_suspended" and pause.get("resumable") is not True)
+                or not isinstance(checkpoint_ref, str)
+                or not checkpoint_ref
+                or type(generation_at_pause) is not int
+                or generation_at_pause <= 0
+                or type(pause_generation) is not int
+                or pause_generation != generation_at_pause
+                or (
+                    paused_turn is not None
+                    and (type(paused_turn) is not int or paused_turn < 0)
+                )
+                or (
+                    kind == "task_suspended"
+                    and (
+                        branch_at_pause != spec.get("branch")
+                        or base_at_pause != spec.get("base_commit")
+                        or not isinstance(worktree_at_pause, str)
+                        or Path(worktree_at_pause).resolve() != worktree.resolve()
+                    )
+                )
+            ):
                 raise WorktreeRecoveryError(
-                    f"compaction pause checkpoint/workspace mismatch; retained at {worktree}"
+                    f"durable pause coordinates are invalid; worktree retained at {worktree}"
+                )
+            checkpoint = self._latest_turn_checkpoint(spec)
+            stale_exhausted = (
+                checkpoint is not None
+                and type(checkpoint[1].get("generation")) is int
+                and checkpoint[1]["generation"] < generation_at_pause
+                and self._checkpoint_is_exhausted_window(checkpoint[1])
+            )
+            if (
+                checkpoint is None
+                or checkpoint[0] != checkpoint_ref
+                or checkpoint[1].get("task") != spec.get("task")
+                or (
+                    checkpoint[1].get("suspension_reason") != reason
+                    and not (stale_exhausted and reason == "turn_limit")
+                )
+                or (
+                    checkpoint[1].get("generation") != generation_at_pause
+                    and not stale_exhausted
+                )
+                or (paused_turn is not None and checkpoint[1].get("turn") != paused_turn)
+            ):
+                raise WorktreeRecoveryError(
+                    f"durable pause checkpoint mismatch; worktree retained at {worktree}"
+                )
+            validated_checkpoint = self._validated_suspended_checkpoint(
+                spec,
+                cast(str, checkpoint_ref),
+                generation_at_pause,
+                cast(str, reason),
+            )
+            if validated_checkpoint is None:
+                raise WorktreeRecoveryError(
+                    f"durable pause checkpoint failed validation; worktree retained at {worktree}"
+                )
+            await self._verify_worktree_identity(spec)
+            if await asyncio.to_thread(read_generation, worktree) != generation_at_pause:
+                raise WorktreeRecoveryError(
+                    f"durable pause generation mismatch; worktree retained at {worktree}"
+                )
+            resume_payload = await self._checkpoint_resume_payload(
+                spec,
+                expected_checkpoint_ref=checkpoint_ref,
+                expected_generation=None if stale_exhausted else generation_at_pause,
+                suspension_reason=None if stale_exhausted else cast(str, reason),
+            )
+            if resume_payload is None:
+                raise WorktreeRecoveryError(
+                    f"durable pause checkpoint/workspace mismatch; retained at {worktree}"
+                )
+            lifecycle_reason = _tool_lifecycle_recovery_reason(events, task_id)
+            if lifecycle_reason is not None:
+                raise WorktreeRecoveryError(
+                    f"durable pause has {lifecycle_reason}; worktree retained at {worktree}"
                 )
             spec["resume"] = resume_payload
-            generation = await self._reuse_worktree(spec, 1)
+            spec["_fresh_budget_window"] = True
+            spec["_budget_window"] = {
+                "id": uuid.uuid4().hex,
+                "turn_limit": (
+                    configured_turns + validated_checkpoint["turn"]
+                    if configured_turns > 0
+                    else 0
+                ),
+            }
+            generation = await self._reuse_worktree(spec, generation_at_pause + 1)
             spec.pop("_retain_worktree", None)
         else:
+            spec["_budget_window"] = {
+                "id": uuid.uuid4().hex,
+                "turn_limit": configured_turns,
+            }
             generation = await self._ensure_worktree(spec)
         if spec.get("_resolver_child"):
             await self._prepare_resolver_worktree(spec)
@@ -7417,11 +7781,38 @@ class _Runtime:
                     heartbeat_timeout=heartbeat_timeout,
                     wall_budget=wall_budget,
                     wall_deadline=deadline,
+                    wall_admission_deadline=admission_deadline,
                     allow_pool=allow_pool,
                 )
             finally:
                 if acquired and semaphore is not None:
                     semaphore.release()
+
+        async def finish_wall_timeout(
+            detail: str, *, timeout_event_emitted: bool = False
+        ) -> None:
+            if not timeout_event_emitted:
+                await self.emit(
+                    "timeout",
+                    task_id=task_id,
+                    generation=generation,
+                    phase="wall",
+                    detail=detail,
+                )
+            spec["_retain_worktree"] = True
+            salvage_ref = await self._salvage_worktree(spec, generation=generation)
+            self._results[task_id] = TaskResult(
+                task_id=task_id,
+                status="failed",
+                exit_code=EXIT_CODES["timeout"],
+                reason=f"wall ({detail})",
+                restarts=restarts,
+                summary=worker_summary,
+                salvage_ref=salvage_ref,
+                resumable=False,
+                worktree_path=str(worktree.resolve()),
+                timeout_phase="wall",
+            )
 
         try:
             # Provider reservations and worker-process slots are separate.
@@ -7459,30 +7850,20 @@ class _Runtime:
             first_generation = True
             while True:
                 if deadline is None:
-                    deadline = time.monotonic() + wall_budget
+                    admission_deadline = time.monotonic() + wall_budget
+                    deadline = admission_deadline + WALL_STOP_GRACE_S
                 if deadline - time.monotonic() <= 0:
-                    detail = _wall_timeout_detail(wall_budget, deadline, restarts)
-                    reason = f"wall ({detail})"
-                    await self.emit(
-                        "timeout",
-                        task_id=task_id,
-                        generation=generation,
-                        phase="wall",
-                        detail=detail,
+                    detail = _wall_timeout_detail(
+                        wall_budget, cast(float, admission_deadline), restarts
                     )
-                    self._results[task_id] = TaskResult(
-                        task_id=task_id,
-                        status="failed",
-                        exit_code=1,
-                        reason=reason,
-                        restarts=restarts,
-                        summary=worker_summary,
-                    )
+                    await finish_wall_timeout(detail)
                     return
                 handle = WorkerHandle(task_id=task_id, generation=generation)
                 self._handles[task_id] = handle
                 outcome = await drive_with_admission_slot(handle, allow_pool=first_generation)
                 first_generation = False
+                if spec.get("_fresh_budget_window") is True:
+                    spec["_fresh_budget_window"] = False
                 sanitized_envelope: dict[str, Any] | None = None
                 if outcome.envelope is not None and outcome.correlated:
                     sanitized_envelope = self._redact_envelope(outcome.envelope)
@@ -7497,7 +7878,9 @@ class _Runtime:
                             sanitized_envelope["salvage_ref"] = salvage_ref
                         self._task_envelopes[task_id] = sanitized_envelope
                 wall_detail = (
-                    _wall_timeout_detail(wall_budget, deadline, restarts)
+                    _wall_timeout_detail(
+                        wall_budget, cast(float, admission_deadline), restarts
+                    )
                     if outcome.timeout_phase == "wall"
                     else None
                 )
@@ -7520,52 +7903,198 @@ class _Runtime:
                         envelope_status == "suspended"
                         and self._context_reuse
                         and outcome.envelope is not None
-                        and outcome.envelope.get("suspension_reason") == "compaction"
+                        and outcome.envelope.get("suspension_reason")
+                        in {"compaction", "turn_limit", "token_budget", "wall_clock"}
                     ):
-                        # This is a durable stop, not a delegate/join boundary.
-                        # Never respawn automatically or publish its unfinished work.
+                        # A pause is publishable only after its full checkpoint,
+                        # workspace, and acknowledged tool lifecycle agree.
                         spec["_retain_worktree"] = True
-                        resume_payload = await self._checkpoint_resume_payload(spec)
-                        checkpoint_ref = outcome.envelope.get("checkpoint_ref")
+                        envelope = cast(dict[str, Any], outcome.envelope)
+                        suspension_reason = cast(str, envelope["suspension_reason"])
+                        checkpoint_ref = envelope.get("checkpoint_ref")
+                        checkpoint = self._latest_turn_checkpoint(spec)
+                        stale_exhausted = (
+                            checkpoint is not None
+                            and type(checkpoint[1].get("generation")) is int
+                            and checkpoint[1]["generation"] < generation
+                            and self._checkpoint_is_exhausted_window(
+                                checkpoint[1], spec.get("_budget_window")
+                            )
+                        )
+                        envelope_turn = envelope.get("turn", envelope.get("epoch"))
+                        identity_ok = (
+                            isinstance(checkpoint_ref, str)
+                            and type(envelope_turn) is int
+                            and envelope_turn >= 0
+                            and checkpoint is not None
+                            and checkpoint[0] == checkpoint_ref
+                            and checkpoint[1].get("task_id") == task_id
+                            and checkpoint[1].get("turn") == envelope_turn
+                            and (
+                                "epoch" not in envelope
+                                or envelope.get("epoch") == checkpoint[1].get("turn")
+                            )
+                            and (
+                                checkpoint[1].get("generation") == generation
+                                or stale_exhausted
+                            )
+                            and (
+                                checkpoint[1].get("suspension_reason") == suspension_reason
+                                or (stale_exhausted and suspension_reason == "turn_limit")
+                            )
+                            and checkpoint[1].get("task") == spec.get("task")
+                        )
+                        checkpoint_payload = (
+                            self._validated_suspended_checkpoint(
+                                spec,
+                                checkpoint_ref,
+                                generation,
+                                suspension_reason,
+                            )
+                            if identity_ok
+                            else None
+                        )
+                        resume_payload = (
+                            await self._checkpoint_resume_payload(
+                                spec,
+                                expected_checkpoint_ref=checkpoint_ref,
+                                expected_generation=None if stale_exhausted else generation,
+                                suspension_reason=None if stale_exhausted else suspension_reason,
+                            )
+                            if checkpoint_payload is not None
+                            else None
+                        )
+                        lifecycle_events = await asyncio.to_thread(self._store.events_after, 0)
+                        lifecycle_reason = _tool_lifecycle_recovery_reason(
+                            lifecycle_events, task_id
+                        )
                         if (
-                            resume_payload is None
-                            or resume_payload["checkpoint_ref"] != checkpoint_ref
+                            checkpoint_payload is None
+                            or resume_payload is None
+                            or lifecycle_reason is not None
                         ):
+                            detail = lifecycle_reason or "checkpoint/workspace mismatch"
+                            await self._salvage_worktree(spec, generation=generation)
                             self._results[task_id] = TaskResult(
                                 task_id=task_id,
                                 status="failed",
                                 exit_code=1,
-                                reason="compaction pause checkpoint/workspace mismatch; "
+                                reason=f"unsafe {suspension_reason} pause ({detail}); "
                                 f"worktree retained at {worktree}",
+                                restarts=restarts,
+                                summary=worker_summary,
+                            )
+                            return
+
+                        checkpoint_usage = checkpoint_payload.get("usage")
+                        tokens_used = (
+                            checkpoint_usage.get("total_tokens")
+                            if isinstance(checkpoint_usage, dict)
+                            else None
+                        )
+                        if type(tokens_used) is not int or tokens_used < 0:
+                            tokens_used = None
+                        raw_commits = checkpoint_payload.get("commits_so_far")
+                        if not isinstance(raw_commits, list) or not all(
+                            isinstance(commit, str) and commit for commit in raw_commits
+                        ):
+                            await self._salvage_worktree(spec, generation=generation)
+                            self._results[task_id] = TaskResult(
+                                task_id=task_id,
+                                status="failed",
+                                exit_code=1,
+                                reason=f"invalid {suspension_reason} checkpoint commits; "
+                                f"worktree retained at {worktree}",
+                                restarts=restarts,
+                                summary=worker_summary,
+                            )
+                            return
+                        commits_so_far = [
+                            _cap_utf8(commit, 80)
+                            for commit in raw_commits[-MAX_ENVELOPE_ITEMS:]
+                        ]
+                        salvage_ref = await self._salvage_worktree(
+                            spec, generation=generation, include_empty=True
+                        )
+                        if not isinstance(salvage_ref, str):
+                            self._results[task_id] = TaskResult(
+                                task_id=task_id,
+                                status="failed",
+                                exit_code=1,
+                                reason=f"{suspension_reason} salvage could not be retained; "
+                                f"worktree retained at {worktree}",
+                                restarts=restarts,
                                 summary=worker_summary,
                             )
                             return
                         await self._reject_child_proposals(
                             task_id,
                             outcome.proposals,
-                            reason="CompactionPaused",
-                            message="parent paused before a valid summary was available",
+                            reason=f"{suspension_reason.title()}Suspended",
+                            message="parent suspended before publication",
                         )
-                        reason = (
-                            "compaction paused: "
-                            f"{decision_failure_reason or 'summary unavailable'}; "
-                            f"checkpoint={checkpoint_ref}; worktree={worktree}; "
-                            f"resume with: cambium session resume {self._session_dir}"
+                        if sanitized_envelope is not None:
+                            sanitized_envelope["suspension_reason"] = suspension_reason
+                            sanitized_envelope["checkpoint_ref"] = checkpoint_ref
+                            sanitized_envelope["commits_so_far"] = commits_so_far
+                            sanitized_envelope["tokens_used"] = tokens_used
+                            if isinstance(salvage_ref, str):
+                                sanitized_envelope["salvage_ref"] = salvage_ref
+
+                        resume_command = shlex.join(
+                            ["cambium", "session", "resume", str(self._session_dir.resolve())]
                         )
+                        if suspension_reason == "compaction":
+                            await self.emit(
+                                "compaction_paused",
+                                task_id=task_id,
+                                generation=generation,
+                                checkpoint_ref=checkpoint_ref,
+                                reason=decision_failure_reason,
+                            )
                         await self.emit(
-                            "compaction_paused",
+                            "task_suspended",
                             task_id=task_id,
                             generation=generation,
+                            reason=suspension_reason,
                             checkpoint_ref=checkpoint_ref,
-                            reason=decision_failure_reason,
+                            turn=envelope_turn,
+                            tokens_used=tokens_used,
+                            commits_so_far=commits_so_far,
+                            branch=spec["branch"],
+                            base=spec["base_commit"],
+                            worktree=str(worktree.resolve()),
+                            salvage_ref=salvage_ref,
+                            resumable=True,
+                            next_action=resume_command,
                         )
+                        # The durable event is the pause's commit point.
+                        if sanitized_envelope is not None:
+                            sanitized_envelope["resumable"] = True
                         self._results[task_id] = TaskResult(
                             task_id=task_id,
                             status="suspended",
                             exit_code=EXIT_CODES["suspended"],
-                            reason=reason,
+                            reason=(
+                                f"{suspension_reason} reached: "
+                                f"{decision_failure_reason or suspension_reason}; "
+                                f"checkpoint={checkpoint_ref}; worktree={worktree}; "
+                                f"resume with: {resume_command}"
+                            ),
                             restarts=restarts,
                             summary=worker_summary,
+                            salvage_ref=salvage_ref,
+                            suspension_reason=suspension_reason,
+                            resumable=True,
+                            checkpoint_ref=checkpoint_ref,
+                            worktree_path=str(worktree.resolve()),
+                            progress={
+                                "turns_used": envelope_turn,
+                                "tokens_used": tokens_used,
+                                "commits_so_far": commits_so_far,
+                                "next_action": "resume_from_checkpoint",
+                            },
+                            resume_command=resume_command,
                         )
                         return
                     if envelope_status == "suspended" and not self._context_reuse:
@@ -7638,7 +8167,9 @@ class _Runtime:
                             await self._await_suspend_children(task_id, remaining)
                             remaining = deadline - time.monotonic()
                         if remaining <= 0:
-                            detail = _wall_timeout_detail(wall_budget, deadline, restarts)
+                            detail = _wall_timeout_detail(
+                                wall_budget, cast(float, admission_deadline), restarts
+                            )
                             reason = f"wall ({detail})"
                             await self.emit(
                                 "context_resume_failed",
@@ -7646,14 +8177,7 @@ class _Runtime:
                                 generation=generation,
                                 reason=reason,
                             )
-                            self._results[task_id] = TaskResult(
-                                task_id=task_id,
-                                status="failed",
-                                exit_code=1,
-                                reason=reason,
-                                restarts=restarts,
-                                summary=worker_summary,
-                            )
+                            await finish_wall_timeout(detail)
                             return
                         if not await self._assert_parent_join_invariant(
                             spec, child_ids, generation
@@ -7915,13 +8439,30 @@ class _Runtime:
                         reason="ParentResultRejected",
                         message="parent generation failed before a usable terminal result",
                     )
+                    if outcome.timeout_phase == "wall":
+                        await finish_wall_timeout(
+                            wall_detail or "admission deadline expired before spawn"
+                        )
+                        return
+                    if outcome.timeout_phase is not None:
+                        await self.emit(
+                            "timeout",
+                            task_id=task_id,
+                            generation=generation,
+                            phase=outcome.timeout_phase,
+                        )
                     self._results[task_id] = TaskResult(
                         task_id=task_id,
                         status="failed",
-                        exit_code=1,
+                        exit_code=(
+                            EXIT_CODES["timeout"]
+                            if outcome.timeout_phase is not None
+                            else EXIT_CODES["failed"]
+                        ),
                         reason=generation_reason,
                         restarts=restarts,
                         summary=worker_summary,
+                        timeout_phase=outcome.timeout_phase,
                     )
                     return
                 reason = generation_reason or "crash"
@@ -7936,6 +8477,14 @@ class _Runtime:
                         phase=outcome.timeout_phase,
                         **timeout_payload,
                     )
+                if outcome.timeout_phase == "wall":
+                    # H is the hard stop: retain and expose whatever survived,
+                    # but never turn an incomplete action into a replay claim.
+                    await finish_wall_timeout(
+                        wall_detail or "hard deadline expired",
+                        timeout_event_emitted=True,
+                    )
+                    return
                 if restarts >= max_restarts:
                     await self.emit(
                         "worker_failed",
@@ -7954,10 +8503,15 @@ class _Runtime:
                     self._results[task_id] = TaskResult(
                         task_id=task_id,
                         status="failed",
-                        exit_code=1,
+                        exit_code=(
+                            EXIT_CODES["timeout"]
+                            if outcome.timeout_phase is not None
+                            else EXIT_CODES["failed"]
+                        ),
                         reason=f"max_restarts ({max_restarts}): {reason}",
                         restarts=restarts,
                         summary=worker_summary,
+                        timeout_phase=outcome.timeout_phase,
                     )
                     return
                 lifecycle_events = await asyncio.to_thread(self._store.events_after, 0)
@@ -7997,17 +8551,17 @@ class _Runtime:
                     delay_s=round(delay, 3),
                     reason=reason,
                 )
-                # Backoff is bounded by RESTART_MAX_DELAY_S and is not charged
-                # to the restarted attempt's fresh wall window.
+                # Backoff consumes the original admission window. Never let
+                # an automatic restart turn it into a fresh provider budget.
                 await asyncio.sleep(delay)
-                # A restart is a fresh attempt, not a continuation: grant a
-                # new wall window so a tight budget cannot make
-                # ``max_restarts`` unreachable (suspensions never get this
-                # reset; they stay on the original deadline). ``None`` makes
-                # the window start lazily when the restarted generation
-                # actually runs — worktree recovery above all else must not
-                # consume it.
-                deadline = None
+                if admission_deadline is None:
+                    raise RuntimeError("automatic restart lost the task admission deadline")
+                if admission_deadline <= time.monotonic():
+                    detail = _wall_timeout_detail(
+                        wall_budget, admission_deadline, restarts
+                    )
+                    await finish_wall_timeout(detail)
+                    return
                 resume_payload = await self._checkpoint_resume_payload(spec)
                 if resume_payload is not None:
                     spec["resume"] = resume_payload
@@ -8100,9 +8654,38 @@ class _Runtime:
         generation: int,
         heartbeat_interval: float,
         heartbeat_timeout: float,
-        remaining_wall_budget: float,
+        remaining_wall_budget: float | None = None,
+        wall_admission_deadline: float | None = None,
+        wall_hard_deadline: float | None = None,
     ) -> tuple[str, dict[str, Any]]:
         init_rid = self._next_rid()
+        loop_now = time.monotonic()
+        if wall_admission_deadline is None and wall_hard_deadline is None:
+            if (
+                type(remaining_wall_budget) not in (int, float)
+                or not math.isfinite(remaining_wall_budget)
+                or remaining_wall_budget <= 0
+            ):
+                raise ValueError("standalone worker init requires a positive wall budget")
+            wall_admission_deadline = loop_now + remaining_wall_budget
+            wall_hard_deadline = wall_admission_deadline + WALL_STOP_GRACE_S
+        elif (
+            wall_admission_deadline is None
+            or wall_hard_deadline is None
+            or remaining_wall_budget is not None
+        ):
+            raise ValueError("wall admission and hard deadlines must be supplied together")
+        if (
+            type(wall_admission_deadline) not in (int, float)
+            or not math.isfinite(wall_admission_deadline)
+            or type(wall_hard_deadline) not in (int, float)
+            or not math.isfinite(wall_hard_deadline)
+            or wall_admission_deadline <= loop_now
+            or wall_hard_deadline != wall_admission_deadline + WALL_STOP_GRACE_S
+        ):
+            raise ValueError("worker init wall deadlines are invalid")
+        remaining_wall_budget = wall_admission_deadline - loop_now
+        epoch_now = time.time()
         init_msg: dict[str, Any] = {
             "type": "init",
             "request_id": init_rid,
@@ -8117,13 +8700,20 @@ class _Runtime:
             "heartbeat": {"interval_s": heartbeat_interval, "timeout_s": heartbeat_timeout},
             "budget": {
                 "max_wall_s": max(0.0, remaining_wall_budget),
+                "wall_admission_deadline": epoch_now
+                + (wall_admission_deadline - loop_now),
+                "wall_hard_deadline": epoch_now + (wall_hard_deadline - loop_now),
                 "max_restarts": DEFAULT_MAX_RESTARTS,
             },
             "permissions": {"shell": True, "network": False},
             "provider_env_keys": list(spec.get("provider_env_keys", ())),
             "authorized_providers": list(spec.get("authorized_providers", ())),
             "authorized_providers_explicit": bool(spec.get("authorized_providers_explicit")),
+            "fresh_budget_window": spec.get("_fresh_budget_window") is True,
         }
+        budget_window = spec.get("_budget_window")
+        if isinstance(budget_window, dict):
+            init_msg["budget_window"] = dict(budget_window)
         if spec.get("prompt_policy") is not None:
             init_msg["prompt_policy"] = spec["prompt_policy"]
         if isinstance(spec.get("requirements"), dict) and spec["requirements"]:
@@ -8193,21 +8783,40 @@ class _Runtime:
         heartbeat_timeout: float,
         wall_budget: float,
         wall_deadline: float | None,
-        allow_pool: bool,
+        wall_admission_deadline: float | None = None,
+        allow_pool: bool = True,
     ) -> _GenerationState | _GenOutcome:
         task_id = spec["task_id"]
         worktree = Path(spec["worktree_path"])
         generation = handle.generation
         loop = asyncio.get_running_loop()
-        absolute_wall_deadline = (
-            loop.time() + wall_budget if wall_deadline is None else wall_deadline
-        )
-        remaining_wall_budget = absolute_wall_deadline - loop.time()
-        if remaining_wall_budget <= 0:
+        if wall_deadline is None and wall_admission_deadline is None:
+            absolute_admission_deadline = loop.time() + wall_budget
+            absolute_wall_deadline = absolute_admission_deadline + WALL_STOP_GRACE_S
+        elif wall_deadline is None or wall_admission_deadline is None:
+            raise ValueError("wall admission and hard deadlines must be supplied together")
+        else:
+            absolute_admission_deadline = wall_admission_deadline
+            absolute_wall_deadline = wall_deadline
+        if (
+            not math.isfinite(absolute_admission_deadline)
+            or not math.isfinite(absolute_wall_deadline)
+            or absolute_wall_deadline != absolute_admission_deadline + WALL_STOP_GRACE_S
+        ):
+            raise ValueError("worker generation wall deadlines are invalid")
+        remaining_wall_budget = absolute_admission_deadline - loop.time()
+        if absolute_wall_deadline <= loop.time():
             return _GenOutcome(
                 clean=False,
                 fatal=True,
                 reason="wall budget exhausted",
+                timeout_phase="wall",
+            )
+        if remaining_wall_budget <= 0:
+            return _GenOutcome(
+                clean=False,
+                fatal=True,
+                reason="wall admission deadline exhausted",
                 timeout_phase="wall",
             )
         cmd = self._worker_command(spec)
@@ -8222,7 +8831,8 @@ class _Runtime:
             generation,
             heartbeat_interval,
             heartbeat_timeout,
-            remaining_wall_budget,
+            wall_admission_deadline=absolute_admission_deadline,
+            wall_hard_deadline=absolute_wall_deadline,
         )
         if encode_message(init_msg) is None:
             await self._report_outbound_message_too_long(task_id, generation)
@@ -8286,6 +8896,7 @@ class _Runtime:
             worktree=worktree,
             generation=generation,
             loop=loop,
+            wall_admission_deadline=absolute_admission_deadline,
             wall_deadline=absolute_wall_deadline,
             cmd=cmd,
             env=env,
@@ -8660,7 +9271,7 @@ class _Runtime:
         state.run_rid = self._next_rid()
         payload = self._run_payload(
             state.spec,
-            max(0.0, state.wall_deadline - state.loop.time()),
+            max(0.0, state.wall_admission_deadline - state.loop.time()),
             state.generation,
         )
         run_msg = {
@@ -8989,6 +9600,12 @@ class _Runtime:
             provider_metadata = _redacted_provider_metadata(msg.get("provider_metadata"))
             if provider_metadata is not None:
                 result_payload["provider_metadata"] = provider_metadata
+            # Forward only the validated suspension resume coordinates.
+            # Response text and any other envelope field never enter the
+            # durable result event.
+            for field in ("suspension_reason", "checkpoint_ref", "epoch"):
+                if field in msg and field not in invalid_fields:
+                    result_payload[field] = msg[field]
         terminal_action = _terminal_action_for_event(msg.get("terminal_action"))
         if terminal_action is not None:
             result_payload["terminal_action"] = terminal_action
@@ -9871,6 +10488,7 @@ class _Runtime:
         heartbeat_timeout: float,
         wall_budget: float,
         wall_deadline: float | None = None,
+        wall_admission_deadline: float | None = None,
         allow_pool: bool = True,
     ) -> _GenOutcome:
         # Keep the generation lifecycle visible: admission, I/O setup, drive,
@@ -9883,6 +10501,7 @@ class _Runtime:
             heartbeat_timeout=heartbeat_timeout,
             wall_budget=wall_budget,
             wall_deadline=wall_deadline,
+            wall_admission_deadline=wall_admission_deadline,
             allow_pool=allow_pool,
         )
         if isinstance(admitted, _GenOutcome):
@@ -12156,15 +12775,14 @@ def _task_canonical_status(result: TaskResult) -> str:
 
     The supervisor verdict is authoritative: a worker ``succeeded`` maps to
     ``done`` after either the merge passed or the worker branch was already at
-    the resolved base; any failed TaskResult is ``failed`` unless its reason
-    identifies a drive-phase timeout.
+    the resolved base. A supervisor-reported timeout phase maps to
+    ``timeout`` independently of diagnostic reason text.
     """
     if result.status == "succeeded":
         return "done"
     if result.status == "suspended":
         return "suspended"
-    reason = result.reason or ""
-    if any(phase in reason for phase in _TIMEOUT_PHASES):
+    if result.timeout_phase is not None:
         return "timeout"
     return "failed"
 
@@ -12174,6 +12792,64 @@ def _aggregate_reason(results: list[TaskResult]) -> str | None:
     if not failures:
         return None
     return "; ".join(failures)
+
+
+def _has_suspended_recovery(result: TaskResult) -> bool:
+    return (
+        result.status == "suspended"
+        and result.resumable is True
+        and result.suspension_reason in {"compaction", "turn_limit", "token_budget", "wall_clock"}
+        and isinstance(result.checkpoint_ref, str)
+        and bool(result.checkpoint_ref)
+        and isinstance(result.salvage_ref, str)
+        and bool(result.salvage_ref)
+        and isinstance(result.worktree_path, str)
+        and Path(result.worktree_path).is_absolute()
+        and isinstance(result.resume_command, str)
+        and bool(result.resume_command)
+    )
+
+
+def _aggregate_suspended_progress(results: Sequence[TaskResult]) -> dict[str, Any] | None:
+    turns_used = 0
+    tokens_used = 0
+    tokens_known = True
+    commits: list[str] = []
+    for result in results:
+        progress = result.progress
+        if not isinstance(progress, Mapping) or set(progress) != {
+            "turns_used",
+            "tokens_used",
+            "commits_so_far",
+            "next_action",
+        }:
+            return None
+        turns = progress["turns_used"]
+        tokens = progress["tokens_used"]
+        evidence = progress["commits_so_far"]
+        if (
+            type(turns) is not int
+            or turns < 0
+            or (tokens is not None and (type(tokens) is not int or tokens < 0))
+            or not isinstance(evidence, (list, tuple))
+            or not all(isinstance(commit, str) for commit in evidence)
+            or progress["next_action"] != "resume_from_checkpoint"
+        ):
+            return None
+        turns_used += turns
+        if tokens is None:
+            tokens_known = False
+        else:
+            tokens_used += tokens
+        commits.extend(evidence)
+    return {
+        "turns_used": turns_used,
+        "tokens_used": tokens_used if tokens_known else None,
+        "commits_so_far": [
+            _cap_utf8(commit, 80) for commit in commits[-MAX_ENVELOPE_ITEMS:]
+        ],
+        "next_action": "resume_from_checkpoint",
+    }
 
 
 def _build_session_result(
@@ -12192,11 +12868,15 @@ def _build_session_result(
     session_dir = Path(session_dir)
     results = list(runtime.plan_result().results)
     ended_at = time.time()
+    task_result = results[0] if len(results) == 1 else None
+    task_progress = task_result.progress if task_result is not None else None
     failure_reason: str | None
     if cancelled:
         status = "cancelled"
         failure_reason = "cancelled"
         envelope = None
+        task_result = None
+        task_progress = None
     elif len(results) == 1:
         task_result = results[0]
         status = _task_canonical_status(task_result)
@@ -12214,6 +12894,22 @@ def _build_session_result(
             status = "done"
         failure_reason = None if status == "done" else _aggregate_reason(results)
         envelope = None
+        if status == "suspended":
+            paused_results = sorted(
+                (result for result in results if result.status == "suspended"),
+                key=lambda result: result.task_id,
+            )
+            aggregate_progress = _aggregate_suspended_progress(paused_results)
+            if (
+                not paused_results
+                or any(not _has_suspended_recovery(result) for result in paused_results)
+                or aggregate_progress is None
+            ):
+                status = "failed"
+                failure_reason = "aggregate suspension recovery coordinates are incomplete"
+            else:
+                task_result = paused_results[0]
+                task_progress = aggregate_progress
     provider: str | None = None
     fell_back_from: str | None = None
     if envelope is not None:
@@ -12234,6 +12930,42 @@ def _build_session_result(
         unified_diff = ""
         diff_truncated = False
         summary = ""
+    if not cancelled and len(results) > 1:
+        commits = tuple(
+            dict.fromkeys(
+                result.merge_sha
+                for result in results
+                if result.status == "succeeded" and result.merge_sha
+            )
+        )
+        paths: list[str] = []
+        diff_parts: list[str] = []
+        diff_truncated = False
+        for result in results:
+            if result.status == "succeeded":
+                envelope = runtime._task_envelopes.get(result.task_id)
+                if isinstance(envelope, Mapping):
+                    reported_paths = envelope.get("files_changed")
+                    if isinstance(reported_paths, list):
+                        paths.extend(path for path in reported_paths if isinstance(path, str))
+                    worker_diff = envelope.get("diff")
+                    if isinstance(worker_diff, str) and worker_diff:
+                        diff_parts.append(f"# task {result.task_id}\n{worker_diff}")
+                    diff_truncated = diff_truncated or envelope.get("diff_truncated") is True
+            elif result.salvage_ref is not None:
+                paths.extend(result.files_changed)
+                if result.unified_diff:
+                    diff_parts.append(
+                        f"# task {result.task_id} retained work\n{result.unified_diff}"
+                    )
+                diff_truncated = diff_truncated or result.diff_truncated
+        files_changed = tuple(
+            dict.fromkeys(_cap_utf8(path, MAX_ENVELOPE_FIELD_CHARS) for path in paths)
+        )
+        if diff_parts:
+            combined_diff = "\n".join(diff_parts)
+            unified_diff = _cap_utf8(combined_diff, MAX_SALVAGE_BYTES)
+            diff_truncated = diff_truncated or unified_diff != combined_diff
     stale_states = [runtime._primary_worktree_states.get(result.task_id) for result in results]
     stale_states = [
         state for state in stale_states if isinstance(state, dict) and state.get("stale") is True
@@ -12262,6 +12994,31 @@ def _build_session_result(
         )
         if stale_summary is not None:
             summary = f"{summary.rstrip()} | {stale_summary}" if summary.strip() else stale_summary
+    if len(results) == 1 and task_result is not None:
+        if task_result.salvage_ref is not None:
+            unified_diff = task_result.unified_diff
+            diff_truncated = task_result.diff_truncated
+            files_changed = task_result.files_changed
+        if task_result.status != "succeeded":
+            commits = ()
+            if task_result.salvage_ref is None:
+                files_changed = ()
+                unified_diff = ""
+                diff_truncated = False
+        elif task_result.salvage_ref is None and not unified_diff and task_result.unified_diff:
+            unified_diff = task_result.unified_diff
+            diff_truncated = task_result.diff_truncated
+    projection_result = task_result
+    if not cancelled and projection_result is None:
+        projection_result = next(
+            (
+                result
+                for result in sorted(results, key=lambda result: result.task_id)
+                if result.salvage_ref is not None and result.worktree_path is not None
+            ),
+            None,
+        )
+    recovery_claim = status == "suspended" and task_result is not None
     return Result(
         status=status,
         exit_code=EXIT_CODES[status],
@@ -12280,6 +13037,27 @@ def _build_session_result(
         failure_reason=failure_reason,
         provider=provider,
         fell_back_from=fell_back_from,
+        suspension_reason=(
+            task_result.suspension_reason if recovery_claim and task_result is not None else None
+        ),
+        resumable=(
+            True
+            if recovery_claim
+            else False
+            if projection_result is not None and projection_result.salvage_ref is not None
+            else None
+        ),
+        checkpoint_ref=(
+            task_result.checkpoint_ref if recovery_claim and task_result is not None else None
+        ),
+        salvage_ref=(projection_result.salvage_ref if projection_result is not None else None),
+        worktree_path=(
+            projection_result.worktree_path if projection_result is not None else None
+        ),
+        progress=task_progress if recovery_claim else None,
+        resume_command=(
+            task_result.resume_command if recovery_claim and task_result is not None else None
+        ),
     )
 
 
@@ -12693,7 +13471,15 @@ async def run_plan(
                             message=f"routing-state save failed: {exc}",
                         )
             finally:
-                await runtime.shutdown(session_status="cancelled" if cancelled else "ended")
+                await runtime.shutdown(
+                    session_status=(
+                        "cancelled"
+                        if cancelled
+                        else "suspended"
+                        if runtime.plan_result().exit_code == EXIT_CODES["suspended"]
+                        else "ended"
+                    )
+                )
         result = _build_session_result(runtime, session_dir, started_at, cancelled=cancelled)
         session_id = str(session_dir.resolve())
         await asyncio.to_thread(write_result, result, session_dir, session_id=session_id)

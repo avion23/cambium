@@ -977,8 +977,11 @@ def test_zero_token_budget_is_unlimited_and_positive_budget_still_stops(
     )
 
     assert capped["status"] == "failed", capped
-    assert "token budget exceeded" in capped["failure_reason"]
+    assert capped["failure_reason"] == "token budget exhausted without a resumable checkpoint"
     assert len(capped_router.prompts) == 1
+    assert capped["usage"]["total_tokens"] == 10
+    assert capped.get("suspension_reason") is None
+    assert capped.get("checkpoint_ref") is None
     capped_budget = _loop_state_budget(capped_router.prompts[0])
     assert capped_budget.endswith("%"), capped_budget
     assert capped_budget != "unlimited", capped_budget
@@ -1018,4 +1021,168 @@ def test_zero_turn_limit_is_unbounded_and_positive_limit_still_stops(
     assert capped["status"] == "failed", capped
     assert "no terminal action before turn limit (1)" in capped["failure_reason"]
     assert len(capped_router.prompts) == 1
+
+
+def test_final_tool_action_suspends_for_turn_limit_and_resumes(tmp_path: Path) -> None:
+    worktree = _make_worktree(tmp_path / "repo")
+    checkpoint_root = tmp_path / "session" / ".cambium" / "checkpoints"
+    effect_path = worktree / "turn-one.txt"
+    write_once = json.dumps(
+        {
+            "type": "tool_call",
+            "name": "write_file",
+            "arguments": {"path": "turn-one.txt", "content": "written once\n"},
+        }
+    )
+    finish = '{"type":"finish","summary":"resumed and done","objective_met":true}'
+    config = _agent_config(
+        worktree, max_turns=1, context_reuse=True, checkpoint_root=checkpoint_root
+    )
+    writer = _FakeWriter()
+    router = _ScriptedRouter([write_once])
+    outcome = asyncio.run(_drive_loop(config, worktree, router, writer))
+
+    assert outcome["status"] == "suspended", outcome
+    assert outcome["suspension_reason"] == "turn_limit"
+    assert outcome["failure_reason"] is None
+    assert outcome["turn"] == 1
+    assert outcome["epoch"] == 1
+    assert outcome["checkpoint_ref"].endswith("turn-001.json")
+    assert outcome["usage"]["total_tokens"] == 10
+    assert effect_path.read_text(encoding="utf-8") == "written once\n"
+    checkpoint = worker._load_turn_checkpoint(config, outcome["checkpoint_ref"])
+    assert checkpoint["turn"] == 1
+    assert checkpoint["suspension_reason"] == "turn_limit"
+    assert checkpoint["usage"] == outcome["usage"]
+    assert any(
+        message["content"].startswith("tool write_file ok=True")
+        for message in checkpoint["transcript"]
+    )
+
+    worker_messages = writer.messages()
+    write_event = next(
+        message
+        for message in worker_messages
+        if message.get("type") == "tool_event" and message.get("tool") == "write_file"
+    )
+    checkpoint_message = next(
+        message for message in worker_messages if message.get("type") == "checkpoint"
+    )
+    assert write_event["ok"] is True and write_event["turn"] == 1
+    assert checkpoint_message["turn"] == 1
+    assert worker_messages.index(write_event) < worker_messages.index(checkpoint_message)
+    history_dir = tmp_path / "history"
+    asyncio.run(_persist_loop_history(history_dir, writer))
+    history_store = EventStore(history_dir / ".cambium" / "events.db")
+    try:
+        history = history_store.events_after(0)
+    finally:
+        history_store.close()
+    durable_write = next(event for event in history if event["kind"] == "tool_event")
+    durable_checkpoint = next(event for event in history if event["kind"] == "checkpoint")
+    assert durable_write["payload"]["tool"] == "write_file"
+    assert durable_write["payload"]["ok"] is True
+    assert durable_write["seq"] < durable_checkpoint["seq"]
+
+    resumed_config = _agent_config(
+        worktree,
+        max_turns=1,
+        context_reuse=True,
+        checkpoint_root=checkpoint_root,
+        resume={
+            "checkpoint_ref": outcome["checkpoint_ref"],
+            "epoch": outcome["epoch"],
+            "child_ids": [],
+            "child_usage": [],
+            "child_results": [],
+            "child_results_truncated": False,
+            "workspace_changed": False,
+            "rejection_feedback": None,
+        },
+    )
+    resumed_router = _ScriptedRouter([finish])
+    resumed_writer = _FakeWriter()
+    resumed = asyncio.run(
+        _drive_loop(resumed_config, worktree, resumed_router, resumed_writer)
+    )
+
+    assert resumed["status"] == "succeeded", resumed
+    assert resumed["turn"] == 2
+    assert resumed["usage"]["total_tokens"] == 20
+    assert len(resumed_router.prompts) == 1
+    assert effect_path.read_text(encoding="utf-8") == "written once\n"
+    assert not any(
+        message.get("type") == "tool_event" and message.get("tool") == "write_file"
+        for message in resumed_writer.messages()
+    )
+
+
+def test_token_budget_pause_after_write_resumes_with_fresh_window(tmp_path: Path) -> None:
+    worktree = _make_worktree(tmp_path / "repo")
+    checkpoint_root = tmp_path / "session" / ".cambium" / "checkpoints"
+    effect_path = worktree / "token-window.txt"
+    write_once = json.dumps(
+        {
+            "type": "tool_call",
+            "name": "write_file",
+            "arguments": {"path": "token-window.txt", "content": "written once\n"},
+        }
+    )
+    config = _agent_config(
+        worktree,
+        max_tokens=10,
+        context_reuse=True,
+        checkpoint_root=checkpoint_root,
+    )
+    writer = _FakeWriter()
+    router = _ScriptedRouter([write_once])
+    paused = asyncio.run(_drive_loop(config, worktree, router, writer))
+
+    assert paused["status"] == "suspended", paused
+    assert paused["suspension_reason"] == "token_budget"
+    assert paused["turn"] == 1
+    assert paused["usage"]["total_tokens"] == 10
+    assert effect_path.read_text(encoding="utf-8") == "written once\n"
+    checkpoint = worker._load_turn_checkpoint(config, paused["checkpoint_ref"])
+    assert checkpoint["turn"] == 1
+    assert checkpoint["suspension_reason"] == "token_budget"
+    assert checkpoint["usage"] == paused["usage"]
+    assert any(
+        message["content"].startswith("tool write_file ok=True")
+        for message in checkpoint["transcript"]
+    )
+
+    resumed_config = _agent_config(
+        worktree,
+        max_tokens=10,
+        context_reuse=True,
+        checkpoint_root=checkpoint_root,
+        resume={
+            "checkpoint_ref": paused["checkpoint_ref"],
+            "epoch": paused["epoch"],
+            "child_ids": [],
+            "child_usage": [],
+            "child_results": [],
+            "child_results_truncated": False,
+            "workspace_changed": False,
+            "rejection_feedback": None,
+        },
+    )
+    resumed_writer = _FakeWriter()
+    resumed_router = _ScriptedRouter(
+        ['{"type":"finish","summary":"finished in fresh window","objective_met":true}']
+    )
+    resumed = asyncio.run(
+        _drive_loop(resumed_config, worktree, resumed_router, resumed_writer)
+    )
+
+    assert resumed["status"] == "succeeded", resumed
+    assert resumed["turn"] == 2
+    assert resumed["usage"]["total_tokens"] == 20
+    assert len(resumed_router.prompts) == 1
+    assert effect_path.read_text(encoding="utf-8") == "written once\n"
+    assert not any(
+        message.get("type") == "tool_event" and message.get("tool") == "write_file"
+        for message in resumed_writer.messages()
+    )
 # ---------------------------------------------------------------------------

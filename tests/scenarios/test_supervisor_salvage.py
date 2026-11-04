@@ -87,7 +87,13 @@ def _resume_fixture(tmp_path):
     session = tmp_path / "session"
     session.mkdir()
     worktree = session / "worktree"
-    _git(repo, "worktree", "add", "--detach", str(worktree), "HEAD")
+    branch = "main"
+    if _git(repo, "rev-parse", "--abbrev-ref", "HEAD") != branch:
+        _git(repo, "branch", branch)
+    # Detach the main repo so the task branch is exclusively owned by the
+    # worktree, exactly like a supervisor-spawned task worktree.
+    _git(repo, "checkout", "-q", "--detach")
+    _git(repo, "worktree", "add", str(worktree), branch)
     task_id = "fp4-resume"
     checkpoint_dir = session / ".cambium" / "checkpoints" / task_id
     checkpoint_dir.mkdir(parents=True)
@@ -109,13 +115,50 @@ def _resume_fixture(tmp_path):
 
 
 def test_workspace_hash_allows_unchanged_exact_resume(tmp_path):
-    _repo, session, spec, _checkpoint = _resume_fixture(tmp_path)
+    worktree, session, spec, _checkpoint = _resume_fixture(tmp_path)
     runtime = _Runtime(session, None, redactor=Redactor())
 
     payload = asyncio.run(runtime._checkpoint_resume_payload(spec))
 
     assert payload is not None
     assert payload["workspace_changed"] is False
+    assert _git(worktree, "symbolic-ref", "--short", "HEAD") == "main"
+
+
+@pytest.mark.parametrize("head", ["alias", "detached"])
+def test_resume_rejects_worktree_not_on_the_exact_task_branch(tmp_path, head):
+    worktree, session, spec, _checkpoint = _resume_fixture(tmp_path)
+    generation = 4
+    write_generation(worktree, generation)
+    if head == "alias":
+        # Same commit, different branch: only the branch guard can reject it.
+        _git(worktree, "branch", "alias", spec["base_commit"])
+        _git(worktree, "checkout", "-q", "alias")
+        assert _git(worktree, "rev-parse", "HEAD") == spec["base_commit"]
+    else:
+        _git(worktree, "checkout", "-q", "--detach", "HEAD")
+        assert _git(worktree, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+    runtime = _Runtime(session, None, redactor=Redactor())
+
+    assert asyncio.run(runtime._checkpoint_resume_payload(spec)) is None
+    assert read_generation(worktree) == generation
+    assert not runtime._handles
+
+
+@pytest.mark.parametrize("branch", [None, ""])
+def test_resume_rejects_absent_or_empty_expected_branch(tmp_path, branch):
+    worktree, session, spec, _checkpoint = _resume_fixture(tmp_path)
+    generation = 6
+    write_generation(worktree, generation)
+    if branch is None:
+        del spec["branch"]
+    else:
+        spec["branch"] = branch
+    runtime = _Runtime(session, None, redactor=Redactor())
+
+    assert asyncio.run(runtime._checkpoint_resume_payload(spec)) is None
+    assert read_generation(worktree) == generation
+    assert not runtime._handles
 
 
 def test_workspace_hash_rejects_changed_head_and_recovery_preserves_work(tmp_path):

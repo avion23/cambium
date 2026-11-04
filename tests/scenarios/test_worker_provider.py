@@ -13,6 +13,8 @@ import copy
 import io
 import json
 import os
+import re
+import shlex
 import subprocess
 import sys
 import threading
@@ -24,6 +26,10 @@ from typing import Any
 import pytest
 from summary_helpers import _summary_completion
 
+from cambium import cli as cli_module
+from cambium import oneshot as oneshot_module
+from cambium import supervisor as supervisor_module
+from cambium import worker as worker_module
 from cambium.supervisor import DuplicateTaskIDError, _Runtime, read_events, run_plan
 from cambium.terminal import sanitize_terminal_text
 from cambium.tui_screen import LinearTimeline, Transcript
@@ -37,6 +43,8 @@ TASK_TEXT = "Append a single marker line starting with '// provider-' to target.
 REQUEST_LOCK = threading.Lock()
 REQUESTS: list[dict[str, Any]] = []
 REQUEST_AUTHORIZATION: list[str] = []
+REQUEST_STARTED = threading.Event()
+REQUEST_STARTED_AT: list[float] = []
 RESPONSES: list[dict[str, Any]] = []
 SUMMARY_REQUESTS: list[dict[str, Any]] = []
 RESPONSE_DELAY_S = 0.0
@@ -49,6 +57,8 @@ def _reset_server() -> None:
     with REQUEST_LOCK:
         REQUESTS.clear()
         REQUEST_AUTHORIZATION.clear()
+        REQUEST_STARTED.clear()
+        REQUEST_STARTED_AT.clear()
         RESPONSES.clear()
         SUMMARY_REQUESTS.clear()
         RESPONSE_DELAY_S = 0.0
@@ -99,6 +109,8 @@ class _FakeOpenAIHandler(BaseHTTPRequestHandler):
             if summary_response is None:
                 REQUESTS.append(body)
                 REQUEST_AUTHORIZATION.append(self.headers.get("Authorization", ""))
+                REQUEST_STARTED_AT.append(time.time())
+                REQUEST_STARTED.set()
                 response = RESPONSES.pop(0) if RESPONSES else _error_payload()
             else:
                 SUMMARY_REQUESTS.append(body)
@@ -113,7 +125,11 @@ class _FakeOpenAIHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(encoded)))
         self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(encoded)
+        try:
+            self.wfile.write(encoded)
+        except (BrokenPipeError, ConnectionResetError):
+            # Cancellation/hard-H tests intentionally close an in-flight request.
+            pass
 
     def log_message(self, format: str, *args: object) -> None:
         pass
@@ -226,6 +242,47 @@ def _set_provider_env(monkeypatch: pytest.MonkeyPatch, config_path: Path) -> Non
         "PYTHONPATH",
         os.pathsep.join(filter(None, [str(ROOT / "src"), os.environ.get("PYTHONPATH")])),
     )
+
+
+def _capture_generation_init(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = []
+    original = _Runtime._build_generation_init_message
+
+    def capture(self: _Runtime, *args: Any, **kwargs: Any) -> tuple[str, dict[str, Any]]:
+        request_id, message = original(self, *args, **kwargs)
+        messages.append(message)
+        return request_id, message
+
+    monkeypatch.setattr(_Runtime, "_build_generation_init_message", capture)
+    return messages
+
+
+def _set_wall_grace(monkeypatch: pytest.MonkeyPatch, grace_s: float) -> None:
+    monkeypatch.setattr(worker_module, "WALL_STOP_GRACE_S", grace_s, raising=False)
+    monkeypatch.setattr(supervisor_module, "WALL_STOP_GRACE_S", grace_s, raising=False)
+
+
+def _assert_wall_rpc_deadlines(
+    messages: list[dict[str, Any]], grace_s: float
+) -> tuple[float, float]:
+    assert len(messages) == 1
+    budget = messages[0]["budget"]
+    admission = budget["wall_admission_deadline"]
+    hard = budget["wall_hard_deadline"]
+    assert isinstance(admission, int | float) and not isinstance(admission, bool)
+    assert isinstance(hard, int | float) and not isinstance(hard, bool)
+    assert admission > 1_000_000_000  # Unix epoch seconds, not monotonic seconds.
+    assert hard > admission
+    assert hard - admission == pytest.approx(grace_s, abs=0.02)
+    worker_config = worker_module.AgentConfig.from_init(messages[0])
+    assert worker_config.wall_admission_deadline == admission
+    assert worker_config.wall_hard_deadline == hard
+    return float(admission), float(hard)
+
+
+def test_wall_stop_grace_uses_approved_shared_constant() -> None:
+    assert worker_module.WALL_STOP_GRACE_S == 120.0
+    assert supervisor_module.WALL_STOP_GRACE_S == worker_module.WALL_STOP_GRACE_S
 
 
 # ---------------------------------------------------------------------------
@@ -356,6 +413,693 @@ def test_compaction_pause_preserves_workspace_and_explicit_resume(
 # ---------------------------------------------------------------------------
 # Worker limits: turns, tokens, usage, wall budget
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("resume_mode", ["run_plan", "cli", "cli_with_spaces"])
+def test_turn_limit_pause_resumes_without_repeating_final_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resume_mode: str
+) -> None:
+    _reset_server()
+    server = _FakeOpenAIServer()
+    try:
+        config_path = _provider_config(tmp_path / "providers.json", server.base_url)
+        _set_provider_env(monkeypatch, config_path)
+        session_name = "session with spaces" if resume_mode == "cli_with_spaces" else "session"
+        session = tmp_path / session_name
+        repo = session / "repo"
+        base = _make_repo(repo)
+        task = _task(session, repo, base, config_path)
+        task["context_reuse"] = True
+        task["max_turns"] = 1
+        task["max_restarts"] = 0
+        task["max_wall_s"] = 20.0
+        plan = {"tasks": [task]}
+        content = "fixture\n// provider-turn-stop\n"
+        _enqueue(
+            json.dumps(
+                {
+                    "type": "tool_call",
+                    "name": "write_file",
+                    "arguments": {"path": "target.txt", "content": content},
+                }
+            )
+        )
+        _enqueue('{"type":"finish","summary":"resumed completed work","objective_met":true}')
+
+        paused = asyncio.run(run_plan(session, plan, context_reuse=True))
+
+        assert paused.results[0].status == "suspended", paused
+        assert paused.exit_code == 5
+        root_result = json.loads((session / ".cambium/result.json").read_text())
+        assert root_result["status"] == "suspended"
+        assert root_result["exit_code"] == 5
+        assert root_result["commits"] == []
+        worktree = session / "worker-wt"
+        assert root_result["suspension_reason"] == "turn_limit"
+        assert root_result["resumable"] is True
+        assert root_result["checkpoint_ref"] == "worker-provider/turn-001.json"
+        assert root_result["worktree_path"] == str(worktree)
+        assert root_result["progress"] == {
+            "turns_used": 1,
+            "tokens_used": 26,
+            "commits_so_far": [],
+            "next_action": "resume_from_checkpoint",
+        }
+        assert (worktree / "target.txt").read_text(encoding="utf-8") == content
+        assert (repo / "target.txt").read_text(encoding="utf-8") == "fixture\n"
+        checkpoint = json.loads(
+            (session / ".cambium/checkpoints/worker-provider/turn-001.json").read_text()
+        )
+        assert checkpoint["turn"] == 1
+        assert checkpoint["suspension_reason"] == "turn_limit"
+        assert checkpoint["usage"]["total_tokens"] == 26
+
+        events = read_events(session)
+        started = next(
+            event
+            for event in events
+            if event["kind"] == "tool_started" and event["payload"]["tool"] == "write_file"
+        )
+        finished = next(
+            event
+            for event in events
+            if event["kind"] == "tool_finished" and event["payload"]["tool"] == "write_file"
+        )
+        checkpoint_event = next(
+            event
+            for event in events
+            if event["kind"] == "checkpoint" and event["payload"]["turn"] == 1
+        )
+        result_event = next(event for event in events if event["kind"] == "result")
+        salvaged = next(event for event in events if event["kind"] == "worktree_salvaged")
+        suspended = next(event for event in events if event["kind"] == "task_suspended")
+        ended = next(event for event in events if event["kind"] == "session_ended")
+        assert (
+            started["seq"]
+            < finished["seq"]
+            < checkpoint_event["seq"]
+            < result_event["seq"]
+            < salvaged["seq"]
+            < suspended["seq"]
+            < ended["seq"]
+        )
+        assert ended["payload"]["session_status"] == "suspended"
+        assert finished["payload"]["ok"] is True
+        pause = suspended["payload"]
+        metadata = json.loads(
+            (session / pause["salvage_ref"]).parent.joinpath("salvage.json").read_text()
+        )
+        assert metadata["truncated"] is False
+        assert root_result["salvage_ref"] == pause["salvage_ref"]
+        salvage_diff = (session / root_result["salvage_ref"]).read_text(encoding="utf-8")
+        assert salvage_diff == root_result["unified_diff"]
+        assert "target.txt" in salvage_diff and "provider-turn-stop" in salvage_diff
+        assert root_result["diff_truncated"] is False
+
+        shown = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "cambium",
+                "session",
+                "show",
+                "--session-dir",
+                str(tmp_path),
+                str(session),
+            ],
+            cwd=ROOT,
+            env=os.environ.copy(),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        cli_result = json.loads(shown.stdout)
+        for field in (
+            "suspension_reason",
+            "resumable",
+            "checkpoint_ref",
+            "salvage_ref",
+            "worktree_path",
+            "progress",
+            "unified_diff",
+            "diff_truncated",
+        ):
+            assert cli_result[field] == root_result[field]
+
+        assert len(REQUESTS) == 1
+        if resume_mode != "run_plan":
+            resumed_cli = subprocess.run(
+                shlex.split(root_result["resume_command"]),
+                cwd=ROOT,
+                env=os.environ.copy(),
+                capture_output=True,
+                text=True,
+            )
+            assert resumed_cli.returncode == 0, resumed_cli.stderr
+            assert json.loads((session / ".cambium/result.json").read_text())["status"] == "done"
+        else:
+            resumed = asyncio.run(run_plan(session, plan, context_reuse=True))
+            assert resumed.results[0].status == "succeeded", resumed
+            assert resumed.exit_code == 0
+        assert len(REQUESTS) == 2
+        assert (repo / "target.txt").read_text(encoding="utf-8") == content
+        all_events = read_events(session)
+        writes = [
+            event
+            for event in all_events
+            if event["kind"] == "tool_finished" and event["payload"]["tool"] == "write_file"
+        ]
+        assert len(writes) == 1
+        assert writes[0]["payload"]["ok"] is True
+        assert shlex.split(root_result["resume_command"]) == [
+            "cambium",
+            "session",
+            "resume",
+            str(session),
+        ]
+    finally:
+        server.close()
+
+
+def test_automatic_restart_does_not_reset_wall_admission_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _reset_server()
+    server = _FakeOpenAIServer()
+    try:
+        config_path = _provider_config(tmp_path / "providers.json", server.base_url)
+        _set_provider_env(monkeypatch, config_path)
+        monkeypatch.setenv("FAKE_MODE", "early_crash")
+        monkeypatch.setattr(supervisor_module.random, "uniform", lambda _low, _high: 0.6)
+        session = tmp_path / "session"
+        repo = session / "repo"
+        base = _make_repo(repo)
+        task = _task(session, repo, base, config_path)
+        task.update(
+            worker=str(ROOT / "scripts" / "fake_worker.py"),
+            fanout_config=None,
+            max_wall_s=0.5,
+            max_restarts=1,
+            ready_timeout_s=2.0,
+            heartbeat_interval_s=0.05,
+            heartbeat_timeout_s=2.0,
+        )
+        task["provider_env_keys"] = [*task["provider_env_keys"], "FAKE_MODE"]
+
+        asyncio.run(run_plan(session, {"tasks": [task]}, max_concurrent_tasks=1))
+
+        events = read_events(session)
+        spawns = [event for event in events if event["kind"] == "spawned"]
+        restarts = [event for event in events if event["kind"] == "restart_scheduled"]
+        assert len(restarts) == 1
+        assert restarts[0]["payload"]["delay_s"] == 0.6
+        assert restarts[0]["payload"]["delay_s"] > task["max_wall_s"]
+        assert [event["generation"] for event in spawns] == [1]
+        assert REQUESTS == []
+    finally:
+        server.close()
+
+
+def test_token_budget_pause_resumes_effect_with_fresh_window_and_cumulative_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _reset_server()
+    server = _FakeOpenAIServer()
+    try:
+        config_path = _provider_config(tmp_path / "providers.json", server.base_url)
+        _set_provider_env(monkeypatch, config_path)
+        session = tmp_path / "session"
+        repo = session / "repo"
+        base = _make_repo(repo)
+        task = _task(session, repo, base, config_path)
+        task["context_reuse"] = True
+        task["max_tokens"] = 20
+        task["max_restarts"] = 0
+        content = "fixture\n// provider-token-stop\n"
+        _enqueue(
+            json.dumps(
+                {
+                    "type": "tool_call",
+                    "name": "write_file",
+                    "arguments": {"path": "target.txt", "content": content},
+                }
+            )
+        )
+        _enqueue(
+            '{"type":"finish","summary":"resumed in a fresh token window",'
+            '"objective_met":true}'
+        )
+        plan = {"tasks": [task]}
+
+        paused = asyncio.run(run_plan(session, plan, context_reuse=True))
+
+        assert paused.results[0].status == "suspended", paused
+        assert paused.exit_code == 5
+        paused_root = json.loads((session / ".cambium/result.json").read_text())
+        assert paused_root["suspension_reason"] == "token_budget"
+        assert paused_root["resumable"] is True
+        assert paused_root["progress"]["tokens_used"] == 26
+        assert paused_root["progress"]["turns_used"] == 1
+        worktree = session / "worker-wt"
+        assert (worktree / "target.txt").read_text(encoding="utf-8") == content
+        assert (repo / "target.txt").read_text(encoding="utf-8") == "fixture\n"
+        checkpoint = json.loads(
+            (session / ".cambium/checkpoints/worker-provider/turn-001.json").read_text()
+        )
+        assert checkpoint["suspension_reason"] == "token_budget"
+        assert checkpoint["usage"]["total_tokens"] == 26
+        assert len(REQUESTS) == 1
+
+        resumed = asyncio.run(run_plan(session, plan, context_reuse=True))
+
+        assert resumed.results[0].status == "succeeded", resumed
+        assert resumed.exit_code == 0
+        assert len(REQUESTS) == 2
+        assert (repo / "target.txt").read_text(encoding="utf-8") == content
+        events = read_events(session)
+        result_event = next(
+            event
+            for event in events
+            if event["kind"] == "result" and event["payload"].get("status") == "succeeded"
+        )
+        assert result_event["payload"]["provider_metadata"]["usage"]["total_tokens"] == 52
+        writes = [
+            event
+            for event in events
+            if event["kind"] == "tool_finished" and event["payload"]["tool"] == "write_file"
+        ]
+        assert len(writes) == 1 and writes[0]["payload"]["ok"] is True
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("action", ["finish", "write"])
+def test_wall_grace_accepts_late_finish_or_checkpoints_accepted_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    _reset_server()
+    server = _FakeOpenAIServer()
+    grace_s = 1.6
+    try:
+        _set_wall_grace(monkeypatch, grace_s)
+        monkeypatch.setitem(globals(), "RESPONSE_DELAY_S", 1.2)
+        init_messages = _capture_generation_init(monkeypatch)
+        config_path = _provider_config(tmp_path / "providers.json", server.base_url)
+        _set_provider_env(monkeypatch, config_path)
+        session = tmp_path / "session"
+        repo = session / "repo"
+        base = _make_repo(repo)
+        task = _task(session, repo, base, config_path)
+        task["context_reuse"] = True
+        task["max_wall_s"] = 1.0
+        task["max_restarts"] = 0
+        if action == "finish":
+            task["gate"] = "true"
+            _enqueue('{"type":"finish","summary":"late but accepted","objective_met":true}')
+        else:
+            content = "fixture\n// provider-wall-stop\n"
+            _enqueue(
+                json.dumps(
+                    {
+                        "type": "tool_call",
+                        "name": "write_file",
+                        "arguments": {"path": "target.txt", "content": content},
+                    }
+                )
+            )
+        result = asyncio.run(run_plan(session, {"tasks": [task]}, context_reuse=True))
+
+        admission, hard = _assert_wall_rpc_deadlines(init_messages, grace_s)
+        assert len(REQUEST_STARTED_AT) == 1
+        assert REQUEST_STARTED_AT[0] < admission < REQUEST_STARTED_AT[0] + 1.2 < hard
+        assert len(REQUESTS) == 1
+        assert SUMMARY_REQUESTS == []
+        if action == "finish":
+            assert result.results[0].status == "succeeded", result
+            assert result.exit_code == 0
+            assert (repo / "target.txt").read_text(encoding="utf-8") == "fixture\n"
+            return
+
+        assert result.results[0].status == "suspended", result
+        assert result.exit_code == 5
+        worktree = session / "worker-wt"
+        assert (worktree / "target.txt").read_text(encoding="utf-8") == content
+        assert (repo / "target.txt").read_text(encoding="utf-8") == "fixture\n"
+        checkpoint = json.loads(
+            (session / ".cambium/checkpoints/worker-provider/turn-001.json").read_text()
+        )
+        assert checkpoint["suspension_reason"] == "wall_clock"
+        events = read_events(session)
+        finished = next(
+            event
+            for event in events
+            if event["kind"] == "tool_finished" and event["payload"]["tool"] == "write_file"
+        )
+        checkpoint_event = next(
+            event
+            for event in events
+            if event["kind"] == "checkpoint" and event["payload"]["turn"] == 1
+        )
+        suspended = next(event for event in events if event["kind"] == "task_suspended")
+        assert finished["seq"] < checkpoint_event["seq"] < suspended["seq"]
+    finally:
+        server.close()
+
+
+def test_wall_hard_deadline_times_out_without_resumable_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _reset_server()
+    server = _FakeOpenAIServer()
+    grace_s = 0.1
+    try:
+        _set_wall_grace(monkeypatch, grace_s)
+        monkeypatch.setitem(globals(), "RESPONSE_DELAY_S", 1.0)
+        init_messages = _capture_generation_init(monkeypatch)
+        config_path = _provider_config(tmp_path / "providers.json", server.base_url)
+        _set_provider_env(monkeypatch, config_path)
+        session = tmp_path / "session"
+        repo = session / "repo"
+        base = _make_repo(repo)
+        task = _task(session, repo, base, config_path)
+        task["context_reuse"] = True
+        task["max_wall_s"] = 0.5
+        task["max_restarts"] = 0
+        _enqueue(
+            json.dumps(
+                {
+                    "type": "tool_call",
+                    "name": "write_file",
+                    "arguments": {"path": "target.txt", "content": "late effect\n"},
+                }
+            )
+        )
+
+        result = asyncio.run(run_plan(session, {"tasks": [task]}, context_reuse=True))
+
+        admission, hard = _assert_wall_rpc_deadlines(init_messages, grace_s)
+        assert len(REQUEST_STARTED_AT) == 1
+        assert REQUEST_STARTED_AT[0] < admission < hard < REQUEST_STARTED_AT[0] + 1.0
+        assert result.results[0].status == "failed", result
+        assert len(REQUESTS) == 1
+        assert SUMMARY_REQUESTS == []
+        root_result = json.loads((session / ".cambium/result.json").read_text())
+        assert root_result["status"] == "timeout"
+        assert root_result["exit_code"] == 3
+        assert root_result.get("resumable") is not True
+        assert root_result.get("checkpoint_ref") is None
+        assert (repo / "target.txt").read_text(encoding="utf-8") == "fixture\n"
+        assert not any(event["kind"] == "task_suspended" for event in read_events(session))
+
+        async def return_real_h_result(_config: oneshot_module.OneShotConfig) -> Any:
+            return result
+
+        monkeypatch.setattr(oneshot_module, "run_oneshot", return_real_h_result)
+        cli_exit = cli_module.main(
+            [
+                "run",
+                "hard-deadline-result",
+                "--repo",
+                str(repo),
+                "--session-dir",
+                str(session),
+            ]
+        )
+        assert cli_exit == root_result["exit_code"]
+        assert result.results[0].timeout_phase == "wall"
+        assert result.results[0].exit_code == 3
+        assert result.exit_code == 3
+    finally:
+        server.close()
+
+
+def test_wall_cancellation_wins_before_hard_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _reset_server()
+    server = _FakeOpenAIServer()
+    grace_s = 0.8
+    try:
+        _set_wall_grace(monkeypatch, grace_s)
+        monkeypatch.setitem(globals(), "RESPONSE_DELAY_S", 2.0)
+        init_messages = _capture_generation_init(monkeypatch)
+        config_path = _provider_config(tmp_path / "providers.json", server.base_url)
+        _set_provider_env(monkeypatch, config_path)
+        session = tmp_path / "session"
+        repo = session / "repo"
+        base = _make_repo(repo)
+        task = _task(session, repo, base, config_path)
+        task["context_reuse"] = True
+        task["max_wall_s"] = 0.5
+        task["max_restarts"] = 0
+        _enqueue(
+            json.dumps(
+                {
+                    "type": "tool_call",
+                    "name": "write_file",
+                    "arguments": {"path": "target.txt", "content": "cancelled effect\n"},
+                }
+            )
+        )
+
+        async def cancel_after_admission() -> None:
+            run = asyncio.create_task(run_plan(session, {"tasks": [task]}, context_reuse=True))
+            started = await asyncio.to_thread(REQUEST_STARTED.wait, 2.0)
+            assert started, "loopback request was not admitted"
+            await asyncio.sleep(0.6)  # Past D=.5s, still before H=D+0.8s.
+            cancel_at = time.time()
+            cancellation_times.append(cancel_at)
+            run.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await run
+
+        cancellation_times: list[float] = []
+        asyncio.run(cancel_after_admission())
+
+        admission, hard = _assert_wall_rpc_deadlines(init_messages, grace_s)
+        assert len(REQUEST_STARTED_AT) == 1
+        assert REQUEST_STARTED_AT[0] < admission < cancellation_times[0] < hard
+        assert len(REQUESTS) == 1
+        assert SUMMARY_REQUESTS == []
+        root_result = json.loads((session / ".cambium/result.json").read_text())
+        assert root_result["status"] == "cancelled"
+        assert root_result.get("resumable") is not True
+        assert (repo / "target.txt").read_text(encoding="utf-8") == "fixture\n"
+        events = read_events(session)
+        ended = next(event for event in events if event["kind"] == "session_ended")
+        assert ended["payload"]["session_status"] == "cancelled"
+        assert not any(event["kind"] == "task_suspended" for event in events)
+    finally:
+        server.close()
+
+
+def _assert_allocated_turn_limit(window: dict[str, Any], expected: int | None) -> None:
+    if expected is not None:
+        assert window["turn_limit"] == expected
+
+
+@pytest.mark.parametrize(
+    ("max_turns", "max_tokens", "pause_reason", "resumed_turn_limit"),
+    [(2, 0, "turn_limit", 4), (0, 30, "token_budget", None)],
+)
+def test_explicit_budget_resume_keeps_window_across_restart_and_reallocates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    max_turns: int,
+    max_tokens: int,
+    pause_reason: str,
+    resumed_turn_limit: int | None,
+) -> None:
+    _reset_server()
+    server = _FakeOpenAIServer()
+    try:
+        config_path = _provider_config(tmp_path / "providers.json", server.base_url)
+        _set_provider_env(monkeypatch, config_path)
+        session = tmp_path / "session"
+        repo = session / "repo"
+        base = _make_repo(repo)
+        task = _task(session, repo, base, config_path)
+        task.update(
+            context_reuse=True,
+            max_turns=max_turns,
+            max_tokens=max_tokens,
+            max_restarts=1,
+            max_wall_s=20.0,
+        )
+        content = "fixture\n// provider-budget-window\n"
+        _enqueue(
+            json.dumps(
+                {
+                    "type": "tool_call",
+                    "name": "write_file",
+                    "arguments": {"path": "target.txt", "content": content},
+                }
+            )
+        )
+        _enqueue(
+            json.dumps(
+                {"type": "tool_call", "name": "read_batch", "arguments": {"paths": ["notes.txt"]}}
+            )
+        )
+        plan = {"tasks": [task]}
+        first = asyncio.run(run_plan(session, plan, context_reuse=True))
+
+        assert first.results[0].status == "suspended", first
+        assert first.results[0].suspension_reason == pause_reason
+        assert len(REQUESTS) == 2
+
+        def request_turns() -> list[int | None]:
+            turns: list[int | None] = []
+            with REQUEST_LOCK:
+                requests = list(REQUESTS)
+            for request in requests:
+                turn = None
+                for message in reversed(request.get("messages", [])):
+                    body = message.get("content") if isinstance(message, dict) else None
+                    if isinstance(body, str) and "<cambium-loop-state>" in body:
+                        match = re.search(r"\bturn=(\d+)", body)
+                        turn = int(match.group(1)) if match else None
+                        break
+                turns.append(turn)
+            return turns
+
+        saved_plan = json.loads((session / "plan.json").read_text())
+        assert saved_plan["tasks"][0]["max_turns"] == max_turns
+        assert saved_plan["tasks"][0]["max_tokens"] == max_tokens
+        checkpoint2 = json.loads(
+            (session / ".cambium/checkpoints/worker-provider/turn-002.json").read_text()
+        )
+        assert checkpoint2["suspension_reason"] == pause_reason
+        initial_window_id = checkpoint2["budget_window"]["id"]
+        assert checkpoint2["budget_window"]["new_tokens"] == 35
+        assert checkpoint2["usage"]["total_tokens"] == 52
+
+        for response in (
+            {"type": "tool_call", "name": "read_batch", "arguments": {"paths": ["notes.txt"]}},
+            {"type": "tool_call", "name": "read_batch", "arguments": {"paths": ["notes.txt"]}},
+            {"type": "tool_call", "name": "read_batch", "arguments": {"paths": ["notes.txt"]}},
+            {"type": "finish", "summary": "completed in a new allocation", "objective_met": True},
+        ):
+            _enqueue(json.dumps(response))
+
+        original_post = _FakeOpenAIHandler.do_POST
+
+        def delay_killed_turn_four(self: _FakeOpenAIHandler) -> None:
+            global RESPONSE_DELAY_S
+            with REQUEST_LOCK:
+                upcoming = len(REQUESTS) + 1
+            RESPONSE_DELAY_S = 0.6 if upcoming == 4 else 0.0
+            original_post(self)
+
+        monkeypatch.setattr(_FakeOpenAIHandler, "do_POST", delay_killed_turn_four)
+        processes: dict[int, Any] = {}
+        init_messages: list[dict[str, Any]] = []
+        original_admit = _Runtime._admit_generation
+        original_init = _Runtime._build_generation_init_message
+
+        async def capture_worker(self: _Runtime, *args: Any, **kwargs: Any) -> Any:
+            state = await original_admit(self, *args, **kwargs)
+            proc = getattr(state, "proc", None)
+            if proc is not None:
+                processes[state.generation] = proc
+            return state
+
+        def capture_init(self: _Runtime, *args: Any, **kwargs: Any) -> tuple[str, dict[str, Any]]:
+            request_id, message = original_init(self, *args, **kwargs)
+            init_messages.append(message)
+            return request_id, message
+
+        monkeypatch.setattr(_Runtime, "_admit_generation", capture_worker)
+        monkeypatch.setattr(_Runtime, "_build_generation_init_message", capture_init)
+
+        async def resume_and_restart() -> Any:
+            running = asyncio.create_task(run_plan(session, saved_plan, context_reuse=True))
+            request_deadline = time.monotonic() + 3.0
+            while time.monotonic() < request_deadline:
+                with REQUEST_LOCK:
+                    fourth_request_started = len(REQUEST_STARTED_AT) >= 4
+                if fourth_request_started:
+                    break
+                await asyncio.sleep(0.005)
+            else:
+                running.cancel()
+                try:
+                    await running
+                except asyncio.CancelledError:
+                    pass
+                raise AssertionError("turn-four provider request did not start")
+
+            worker = processes.get(2)
+            assert worker is not None and worker.returncode is None
+            checkpoint3 = json.loads(
+                (session / ".cambium/checkpoints/worker-provider/turn-003.json").read_text()
+            )
+            assert checkpoint3["generation"] == 2 and checkpoint3["turn"] == 3
+            assert "suspension_reason" not in checkpoint3
+            worker.kill()
+            return await running
+
+        second = asyncio.run(resume_and_restart())
+        assert second.results[0].status == "suspended", second
+        assert second.results[0].suspension_reason == pause_reason
+        assert len(REQUESTS) == 5  # Killed turn 4 is replayed as turn 4; no turn 5 yet.
+        assert request_turns() == [1, 2, 3, 4, 4]
+        checkpoint3 = json.loads(
+            (session / ".cambium/checkpoints/worker-provider/turn-003.json").read_text()
+        )
+        checkpoint4 = json.loads(
+            (session / ".cambium/checkpoints/worker-provider/turn-004.json").read_text()
+        )
+        window2 = init_messages[0]["budget_window"]
+        window3 = init_messages[1]["budget_window"]
+        init_flags = [
+            (message["generation"], message["fresh_budget_window"])
+            for message in init_messages
+        ]
+        assert init_flags == [(2, True), (3, False)]
+        assert window2["id"] != initial_window_id
+        assert window2["id"] == window3["id"]
+        assert checkpoint3["budget_window"]["id"] == window2["id"]
+        assert checkpoint4["budget_window"]["id"] == window2["id"]
+        assert checkpoint4["usage"]["total_tokens"] == 104
+        assert (
+            checkpoint4["budget_window"]["new_tokens"]
+            > checkpoint3["budget_window"]["new_tokens"]
+        )
+        _assert_allocated_turn_limit(window2, resumed_turn_limit)
+        _assert_allocated_turn_limit(window3, resumed_turn_limit)
+        assert checkpoint4["suspension_reason"] == pause_reason
+        assert checkpoint4["budget_window"]["new_tokens"] == 35
+        assert checkpoint4["budget_window"]["previous_prompt_tokens"] == 17
+
+        third = asyncio.run(run_plan(session, saved_plan, context_reuse=True))
+        assert third.results[0].status == "succeeded", third
+        assert len(REQUESTS) == 6
+        assert request_turns() == [1, 2, 3, 4, 4, 5]
+        assert len(init_messages) == 3
+        assert init_messages[2]["generation"] == 4
+        assert init_messages[2]["fresh_budget_window"] is True
+        assert init_messages[2]["budget_window"]["id"] != window2["id"]
+        _assert_allocated_turn_limit(
+            init_messages[2]["budget_window"],
+            None if resumed_turn_limit is None else resumed_turn_limit + 2,
+        )
+        all_events = read_events(session)
+        writes = [
+            event
+            for event in all_events
+            if event["kind"] == "tool_finished" and event["payload"].get("tool") == "write_file"
+        ]
+        assert len(writes) == 1 and writes[0]["payload"]["ok"] is True
+        assert (repo / "target.txt").read_text(encoding="utf-8") == content
+        final_result = next(
+            event
+            for event in all_events
+            if event["kind"] == "result" and event["payload"].get("status") == "succeeded"
+        )
+        assert final_result["payload"]["provider_metadata"]["usage"]["total_tokens"] == 130
+    finally:
+        server.close()
 
 
 # ---------------------------------------------------------------------------

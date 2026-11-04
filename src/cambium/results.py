@@ -5,7 +5,7 @@ boundaries explicit:
 
 * :func:`wire_to_child_result` creates the strict nine-key message that can
   travel from a child to its parent.
-* :class:`Result` is the seventeen-field, root/session-level record.  Only a
+* :class:`Result` is the canonical root/session-level record.  Only a
   :class:`Result` can cross the JSON file boundary.
 
 The functions in this module are deterministic apart from the optional
@@ -19,6 +19,8 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
+import shlex
 import stat
 import tempfile
 import time
@@ -58,6 +60,33 @@ ROOT_RESULT_KEYS: tuple[str, ...] = (
     "started_at",
     "ended_at",
     "failure_reason",
+    "suspension_reason",
+    "resumable",
+    "checkpoint_ref",
+    "salvage_ref",
+    "worktree_path",
+    "progress",
+    "resume_command",
+)
+
+_SUSPENSION_REASONS = frozenset(
+    {"compaction", "turn_limit", "token_budget", "wall_clock"}
+)
+_CHECKPOINT_TASK_COMPONENT = re.compile(r"[A-Za-z0-9_.-]+\Z")
+_TURN_CHECKPOINT_NAME = re.compile(r"turn-[0-9]{3,}\.json\Z")
+_EPOCH_CHECKPOINT_NAME = re.compile(r"epoch-[0-9]{3,}-[0-9a-f]{16}-[0-9a-f]{16}\.json\Z")
+_MAX_PROGRESS_BYTES = 16 * 1024
+_MAX_UNIFIED_DIFF_BYTES = 1_000_000
+_RECOVERY_RESULT_KEYS = frozenset(
+    {
+        "suspension_reason",
+        "resumable",
+        "checkpoint_ref",
+        "salvage_ref",
+        "worktree_path",
+        "progress",
+        "resume_command",
+    }
 )
 
 EXIT_CODES: dict[str, int] = {
@@ -580,9 +609,184 @@ def _final_sequence(value: Any) -> tuple[str, ...]:
     return items
 
 
+def _final_progress(value: Any) -> Mapping[str, Any] | None:
+    if value is _MISSING or value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise TypeError("progress must be a mapping or None")
+    if set(value) != {"turns_used", "tokens_used", "commits_so_far", "next_action"}:
+        raise ValueError("progress has an invalid key set")
+    turns_used = value["turns_used"]
+    if isinstance(turns_used, bool) or not isinstance(turns_used, int) or turns_used < 0:
+        raise ValueError("progress turns_used must be a non-negative integer")
+    tokens_used = value["tokens_used"]
+    if tokens_used is not None and (
+        isinstance(tokens_used, bool) or not isinstance(tokens_used, int) or tokens_used < 0
+    ):
+        raise ValueError("progress tokens_used must be a non-negative integer or None")
+    commits_so_far = _final_sequence(value["commits_so_far"])
+    if value["next_action"] != "resume_from_checkpoint":
+        raise ValueError("progress next_action must be resume_from_checkpoint")
+    encoded = json.dumps(
+        {
+            "turns_used": turns_used,
+            "tokens_used": tokens_used,
+            "commits_so_far": commits_so_far,
+            "next_action": "resume_from_checkpoint",
+        },
+        ensure_ascii=True,
+        allow_nan=False,
+        separators=(",", ":"),
+    ).encode("ascii")
+    if len(encoded) > _MAX_PROGRESS_BYTES:
+        raise ValueError(f"progress exceeds {_MAX_PROGRESS_BYTES} bytes")
+    return MappingProxyType(
+        {
+            "turns_used": turns_used,
+            "tokens_used": tokens_used,
+            "commits_so_far": commits_so_far,
+            "next_action": "resume_from_checkpoint",
+        }
+    )
+
+
+def _valid_checkpoint_ref(value: str) -> bool:
+    parts = value.split("/")
+    return (
+        len(parts) == 2
+        and _CHECKPOINT_TASK_COMPONENT.fullmatch(parts[0]) is not None
+        and parts[0] not in {".", ".."}
+        and (_TURN_CHECKPOINT_NAME.fullmatch(parts[1]) is not None
+             or _EPOCH_CHECKPOINT_NAME.fullmatch(parts[1]) is not None)
+    )
+
+
+def _valid_relative_ref(value: str) -> bool:
+    return (
+        not value.startswith("/")
+        and "\\" not in value
+        and all(part not in {"", ".", ".."} for part in value.split("/"))
+    )
+
+
+def _validate_resume_command(value: str, session_id: str | None = None) -> None:
+    try:
+        arguments = shlex.split(value)
+    except ValueError as exc:
+        raise ValueError("resume_command must be a valid shell command") from exc
+    if len(arguments) != 4 or arguments[:3] != ["cambium", "session", "resume"]:
+        raise ValueError("resume_command must use `cambium session resume SESSION`")
+    if session_id is not None and arguments[3] != session_id:
+        raise ValueError("resume_command session does not match session_id")
+
+
+def _final_diff(value: str) -> str:
+    try:
+        size = len(value.encode("utf-8", errors="surrogateescape"))
+    except UnicodeEncodeError as exc:
+        raise ValueError("unified_diff contains invalid Unicode") from exc
+    if size > _MAX_UNIFIED_DIFF_BYTES:
+        raise ValueError(f"unified_diff exceeds {_MAX_UNIFIED_DIFF_BYTES} bytes")
+    return value
+
+
+def _trusted_recovery(value: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise TypeError("supervisor_recovery must be a mapping")
+    unknown = set(value) - _RECOVERY_RESULT_KEYS
+    if unknown:
+        raise ValueError(f"supervisor_recovery has unknown fields: {sorted(unknown)!r}")
+    return value
+
+
+def _validate_recovery_fields(
+    *,
+    status: Any,
+    suspension_reason: Any,
+    resumable: Any,
+    checkpoint_ref: Any,
+    salvage_ref: Any,
+    worktree_path: Any,
+    progress: Any,
+    resume_command: Any,
+    session_id: str | None = None,
+) -> Mapping[str, Any] | None:
+    if suspension_reason is not None and (
+        not isinstance(suspension_reason, str)
+        or status != "suspended"
+        or suspension_reason not in _SUSPENSION_REASONS
+    ):
+        raise ValueError("suspension_reason is invalid for this result")
+    if status == "suspended" and suspension_reason is None:
+        raise ValueError("suspended results require a suspension_reason")
+    if resumable is not None and type(resumable) is not bool:
+        raise TypeError("resumable must be a boolean or None")
+    if checkpoint_ref is not None and (
+        not isinstance(checkpoint_ref, str)
+        or not checkpoint_ref
+        or not _valid_checkpoint_ref(checkpoint_ref)
+    ):
+        raise ValueError("checkpoint_ref must identify a relative epoch or turn checkpoint")
+    if salvage_ref is not None and (
+        not isinstance(salvage_ref, str) or not salvage_ref or not _valid_relative_ref(salvage_ref)
+    ):
+        raise ValueError("salvage_ref must be a safe relative path")
+    if worktree_path is not None and (
+        not isinstance(worktree_path, str)
+        or not worktree_path
+        or not Path(worktree_path).is_absolute()
+    ):
+        raise ValueError("worktree_path must be an absolute path")
+    if resume_command is not None:
+        if not isinstance(resume_command, str) or not resume_command:
+            raise ValueError("resume_command must be a non-empty string or None")
+        _validate_resume_command(resume_command, session_id)
+    validated_progress = _final_progress(progress)
+    if resumable is True and (
+        status != "suspended"
+        or suspension_reason not in _SUSPENSION_REASONS
+        or not checkpoint_ref
+        or not worktree_path
+        or validated_progress is None
+        or not resume_command
+    ):
+        raise ValueError("resumable results require complete suspended checkpoint coordinates")
+    if status == "suspended" and resumable is not True:
+        raise ValueError("suspended results require supervisor-validated resumability")
+    return validated_progress
+
+
+def _validate_root_identity(
+    status_value: str,
+    exit_code: int,
+    parent_task_id: str | None,
+    event_log_ref: str,
+    session_id: str,
+) -> str:
+    status = _token(status_value)
+    if status not in EXIT_CODES:
+        raise ValueError(f"invalid canonical result status: {status_value!r}")
+    if isinstance(exit_code, bool) or not isinstance(exit_code, int):
+        raise TypeError("exit_code must be an integer")
+    expected_exit_code = EXIT_CODES[status]
+    if exit_code != expected_exit_code:
+        raise ValueError(
+            f"exit_code {exit_code} does not match status {status!r} ({expected_exit_code})"
+        )
+    if parent_task_id is not None:
+        raise ValueError("the root result parent_task_id must be None")
+    if not isinstance(session_id, str) or not session_id:
+        raise ValueError("session_id must be an explicit non-empty string")
+    if not isinstance(event_log_ref, str) or not event_log_ref:
+        raise ValueError("event_log_ref must be a non-empty string")
+    return status
+
+
 @dataclass(frozen=True, slots=True)
 class Result:
-    """The canonical seventeen-field root/session result.
+    """The canonical root/session result.
 
     This is intentionally separate from ``TaskResult``, worker outcomes, and
     event records.  Its constructor enforces the root invariants so a caller
@@ -606,25 +810,22 @@ class Result:
     failure_reason: str | None
     provider: str | None = None
     fell_back_from: str | None = None
+    suspension_reason: str | None = None
+    resumable: bool | None = None
+    checkpoint_ref: str | None = None
+    salvage_ref: str | None = None
+    worktree_path: str | None = None
+    progress: Mapping[str, Any] | None = None
+    resume_command: str | None = None
 
     def __post_init__(self) -> None:
-        status = _token(self.status)
-        if status not in EXIT_CODES:
-            raise ValueError(f"invalid canonical result status: {self.status!r}")
-        if isinstance(self.exit_code, bool) or not isinstance(self.exit_code, int):
-            raise TypeError("exit_code must be an integer")
-        expected_exit_code = EXIT_CODES[status]
-        if self.exit_code != expected_exit_code:
-            raise ValueError(
-                f"exit_code {self.exit_code} does not match status {status!r} "
-                f"({expected_exit_code})"
-            )
-        if self.parent_task_id is not None:
-            raise ValueError("the root result parent_task_id must be None")
-        if not isinstance(self.session_id, str) or not self.session_id:
-            raise ValueError("session_id must be an explicit non-empty string")
-        if not isinstance(self.event_log_ref, str) or not self.event_log_ref:
-            raise ValueError("event_log_ref must be a non-empty string")
+        status = _validate_root_identity(
+            self.status,
+            self.exit_code,
+            self.parent_task_id,
+            self.event_log_ref,
+            self.session_id,
+        )
         if not isinstance(self.unified_diff, str):
             raise TypeError("unified_diff must be a string")
         if not isinstance(self.summary, str):
@@ -637,10 +838,30 @@ class Result:
         ):
             if value is not None and not isinstance(value, str):
                 raise TypeError(f"{field_name} must be a string or None")
+        for field_name, value in (
+            ("checkpoint_ref", self.checkpoint_ref),
+            ("salvage_ref", self.salvage_ref),
+            ("worktree_path", self.worktree_path),
+            ("resume_command", self.resume_command),
+        ):
+            if value is not None and (not isinstance(value, str) or not value):
+                raise ValueError(f"{field_name} must be a non-empty string or None")
         if status == "done" and self.failure_reason is not None:
             raise ValueError("done results must not have a failure_reason")
+        progress = _validate_recovery_fields(
+            status=status,
+            suspension_reason=self.suspension_reason,
+            resumable=self.resumable,
+            checkpoint_ref=self.checkpoint_ref,
+            salvage_ref=self.salvage_ref,
+            worktree_path=self.worktree_path,
+            progress=self.progress,
+            resume_command=self.resume_command,
+            session_id=self.session_id,
+        )
         if not isinstance(self.diff_truncated, bool):
             raise TypeError("diff_truncated must be a boolean")
+        _final_diff(self.unified_diff)
         started_at = _final_timestamp(self.started_at)
         ended_at = _final_timestamp(self.ended_at)
         object.__setattr__(self, "status", status)
@@ -653,6 +874,7 @@ class Result:
             "metric_breakdown",
             MappingProxyType(_final_metric_breakdown(self.metric_breakdown)),
         )
+        object.__setattr__(self, "progress", progress)
         object.__setattr__(self, "started_at", started_at)
         object.__setattr__(self, "ended_at", ended_at)
 
@@ -665,6 +887,7 @@ class Result:
         session_id: str,
         started_at: float | None = None,
         ended_at: float | None = None,
+        supervisor_recovery: Mapping[str, Any] | None = None,
     ) -> Result:
         """Build a root result from one worker/supervisor wire mapping."""
         result = root_result_from_wire(
@@ -673,6 +896,7 @@ class Result:
             session_id=session_id,
             started_at=started_at,
             ended_at=ended_at,
+            supervisor_recovery=supervisor_recovery,
         )
         if not isinstance(result, cls):
             raise TypeError("root result factory returned the wrong result type")
@@ -696,6 +920,8 @@ def _failure_reason(wire: Mapping[str, Any], status: str) -> str | None:
         value = _wire_value(wire, key)
         if isinstance(value, str) and value:
             return value
+    if status == "suspended":
+        return None
     return status
 
 
@@ -709,6 +935,7 @@ def _root_from_child(
     failure_reason: str | None,
     provider: str | None = None,
     fell_back_from: str | None = None,
+    recovery: Mapping[str, Any] | None = None,
 ) -> Result:
     if not isinstance(child, Mapping):
         raise TypeError("child result must be a mapping")
@@ -726,6 +953,7 @@ def _root_from_child(
     exit_code = _final_exit_code(child.get("exit_code", _MISSING))
     if exit_code is not None and status == "done" and exit_code != 0:
         raise ValueError(f"exit_code {exit_code} does not match status {status!r}")
+    recovery = recovery or {}
     return Result(
         status=status,
         exit_code=EXIT_CODES[status],
@@ -746,6 +974,13 @@ def _root_from_child(
         ),
         provider=provider,
         fell_back_from=fell_back_from,
+        suspension_reason=recovery.get("suspension_reason"),
+        resumable=recovery.get("resumable"),
+        checkpoint_ref=recovery.get("checkpoint_ref"),
+        salvage_ref=recovery.get("salvage_ref"),
+        worktree_path=recovery.get("worktree_path"),
+        progress=recovery.get("progress"),
+        resume_command=recovery.get("resume_command"),
     )
 
 
@@ -756,10 +991,22 @@ def root_result_from_wire(
     session_id: str,
     started_at: float | None = None,
     ended_at: float | None = None,
+    supervisor_recovery: Mapping[str, Any] | None = None,
 ) -> Result:
-    """Finalize a canonical root result from a worker/supervisor wire dict."""
+    """Finalize a root result; recovery data must be supplied by the supervisor.
+
+    Recovery claims embedded in ``wire`` are rejected. Worker/model payloads
+    cannot establish resumability; callers pass the supervisor's separately
+    validated recovery projection through ``supervisor_recovery``.
+    """
     if not isinstance(wire, Mapping):
         raise TypeError("worker result must be a mapping")
+    payload = wire.get("payload")
+    if any(key in wire for key in _RECOVERY_RESULT_KEYS) or (
+        isinstance(payload, Mapping) and any(key in payload for key in _RECOVERY_RESULT_KEYS)
+    ):
+        raise ValueError("worker wire cannot assert supervisor recovery fields")
+    trusted_recovery = _trusted_recovery(supervisor_recovery)
     child = wire_to_child_result(wire)
     started = started_at if started_at is not None else _wire_value(wire, "started_at")
     ended = ended_at if ended_at is not None else _wire_value(wire, "ended_at")
@@ -778,6 +1025,7 @@ def root_result_from_wire(
         failure_reason=_failure_reason(wire, status),
         provider=provider if isinstance(provider, str) else None,
         fell_back_from=fell_back_from if isinstance(fell_back_from, str) else None,
+        recovery=trusted_recovery,
     )
 
 
@@ -812,6 +1060,11 @@ def result_to_dict(result: Result) -> dict[str, Any]:
     record["files_changed"] = list(result.files_changed)
     record["metric_score"] = _unit_metric_score(result.metric_score)
     record["metric_breakdown"] = dict(_final_metric_breakdown(result.metric_breakdown))
+    if result.progress is not None:
+        record["progress"] = {
+            **dict(result.progress),
+            "commits_so_far": list(result.progress["commits_so_far"]),
+        }
     return record
 
 

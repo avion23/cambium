@@ -247,7 +247,8 @@ DEFAULT_PROGRESS_WINDOW = 3
 MAX_DIFF_BYTES = 64 * 1024  # 64 KiB bounded upward diff envelope.
 DEFAULT_MAX_TURNS = 2000
 DEFAULT_MAX_TOKENS = 10_000_000
-DEFAULT_MAX_WALL_S = 3600.0
+DEFAULT_MAX_WALL_S = 18_000.0
+WALL_STOP_GRACE_S = 120.0
 CHECKPOINT_SCHEMA = 2
 MAX_ACTION_CONTENT_BYTES = 16 * 1024
 # A chunk is deliberately far below the 1 MiB IPC line cap.  The provider's
@@ -1418,6 +1419,19 @@ def _strict_bool(value: Any, name: str) -> bool:
     return value
 
 
+def _budget_window_descriptor(value: Any, source: str) -> dict[str, Any]:
+    """Validate an allocation identity and its absolute completed-turn ceiling."""
+    if not isinstance(value, Mapping) or set(value) != {"id", "turn_limit"}:
+        raise ValueError(f"{source} budget_window must contain id and turn_limit")
+    window_id = value["id"]
+    turn_limit = value["turn_limit"]
+    if type(window_id) is not str or not window_id:
+        raise ValueError(f"{source} budget_window id must be a non-empty string")
+    if isinstance(turn_limit, bool) or not isinstance(turn_limit, int) or turn_limit < 0:
+        raise ValueError(f"{source} budget_window turn_limit must be a non-negative integer")
+    return {"id": window_id, "turn_limit": turn_limit}
+
+
 def _positive_float(value: Any, name: str, default: float) -> float:
     if value is None:
         return default
@@ -1429,6 +1443,32 @@ def _positive_float(value: Any, name: str, default: float) -> float:
     ):
         raise ValueError(f"{name} must be a positive number")
     return float(value)
+
+
+def _wall_deadline_pair(values: Mapping[str, Any], source: str) -> tuple[float, float] | None:
+    """Validate the supervisor's paired Unix-epoch admission and hard deadlines."""
+    admission_present = "wall_admission_deadline" in values
+    hard_present = "wall_hard_deadline" in values
+    if admission_present != hard_present:
+        raise ValueError(f"{source} wall deadlines must be supplied together")
+    if not admission_present:
+        return None
+    admission = _positive_float(
+        values["wall_admission_deadline"],
+        f"{source} wall_admission_deadline",
+        0.0,
+    )
+    hard = _positive_float(values["wall_hard_deadline"], f"{source} wall_hard_deadline", 0.0)
+    maximum_hard_deadline = admission + WALL_STOP_GRACE_S
+    if hard < admission or (
+        hard > maximum_hard_deadline
+        and not math.isclose(hard, maximum_hard_deadline, rel_tol=0.0, abs_tol=1e-6)
+    ):
+        raise ValueError(
+            f"{source} wall_hard_deadline must be between admission deadline and "
+            f"admission deadline + {WALL_STOP_GRACE_S:g} seconds"
+        )
+    return admission, hard
 
 
 def _rolling_compact_threshold(
@@ -1472,6 +1512,10 @@ class AgentConfig:
     heartbeat_interval_s: float
     max_wall_s: float
     checkpoint_root: Path | None
+    wall_admission_deadline: float | None = None
+    wall_hard_deadline: float | None = None
+    fresh_budget_window: bool = False
+    budget_window: dict[str, Any] | None = None
     cast_policy: CastPolicy = dataclass_field(default_factory=CastPolicy)
     requirements: dict[str, Any] | None = None
     requires_commit: bool = False
@@ -1557,7 +1601,9 @@ class AgentConfig:
         heartbeat = init.get("heartbeat")
         heartbeat_interval_s = heartbeat.get("interval_s") if isinstance(heartbeat, dict) else None
         budget = init.get("budget")
-        max_wall_s = budget.get("max_wall_s") if isinstance(budget, dict) else None
+        budget_values = budget if isinstance(budget, Mapping) else {}
+        max_wall_s = budget_values.get("max_wall_s")
+        wall_deadlines = _wall_deadline_pair(budget_values, "init.budget")
         worktree = init.get("worktree")
         base_commit = init.get("base_commit")
         task = init.get("spec")
@@ -1593,6 +1639,11 @@ class AgentConfig:
         )
         rolling_threshold_high = _rolling_compact_threshold(init, max_transcript_chars, "init")
         max_no_progress_actions, progress_window = _progress_limits(init, "init")
+        budget_window = (
+            _budget_window_descriptor(init["budget_window"], "init")
+            if "budget_window" in init
+            else None
+        )
         return cls(
             task_id=task_id,
             generation=_positive_int(init.get("generation"), "init generation", 1),
@@ -1617,6 +1668,14 @@ class AgentConfig:
             ),
             max_wall_s=_positive_float(max_wall_s, "init budget.max_wall_s", DEFAULT_MAX_WALL_S),
             checkpoint_root=checkpoint_root,
+            wall_admission_deadline=(
+                wall_deadlines[0] if wall_deadlines is not None else None
+            ),
+            wall_hard_deadline=(wall_deadlines[1] if wall_deadlines is not None else None),
+            fresh_budget_window=_strict_bool(
+                init.get("fresh_budget_window"), "init fresh_budget_window"
+            ),
+            budget_window=budget_window,
             cast_policy=_cast_policy(init.get("cast_policy"), "init"),
             requirements=_task_requirements(init, _provider_fanout_config(init)),
             requires_commit=_strict_bool(init.get("requires_commit"), "init requires_commit"),
@@ -1644,6 +1703,18 @@ def _merge_task_config(
     config: AgentConfig, init: dict[str, Any], run: dict[str, Any]
 ) -> AgentConfig:
     """Fill execution fields from run_task only when init omitted them (init authoritative)."""
+    init_budget = init.get("budget")
+    init_wall_deadlines = _wall_deadline_pair(
+        init_budget if isinstance(init_budget, Mapping) else {}, "init.budget"
+    )
+    run_wall_deadlines = _wall_deadline_pair(run, "run_task")
+    if init_wall_deadlines is not None:
+        wall_admission_deadline, wall_hard_deadline = init_wall_deadlines
+    elif run_wall_deadlines is not None:
+        wall_admission_deadline, wall_hard_deadline = run_wall_deadlines
+    else:
+        wall_admission_deadline = config.wall_admission_deadline
+        wall_hard_deadline = config.wall_hard_deadline
     max_turns = config.max_turns
     if "max_turns" not in init:
         max_turns = _positive_int(
@@ -1655,7 +1726,6 @@ def _merge_task_config(
             run.get("max_tokens"), "run_task max_tokens", DEFAULT_MAX_TOKENS, allow_zero=True
         )
     max_wall_s = config.max_wall_s
-    init_budget = init.get("budget")
     init_provided_wall = isinstance(init_budget, dict) and "max_wall_s" in init_budget
     if not init_provided_wall:
         max_wall_s = _positive_float(
@@ -1728,6 +1798,10 @@ def _merge_task_config(
         heartbeat_interval_s=config.heartbeat_interval_s,
         max_wall_s=max_wall_s,
         checkpoint_root=config.checkpoint_root,
+        wall_admission_deadline=wall_admission_deadline,
+        wall_hard_deadline=wall_hard_deadline,
+        fresh_budget_window=config.fresh_budget_window,
+        budget_window=config.budget_window,
         cast_policy=cast_policy,
         requirements=requirements,
         requires_commit=requires_commit,
@@ -1769,6 +1843,7 @@ def _config_from_run(run: dict[str, Any]) -> AgentConfig:
     )
     rolling_threshold_high = _rolling_compact_threshold(run, max_transcript_chars, "run_task")
     max_no_progress_actions, progress_window = _progress_limits(run, "run_task")
+    wall_deadlines = _wall_deadline_pair(run, "run_task")
     return AgentConfig(
         task_id=task_id,
         generation=_positive_int(run.get("generation"), "run_task generation", 1),
@@ -1795,6 +1870,8 @@ def _config_from_run(run: dict[str, Any]) -> AgentConfig:
             run.get("max_wall_s"), "run_task max_wall_s", DEFAULT_MAX_WALL_S
         ),
         checkpoint_root=None,
+        wall_admission_deadline=wall_deadlines[0] if wall_deadlines is not None else None,
+        wall_hard_deadline=wall_deadlines[1] if wall_deadlines is not None else None,
         cast_policy=_cast_policy(run.get("cast_policy"), "run_task"),
         requirements=_task_requirements(run, _provider_fanout_config(run)),
         requires_commit=_strict_bool(run.get("requires_commit"), "run_task requires_commit"),
@@ -1989,6 +2066,7 @@ async def _call_provider(
     progress: AgentProgress,
     *args: Any,
     remaining_wall_s: float | None = None,
+    admission_deadline: float | None = None,
     provider_errors: list[ProviderError] | None = None,
     **kwargs: Any,
 ) -> Any:
@@ -2005,6 +2083,9 @@ async def _call_provider(
     max_budget_keyword = _callback_keyword(caller, "max_call_budget_s")
     if max_budget_keyword is not None and remaining_wall_s is not None:
         kwargs[max_budget_keyword] = remaining_wall_s
+    admission_keyword = _callback_keyword(caller, "admission_deadline")
+    if admission_keyword is not None and admission_deadline is not None:
+        kwargs[admission_keyword] = admission_deadline
     return await caller(*args, **kwargs)
 
 
@@ -4611,6 +4692,8 @@ async def _run_tool_with_lifecycle(
         "started",
         ack_waiters,
     )
+    if ctx.hard_deadline is not None and time.monotonic() >= ctx.hard_deadline:
+        return ToolResult(ok=False, error="tool not started: task hard wall deadline exceeded")
     try:
         tool_result = await run_tool(name, arguments, ctx)
     except asyncio.CancelledError:
@@ -4939,6 +5022,9 @@ def _write_checkpoint_file(
     suspension_reason: str | None = None,
     code_changed: bool = False,
     no_progress_actions: int,
+    budget_new_tokens: int | None = None,
+    previous_prompt_tokens: int | None = None,
+    previous_usage_source: tuple[str, str] | None = None,
 ) -> Path | None:
     if config.checkpoint_root is None:
         return None
@@ -4955,12 +5041,35 @@ def _write_checkpoint_file(
         or consecutive_compaction_deferrals > MAX_CONSECUTIVE_COMPACTION_DEFERRALS
     ):
         raise ValueError("invalid consecutive compaction deferral count")
-    if compaction_deferred and consecutive_compaction_deferrals == 0:
-        consecutive_compaction_deferrals = 1
+    if (budget_new_tokens is None) != (previous_prompt_tokens is None):
+        raise ValueError("incomplete token budget state")
+    if budget_new_tokens is not None and any(
+        isinstance(value, bool) or not isinstance(value, int) or value < 0
+        for value in (budget_new_tokens, previous_prompt_tokens)
+    ):
+        raise ValueError("invalid token budget state")
+    if previous_usage_source is not None and (
+        len(previous_usage_source) != 2
+        or any(not isinstance(value, str) or not value for value in previous_usage_source)
+    ):
+        raise ValueError("invalid token usage source")
+    budget_window = (
+        _budget_window_descriptor(config.budget_window, "config")
+        if config.budget_window is not None
+        else None
+    )
     if suspension_reason is not None and (
-        suspension_reason != "compaction" or not compaction_deferred
+        not isinstance(suspension_reason, str)
+        or suspension_reason not in ("compaction", "token_budget", "turn_limit", "wall_clock")
+        or (suspension_reason == "compaction" and not compaction_deferred)
     ):
         raise ValueError("invalid checkpoint suspension reason")
+    if (
+        compaction_deferred
+        and consecutive_compaction_deferrals == 0
+        and suspension_reason not in ("token_budget", "turn_limit")
+    ):
+        consecutive_compaction_deferrals = 1
     directory = config.checkpoint_root / _safe_task_id(config.task_id)
     path = directory / f"turn-{turn:03d}.json"
     payload: dict[str, Any] = {
@@ -4978,6 +5087,19 @@ def _write_checkpoint_file(
         "code_changed": code_changed,
         "no_progress_actions": no_progress_actions,
     }
+    if (
+        budget_window is not None
+        and budget_new_tokens is not None
+        and previous_prompt_tokens is not None
+    ):
+        payload["budget_window"] = {
+            **budget_window,
+            "new_tokens": budget_new_tokens,
+            "previous_prompt_tokens": previous_prompt_tokens,
+            "usage_source": (
+                list(previous_usage_source) if previous_usage_source is not None else None
+            ),
+        }
     if suspension_reason is not None:
         payload["suspension_reason"] = suspension_reason
     redactor = config.redactor or _checkpoint_redactor(config.provider_env_keys)
@@ -5016,9 +5138,13 @@ async def _persist_checkpoint(
     *,
     compaction_deferred: bool = False,
     consecutive_compaction_deferrals: int = 0,
+    suspension_reason: str | None = None,
     code_changed: bool = False,
     no_progress_actions: int,
-) -> None:
+    budget_new_tokens: int,
+    previous_prompt_tokens: int,
+    previous_usage_source: tuple[str, str] | None,
+) -> Path | None:
     path = await asyncio.to_thread(
         _write_checkpoint_file,
         config,
@@ -5028,11 +5154,16 @@ async def _persist_checkpoint(
         commits_so_far,
         compaction_deferred=compaction_deferred,
         consecutive_compaction_deferrals=consecutive_compaction_deferrals,
+        suspension_reason=suspension_reason,
         code_changed=code_changed,
         no_progress_actions=no_progress_actions,
+        budget_new_tokens=budget_new_tokens,
+        previous_prompt_tokens=previous_prompt_tokens,
+        previous_usage_source=previous_usage_source,
     )
     if path is not None:
         await _emit_checkpoint(writer, config, turn, path, commits_so_far)
+    return path
 
 
 def _sha256_hex(data: bytes) -> str:
@@ -5951,6 +6082,7 @@ def _load_turn_checkpoint(config: AgentConfig, checkpoint_ref: str) -> dict[str,
         "consecutive_compaction_deferrals",
         "code_changed",
         "suspension_reason",
+        "budget_window",
     }:
         raise ContextForkError("checkpoint has an invalid key set")
     if data.get("schema") != CHECKPOINT_SCHEMA:
@@ -5964,11 +6096,21 @@ def _load_turn_checkpoint(config: AgentConfig, checkpoint_ref: str) -> dict[str,
         raise ContextForkError("checkpoint generation invalid")
     if data.get("turn") != ref_turn:
         raise ContextForkError("checkpoint turn does not match its filename")
+    compaction_deferred = data.get("compaction_deferred", False)
+    if type(compaction_deferred) is not bool:
+        raise ContextForkError("checkpoint compaction_deferred invalid")
+    suspension_reason = data.get("suspension_reason")
+    if "suspension_reason" in data and (
+        not isinstance(suspension_reason, str)
+        or suspension_reason not in ("compaction", "token_budget", "turn_limit", "wall_clock")
+        or (suspension_reason == "compaction" and not compaction_deferred)
+    ):
+        raise ContextForkError("checkpoint suspension_reason invalid")
     raw_transcript = data.get("transcript")
     # One last completed tool batch may cross the action-prompt message cap.
     # A paused checkpoint retains it intact so the next call can summarize it.
     transcript_cap = MAX_CONTEXT_MESSAGES
-    if data.get("suspension_reason") == "compaction":
+    if suspension_reason is not None:
         transcript_cap += MAX_TOOL_CALLS_PER_BATCH + 3
     if not isinstance(raw_transcript, list) or len(raw_transcript) > transcript_cap:
         raise ContextForkError("checkpoint transcript invalid")
@@ -5998,13 +6140,6 @@ def _load_turn_checkpoint(config: AgentConfig, checkpoint_ref: str) -> dict[str,
         or no_progress_actions < 0
     ):
         raise ContextForkError("checkpoint no_progress_actions invalid")
-    compaction_deferred = data.get("compaction_deferred", False)
-    if type(compaction_deferred) is not bool:
-        raise ContextForkError("checkpoint compaction_deferred invalid")
-    if "suspension_reason" in data and (
-        data["suspension_reason"] != "compaction" or not compaction_deferred
-    ):
-        raise ContextForkError("checkpoint suspension_reason invalid")
     consecutive_compaction_deferrals = data.get(
         "consecutive_compaction_deferrals",
         int(compaction_deferred),
@@ -6018,7 +6153,42 @@ def _load_turn_checkpoint(config: AgentConfig, checkpoint_ref: str) -> dict[str,
     code_changed = data.get("code_changed", False)
     if type(code_changed) is not bool:
         raise ContextForkError("checkpoint code_changed invalid")
-    return {
+    has_budget_window = "budget_window" in data
+    budget_window = data.get("budget_window")
+    if has_budget_window:
+        if not isinstance(budget_window, dict) or set(budget_window) != {
+            "id",
+            "turn_limit",
+            "new_tokens",
+            "previous_prompt_tokens",
+            "usage_source",
+        }:
+            raise ContextForkError("checkpoint budget_window invalid")
+        try:
+            descriptor = _budget_window_descriptor(
+                {key: budget_window[key] for key in ("id", "turn_limit")},
+                "checkpoint",
+            )
+        except ValueError as exc:
+            raise ContextForkError(str(exc)) from exc
+        for key in ("new_tokens", "previous_prompt_tokens"):
+            value = budget_window[key]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ContextForkError("checkpoint budget_window token count invalid")
+        usage_source = budget_window["usage_source"]
+        if usage_source is not None and (
+            not isinstance(usage_source, list)
+            or len(usage_source) != 2
+            or any(not isinstance(value, str) or not value for value in usage_source)
+        ):
+            raise ContextForkError("checkpoint budget_window usage_source invalid")
+        budget_window = {
+            **descriptor,
+            "new_tokens": budget_window["new_tokens"],
+            "previous_prompt_tokens": budget_window["previous_prompt_tokens"],
+            "usage_source": usage_source,
+        }
+    state = {
         "turn": ref_turn,
         "transcript": transcript,
         "usage": dict(usage),
@@ -6029,6 +6199,11 @@ def _load_turn_checkpoint(config: AgentConfig, checkpoint_ref: str) -> dict[str,
         "consecutive_compaction_deferrals": consecutive_compaction_deferrals,
         "code_changed": code_changed,
     }
+    if suspension_reason is not None:
+        state["suspension_reason"] = suspension_reason
+    if has_budget_window:
+        state["budget_window"] = budget_window
+    return state
 
 
 def _loop_failure_outcome(loop_outcome: dict[str, Any]) -> dict[str, Any]:
@@ -6048,8 +6223,13 @@ def _loop_failure_outcome(loop_outcome: dict[str, Any]) -> dict[str, Any]:
     if outcome["status"] == TaskStatus.SUSPENDED.value:
         outcome["epoch"] = loop_outcome.get("epoch")
         outcome["checkpoint_ref"] = loop_outcome.get("checkpoint_ref")
-        if loop_outcome.get("suspension_reason") == "compaction":
-            outcome["suspension_reason"] = "compaction"
+        if loop_outcome.get("suspension_reason") in {
+            "compaction",
+            "turn_limit",
+            "token_budget",
+            "wall_clock",
+        }:
+            outcome["suspension_reason"] = loop_outcome["suspension_reason"]
     terminal_action = loop_outcome.get("terminal_action")
     if isinstance(terminal_action, dict):
         outcome["terminal_action"] = dict(terminal_action)
@@ -6360,6 +6540,11 @@ class _CompactionPause:
     turn: int
 
 
+@dataclass(frozen=True)
+class _WallPause:
+    turn: int
+
+
 async def _bound_context_continuation(
     turn: int,
     *,
@@ -6375,6 +6560,7 @@ async def _bound_context_continuation(
     tools: list[dict[str, Any]],
     budget_usd: float | None,
     absolute_wall_deadline: float,
+    admission_deadline: float,
     wall_deadline: float,
     base_messages: tuple[dict[str, Any], ...] | None,
     context_continuation: list[dict[str, Any]],
@@ -6402,13 +6588,32 @@ async def _bound_context_continuation(
     finalization_grace_used: bool,
     last_turn_checkpoint: int | None,
     transcript: list[dict[str, Any]],
-) -> tuple[bool, str | _CompactionPause | None, tuple[Any, ...]]:
+) -> tuple[bool, str | _CompactionPause | _WallPause | None, tuple[Any, ...]]:
     """Flush only the raw tail into one immutable semantic summary entry.
 
     Existing summary entries remain byte-identical and are never model
     input to the summarized range. Legacy checkpoint transcript material
     is treated as raw tail once, then replaced by the first summary entry.
     """
+    def continuation_state() -> tuple[Any, ...]:
+        return (
+            base_messages,
+            context_continuation,
+            current_epoch_checkpoint,
+            epoch_count,
+            compaction_deferred,
+            usage_epoch,
+            cumulative_usage,
+            budget_new_tokens,
+            previous_prompt_tokens,
+            previous_usage_source,
+            consecutive_compaction_deferrals,
+            finalized,
+            forced_finalization,
+            finalization_grace_used,
+            transcript,
+        )
+
     if base_messages is None:
         return (
             False,
@@ -6615,9 +6820,13 @@ async def _bound_context_continuation(
         for summary_attempt in range(2):
             sent_summary_prompt = copy.deepcopy(summary_prompt)
             provider_errors: list[ProviderError] = []
+            if time.monotonic() >= wall_deadline:
+                raise ContextForkError("wall hard deadline exceeded during summary flush")
+            if time.monotonic() >= admission_deadline:
+                return False, _WallPause(turn), continuation_state()
             remaining_wall_s = wall_deadline - time.monotonic()
             if remaining_wall_s <= 0:
-                raise ContextForkError("wall budget exceeded during summary flush")
+                raise ContextForkError("wall hard deadline exceeded during summary flush")
             try:
                 summary_caller = getattr(router, "summary_call", None)
                 if callable(summary_caller):
@@ -6630,6 +6839,7 @@ async def _bound_context_continuation(
                         model=model,
                         budget_usd=budget_usd,
                         remaining_wall_s=remaining_wall_s,
+                        admission_deadline=admission_deadline,
                         provider_errors=provider_errors,
                         # Summary entries are provider-neutral semantic state;
                         # unlike the agent transcript, they may be generated
@@ -6646,6 +6856,7 @@ async def _bound_context_continuation(
                         model=model,
                         budget_usd=budget_usd,
                         remaining_wall_s=remaining_wall_s,
+                        admission_deadline=admission_deadline,
                         provider_errors=provider_errors,
                         allow_model_substitution=True,
                     )
@@ -6677,6 +6888,12 @@ async def _bound_context_continuation(
                             epoch=usage_epoch,
                             fork_of=usage_fork_of,
                         )
+                if time.monotonic() >= wall_deadline:
+                    raise ContextForkError(
+                        "wall hard deadline exceeded during summary flush"
+                    ) from exc
+                if time.monotonic() >= admission_deadline:
+                    return False, _WallPause(turn), continuation_state()
                 content_flagged = _is_content_flagged(exc)
                 if content_flagged and summary_attempt == 0:
                     summary_prompt = _transform_content_flagged_summary_prompt(
@@ -6685,8 +6902,6 @@ async def _bound_context_continuation(
                     continue
                 if content_flagged:
                     raise ContextForkError("summary flagged by provider content filter") from exc
-                if time.monotonic() >= wall_deadline:
-                    raise ContextForkError("wall budget exceeded during summary flush") from exc
                 detail = exc.__class__.__name__
                 provider_error = exc.last_error if isinstance(exc, AllProvidersFailed) else exc
                 if isinstance(provider_error, ProviderError):
@@ -6814,13 +7029,19 @@ async def _bound_context_continuation(
                             f"{reason}",
                         },
                     )
+                if time.monotonic() >= wall_deadline:
+                    raise ContextForkError(
+                        "wall hard deadline exceeded during summary flush"
+                    ) from exc
+                if time.monotonic() >= admission_deadline:
+                    return False, _WallPause(turn), continuation_state()
                 if summary_attempt == 0:
                     summary_prompt = _correct_summary_contract_prompt(summary_prompt, reason)
                     continue
                 deferred_reason = reason
                 break
         if time.monotonic() >= wall_deadline:
-            raise ContextForkError("wall budget exceeded during summary flush")
+            raise ContextForkError("wall hard deadline exceeded during summary flush")
         if summary_entry is None:
             assert deferred_reason is not None
             if force:
@@ -6847,6 +7068,9 @@ async def _bound_context_continuation(
                 suspension_reason="compaction" if should_pause else None,
                 code_changed=code_changed,
                 no_progress_actions=no_progress_actions,
+                budget_new_tokens=budget_new_tokens,
+                previous_prompt_tokens=previous_prompt_tokens,
+                previous_usage_source=previous_usage_source,
             )
             pause = None
             if should_pause:
@@ -7086,6 +7310,8 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
     cumulative usage / provider / latency_s / bounded transcript, plus
     ``epoch``/``checkpoint_ref`` for the suspended status.
     """
+    if config.budget_window is not None:
+        config = replace(config, max_turns=config.budget_window["turn_limit"])
     outcome: dict[str, Any] = {
         "status": "failed",
         "failure_reason": None,
@@ -7100,7 +7326,18 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
         "commits_so_far": [],
         "no_progress_actions": 0,
     }
-    absolute_wall_deadline = time.time() + config.max_wall_s
+    wall_now_epoch = time.time()
+    wall_now_monotonic = time.monotonic()
+    absolute_wall_deadline = config.wall_admission_deadline
+    if absolute_wall_deadline is None:
+        absolute_wall_deadline = wall_now_epoch + config.max_wall_s
+    absolute_hard_wall_deadline = config.wall_hard_deadline
+    if absolute_hard_wall_deadline is None:
+        absolute_hard_wall_deadline = absolute_wall_deadline + WALL_STOP_GRACE_S
+    admission_deadline = wall_now_monotonic + max(0.0, absolute_wall_deadline - wall_now_epoch)
+    hard_deadline = wall_now_monotonic + max(
+        0.0, absolute_hard_wall_deadline - wall_now_epoch
+    )
     cumulative_usage: dict[str, int] = {}
     budget_new_tokens = 0
     previous_prompt_tokens = 0
@@ -7154,7 +7391,82 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
     provider_compat = provider_compat or {}
     provider_boundaries = provider_boundaries or {}
 
+    async def suspended_budget_checkpoint(
+        reason: str,
+        completed_turn: int,
+    ) -> dict[str, Any] | None:
+        if stop.is_set():
+            return _loop_result(
+                outcome, "cancelled", None, completed_turn, cumulative_usage, transcript
+            )
+        if time.monotonic() >= wall_deadline:
+            return _loop_result(
+                outcome,
+                "failed",
+                "wall hard deadline exceeded",
+                completed_turn,
+                cumulative_usage,
+                transcript,
+            )
+        if (
+            writer is None
+            or config.checkpoint_root is None
+            or completed_turn <= 0
+            or reason not in {"token_budget", "wall_clock"}
+        ):
+            return None
+        commits_so_far = outcome.get("commits_so_far", [])
+        if not isinstance(commits_so_far, list) or not all(
+            isinstance(commit, str) for commit in commits_so_far
+        ):
+            return None
+        path = await _persist_checkpoint(
+            writer,
+            config,
+            completed_turn,
+            transcript,
+            cumulative_usage,
+            commits_so_far,
+            compaction_deferred=compaction_deferred,
+            consecutive_compaction_deferrals=consecutive_compaction_deferrals,
+            suspension_reason=reason,
+            code_changed=code_changed,
+            no_progress_actions=no_progress_actions,
+            budget_new_tokens=budget_new_tokens,
+            previous_prompt_tokens=previous_prompt_tokens,
+            previous_usage_source=previous_usage_source,
+        )
+        if stop.is_set():
+            return _loop_result(
+                outcome, "cancelled", None, completed_turn, cumulative_usage, transcript
+            )
+        if time.monotonic() >= wall_deadline:
+            return _loop_result(
+                outcome,
+                "failed",
+                "wall hard deadline exceeded",
+                completed_turn,
+                cumulative_usage,
+                transcript,
+            )
+        if path is None:
+            return None
+        checkpoint_ref = path.resolve().relative_to(config.checkpoint_root.resolve()).as_posix()
+        return {
+            **outcome,
+            "status": TaskStatus.SUSPENDED.value,
+            "failure_reason": None,
+            "suspension_reason": reason,
+            "checkpoint_ref": checkpoint_ref,
+            "epoch": completed_turn,
+            "turn": completed_turn,
+            "usage": cumulative_usage,
+            "transcript": transcript,
+        }
+
     resume = config.resume
+    standalone_resume = config.budget_window is None and resume is not None
+    turn_checkpoint: dict[str, Any] | None = None
     try:
         resume_kind = (
             _resume_checkpoint_kind(resume["checkpoint_ref"]) if resume is not None else None
@@ -7178,10 +7490,55 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 raise ContextForkError("workspace hash does not match checkpoint")
             transcript = copy.deepcopy(turn_checkpoint["transcript"])
             cumulative_usage = dict(turn_checkpoint["usage"])
-            restored_total = _usage_total(cumulative_usage)
-            budget_new_tokens = restored_total if restored_total is not None else 0
-            restored_prompt = _usage_prompt_tokens(cumulative_usage)
-            previous_prompt_tokens = restored_prompt if restored_prompt is not None else 0
+            checkpoint_budget_window = turn_checkpoint.get("budget_window")
+            if config.fresh_budget_window or standalone_resume:
+                # A budget-suspension resume gets a fresh window: cumulative
+                # usage stays reported, but this invocation restarts its
+                # new-token accounting from zero.
+                budget_new_tokens = 0
+                previous_prompt_tokens = 0
+                previous_usage_source = None
+                if config.max_turns > 0 and config.budget_window is None:
+                    # Standalone resumes have no supervisor allocation id or
+                    # absolute ceiling, so this invocation opens its own turn window.
+                    config = replace(
+                        config, max_turns=config.max_turns + turn_checkpoint["turn"]
+                    )
+            elif config.budget_window is not None:
+                if (
+                    checkpoint_budget_window is not None
+                    and checkpoint_budget_window["id"] == config.budget_window["id"]
+                ):
+                    budget_new_tokens = checkpoint_budget_window["new_tokens"]
+                    previous_prompt_tokens = checkpoint_budget_window["previous_prompt_tokens"]
+                    source = checkpoint_budget_window["usage_source"]
+                    previous_usage_source = tuple(source) if source is not None else None
+                else:
+                    budget_new_tokens = 0
+                    previous_prompt_tokens = 0
+                    previous_usage_source = None
+            elif checkpoint_budget_window is not None:
+                budget_new_tokens = checkpoint_budget_window["new_tokens"]
+                previous_prompt_tokens = checkpoint_budget_window["previous_prompt_tokens"]
+                source = checkpoint_budget_window["usage_source"]
+                previous_usage_source = tuple(source) if source is not None else None
+            elif turn_checkpoint.get("suspension_reason") in (
+                "compaction",
+                "turn_limit",
+                "token_budget",
+                "wall_clock",
+            ):
+                # Historical checkpoints do not carry active-window usage.
+                budget_new_tokens = 0
+                previous_prompt_tokens = 0
+                previous_usage_source = None
+            else:
+                restored_total = _usage_total(cumulative_usage)
+                budget_new_tokens = restored_total if restored_total is not None else 0
+                restored_prompt = _usage_prompt_tokens(cumulative_usage)
+                previous_prompt_tokens = (
+                    restored_prompt if restored_prompt is not None else 0
+                )
             code_changed = turn_checkpoint["code_changed"]
             progress_detector.restore(transcript)
             no_progress_actions = turn_checkpoint["no_progress_actions"]
@@ -7265,10 +7622,11 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
         outcome["no_progress_actions"] = no_progress_actions
         progress_detector.restore(resume_checkpoint.full_messages)
         progress_detector.no_progress_actions = no_progress_actions
-        budget_new_tokens = resume_checkpoint.budget_new_tokens
-        previous_prompt_tokens = resume_checkpoint.previous_prompt_tokens
+        fresh_resume = config.fresh_budget_window or standalone_resume
+        budget_new_tokens = 0 if fresh_resume else resume_checkpoint.budget_new_tokens
+        previous_prompt_tokens = 0 if fresh_resume else resume_checkpoint.previous_prompt_tokens
         resume_provider = resume_checkpoint.cache_key.provider
-        if resume_checkpoint.cache_key.redacted:
+        if fresh_resume or resume_checkpoint.cache_key.redacted:
             # Do not charge this semantic continuation against the prior
             # provider-prefix baseline; exact cache reuse is unavailable.
             previous_prompt_tokens = 0
@@ -7280,7 +7638,16 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 else None
             )
         cumulative_usage = dict(resume_checkpoint.cumulative_usage)
-        absolute_wall_deadline = resume_checkpoint.wall_deadline
+        # The worker invocation's RPC deadlines are fresh. Checkpoint timing is
+        # historical evidence and never replaces these supervisor deadlines.
+        if (
+            fresh_resume
+            and config.budget_window is None
+            and config.max_turns > 0
+        ):
+            config = replace(
+                config, max_turns=config.max_turns + resume_checkpoint.turn
+            )
         first_turn = resume_checkpoint.turn + 1
         epoch_count = resume_checkpoint.epoch
         usage_epoch = resume_checkpoint.epoch
@@ -7290,6 +7657,62 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
             config,
             resume["child_results"],
             resume["child_ids"],
+        )
+    if config.max_turns > 0 and first_turn > config.max_turns:
+        checkpoint_budget_window = (
+            turn_checkpoint.get("budget_window") if turn_checkpoint is not None else None
+        )
+        window = config.budget_window
+        if (
+            turn_checkpoint_resumed
+            and resume is not None
+            and last_turn_checkpoint == config.max_turns
+            and isinstance(checkpoint_budget_window, dict)
+            and isinstance(window, dict)
+            and checkpoint_budget_window.get("id") == window.get("id")
+            and checkpoint_budget_window.get("turn_limit") == window.get("turn_limit")
+            and window.get("turn_limit") == config.max_turns
+        ):
+            if stop.is_set():
+                return _loop_result(
+                    outcome,
+                    "cancelled",
+                    None,
+                    last_turn_checkpoint,
+                    cumulative_usage,
+                    transcript,
+                )
+            if time.monotonic() >= hard_deadline:
+                return _loop_result(
+                    outcome,
+                    "failed",
+                    _phase_failure("wall hard deadline exceeded"),
+                    last_turn_checkpoint,
+                    cumulative_usage,
+                    transcript,
+                )
+            _require_generation(worktree, config.generation)
+            progress.turn = last_turn_checkpoint
+            return {
+                **_loop_result(
+                    outcome,
+                    TaskStatus.SUSPENDED.value,
+                    None,
+                    last_turn_checkpoint,
+                    cumulative_usage,
+                    transcript,
+                ),
+                "suspension_reason": "turn_limit",
+                "checkpoint_ref": resume["checkpoint_ref"],
+                "epoch": last_turn_checkpoint,
+            }
+        return _loop_result(
+            outcome,
+            "failed",
+            "turn limit exhausted without a matching resumable checkpoint",
+            last_turn_checkpoint or first_turn - 1,
+            cumulative_usage,
+            transcript,
         )
     required_context_mode = config.required_context_mode
     # A resumed task has already loaded its own checkpoint.  The supervisor
@@ -7449,7 +7872,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
         context_continuation = copy.deepcopy(initial_tail)
         transcript = _sync_context_transcript(base_messages, context_continuation, transcript)
 
-    wall_deadline = time.monotonic() + max(0.0, absolute_wall_deadline - time.time())
+    wall_deadline = hard_deadline
     # A deferred turn checkpoint owns the whole raw range. Restore it before
     # the first call, rather than truncating it through the legacy prompt path.
     base_messages, context_continuation, transcript = await _maybe_restore_turn_context(
@@ -7489,11 +7912,43 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 return _loop_result(
                     outcome, "cancelled", None, turn - 1, cumulative_usage, transcript
                 )
+            if config.max_tokens > 0 and budget_new_tokens >= config.max_tokens:
+                paused = await suspended_budget_checkpoint(
+                    "token_budget", last_turn_checkpoint or turn - 1
+                )
+                if paused is not None:
+                    return paused
+                return _loop_result(
+                    outcome,
+                    "failed",
+                    "token budget exhausted without a resumable checkpoint",
+                    turn - 1,
+                    cumulative_usage,
+                    transcript,
+                )
             if time.monotonic() >= wall_deadline:
                 return _loop_result(
                     outcome,
                     "failed",
-                    _phase_failure("wall budget exceeded", final_synthesis=final_synthesis_call),
+                    _phase_failure(
+                        "wall hard deadline exceeded", final_synthesis=final_synthesis_call
+                    ),
+                    turn - 1,
+                    cumulative_usage,
+                    transcript,
+                )
+            if time.monotonic() >= admission_deadline:
+                paused = await suspended_budget_checkpoint(
+                    "wall_clock", last_turn_checkpoint or turn - 1
+                )
+                if paused is not None:
+                    return paused
+                return _loop_result(
+                    outcome,
+                    "failed",
+                    _phase_failure(
+                        "wall admission deadline exceeded", final_synthesis=final_synthesis_call
+                    ),
                     turn - 1,
                     cumulative_usage,
                     transcript,
@@ -7543,6 +7998,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         tools=tools,
                         budget_usd=budget_usd,
                         absolute_wall_deadline=absolute_wall_deadline,
+                        admission_deadline=admission_deadline,
                         wall_deadline=wall_deadline,
                         base_messages=base_messages,
                         context_continuation=context_continuation,
@@ -7586,6 +8042,20 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             cumulative_usage,
                             transcript,
                         )
+                    if isinstance(compaction_failure, _WallPause):
+                        paused = await suspended_budget_checkpoint(
+                            "wall_clock", last_turn_checkpoint or turn - 1
+                        )
+                        if paused is not None:
+                            return paused
+                        return _loop_result(
+                            outcome,
+                            "failed",
+                            "wall admission deadline exceeded without a resumable checkpoint",
+                            turn - 1,
+                            cumulative_usage,
+                            transcript,
+                        )
                     if compaction_failure is not None:
                         return _loop_result(
                             outcome,
@@ -7598,6 +8068,20 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             cumulative_usage,
                             transcript,
                         )
+                if config.max_tokens > 0 and budget_new_tokens >= config.max_tokens:
+                    paused = await suspended_budget_checkpoint(
+                        "token_budget", last_turn_checkpoint or turn - 1
+                    )
+                    if paused is not None:
+                        return paused
+                    return _loop_result(
+                        outcome,
+                        "failed",
+                        "token budget exhausted without a resumable checkpoint",
+                        turn - 1,
+                        cumulative_usage,
+                        transcript,
+                    )
                 if finalized and not any(
                     message.get("content") == FINAL_SYNTHESIS_DIRECTIVE
                     for message in context_continuation
@@ -7682,7 +8166,23 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 return _loop_result(
                     outcome,
                     "failed",
-                    _phase_failure("wall budget exceeded", final_synthesis=final_synthesis_call),
+                    _phase_failure(
+                        "wall hard deadline exceeded", final_synthesis=final_synthesis_call
+                    ),
+                    turn - 1,
+                    cumulative_usage,
+                    transcript,
+                )
+            if time.monotonic() >= admission_deadline:
+                paused = await suspended_budget_checkpoint(
+                    "wall_clock", last_turn_checkpoint or turn - 1
+                )
+                if paused is not None:
+                    return paused
+                return _loop_result(
+                    outcome,
+                    "failed",
+                    "wall admission deadline exceeded without a resumable checkpoint",
                     turn - 1,
                     cumulative_usage,
                     transcript,
@@ -7697,6 +8197,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     model=model,
                     budget_usd=budget_usd,
                     remaining_wall_s=remaining_wall_s,
+                    admission_deadline=admission_deadline,
                     provider_errors=provider_errors,
                 )
             except Exception as exc:
@@ -7727,7 +8228,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 )
                 wall_failure = time.monotonic() >= wall_deadline
                 failure_reason = (
-                    "wall budget exceeded"
+                    "wall hard deadline exceeded"
                     if wall_failure
                     else "token budget exceeded"
                     if budget_failure
@@ -7749,20 +8250,33 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         config.task_id,
                         **durable_failure,
                     )
+                if stop.is_set():
+                    return _loop_result(
+                        outcome, "cancelled", None, turn - 1, cumulative_usage, transcript
+                    )
+                if wall_failure:
+                    return _loop_result(
+                        outcome,
+                        "failed",
+                        _phase_failure(failure_reason, final_synthesis=final_synthesis_call),
+                        turn - 1,
+                        cumulative_usage,
+                        transcript,
+                    )
+                if time.monotonic() >= admission_deadline:
+                    paused = await suspended_budget_checkpoint(
+                        "wall_clock", last_turn_checkpoint or turn - 1
+                    )
+                    if paused is not None:
+                        return paused
+                    failure_reason = (
+                        "wall admission deadline exceeded without a resumable checkpoint"
+                    )
                 return _loop_result(
                     outcome,
                     "failed",
                     _phase_failure(failure_reason, final_synthesis=final_synthesis_call),
                     turn - 1,
-                    cumulative_usage,
-                    transcript,
-                )
-            if time.monotonic() >= wall_deadline:
-                return _loop_result(
-                    outcome,
-                    "failed",
-                    _phase_failure("wall budget exceeded", final_synthesis=final_synthesis_call),
-                    turn,
                     cumulative_usage,
                     transcript,
                 )
@@ -7879,21 +8393,9 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
             )
             previous_usage_source = usage_source
             budget_new_tokens += usage_charge
-            if (
-                finalization_cap is not None
-                and final_synthesis_call
-                and budget_new_tokens > finalization_cap
-            ):
+            if stop.is_set():
                 return _loop_result(
-                    outcome,
-                    "failed",
-                    _phase_failure(
-                        f"token budget exceeded ({budget_new_tokens} > {finalization_cap})",
-                        final_synthesis=True,
-                    ),
-                    turn,
-                    cumulative_usage,
-                    transcript,
+                    outcome, "cancelled", None, turn - 1, cumulative_usage, transcript
                 )
             last_provider = result.provider
             try:
@@ -7980,6 +8482,9 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         consecutive_compaction_deferrals=consecutive_compaction_deferrals,
                         code_changed=code_changed,
                         no_progress_actions=no_progress_actions,
+                        budget_new_tokens=budget_new_tokens,
+                        previous_prompt_tokens=previous_prompt_tokens,
+                        previous_usage_source=previous_usage_source,
                     )
                     last_turn_checkpoint = turn
                     await send(
@@ -8007,6 +8512,18 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 ):
                     return _no_progress_failure(
                         outcome, no_progress_actions, turn, cumulative_usage, transcript
+                    )
+                if config.max_tokens > 0 and budget_new_tokens >= config.max_tokens:
+                    paused = await suspended_budget_checkpoint("token_budget", turn)
+                    if paused is not None:
+                        return paused
+                    return _loop_result(
+                        outcome,
+                        "failed",
+                        "token budget exhausted without a resumable checkpoint",
+                        turn,
+                        cumulative_usage,
+                        transcript,
                     )
                 continue
             consecutive_invalid_actions = 0
@@ -8145,22 +8662,6 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     "consecutive_compaction_deferrals": consecutive_compaction_deferrals,
                 }
             if tool_calls:
-                if (
-                    config.max_tokens > 0
-                    and not final_synthesis_call
-                    and budget_new_tokens > config.max_tokens
-                ):
-                    return _loop_result(
-                        outcome,
-                        "failed",
-                        _phase_failure(
-                            "token budget exceeded", final_synthesis=final_synthesis_call
-                        ),
-                        turn,
-                        cumulative_usage,
-                        transcript,
-                    )
-
                 denials: list[str | None] = []
                 for tool_call in tool_calls:
                     name = tool_call["name"]
@@ -8240,6 +8741,63 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         forced_finalization=forced_finalization,
                         finalization_grace_used=finalization_grace_used,
                     )
+                    if writer is not None and time.monotonic() < wall_deadline:
+                        await _persist_checkpoint(
+                            writer,
+                            config,
+                            turn,
+                            transcript,
+                            cumulative_usage,
+                            [],
+                            compaction_deferred=compaction_deferred,
+                            consecutive_compaction_deferrals=consecutive_compaction_deferrals,
+                            code_changed=code_changed,
+                            no_progress_actions=no_progress_actions,
+                            budget_new_tokens=budget_new_tokens,
+                            previous_prompt_tokens=previous_prompt_tokens,
+                            previous_usage_source=previous_usage_source,
+                        )
+                        last_turn_checkpoint = turn
+                    if stop.is_set():
+                        return _loop_result(
+                            outcome, "cancelled", None, turn - 1, cumulative_usage, transcript
+                        )
+                    if time.monotonic() >= wall_deadline:
+                        return _loop_result(
+                            outcome,
+                            "failed",
+                            _phase_failure(
+                                "wall hard deadline exceeded",
+                                final_synthesis=final_synthesis_call,
+                            ),
+                            turn,
+                            cumulative_usage,
+                            transcript,
+                        )
+                    if config.max_tokens > 0 and budget_new_tokens >= config.max_tokens:
+                        paused = await suspended_budget_checkpoint("token_budget", turn)
+                        if paused is not None:
+                            return paused
+                        return _loop_result(
+                            outcome,
+                            "failed",
+                            "token budget exhausted without a resumable checkpoint",
+                            turn,
+                            cumulative_usage,
+                            transcript,
+                        )
+                    if time.monotonic() >= admission_deadline:
+                        paused = await suspended_budget_checkpoint("wall_clock", turn)
+                        if paused is not None:
+                            return paused
+                        return _loop_result(
+                            outcome,
+                            "failed",
+                            "wall admission deadline exceeded without a resumable checkpoint",
+                            turn,
+                            cumulative_usage,
+                            transcript,
+                        )
                     progress.tool = None
                     continue
                 if stop.is_set():
@@ -8254,12 +8812,15 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 parallel_shell_batch = len(tool_calls) > 1 and all(
                     is_parallel_shell_call(tool_call) for tool_call in tool_calls
                 )
-                if parallel_shell_batch:
+                if time.monotonic() >= wall_deadline:
+                    batch_deadline_exceeded = True
+                if not batch_deadline_exceeded and parallel_shell_batch:
                     progress.tool = f"parallel×{len(tool_calls)}"
                     with ToolContext(
                         worktree,
                         lint=lint_diag,
                         redactor=redactor,
+                        hard_deadline=wall_deadline,
                         policy=ToolPermissionPolicy(
                             shell=config.shell_permission,
                             network=config.network_permission,
@@ -8288,7 +8849,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         batch_results.append((name, arguments, tool_result))
                     verification_failed = any(not tool_result.ok for tool_result in shell_results)
                     verified_after_change = not verification_failed
-                elif not all(
+                elif not batch_deadline_exceeded and not all(
                     tool_call["name"] in _CONCURRENT_TOOL_NAMES for tool_call in tool_calls
                 ):
                     for tool_call in tool_calls:
@@ -8312,6 +8873,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             worktree,
                             lint=lint_diag,
                             redactor=redactor,
+                            hard_deadline=wall_deadline,
                             policy=ToolPermissionPolicy(
                                 shell=config.shell_permission,
                                 network=config.network_permission,
@@ -8352,7 +8914,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             verification_failed = True
                             verified_after_change = False
                         batch_results.append((name, arguments, tool_result))
-                else:
+                elif not batch_deadline_exceeded:
                     progress.tool = (
                         tool_calls[0]["name"]
                         if len(tool_calls) == 1
@@ -8362,6 +8924,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         worktree,
                         lint=lint_diag,
                         redactor=redactor,
+                        hard_deadline=wall_deadline,
                         policy=ToolPermissionPolicy(
                             shell=config.shell_permission,
                             network=config.network_permission,
@@ -8392,6 +8955,10 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             tool_result = cast(ToolResult, gathered_result)
                         batch_results.append((name, arguments, tool_result))
 
+                batch_deadline_exceeded = batch_deadline_exceeded or any(
+                    "hard wall deadline" in (tool_result.error or "")
+                    for _, _, tool_result in batch_results
+                )
                 for batch_index, (name, _arguments, tool_result) in enumerate(batch_results):
                     _record_situation_tool(
                         situation_events,
@@ -8419,7 +8986,10 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     )
                 elif batch_deadline_exceeded:
                     batch_messages.extend(
-                        {"role": "user", "content": "not executed: wall budget exceeded"}
+                        {
+                            "role": "user",
+                            "content": "not executed: task hard wall deadline exceeded",
+                        }
                         for _tool_call in tool_calls[len(batch_results) :]
                     )
                 continuation_suffix = [
@@ -8506,7 +9076,10 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             tool_result,
                             lifecycle_ack_waiters,
                         )
-                    if batch_results or batch_cancelled:
+                    batch_deadline_exceeded = batch_deadline_exceeded or (
+                        time.monotonic() >= wall_deadline
+                    )
+                    if (batch_results or batch_cancelled) and not batch_deadline_exceeded:
                         await _persist_checkpoint(
                             writer,
                             config,
@@ -8518,13 +9091,17 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             consecutive_compaction_deferrals=consecutive_compaction_deferrals,
                             code_changed=code_changed,
                             no_progress_actions=no_progress_actions,
+                            budget_new_tokens=budget_new_tokens,
+                            previous_prompt_tokens=previous_prompt_tokens,
+                            previous_usage_source=previous_usage_source,
                         )
-                    last_turn_checkpoint = turn
-                if read_stall_pending:
-                    return _no_progress_failure(
-                        outcome, no_progress_actions, turn, cumulative_usage, transcript
+                        last_turn_checkpoint = turn
+                        batch_deadline_exceeded = time.monotonic() >= wall_deadline
+                else:
+                    batch_deadline_exceeded = batch_deadline_exceeded or (
+                        time.monotonic() >= wall_deadline
                     )
-                if batch_cancelled:
+                if stop.is_set() or batch_cancelled:
                     return _loop_result(
                         outcome, "cancelled", None, turn - 1, cumulative_usage, transcript
                     )
@@ -8533,11 +9110,39 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         outcome,
                         "failed",
                         _phase_failure(
-                            "wall budget exceeded", final_synthesis=final_synthesis_call
+                            "wall hard deadline exceeded", final_synthesis=final_synthesis_call
                         ),
                         turn,
                         cumulative_usage,
                         transcript,
+                    )
+                if config.max_tokens > 0 and budget_new_tokens >= config.max_tokens:
+                    paused = await suspended_budget_checkpoint("token_budget", turn)
+                    if paused is not None:
+                        return paused
+                    return _loop_result(
+                        outcome,
+                        "failed",
+                        "token budget exhausted without a resumable checkpoint",
+                        turn,
+                        cumulative_usage,
+                        transcript,
+                    )
+                if time.monotonic() >= admission_deadline:
+                    paused = await suspended_budget_checkpoint("wall_clock", turn)
+                    if paused is not None:
+                        return paused
+                    return _loop_result(
+                        outcome,
+                        "failed",
+                        "wall admission deadline exceeded without a resumable checkpoint",
+                        turn,
+                        cumulative_usage,
+                        transcript,
+                    )
+                if read_stall_pending:
+                    return _no_progress_failure(
+                        outcome, no_progress_actions, turn, cumulative_usage, transcript
                     )
                 if config.context_reuse and successful_delegate is not None and not finalized:
                     batch_checkpoint: ContextCheckpoint | None = None
@@ -8587,6 +9192,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             tools=tools,
                             budget_usd=budget_usd,
                             absolute_wall_deadline=absolute_wall_deadline,
+                            admission_deadline=admission_deadline,
                             wall_deadline=wall_deadline,
                             base_messages=base_messages,
                             context_continuation=context_continuation,
@@ -8615,6 +9221,30 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             last_turn_checkpoint=last_turn_checkpoint,
                             transcript=transcript,
                         )
+                        if config.max_tokens > 0 and budget_new_tokens >= config.max_tokens:
+                            paused = await suspended_budget_checkpoint("token_budget", turn)
+                            if paused is not None:
+                                return paused
+                            return _loop_result(
+                                outcome,
+                                "failed",
+                                "token budget exhausted without a resumable checkpoint",
+                                turn,
+                                cumulative_usage,
+                                transcript,
+                            )
+                        if isinstance(compaction_failure, _WallPause):
+                            paused = await suspended_budget_checkpoint("wall_clock", turn)
+                            if paused is not None:
+                                return paused
+                            return _loop_result(
+                                outcome,
+                                "failed",
+                                "wall admission deadline exceeded without a resumable checkpoint",
+                                turn,
+                                cumulative_usage,
+                                transcript,
+                            )
                         if compaction_failure is not None:
                             return _loop_result(
                                 outcome,
@@ -8724,6 +9354,34 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 continue
 
         if config.max_turns > 0:
+            if writer is not None and config.checkpoint_root is not None:
+                await _persist_checkpoint(
+                    writer,
+                    config,
+                    turn,
+                    transcript,
+                    cumulative_usage,
+                    outcome.get("commits_so_far", []),
+                    compaction_deferred=compaction_deferred,
+                    consecutive_compaction_deferrals=consecutive_compaction_deferrals,
+                    suspension_reason="turn_limit",
+                    code_changed=code_changed,
+                    no_progress_actions=no_progress_actions,
+                    budget_new_tokens=budget_new_tokens,
+                    previous_prompt_tokens=previous_prompt_tokens,
+                    previous_usage_source=previous_usage_source,
+                )
+                return {
+                    **outcome,
+                    "status": TaskStatus.SUSPENDED.value,
+                    "failure_reason": None,
+                    "suspension_reason": "turn_limit",
+                    "checkpoint_ref": f"{_safe_task_id(config.task_id)}/turn-{turn:03d}.json",
+                    "epoch": turn,
+                    "turn": turn,
+                    "usage": cumulative_usage,
+                    "transcript": transcript,
+                }
             return _loop_result(
                 outcome,
                 "failed",
@@ -8863,7 +9521,11 @@ async def _do_provider_work(
         lifecycle_ack_waiters=lifecycle_ack_waiters,
     )
     loop_status = loop_outcome["status"]
-    if loop_status == "suspended" and loop_outcome.get("suspension_reason") == "compaction":
+    if (
+        loop_status == "suspended"
+        and loop_outcome.get("suspension_reason")
+        in {"compaction", "turn_limit", "token_budget", "wall_clock"}
+    ):
         # Do not stage/commit a partially completed task. Its checkpoint binds
         # the intact workspace; only explicit continuation may run it again.
         outcome = _loop_failure_outcome(loop_outcome)
@@ -9491,8 +10153,13 @@ async def _emit_result_envelope(writer: asyncio.StreamWriter, outcome: dict[str,
             envelope["epoch"] = epoch
         if checkpoint_ref is not None:
             envelope["checkpoint_ref"] = checkpoint_ref
-        if outcome.get("suspension_reason") == "compaction":
-            envelope["suspension_reason"] = "compaction"
+        if outcome.get("suspension_reason") in {
+            "compaction",
+            "turn_limit",
+            "token_budget",
+            "wall_clock",
+        }:
+            envelope["suspension_reason"] = outcome["suspension_reason"]
     salvage_ref = outcome.get("salvage_ref")
     if isinstance(salvage_ref, str) and salvage_ref:
         envelope["salvage_ref"] = _cap_utf8(salvage_ref, MAX_ENVELOPE_FIELD_CHARS)
