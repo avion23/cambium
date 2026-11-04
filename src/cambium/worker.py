@@ -7126,7 +7126,6 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
     redactor = config.redactor or _checkpoint_redactor(config.provider_env_keys)
     repository, branch = _situation_git_identity(worktree)
     situation_events = _initial_situation_events(config, worktree, repository, branch, tools)
-    situation_frame_epoch: int | None = None
     lint_diag = LintDiag()
     budget_usd = _fanout_budget_usd(config.fanout_config)
     progress_detector = _ProgressDetector(
@@ -7656,14 +7655,10 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 context_continuation=context_continuation,
                 wall_deadline=wall_deadline,
             )
-            send_situation_frame = situation_frame_epoch != epoch_count
-            situation_provenance: Mapping[str, Any] | None = None
-            situation_frame: str | None = None
-            if send_situation_frame:
-                situation_frame = _situation_message(situation_state, config)["content"]
-                situation_provenance = _situation_frame_provenance(
-                    situation_state, situation_frame
-                )
+            situation_frame = _situation_message(situation_state, config)["content"]
+            situation_provenance = _situation_frame_provenance(
+                situation_state, situation_frame
+            )
             state_message = _context_state_message(
                 code_changed=code_changed,
                 verified_after_change=verified_after_change,
@@ -7694,8 +7689,6 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 )
             provider_errors: list[ProviderError] = []
             try:
-                # The frame belongs to this epoch once its prompt is submitted.
-                situation_frame_epoch = epoch_count
                 result = await _call_provider(
                     router.call,
                     progress,

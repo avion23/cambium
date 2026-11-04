@@ -198,17 +198,19 @@ Distinguish the storage objects:
 | Provider cache | Optional reuse of request processing, not durable agent memory |
 
 An automatically generated SituationFrame is a transient view, not new evidence.
-The worker sends the full bounded frame on its first request (including after a
-resume) and the first request in each context epoch. Routine requests carry the
-compact loop-status suffix instead; it retains the live budget, turn, epoch,
-code-change, verification, progress and token-accounting constraints without
-accumulating generated frames in raw history. Frame provenance is attached only
-to requests that include the frame. An explicit `inspect_state` call is
-different: its returned view is a recorded tool observation and remains in
-history and the raw tail. Checkpoint cleanup removes only the generated
-loop-state frame; it must not delete similarly formatted tool results or user
-text. The same bounded renderer serves model and operator inspection without
-creating a second state store.
+The worker sends a freshly rendered full bounded frame with every agent-action
+request, including after a resume and across context epochs. Each frame carries
+provenance for that request and is not accumulated in raw history. Summary
+calls never receive the generated action frame: they use their own summary
+prompt over the completed raw evidence range, so their inputs remain the
+immutable completed evidence and trunk. The compact
+loop-status suffix retains the live budget, turn, epoch, code-change,
+verification, progress and token-accounting constraints. An explicit
+`inspect_state` call is different: its returned view is a recorded tool
+observation and remains in history and the raw tail. Checkpoint cleanup removes
+only the generated loop-state frame; it must not delete similarly formatted
+tool results or user text. The same bounded renderer serves model and operator
+inspection without creating a second state store.
 
 A retained summary is not proof that a check passed. A passing check describes
 the code it ran against, not a later merged tree. The current runtime retains
