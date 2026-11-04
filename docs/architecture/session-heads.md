@@ -114,15 +114,16 @@ session must use one of these actual next-context representations:
 The `fresh` context mode is valid for initial work, not a silent replacement
 for a prior logical-session head. A redacted terminal raw tail cannot become
 semantic context: never strip it, invent a summary, or silently downgrade. The
-current terminal finish path persists an ordinary turn checkpoint without an
-extra summary call. That artifact may contain a redacted raw tail; it is not,
-by itself, a validated summary-only context, so a completed child is not
-automatically continuable. If an ordinary execution does not yield a valid
-exact continuation representation, the implementation must produce a genuine
-validated semantic checkpoint within the existing accounted fold path, before
-admission deadline `D`; no extra summary call may start after `D`. Completion
-deadline `H`, token accounting, and budget defaults remain owned by
-[CAST](context-engine.md).
+current terminal finish path writes an exact epoch context checkpoint
+containing provider messages and a continuation suffix, without an extra paid
+summary. This is not an ordinary turn/recovery checkpoint, and its exact
+persistence does not make a redacted raw tail summary-only or eligible for
+semantic continuation. A completed child is not automatically continuable. If
+an ordinary execution does not yield a valid exact continuation representation,
+the implementation must produce a genuine validated semantic checkpoint
+within the existing accounted fold path, before admission deadline `D`; no
+extra summary call may start after `D`. Completion deadline `H`, token
+accounting, and budget defaults remain owned by [CAST](context-engine.md).
 
 If neither valid representation exists, preserve the prior head and do not
 append the marker. The execution result may remain reportable under its
