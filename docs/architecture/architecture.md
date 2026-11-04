@@ -106,6 +106,9 @@ WorkLedger and versioned ResultCapsule remain proposals. Existing semantic
 entries, child results and Git joins own their data; there is no parallel state
 database.
 
+The proposed coordinator-scoped child-session head contract is in
+[session heads](session-heads.md); it is not implemented.
+
 The current source/tests for a feature must land before its status changes from
 proposed to implemented. Architecture diagrams and data types alone do not
 establish that a worker can use it.
