@@ -242,7 +242,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "type": "boolean",
                     "default": False,
                     "description": (
-                        "Scheduling hint: true on every member of a multi-command independent "
+                        "Scheduling hint only: true on every member of a multi-command independent "
                         "local-check batch. Runtime allowlist is authoritative; unsupported or "
                         "mutating commands stay serial."
                     ),
