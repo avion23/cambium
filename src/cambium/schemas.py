@@ -121,9 +121,8 @@ def _parameters(properties: dict[str, dict[str, Any]], required: list[str]) -> d
 FINISH_ACTION_SCHEMA: dict[str, Any] = {
     "type": "object",
     "description": (
-        "End the task with a summary and objective_met set to true only when the task's "
-        "objective was met. Set objective_met to true for a complete review that found no "
-        "defect; it is required even when no code changed."
+        "Finish with a summary. objective_met is true only when the objective was met, "
+        "including a complete review finding no defect; it is required even when no code changed."
     ),
     "properties": {
         "type": {"type": "string", "enum": ["finish"]},
@@ -176,8 +175,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "write_file",
         "description": (
-            "Write UTF-8 text inside the assigned worktree. Relative paths resolve against "
-            "cwd; paths outside the worktree and reserved .git/.cambium metadata are rejected."
+            "Write UTF-8 text in the assigned worktree; relative paths resolve against cwd. "
+            "Reject paths outside it and reserved .git/.cambium metadata."
         ),
         "parameters": _parameters(
             {
@@ -190,9 +189,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "edit_file",
         "description": (
-            "Replace exactly one occurrence of old_string inside the assigned worktree. "
-            "Source files may be up to 2 MiB, independent of read output limits. "
-            "Paths outside the worktree and reserved .git/.cambium metadata are rejected."
+            "Replace exactly one old_string occurrence. Source files may be up to 2 MiB, "
+            "independent of read-output limits; reject paths outside the worktree or in reserved "
+            ".git/.cambium metadata."
         ),
         "parameters": _parameters(
             {
@@ -221,10 +220,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "run_shell",
         "description": (
-            "Run an argv command when shell permission is enabled. Execute argv directly "
-            "(without a shell) in the worker's worktree directory. On non-zero exit or "
-            "timeout, captured output is still returned as a failed result; inspect it "
-            "before retrying."
+            "When shell permission is enabled, execute argv directly in the worktree. "
+            "Non-zero exits and timeouts return captured output as failure; inspect it before "
+            "retrying."
         ),
         "parameters": _parameters(
             {
@@ -244,9 +242,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "type": "boolean",
                     "default": False,
                     "description": (
-                        "Scheduling hint only: set true on every member of a batch of "
-                        "more than one independent local check. The runtime allowlist "
-                        "is authoritative; unsupported or mutating commands stay serial."
+                        "Scheduling hint: true on every member of a multi-command independent "
+                        "local-check batch. Runtime allowlist is authoritative; unsupported or "
+                        "mutating commands stay serial."
                     ),
                 },
             },
@@ -256,10 +254,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "read_batch",
         "description": (
-            "Read multiple UTF-8 text files in one call. Relative paths resolve against cwd; "
-            "absolute paths may refer anywhere on the system. Reading files individually is "
-            "not available; batch reads are the only way to read files. The same read window "
-            "applies to every path in this call; use separate calls for different windows."
+            "Read multiple UTF-8 text files; batch reads are the only read method. Relative paths "
+            "use cwd; absolute paths may be anywhere. One window covers every path, so use "
+            "separate calls for different windows."
         ),
         "parameters": _parameters(
             {
@@ -287,12 +284,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "repo_query",
         "description": (
-            "Locate code before reading whole files. tree lists source files; search finds "
-            "literal text; symbols finds declarations; references finds identifier uses "
-            "(not semantic references). window reads nearby lines. lsp uses the operator's "
-            "configured language server and reports unavailable rather than guessing."
-            " search, symbols and references require query; window requires path and line;"
-            " lsp requires path and method."
+            "Navigate code before broad reads: tree lists source files; search matches literal "
+            "text; symbols lists declarations; references finds identifier uses (not semantic "
+            "references); window reads nearby lines; lsp uses the configured language server and "
+            "reports unavailable rather than guessing. search/symbols/references need query; "
+            "window needs path+line; lsp needs path+method."
         ),
         "parameters": _parameters(
             {
@@ -323,19 +319,18 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "inspect_state",
         "description": (
-            "Inspect recorded task state, children, accepted artifacts, context and resources. "
-            "Defaults to your task; supply task_id to inspect another branch. Read-only."
+            "Read-only task state, children, accepted artifacts, context and resources. "
+            "Defaults to your task; use task_id to inspect another branch."
         ),
         "parameters": _parameters({"task_id": {"type": "string", "minLength": 1}}, []),
     },
     {
         "name": "branch_history",
         "description": (
-            "Read this session's recorded branches, tools, or transcript without rerunning "
-            "them. Start with branches or tools; reopen one tool by its returned ref. "
-            "For a tool with a durable large-output artifact, output_offset/output_limit page "
-            "the exact hash-verified bytes. transcript requires task_id. offset is zero-based; "
-            "limit is at most 64 rows."
+            "Read recorded branches, tools or transcript without rerunning them. Start with "
+            "branches or tools; reopen a tool by ref. Page durable large output as exact, "
+            "hash-verified bytes with output_offset/output_limit. transcript needs task_id; offset "
+            "is zero-based; limit is at most 64 rows."
         ),
         "parameters": _parameters(
             {
@@ -353,22 +348,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "delegate",
         "description": (
-            "Propose one scoped child workload for substantial independent reasoning, editing, "
-            "or long verification that you should not do yourself. Keep trivial lookups and "
-            "one-turn read-only probes local; batch known independent reads in one action. The "
-            "child is a full Cambium worker in an isolated git worktree. This call only proposes; "
-            "the supervisor validates and durably admits or rejects the child. With context "
-            "reuse, a successful proposal may suspend this task until the child result is "
-            "joined. Make spec.task self-contained. For a parallel batch, set scope-appropriate "
-            "max_turns and max_wall_s; omitted budgets default to 8 turns/300 seconds for "
-            "read-only investigations and 12 turns/600 seconds for writable children. Explicit "
-            "values win. Single-child calls keep inherited execution budgets. One child defaults "
-            "to trunk+inherit; several writable children default to semantic+spread; read-only "
-            "investigation siblings default to fresh+spread (one probe uses fresh+inherit). "
-            "Explicit pairs include "
-            "trunk+inherit, semantic+inherit, semantic+spread, "
-            "fresh+inherit, and fresh+spread. trunk+spread is rejected. The child never "
-            "receives sibling context or hidden reasoning."
+            "Propose substantial independent reasoning, editing or long verification as a full "
+            "worker in an isolated Git worktree. The supervisor validates and durably admits or "
+            "rejects it. With context reuse, an admitted child may suspend this task until its "
+            "result is joined. The child receives no sibling context or hidden reasoning."
         ),
         "parameters": _parameters(
             {
@@ -388,45 +371,39 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "investigation",
                     ],
                     "description": (
-                        "Structural task-tree kind, default feature. It does not select a prompt. "
-                        "Use feature, investigation, bugfix, refactor, test, or docs."
+                        "Structural task-tree kind (default feature); it does not select a prompt."
                     ),
                 },
                 "spec": {
                     "type": "object",
                     "description": (
-                        "Spawnable child task spec. task is the workload contract; "
-                        "context_mode and placement are explicit architectural choices. "
-                        "Provider fields constrain admission and never bypass it."
+                        "Child workload: task is its contract; context_mode/placement are explicit "
+                        "choices, and provider fields constrain but never bypass admission."
                     ),
                     "properties": {
                         "task": {
                             "type": "string",
                             "minLength": 1,
                             "description": (
-                                "State the objective, owned files/symbols or investigation "
-                                "area, done criteria, and verification. Example: 'In "
-                                "src/parser/, add offset paging to read_lines(); done when "
-                                "tests/test_parser.py::test_paging passes.'"
+                                "State the objective, owned files/symbols or investigation area, "
+                                "done criteria and verification."
                             ),
                         },
                         "context_mode": {
                             "type": "string",
                             "enum": ["trunk", "semantic", "fresh"],
                             "description": (
-                                "Optional parent-context representation. trunk = exact "
-                                "same-provider checkpoint prefix and requires inherit; "
-                                "semantic = immutable summary trunk under a fresh head; "
-                                "fresh = task contract only."
+                                "Optional parent context: trunk = exact same-provider checkpoint "
+                                "prefix (requires inherit); semantic = immutable summary trunk "
+                                "under a fresh head; fresh = task contract only."
                             ),
                         },
                         "placement": {
                             "type": "string",
                             "enum": ["inherit", "spread"],
                             "description": (
-                                "Optional provider-affinity choice. inherit preserves parent "
-                                "affinity; spread prefers another hard-feasible lane, then "
-                                "falls back to the complete feasible set."
+                                "Optional provider affinity: inherit keeps parent affinity; "
+                                "spread prefers another hard-feasible lane, then any feasible lane."
                             ),
                         },
                         "requirements": {
@@ -452,19 +429,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                             "type": "integer",
                             "minimum": 0,
                             "description": (
-                                "Optional child turn budget; 0 means unlimited. For omitted "
-                                "budgets in a parallel batch, read-only investigations use 8 "
-                                "turns and writable children use 12; supervisor caps every "
-                                "value at the parent's remaining turns."
+                                "Optional child turn budget; 0 is unlimited. Supervisor caps it at "
+                                "the parent's remaining turns."
                             ),
                         },
                         "max_wall_s": {
                             "type": "integer",
                             "minimum": 30,
                             "description": (
-                                "Optional child wall budget in seconds. For omitted budgets in "
-                                "a parallel batch, read-only investigations use 300 seconds and "
-                                "writable children use 600; supervisor caps every value at the "
+                                "Optional child wall budget in seconds; supervisor caps it at the "
                                 "parent's remaining time."
                             ),
                         },
