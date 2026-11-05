@@ -820,6 +820,7 @@ async def _run_shell_process(
         completed.output_ref = output_ref
         completed.output_sha256 = output_sha256
         completed.output_bytes = output_bytes
+        completed.stderr_bytes = os.fstat(stderr.fileno()).st_size
         return completed
 
 
@@ -926,6 +927,25 @@ async def _git_op(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
         "output_sha256": getattr(result, "output_sha256", None),
         "output_bytes": getattr(result, "output_bytes", None),
     }
+    if (
+        op == "diff"
+        and result.returncode == 1
+        and "--no-index" in options
+        and getattr(result, "stderr_bytes", None) == 0
+        and not any(
+            token.startswith("--")
+            and any(flag.startswith(token.partition("=")[0]) for flag in ("--quiet", "--exit-code"))
+            for token in options
+        )
+    ):
+        # --no-index implies exit-code semantics even for ordinary inspection.
+        # Keep explicit predicates and stderr diagnostics on the failure path.
+        output = _truncate_text(
+            "git diff found differences (exit status 1)\n" + output,
+            MAX_OUTPUT_BYTES,
+            OUTPUT_TRUNCATION_MARKER,
+        )
+        return _Outcome(True, output, **artifact)
     if result.returncode != 0:
         return _Outcome(
             False, output, f"git {op} exited with status {result.returncode}", **artifact
