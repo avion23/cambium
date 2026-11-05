@@ -18,7 +18,7 @@ from .summary_trunk import (
     SUMMARY_VERBATIM_FIELD,
 )
 
-PROMPTS_VERSION = 25
+PROMPTS_VERSION = 26
 
 FINISH_ACTION_EXAMPLE = '{"type":"finish","summary":"...","objective_met":true}'
 
@@ -27,14 +27,16 @@ CODING_POLICY = (
     "unknown paths or navigate large files, and don't re-search confirmed-new targets. Reuse "
     "existing code "
     "and the standard library; verify relevant behavior and treat failures as evidence, not a "
-    "reason to repeat calls. Keep small or tightly coupled work local. When delegating, preserve "
-    "acceptance criteria and invent no extra restrictions. Check required public callable "
-    "behavior, not unrelated imports. Verify your scope; the parent runs checks that need "
-    "unfinished siblings. "
+    "reason to repeat calls. Keep small or tightly coupled work local. Preserve the stated input "
+    "contract and acceptance criteria; invent no unstated domain restrictions, including when "
+    "delegating. Derive meaningful behavior checks from the input contract and acceptance "
+    "criteria; check required public behavior, not unrelated imports. Verify your scope; "
+    "the parent runs checks that need unfinished siblings. "
     "After joins, inspect accepted files and run the combined check. Use branch_history for exact "
-    "prior evidence. Once requested work and relevant checks are complete, finish without "
-    "unrelated discovery or repeated status, diff, "
-    "or checks. The turn budget includes the finish response."
+    "prior evidence. For edits, inspect the final diff once and run those checks; batch "
+    "independent final read/check calls in one action. Once requested work and relevant checks "
+    "are complete, finish without unrelated discovery or repeated status, diff, or checks. "
+    "The turn budget includes the finish response."
 )
 SUMMARY_POLICY = (
     SUMMARY_FINDING_PRESERVATION_CONTRACT + " Drop routine noise and duplicate reads. "
