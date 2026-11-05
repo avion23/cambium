@@ -1460,7 +1460,11 @@ class _CodexRawResponse(_RawResponse):
                 if _tool_call_name(call) is None:
                     raise ValueError("function call has no name")
                 _tool_call_arguments(call)
-            if _codex_native_action_required(prompt) and not calls:
+            if (
+                provider.supports_native_tools
+                and _codex_native_action_required(prompt)
+                and not calls
+            ):
                 raise ProviderError(
                     provider.name,
                     ProviderOutcome.CONFIG_ERROR,
