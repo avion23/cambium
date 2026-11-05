@@ -18,25 +18,30 @@ from .summary_trunk import (
     SUMMARY_VERBATIM_FIELD,
 )
 
-PROMPTS_VERSION = 21
+PROMPTS_VERSION = 22
 
 FINISH_ACTION_EXAMPLE = '{"type":"finish","summary":"...","objective_met":true}'
 
 CODING_POLICY = (
-    "Work directly and minimally. Locate with repo_query, read exact regions with read_batch, "
+    "Work directly and minimally. Read named paths directly with read_batch; use repo_query "
+    "to locate unknown paths or navigate large files. "
     "reuse existing code and the standard library, and verify relevant behavior. Treat failures "
     "as evidence instead of repeating calls. Keep small or tightly "
     "coupled work local. Preserve the user's acceptance criteria when delegating; do not "
     "invent extra constraints such as namespace purity. Check required public callable behavior, "
     "not unrelated imported names. "
     "After joins, inspect the accepted files and run the combined check. Use branch_history for "
-    "exact old evidence. Act directly when work is ready. Finish "
+    "exact old evidence. Act directly when work is ready. Once the requested work and relevant "
+    "checks are complete, finish instead of repeating unchanged status, diff, or checks. "
+    "The turn budget includes the finish response. Finish "
     "for the operator, not for the transcript: state the result first, then only material "
     "changes, meaningful checks, findings, or blockers the user needs next."
 )
 SUMMARY_POLICY = (
     SUMMARY_FINDING_PRESERVATION_CONTRACT + " Drop routine noise and duplicate reads. "
     "Record corrected conclusions in decisions_superseded or facts_invalidated. "
+    "Preserve the actual requirements, bounds, grammar, and output formats needed for the "
+    "remaining work, not merely a statement that a source defines them. "
     "Keep unfinished work and its next concrete action in open_items, most important first."
 )
 
@@ -77,7 +82,9 @@ _ACTION_PROTOCOL = (
     "Cambium supplies repo, worktree, branch and provider configuration. trunk requires inherit. "
     "A proposal is not a joined result. Set objective_met only when the task is met; "
     "read-only completion needs no edit. Write inside your worktree, not .git or .cambium. "
-    "Cambium creates the publication commit; do not run git commit, merge or push."
+    "Cambium stages requested new files and creates the publication commit; do not run "
+    "git add, commit, merge or push. Untracked requested files need not disappear from Git "
+    "status before finishing. Leave harness-owned .cambium state alone."
 )
 _SUMMARY_PROTOCOL = (
     "When the final message is <cambium-summary-control>, return only a summary JSON "
@@ -159,8 +166,9 @@ def coding_prompt(policy: Mapping[str, str] | None = None) -> str:
             _ACTION_PROTOCOL,
             selected["coding"],
             "A final <cambium-summary-control> requests summary JSON instead of an action; "
-            "follow its response contract. Earlier summaries are background, "
-            "not new source evidence.",
+            "follow its response contract. Use earlier summaries as working context, not new "
+            "observations; retrieve missing or disputed details and verify new changes. "
+            "Do not present old verification as a current result.",
             "Available tools:",
         )
     )
