@@ -18,21 +18,24 @@ from .summary_trunk import (
     SUMMARY_VERBATIM_FIELD,
 )
 
-PROMPTS_VERSION = 22
+PROMPTS_VERSION = 23
 
 FINISH_ACTION_EXAMPLE = '{"type":"finish","summary":"...","objective_met":true}'
 
 CODING_POLICY = (
     "Work directly and minimally. Read named paths directly with read_batch; use repo_query "
     "to locate unknown paths or navigate large files. "
+    "Do not repeatedly search for confirmed-new targets. "
     "reuse existing code and the standard library, and verify relevant behavior. Treat failures "
     "as evidence instead of repeating calls. Keep small or tightly "
     "coupled work local. Preserve the user's acceptance criteria when delegating; do not "
     "invent extra constraints such as namespace purity. Check required public callable behavior, "
     "not unrelated imported names. "
+    "Verify your own scope; the parent runs combined checks that require unfinished siblings. "
     "After joins, inspect the accepted files and run the combined check. Use branch_history for "
     "exact old evidence. Act directly when work is ready. Once the requested work and relevant "
-    "checks are complete, finish instead of repeating unchanged status, diff, or checks. "
+    "checks are complete, finish instead of unrelated discovery or repeated status, diff, "
+    "or checks. "
     "The turn budget includes the finish response. Finish "
     "for the operator, not for the transcript: state the result first, then only material "
     "changes, meaningful checks, findings, or blockers the user needs next."
