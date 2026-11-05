@@ -2707,8 +2707,19 @@ class _ChatCompletionsTransport:
                 # A truncated error body cannot provide reliable provider
                 # details; preserve the HTTP status classification instead.
                 error_body = ""
-            except Exception:
-                error_body = ""
+            except Exception as read_error:
+                read_cause = _SanitizedHTTPError(
+                    status,
+                    _redact_error_text(
+                        f"{type(read_error).__name__}: {read_error}", api_key
+                    ),
+                )
+                raise ProviderError(
+                    provider.name,
+                    ProviderOutcome.ERROR,
+                    f"HTTP {status} error response body read failed",
+                    read_cause,
+                ) from read_cause
             safe_body = _redact_error_text(error_body, api_key)[:500]
             http_cause = _SanitizedHTTPError(status, _redact_error_text(str(exc.reason), api_key))
             http_error = router._classify_http(
@@ -2846,8 +2857,19 @@ class _CodexResponsesTransport:
                 # A truncated error body cannot provide reliable provider
                 # details; preserve the HTTP status classification instead.
                 error_body = ""
-            except Exception:
-                error_body = ""
+            except Exception as read_error:
+                read_cause = _SanitizedHTTPError(
+                    status,
+                    _redact_error_text(
+                        f"{type(read_error).__name__}: {read_error}", access_token
+                    ),
+                )
+                raise ProviderError(
+                    provider.name,
+                    ProviderOutcome.ERROR,
+                    f"HTTP {status} error response body read failed",
+                    read_cause,
+                ) from read_cause
             safe_body = _redact_error_text(error_body, access_token)[:500]
             http_cause = _SanitizedHTTPError(
                 status, _redact_error_text(str(exc.reason), access_token)
