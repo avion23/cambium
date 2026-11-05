@@ -1202,7 +1202,12 @@ def build_summary_request(
                 ),
             },
             "instruction": (
-                "Return only summary JSON. Summarize the new raw range, not earlier entries."
+                "Return only summary JSON. Summarize the new raw range, not earlier entries. "
+                "Put durable facts, requirements, bounds, grammar and output formats in "
+                "facts_added, decisions in decisions_added, checks in verification_results, "
+                "and remaining work in open_items. Use the relevant lists whenever the raw "
+                "range establishes that information. Keep outcome to brief progress: K0 "
+                "retains the typed lists, not facts buried in outcome."
             ),
         },
         "corrections": (
