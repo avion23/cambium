@@ -105,7 +105,7 @@ def test_process_output_fragments_cannot_reassemble_secrets_in_durable_deltas(
             result = await asyncio.wait_for(task, 5)
             assert result.ok
             assert "tail-diagnostic" in result.output
-            assert shaped not in result.output and registered not in result.output
+            assert shaped in result.output and registered in result.output
         finally:
             if not task.done():
                 task.cancel()
@@ -118,6 +118,7 @@ def test_process_output_fragments_cannot_reassemble_secrets_in_durable_deltas(
         assert shaped not in joined and registered not in joined
         assert "tail-diagnostic" in joined
         assert len(events) == 1 and len(joined.encode()) <= 2048
+        assert shaped not in json.dumps(messages) and registered not in json.dumps(messages)
         spills = list((tmp_path / ".cambium/spill").glob("*.txt"))
         assert len(spills) == 1
         expected = redactor.redact_escaped(prefix + "".join(parts)).encode()
@@ -161,6 +162,26 @@ def _inspection_seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def inspection_repo(tmp_path: Path, _inspection_seed: Path) -> Path:
     # Copy the complete standalone repository, never a shared worktree or index.
     return Path(shutil.copytree(_inspection_seed, tmp_path / "repo"))
+
+
+def test_git_model_projection_is_raw_while_spill_is_redacted(
+    tmp_path: Path, inspection_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = "SYNTHETIC-GIT-OUTPUT-93827"
+    monkeypatch.setenv("CAMBIUM_SESSION_ID", str(tmp_path))
+    redactor = Redactor(secret_values=[marker])
+    (inspection_repo / "a").write_text("x" * 80_000 + marker + "\n", encoding="utf-8")
+
+    result = _run(
+        "git_op",
+        {"op": "diff", "args": "-- a"},
+        ToolContext(inspection_repo, redactor=redactor),
+    )
+
+    assert marker in result.output
+    assert result.output_ref is not None
+    spill = tmp_path / result.output_ref
+    assert marker.encode() not in spill.read_bytes()
 
 
 @pytest.mark.slow

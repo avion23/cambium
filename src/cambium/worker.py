@@ -3085,9 +3085,6 @@ def _render_rolling_compaction(
     return [{"role": "user", "content": content}]
 
 
-_CONTENT_FLAGGED_RETRY_MARKER = "\n*** [redacted]"
-
-
 def _correct_summary_contract_prompt(
     prompt: dict[str, Any], error: str
 ) -> dict[str, Any]:
@@ -3120,52 +3117,6 @@ def _correct_summary_contract_prompt(
             SUMMARY_CONTROL_OPEN + json.dumps(control, sort_keys=True) + SUMMARY_CONTROL_CLOSE
         ),
     }
-    return retry_prompt
-
-
-def _transform_content_flagged_summary_prompt(
-    prompt: dict[str, Any], redactor: Redactor | None
-) -> dict[str, Any]:
-    """Redact the final raw-tail message while retaining summary bookkeeping.
-
-    The summary control block remains unchanged, as does the stable trunk and
-    every earlier raw message.  Only the message immediately before the
-    control block is transformed: known secrets are retained only through
-    their redaction marker; otherwise the message is cut at its final line or
-    halfway through a single-line payload.
-    """
-    retry_prompt = copy.deepcopy(prompt)
-    messages = retry_prompt.get("messages")
-    if not isinstance(messages, list) or len(messages) < 3:
-        return retry_prompt
-    control = messages[-1]
-    flagged = messages[-2]
-    if (
-        not isinstance(control, dict)
-        or control.get("role") != "user"
-        or not isinstance(control.get("content"), str)
-        or not control["content"].startswith(SUMMARY_CONTROL_OPEN)
-        or not isinstance(flagged, dict)
-    ):
-        return retry_prompt
-    content = flagged.get("content")
-    if not isinstance(content, str):
-        return retry_prompt
-    redacted = redactor.redact(content) if redactor is not None else content
-    prefix_end = -1
-    if redactor is not None and redacted != content and redactor.replacement:
-        marker_start = redacted.find(redactor.replacement)
-        if marker_start >= 0:
-            prefix_end = marker_start + len(redactor.replacement)
-    if prefix_end < 0:
-        final_line = redacted.rfind("\n")
-        if final_line > 0:
-            prefix = redacted[:final_line]
-        else:
-            prefix = _cap_utf8(redacted, len(redacted.encode("utf-8")) // 2)
-    else:
-        prefix = redacted[:prefix_end]
-    flagged["content"] = prefix + _CONTENT_FLAGGED_RETRY_MARKER
     return retry_prompt
 
 
@@ -4456,22 +4407,8 @@ def _worker_situation_state(
     )
 
 
-def _situation_message(state: BranchState, config: AgentConfig) -> dict[str, str]:
-    frame = render_situation_frame(state, SITUATION_FRAME_LIMITS)
-    if config.redactor is not None:
-        frame = config.redactor.redact(frame)
-        lines = frame.rstrip("\n").splitlines()
-        payload_digest = _sha256_hex("\n".join(lines[1:-1]).encode("utf-8"))
-        lines[0], replacements = re.subn(
-            r'frame_sha256="[0-9a-f]{64}"',
-            f'frame_sha256="{payload_digest}"',
-            lines[0],
-            count=1,
-        )
-        if replacements != 1:
-            raise ValueError("redacted situation frame has an invalid digest header")
-        frame = "\n".join(lines) + "\n"
-    return {"role": "user", "content": frame}
+def _situation_message(state: BranchState) -> dict[str, str]:
+    return {"role": "user", "content": render_situation_frame(state, SITUATION_FRAME_LIMITS)}
 
 
 def _situation_frame_provenance(state: BranchState, frame: str) -> dict[str, Any]:
@@ -4563,7 +4500,9 @@ async def _emit_tool_event(
         "task_id": config.task_id,
         "generation": config.generation,
         "tool": name,
-        "cmd": _safe_cmd(name, args),
+        "cmd": (config.redactor or _checkpoint_redactor(config.provider_env_keys)).redact_escaped(
+            _safe_cmd(name, args)
+        ),
         "turn": turn,
         "batch_index": batch_index,
         "ok": bool(tool_result.ok),
@@ -5007,6 +4946,11 @@ async def _emit_usage_event(
         payload["epoch"] = epoch
     if fork_of is not None:
         payload["fork_of"] = fork_of
+    failure_reason = payload.get("failure_reason")
+    if isinstance(failure_reason, str):
+        payload["failure_reason"] = (
+            config.redactor or _checkpoint_redactor(config.provider_env_keys)
+        ).redact_escaped(failure_reason)
     await send(writer, payload)
 
 
@@ -5667,7 +5611,13 @@ async def _emit_context_epoch_advanced(
             "checkpoint_ref": checkpoint.checkpoint_ref,
             "cache_key": asdict(checkpoint.cache_key),
             "folded_from_epoch": folded_from_epoch,
-            "reason": reason,
+            "reason": (
+                (config.redactor or _checkpoint_redactor(config.provider_env_keys)).redact_escaped(
+                    reason
+                )
+                if isinstance(reason, str)
+                else reason
+            ),
         },
     )
 
@@ -5681,9 +5631,9 @@ async def _emit_compaction_failed(
     reason: str,
 ) -> None:
     safe_reason = _cap_utf8(reason, MAX_ENVELOPE_FIELD_CHARS)
-    if config.redactor is not None:
-        safe_reason = config.redactor.redact_escaped(safe_reason)
-        safe_reason = _cap_utf8(safe_reason, MAX_ENVELOPE_FIELD_CHARS)
+    redactor = config.redactor or _checkpoint_redactor(config.provider_env_keys)
+    safe_reason = redactor.redact_escaped(safe_reason)
+    safe_reason = _cap_utf8(safe_reason, MAX_ENVELOPE_FIELD_CHARS)
     await send(
         writer,
         {
@@ -5706,9 +5656,9 @@ async def _emit_compaction_deferred(
     reason: str,
 ) -> None:
     safe_reason = _cap_utf8(reason, MAX_ENVELOPE_FIELD_CHARS)
-    if config.redactor is not None:
-        safe_reason = config.redactor.redact_escaped(safe_reason)
-        safe_reason = _cap_utf8(safe_reason, MAX_ENVELOPE_FIELD_CHARS)
+    redactor = config.redactor or _checkpoint_redactor(config.provider_env_keys)
+    safe_reason = redactor.redact_escaped(safe_reason)
+    safe_reason = _cap_utf8(safe_reason, MAX_ENVELOPE_FIELD_CHARS)
     await send(
         writer,
         {
@@ -6896,9 +6846,6 @@ async def _bound_context_continuation(
                     return False, _WallPause(turn), continuation_state()
                 content_flagged = _is_content_flagged(exc)
                 if content_flagged and summary_attempt == 0:
-                    summary_prompt = _transform_content_flagged_summary_prompt(
-                        summary_prompt, config.redactor
-                    )
                     continue
                 if content_flagged:
                     raise ContextForkError("summary flagged by provider content filter") from exc
@@ -7017,7 +6964,7 @@ async def _bound_context_continuation(
                 # expose raw exception text or rejected model content.
                 reason = summary_contract_reason(exc)
                 redactor = config.redactor or _checkpoint_redactor(config.provider_env_keys)
-                reason = _bounded_text(redactor.redact(reason), 256)
+                safe_reason = _bounded_text(redactor.redact(reason), 256)
                 if writer is not None:
                     await send(
                         writer,
@@ -7026,7 +6973,7 @@ async def _bound_context_continuation(
                             "task_id": config.task_id,
                             "generation": config.generation,
                             "message": f"summary_contract_failure: attempt={summary_attempt + 1}; "
-                            f"{reason}",
+                            f"{safe_reason}",
                         },
                     )
                 if time.monotonic() >= wall_deadline:
@@ -7038,7 +6985,7 @@ async def _bound_context_continuation(
                 if summary_attempt == 0:
                     summary_prompt = _correct_summary_contract_prompt(summary_prompt, reason)
                     continue
-                deferred_reason = reason
+                deferred_reason = safe_reason
                 break
         if time.monotonic() >= wall_deadline:
             raise ContextForkError("wall hard deadline exceeded during summary flush")
@@ -7233,7 +7180,9 @@ async def _bound_context_continuation(
 
     # Publish only after durable checkpoint creation. Prior summary bytes
     # are shared verbatim; the raw tail disappears from the active prompt.
-    base_messages = tuple(copy.deepcopy(checkpoint.full_messages))
+    # Continue with the live raw trunk held in memory. The checkpoint object
+    # and its cache descriptor remain the validated, redacted persisted view.
+    base_messages = tuple(copy.deepcopy(new_trunk))
     context_continuation = []
     current_epoch_checkpoint = checkpoint
     epoch_count = checkpoint.epoch
@@ -7795,7 +7744,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     "request_id": run_request_id,
                     "task_id": config.task_id,
                     "generation": config.generation,
-                    "reason": fork_skip,
+                    "reason": redactor.redact_escaped(fork_skip),
                 },
             )
 
@@ -7847,7 +7796,9 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         "request_id": run_request_id,
                         "task_id": config.task_id,
                         "generation": config.generation,
-                        "reason": f"semantic summary reuse failed: {exc}",
+                        "reason": redactor.redact_escaped(
+                            f"semantic summary reuse failed: {exc}"
+                        ),
                     },
                 )
 
@@ -8139,7 +8090,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 context_continuation=context_continuation,
                 wall_deadline=wall_deadline,
             )
-            situation_frame = _situation_message(situation_state, config)["content"]
+            situation_frame = _situation_message(situation_state)["content"]
             situation_provenance = _situation_frame_provenance(
                 situation_state, situation_frame
             )
@@ -8494,7 +8445,9 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             "task_id": config.task_id,
                             "generation": config.generation,
                             "turn": turn,
-                            "error": _cap_utf8(str(exc), MAX_ENVELOPE_FIELD_CHARS),
+                            "error": _cap_utf8(
+                                redactor.redact_escaped(str(exc)), MAX_ENVELOPE_FIELD_CHARS
+                            ),
                             "consecutive_invalid_actions": consecutive_invalid_actions,
                         },
                     )
@@ -10083,6 +10036,14 @@ async def _run_task(
     }:
         outcome["status"] = TaskStatus.CANCELLED.value
         outcome["failure_reason"] = "task cancelled before terminal result"
+    redactor = config.redactor or _checkpoint_redactor(config.provider_env_keys)
+    for field in ("diff", "failure_reason", "response", "summary"):
+        value = outcome.get(field)
+        if isinstance(value, str):
+            outcome[field] = redactor.redact_escaped(value)
+    terminal_action = outcome.get("terminal_action")
+    if isinstance(terminal_action, Mapping):
+        outcome["terminal_action"] = redactor.redact_mapping(terminal_action)
     return outcome
 
 
@@ -10262,7 +10223,7 @@ async def _await_on_shutdown(
         failure_reason = "task cancelled during worker shutdown"
         status = TaskStatus.CANCELLED.value
     except Exception as exc:
-        failure_reason = f"task failed during worker shutdown: {exc}"
+        failure_reason = f"task failed during worker shutdown: {exc.__class__.__name__}"
         status = TaskStatus.FAILED.value
     return {
         "request_id": request_id,
@@ -10653,7 +10614,7 @@ async def run(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> int
                 logger.info("steer: cancel requested")
                 _request_stop(stop)
             else:
-                logger.info("steer (v2.1 hook; continuing): %s", json.dumps(payload)[:200])
+                logger.info("steer (v2.1 hook; continuing)")
         elif mtype == "cancel":
             logger.info("cancel: aborting current task")
             await _send_ok(writer, msg, task_id, generation)

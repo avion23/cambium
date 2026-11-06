@@ -656,7 +656,7 @@ def _write_spill(
 
 def _shell_output(
     stdout: Any, stderr: Any, ctx: ToolContext, output_limit: int = SHELL_OUTPUT_MAX_BYTES
-) -> tuple[str, str | None, str | None, int | None]:
+) -> tuple[str, str, str | None, str | None, int | None]:
     stdout.seek(0, os.SEEK_END)
     stdout_size = stdout.tell()
     stderr.seek(0, os.SEEK_END)
@@ -671,53 +671,42 @@ def _shell_output(
     # credential may cross pipe reads, stream joins, or projection boundaries.
     raw = _read_logical_slice(stdout, stdout_size, separator, stderr, stderr_size, 0, total)
     safe = ctx.redactor.redact_escaped(raw.decode("utf-8", errors="replace")).encode("utf-8")
-    stdout = io.BytesIO(safe)
-    stderr = io.BytesIO()
-    stdout_size, stderr_size, separator = len(safe), 0, b""
-    total = len(safe)
-    if total <= output_limit:
+
+    output_ref: str | None = None
+    output_sha256: str | None = None
+    output_bytes: int | None = None
+    if len(raw) > output_limit or len(safe) > output_limit:
+        directory = _spill_directory(ctx)
+        spilled = _write_spill(io.BytesIO(safe), io.BytesIO(), b"", directory)
+        spill_path, output_sha256 = spilled if spilled is not None else (None, None)
+        output_ref = (
+            spill_path.relative_to(directory.parent.parent).as_posix()
+            if spill_path is not None
+            else None
+        )
+        output_bytes = len(safe) if output_ref is not None else None
+
+    def projection(data: bytes, *, redacted: bool) -> str:
+        if len(data) <= output_limit:
+            return data.decode("utf-8", errors="replace")
+        full_output = output_ref or "unavailable"
+        label = "redacted output" if redacted else "full redacted output"
+        marker = f"\n[... {len(data)} bytes truncated, {label}: {full_output} ...]\n"
+        head = data[:SHELL_OUTPUT_HEAD_BYTES]
+        tail = data[max(0, len(data) - SHELL_OUTPUT_TAIL_BYTES) :]
         return (
-            _read_logical_slice(
-                stdout, stdout_size, separator, stderr, stderr_size, 0, total
-            ).decode("utf-8", errors="replace"),
-            None,
-            None,
-            None,
+            head.decode("utf-8", errors="replace")
+            + marker
+            + tail.decode("utf-8", errors="replace")
         )
 
-    directory = _spill_directory(ctx)
-    spilled = _write_spill(stdout, stderr, separator, directory)
-    spill_path, output_sha256 = spilled if spilled is not None else (None, None)
-    output_ref = (
-        spill_path.relative_to(directory.parent.parent).as_posix()
-        if spill_path is not None
-        else None
+    return (
+        projection(raw, redacted=False),
+        projection(safe, redacted=True),
+        output_ref,
+        output_sha256,
+        output_bytes,
     )
-    full_output = output_ref or "unavailable"
-    head = _read_logical_slice(
-        stdout,
-        stdout_size,
-        separator,
-        stderr,
-        stderr_size,
-        0,
-        SHELL_OUTPUT_HEAD_BYTES,
-    )
-    tail_start = max(0, total - SHELL_OUTPUT_TAIL_BYTES)
-    tail = _read_logical_slice(
-        stdout,
-        stdout_size,
-        separator,
-        stderr,
-        stderr_size,
-        tail_start,
-        SHELL_OUTPUT_TAIL_BYTES,
-    )
-    marker = f"\n[... {total} bytes truncated, full output: {full_output} ...]\n"
-    projection = (
-        head.decode("utf-8", errors="replace") + marker + tail.decode("utf-8", errors="replace")
-    )
-    return projection, output_ref, output_sha256, total if output_ref is not None else None
 
 
 async def _run_shell_process(
@@ -781,11 +770,13 @@ async def _run_shell_process(
             await _bounded_process_drain(completion)
             stdout.flush()
             stderr.flush()
-            output, output_ref, output_sha256, output_bytes = _shell_output(
+            output, safe_output, output_ref, output_sha256, output_bytes = _shell_output(
                 stdout, stderr, ctx, output_limit
             )
             await _notify_progress(
-                ctx.progress, "stdout", output.encode("utf-8")[-_PROCESS_PROGRESS_MAX_BYTES:]
+                ctx.progress,
+                "stdout",
+                safe_output.encode("utf-8")[-_PROCESS_PROGRESS_MAX_BYTES:],
             )
             if isinstance(exc, asyncio.CancelledError):
                 raise
@@ -800,11 +791,13 @@ async def _run_shell_process(
 
         stdout.flush()
         stderr.flush()
-        output, output_ref, output_sha256, output_bytes = _shell_output(
+        output, safe_output, output_ref, output_sha256, output_bytes = _shell_output(
             stdout, stderr, ctx, output_limit
         )
         await _notify_progress(
-            ctx.progress, "stdout", output.encode("utf-8")[-_PROCESS_PROGRESS_MAX_BYTES:]
+            ctx.progress,
+            "stdout",
+            safe_output.encode("utf-8")[-_PROCESS_PROGRESS_MAX_BYTES:],
         )
         returncode = process.returncode
         if returncode is None:  # the process has exited; None would mean still running
@@ -1189,7 +1182,8 @@ async def _inspect_state(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
     if not session_dir:
         raise _ToolFailure("state inspection requires a supervised session")
     task_id = args.get("task_id") or os.environ.get("CAMBIUM_TASK_ID")
-    return _Outcome(True, await asyncio.to_thread(state_text, session_dir, task_id))
+    output = await asyncio.to_thread(state_text, session_dir, task_id)
+    return _Outcome(True, ctx.redactor.redact_escaped(output))
 
 
 async def _delegate(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
