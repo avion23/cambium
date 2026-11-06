@@ -226,6 +226,11 @@ MAX_CONSECUTIVE_INVALID_ACTIONS = 3
 MAX_PROGRESS_CONTENT_HASHES = 8
 MAX_PROGRESS_CONTENT_BYTES = 256 * 1024
 _READ_RESULT_HEADER_RE = re.compile(r"(?m)^--- [^\r\n]* ---\r?\n")
+_READ_WINDOW_RE = re.compile(
+    r"^showing lines (?P<start>[0-9]+)-(?P<end>[0-9]+) of "
+    r"(?P<at_least>at least )?(?P<total>[0-9]+)(?: lines?)?\r?\n"
+)
+_EMPTY_READ_WINDOW_RE = re.compile(r"^showing no lines from [0-9]+; file has 0 lines?\r?\n$")
 # ``branch_history`` and ``inspect_state`` include a projection of the
 # worker's own event bookkeeping.  Keep the projection useful for progress
 # detection, but do not let counters and the latest evidence query itself
@@ -337,9 +342,9 @@ FINAL_SYNTHESIS_DIRECTIVE = (
     "objective_met=false when the task is incomplete."
 )
 REPEATED_EVIDENCE_DIRECTIVE = (
-    "The last read exactly repeated an earlier evidence query and returned the same evidence. "
-    "If the visible evidence already satisfies the task, return finish now. Otherwise take one "
-    "action that can add new evidence; do not reopen an already-seen record again."
+    "The completed read matched a prior successful result for the same evidence scope. "
+    "If that earlier result is still visible and covers the task, return finish now. Otherwise "
+    "read only the missing or changed context; do not reopen unchanged evidence."
 )
 
 
@@ -3879,6 +3884,13 @@ def _progress_content_hash(
     return hashlib.sha256(len(encoded).to_bytes(8, "big") + bounded).hexdigest()
 
 
+def _exact_progress_content_hash(content: str) -> str:
+    """Hash file bytes without stripping source lines that resemble tool headers."""
+    encoded = content.encode("utf-8")
+    bounded = encoded[:MAX_PROGRESS_CONTENT_BYTES]
+    return hashlib.sha256(len(encoded).to_bytes(8, "big") + bounded).hexdigest()
+
+
 class _ProgressDetector:
     """Detect repeated/empty output without treating tool use as progress."""
 
@@ -3886,11 +3898,14 @@ class _ProgressDetector:
         "max_no_progress_actions",
         "progress_window",
         "_recent_signatures",
+        "_recent_non_read_signatures",
         "_recent_content_hashes",
         "_recent_read_pairs",
         "_branch_snapshots",
         "_inspect_snapshots",
         "_bookkeeping_read_count",
+        "repeated_evidence",
+        "_repeat_warning_sent",
         "no_progress_actions",
     )
 
@@ -3900,6 +3915,7 @@ class _ProgressDetector:
         self.max_no_progress_actions = max_no_progress_actions
         self.progress_window = progress_window
         self._recent_signatures: deque[str] = deque(maxlen=progress_window)
+        self._recent_non_read_signatures: deque[str] = deque(maxlen=MAX_PROGRESS_CONTENT_HASHES)
         self._recent_content_hashes: deque[str] = deque(maxlen=MAX_PROGRESS_CONTENT_HASHES)
         self._recent_read_pairs: deque[tuple[str, str]] = deque(maxlen=MAX_PROGRESS_CONTENT_HASHES)
         self._branch_snapshots: dict[
@@ -3912,6 +3928,8 @@ class _ProgressDetector:
         ] = {}
         self._inspect_snapshots: dict[str, tuple[str, str, str, str]] = {}
         self._bookkeeping_read_count = 0
+        self.repeated_evidence = False
+        self._repeat_warning_sent = False
         self.no_progress_actions = 0
 
     def _remember_branch_snapshot(
@@ -4021,35 +4039,150 @@ class _ProgressDetector:
         bounded = encoded[:MAX_PROGRESS_CONTENT_BYTES]
         return hashlib.sha256(len(encoded).to_bytes(8, "big") + bounded).hexdigest()
 
+    def _read_call_identity(
+        self, call: Mapping[str, Any], result_content: str
+    ) -> tuple[str, str]:
+        """Identify one successful evidence call by effective scope and result."""
+        name = call.get("name")
+        arguments = call.get("arguments")
+        identity: Mapping[str, Any] = call
+        hash_content = result_content
+
+        if (
+            name == "read_batch"
+            and isinstance(arguments, Mapping)
+            and isinstance(arguments.get("paths"), list)
+            and len(arguments["paths"]) == 1
+            and isinstance(arguments["paths"][0], str)
+        ):
+            path = arguments["paths"][0]
+            prefix = f"--- {path} ---\n"
+            if result_content.startswith(prefix):
+                body = result_content[len(prefix) :]
+                coverage: Mapping[str, Any] | str
+                window = _READ_WINDOW_RE.match(body) if (
+                    "offset" in arguments or "limit" in arguments
+                ) else None
+                if window is not None:
+                    start = int(window.group("start"))
+                    end = int(window.group("end"))
+                    total = int(window.group("total"))
+                    content = body[window.end() :]
+                    complete = (
+                        start == 1
+                        and end == total
+                        and window.group("at_least") is None
+                        and "... [file truncated]" not in content
+                        and "... [output truncated]" not in content
+                    )
+                    if complete:
+                        coverage = "complete"
+                        hash_content = content
+                    else:
+                        coverage = {
+                            "start": start,
+                            "end": end,
+                            "total": total,
+                            "at_least": window.group("at_least") is not None,
+                        }
+                        hash_content = content
+                elif (
+                    "offset" in arguments or "limit" in arguments
+                ) and _EMPTY_READ_WINDOW_RE.fullmatch(body):
+                    coverage = "complete"
+                    hash_content = ""
+                elif "offset" not in arguments and "limit" not in arguments:
+                    complete = (
+                        "... [file truncated]" not in body
+                        and "... [output truncated]" not in body
+                    )
+                    coverage = "complete" if complete else "unresolved-full-read"
+                    hash_content = body
+                else:
+                    coverage = {
+                        "offset": arguments.get("offset"),
+                        "limit": arguments.get("limit"),
+                    }
+                    hash_content = body
+                identity = {
+                    "name": "read_batch",
+                    "path": path,
+                    "coverage": coverage,
+                }
+
+        signature = _progress_signature(None, {"type": "tool_call", "calls": [identity]})
+        if name == "read_batch":
+            result_hash = _exact_progress_content_hash(hash_content)
+        else:
+            result_hash = self._read_result_hash(signature, result_content, (call,))
+        return signature, result_hash
+
+    def _remember_read_result(
+        self, call: Mapping[str, Any], result_content: str
+    ) -> bool:
+        signature, result_hash = self._read_call_identity(call, result_content)
+        pair = (signature, result_hash)
+        repeated = pair in self._recent_read_pairs
+        self._recent_content_hashes.append(result_hash)
+        self._recent_read_pairs.append(pair)
+        return not repeated
+
+    def clear_read_evidence(self) -> None:
+        """Forget evidence no longer present in the active raw context."""
+        self._recent_content_hashes.clear()
+        self._recent_read_pairs.clear()
+        self._branch_snapshots.clear()
+        self._inspect_snapshots.clear()
+        self._bookkeeping_read_count = 0
+        self.repeated_evidence = False
+        self._repeat_warning_sent = False
+
     def observe(
         self,
         content: str | None = None,
         action: Mapping[str, Any] | None = None,
-        result_content: str | None = None,
+        tool_results: Sequence[tuple[Mapping[str, Any], bool, str]] | None = None,
     ) -> bool:
         """Record one assistant result and return whether the loop is stalled."""
         signature = _progress_signature(content, action)
-        repeated_read_pair = False
         tool_calls: list[dict[str, Any]] = []
         if isinstance(action, Mapping) and action.get("type") == "tool_call":
             try:
                 tool_calls = _normalize_tool_calls(action)
             except ValueError:
                 tool_calls = []
-        result_hash: str | None = None
-        if (
-            tool_calls
-            and all(_is_evidence_read_call(call) for call in tool_calls)
-            and isinstance(result_content, str)
-        ):
-            result_hash = self._read_result_hash(signature, result_content, tool_calls)
-            repeated_read_pair = (signature, result_hash) in self._recent_read_pairs
-            self._recent_content_hashes.append(result_hash)
-            self._recent_read_pairs.append((signature, result_hash))
-        signature_novel = bool(signature) and signature not in self._recent_signatures
-        # A read-only action is novel when either its evidence query or its
-        # bounded result changed. Exact repeats of both remain non-novel.
-        novel = not repeated_read_pair if result_hash is not None else signature_novel
+
+        if tool_calls:
+            evidence_novel = False
+            non_read_novel = False
+            repeated_evidence = False
+            for call, ok, result_content in tool_results or ():
+                name = call.get("name")
+                if name in _EDIT_TOOL_NAMES and ok:
+                    self.clear_read_evidence()
+                    evidence_novel = False
+                    repeated_evidence = False
+                if _is_evidence_read_call(call):
+                    if ok:
+                        read_novel = self._remember_read_result(call, result_content)
+                        evidence_novel = read_novel or evidence_novel
+                        if read_novel:
+                            self._repeat_warning_sent = False
+                        elif not self._repeat_warning_sent:
+                            repeated_evidence = True
+                            self._repeat_warning_sent = True
+                    continue
+                call_signature = _progress_signature(
+                    None, {"type": "tool_call", "calls": [call]}
+                )
+                if call_signature not in self._recent_non_read_signatures:
+                    non_read_novel = True
+                self._recent_non_read_signatures.append(call_signature)
+            self.repeated_evidence = repeated_evidence
+            novel = evidence_novel or non_read_novel
+        else:
+            self.repeated_evidence = False
+            novel = bool(signature) and signature not in self._recent_signatures
         self.no_progress_actions = 0 if novel else self.no_progress_actions + 1
         self._recent_signatures.append(signature)
         return (
@@ -4058,79 +4191,61 @@ class _ProgressDetector:
         )
 
     def restore(self, messages: Sequence[Mapping[str, Any]]) -> None:
-        """Seed recent action and read-evidence identities from a checkpoint."""
-        pending_read_results = 0
-        pending_read_expected = 0
-        pending_read_bodies: list[str] = []
-        pending_read_signature: str | None = None
-        pending_read_calls: tuple[Mapping[str, Any], ...] = ()
-        for message in messages:
-            if message.get("role") == "user" and pending_read_results:
-                content = message.get("content")
-                if not isinstance(content, str):
-                    continue
-                header, separator, result = content.partition("\n")
-                if not header.startswith("tool "):
-                    continue
-                pending_read_bodies.append(result if separator else "")
-                pending_read_results -= 1
-                if pending_read_results == 0:
-                    if len(pending_read_bodies) == pending_read_expected:
-                        result_hash = self._read_result_hash(
-                            pending_read_signature or "",
-                            "\n".join(pending_read_bodies),
-                            pending_read_calls,
-                        )
-                        self._recent_content_hashes.append(result_hash)
-                        if pending_read_signature is not None:
-                            self._recent_read_pairs.append((pending_read_signature, result_hash))
-                    pending_read_expected = 0
-                    pending_read_bodies = []
-                    pending_read_signature = None
-                    pending_read_calls = ()
-                continue
+        """Seed per-call evidence identities present in a checkpoint transcript."""
+        self.clear_read_evidence()
+        self._recent_signatures.clear()
+        self._recent_non_read_signatures.clear()
+        self.no_progress_actions = 0
+        self._repeat_warning_sent = any(
+            message.get("role") == "user"
+            and message.get("content") == REPEATED_EVIDENCE_DIRECTIVE
+            for message in messages
+        )
+        for index, message in enumerate(messages):
             if message.get("role") != "assistant":
                 continue
             content = message.get("content")
             if not isinstance(content, str):
-                pending_read_results = 0
-                pending_read_expected = 0
-                pending_read_bodies = []
-                pending_read_signature = None
-                pending_read_calls = ()
                 continue
             try:
                 action = _parse_agent_action(content)
             except ValueError:
                 signature = _progress_signature(content)
-                pending_read_results = 0
-                pending_read_expected = 0
-                pending_read_bodies = []
-                pending_read_signature = None
-                pending_read_calls = ()
+                tool_calls: list[dict[str, Any]] = []
             else:
                 signature = _progress_signature(None, action=action)
                 try:
                     tool_calls = _normalize_tool_calls(action)
                 except ValueError:
-                    pending_read_results = 0
-                    pending_read_expected = 0
-                    pending_read_bodies = []
-                    pending_read_signature = None
-                    pending_read_calls = ()
-                else:
-                    pending_read_results = (
-                        len(tool_calls)
-                        if action.get("type") == "tool_call"
-                        and all(_is_evidence_read_call(call) for call in tool_calls)
-                        else 0
-                    )
-                    pending_read_expected = pending_read_results
-                    pending_read_bodies = []
-                    pending_read_signature = signature if pending_read_results else None
-                    pending_read_calls = tuple(tool_calls) if pending_read_results else ()
+                    tool_calls = []
             if signature:
                 self._recent_signatures.append(signature)
+            if not tool_calls or action.get("type") != "tool_call":
+                continue
+
+            result_index = index + 1
+            for call in tool_calls:
+                if result_index >= len(messages):
+                    break
+                observation = messages[result_index]
+                observation_content = observation.get("content")
+                match = (
+                    _OBSERVATION_HEADER_RE.match(observation_content)
+                    if observation.get("role") == "user" and isinstance(observation_content, str)
+                    else None
+                )
+                if match is None or match.group("name") != call.get("name"):
+                    break
+                result_index += 1
+                result_content = observation_content[match.end() :]
+                if _is_evidence_read_call(call):
+                    if match.group("ok") == "True":
+                        self._remember_read_result(call, result_content)
+                    continue
+                call_signature = _progress_signature(
+                    None, {"type": "tool_call", "calls": [call]}
+                )
+                self._recent_non_read_signatures.append(call_signature)
 
 
 def _context_state_message(
@@ -6461,9 +6576,9 @@ def _observe_progress(
     progress_detector: _ProgressDetector,
     content: str | None = None,
     action: Mapping[str, Any] | None = None,
-    result_content: str | None = None,
+    tool_results: Sequence[tuple[Mapping[str, Any], bool, str]] | None = None,
 ) -> bool:
-    return progress_detector.observe(content, action, result_content)
+    return progress_detector.observe(content, action, tool_results)
 
 
 def _no_progress_failure(
@@ -7906,7 +8021,12 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 )
             _require_generation(worktree, config.generation)
             if base_messages is None:
-                transcript = _summarize_transcript(transcript, config.max_transcript_chars)
+                bounded_transcript = _summarize_transcript(
+                    transcript, config.max_transcript_chars
+                )
+                if bounded_transcript != transcript:
+                    progress_detector.clear_read_evidence()
+                transcript = bounded_transcript
             else:
                 if finalized:
                     context_continuation, transcript = _drop_finalization_directive(
@@ -7978,6 +8098,8 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         last_turn_checkpoint=last_turn_checkpoint,
                         transcript=transcript,
                     )
+                    if _folded:
+                        progress_detector.clear_read_evidence()
                     if isinstance(compaction_failure, _CompactionPause):
                         return _loop_result(
                             {
@@ -8487,10 +8609,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
             # Budget pressure is advice, not a finish-only tool gate. The
             # bounded loop and wall/token limits still own termination.
             tool_calls = action["calls"] if action["type"] == "tool_call" else []
-            read_action = bool(tool_calls) and all(
-                _is_evidence_read_call(call) for call in tool_calls
-            )
-            if not read_action:
+            if action["type"] != "tool_call":
                 stalled = _observe_progress(progress_detector, action=action)
                 no_progress_actions = progress_detector.no_progress_actions
                 outcome["no_progress_actions"] = no_progress_actions
@@ -8662,11 +8781,36 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         transcript = _sync_context_transcript(
                             base_messages, context_continuation, transcript
                         )
+                    if any(not _is_evidence_read_call(call) for call in tool_calls):
+                        stalled = _observe_progress(
+                            progress_detector,
+                            action=action,
+                            tool_results=[
+                                (
+                                    call,
+                                    False,
+                                    denial or "not executed: batch contained a denied action",
+                                )
+                                for call, denial in zip(tool_calls, denials, strict=True)
+                            ],
+                        )
+                        no_progress_actions = progress_detector.no_progress_actions
+                        outcome["no_progress_actions"] = no_progress_actions
+                        if stalled and not _finalization_due(
+                            turn, finalized, budget_new_tokens, soft_cap, config
+                        ):
+                            return _no_progress_failure(
+                                outcome,
+                                no_progress_actions,
+                                turn,
+                                cumulative_usage,
+                                transcript,
+                            )
                     (
                         base_messages,
                         context_continuation,
                         transcript,
-                    ) = await _maybe_restore_turn_context(
+                ) = await _maybe_restore_turn_context(
                         turn_checkpoint_resumed=turn_checkpoint_resumed,
                         compaction_deferred=compaction_deferred,
                         base_messages=base_messages,
@@ -8922,14 +9066,16 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         batch_index=batch_index,
                     )
                 batch_messages = [action_message]
-                result_contents: list[str] = []
+                progress_tool_results: list[tuple[Mapping[str, Any], bool, str]] = []
                 for name, _arguments, tool_result in batch_results:
                     result_content = (
                         tool_result.output
                         if tool_result.ok
                         else (tool_result.error or tool_result.output or "")
                     )
-                    result_contents.append(result_content)
+                    progress_tool_results.append(
+                        ({"name": name, "arguments": _arguments}, tool_result.ok, result_content)
+                    )
                     observation = {"role": "user", "content": _tool_observation(name, tool_result)}
                     batch_messages.append(observation)
                 if batch_cancelled:
@@ -8956,18 +9102,17 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     transcript = _sync_context_transcript(
                         base_messages, context_continuation, transcript
                     )
-                read_stall_pending = False
-                if read_action:
-                    stalled = _observe_progress(
-                        progress_detector,
-                        action=action,
-                        result_content="\n".join(result_contents),
-                    )
-                    no_progress_actions = progress_detector.no_progress_actions
-                    outcome["no_progress_actions"] = no_progress_actions
-                    read_stall_pending = stalled and not _finalization_due(
-                        turn, finalized, budget_new_tokens, soft_cap, config
-                    )
+                tool_stall_pending = False
+                stalled = _observe_progress(
+                    progress_detector,
+                    action=action,
+                    tool_results=progress_tool_results,
+                )
+                no_progress_actions = progress_detector.no_progress_actions
+                outcome["no_progress_actions"] = no_progress_actions
+                tool_stall_pending = stalled and not _finalization_due(
+                    turn, finalized, budget_new_tokens, soft_cap, config
+                )
                 base_messages, context_continuation, transcript = await _maybe_restore_turn_context(
                     turn_checkpoint_resumed=turn_checkpoint_resumed,
                     compaction_deferred=compaction_deferred,
@@ -8979,9 +9124,10 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     model_identity=model_identity,
                 )
                 if (
-                    read_action
-                    and no_progress_actions == 1
-                    and not _finalization_due(turn, finalized, budget_new_tokens, soft_cap, config)
+                    progress_detector.repeated_evidence
+                    and not _finalization_due(
+                        turn, finalized, budget_new_tokens, soft_cap, config
+                    )
                 ):
                     context_continuation, transcript = _append_context_message(
                         {"role": "user", "content": REPEATED_EVIDENCE_DIRECTIVE},
@@ -9093,7 +9239,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         cumulative_usage,
                         transcript,
                     )
-                if read_stall_pending:
+                if tool_stall_pending:
                     return _no_progress_failure(
                         outcome, no_progress_actions, turn, cumulative_usage, transcript
                     )
@@ -9174,6 +9320,8 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             last_turn_checkpoint=last_turn_checkpoint,
                             transcript=transcript,
                         )
+                        if _folded:
+                            progress_detector.clear_read_evidence()
                         if config.max_tokens > 0 and budget_new_tokens >= config.max_tokens:
                             paused = await suspended_budget_checkpoint("token_budget", turn)
                             if paused is not None:
