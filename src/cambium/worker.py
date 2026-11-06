@@ -3530,31 +3530,138 @@ def _persistence(config: AgentConfig) -> PersistenceProjection:
     return config.persistence
 
 
-def _project_prose_values(value: Any, projection: PersistenceProjection) -> Any:
+def _map_prose_values(value: Any, transform: Callable[[str], str]) -> Any:
     """Project data leaves, never JSON field names or container structure."""
     if isinstance(value, str):
-        return projection.redact_text(value)
+        return transform(value)
     if isinstance(value, list):
-        return [_project_prose_values(item, projection) for item in value]
+        return [_map_prose_values(item, transform) for item in value]
     if isinstance(value, dict):
-        return {key: _project_prose_values(item, projection) for key, item in value.items()}
+        return {key: _map_prose_values(item, transform) for key, item in value.items()}
     return value
 
 
-def _project_action(action: Mapping[str, Any], projection: PersistenceProjection) -> dict[str, Any]:
-    structural = {"type", "name", "child_task_id", "task_id", "parent_task_id", "context_mode",
-                  "placement", "provider", "model", "tier", "checkpoint_ref"}
-    result = {}
-    for key, value in action.items():
-        if key in structural:
-            result[key] = value
-        elif key == "calls" and isinstance(value, list):
-            result[key] = [_project_action(call, projection) for call in value]
-        elif key == "arguments" and action.get("name") == "delegate" and isinstance(value, dict):
-            result[key] = _project_action(value, projection)
-        else:
-            result[key] = _project_prose_values(value, projection)
+def _map_action_prose(
+    action: Mapping[str, Any], transform: Callable[[str], str],
+) -> dict[str, Any]:
+    """Visit current action body fields, not routing policy or reference fields.
+
+    In particular, delegate.spec is not arbitrary prose: only its task is a
+    body. Its nested requirements, model/provider lists and policy are controls.
+    The same walker is used for masking and fitting, so neither can corrupt IDs.
+    """
+    result = copy.deepcopy(dict(action))
+    if isinstance(result.get("summary"), str):
+        result["summary"] = transform(result["summary"])
+    if isinstance(result.get("calls"), list):
+        result["calls"] = [_map_action_prose(call, transform) for call in result["calls"]]
+    arguments = result.get("arguments")
+    if not isinstance(arguments, dict):
+        return result
+    name = result.get("name")
+    prose_fields = {
+        "write_file": ("content",), "edit_file": ("old_string", "new_string"),
+        "run_shell": ("cmd",), "git_op": ("args",), "repo_query": ("query",),
+    }
+    for field in prose_fields.get(name, ()):
+        if field in arguments:
+            arguments[field] = _map_prose_values(arguments[field], transform)
+    if name == "delegate" and isinstance(arguments.get("spec"), dict):
+        spec = arguments["spec"]
+        if isinstance(spec.get("task"), str):
+            spec["task"] = transform(spec["task"])
     return result
+
+
+def _project_action(action: Mapping[str, Any], projection: PersistenceProjection) -> dict[str, Any]:
+    # Retain the established full-secret policy, including otherwise opaque
+    # argument data. Only the cut-derived policy is restricted to prose leaves.
+    safe = cast(dict[str, Any], projection.redactor.redact_mapping(dict(action)))
+    return _map_action_prose(safe, projection.redact_text)
+
+
+def _map_envelope_prose(content: str, transform: Callable[[str], str]) -> str:
+    """Project the existing parent/child text renderers without touching refs."""
+    structural_prefixes = (
+        "status: ", "parent status: ", "parent: ", "commits: ", "parent commits: ",
+        "files changed: ", "parent files changed: ",
+    )
+    structural_lines = {
+        "Child task result:", "Parent task context:",
+        "<cambium-parent-context>", "</cambium-parent-context>",
+    }
+    rows = []
+    for row in content.splitlines(keepends=True):
+        text = row.removesuffix("\n")
+        if text in structural_lines or row.startswith(structural_prefixes):
+            rows.append(row)
+            continue
+        prefix = next((p for p in ("summary: ", "parent summary: ", "Child task: ")
+                       if row.startswith(p)), "")
+        rows.append(prefix + transform(text[len(prefix):]) + ("\n" if row.endswith("\n") else ""))
+    return "".join(rows)
+
+
+def _fit_checkpoint_message(message: dict[str, Any]) -> dict[str, Any]:
+    """Fit only durable prose, then enforce the reader's exact message contract."""
+    content = message["content"]
+    limit = MAX_OBSERVATION_BYTES
+    action = None
+    if message.get("role") == "assistant":
+        try:
+            decoded = json.loads(content)
+        except (ValueError, RecursionError):
+            decoded = None
+        if isinstance(decoded, dict):
+            action = decoded
+            if action.get("type") == "tool_call" or "calls" in action or "name" in action:
+                limit = min(limit, MAX_ACTION_CONTENT_BYTES)
+    if len(content.encode("utf-8")) <= limit:
+        return _context_message(message, "projected message")
+    # Existing live observation caps append this marker outside their source
+    # byte budget. Keep that already-valid representation byte-identical.
+    if _OBSERVATION_HEADER_RE.match(content) and content.endswith("\n... [truncated]"):
+        if len(content.encode("utf-8")) <= limit + len(b"\n... [truncated]"):
+            return _context_message(message, "projected message")
+    marker = "…[truncated]"
+
+    def render(text_limit: int) -> str:
+        def bound(text: str) -> str:
+            if len(text.encode("utf-8")) <= text_limit:
+                return text
+            return _cap_utf8(text, text_limit - len(marker.encode("utf-8"))) + marker
+
+        if action is not None:
+            return json.dumps(_map_action_prose(action, bound), ensure_ascii=False,
+                              separators=(",", ":"))
+        if match := _OBSERVATION_HEADER_RE.match(content):
+            return match[0] + bound(content[match.end():])
+        if content.startswith("<cambium-task>\nTask: ") and content.endswith("\n</cambium-task>"):
+            return _task_message(bound(
+                content[len("<cambium-task>\nTask: "):-len("\n</cambium-task>")]
+            ))["content"]
+        if content.startswith(
+            ("Child task result:\n", "Child task: ", "<cambium-parent-context>\n")
+        ):
+            return _map_envelope_prose(content, bound)
+        # Summaries and other structured wrappers have their own bounded
+        # renderers. Never make them fit by slicing their keys or closing tags.
+        if content.startswith("<cambium-"):
+            raise ContextForkError("projected structured message exceeds its rendered byte cap")
+        return bound(content)
+
+    low, high = len(marker.encode("utf-8")), limit
+    fitted = render(low)
+    if len(fitted.encode("utf-8")) > limit:
+        raise ContextForkError("projected message controls exceed the field cap")
+    while low <= high:
+        middle = (low + high) // 2
+        candidate = render(middle)
+        if len(candidate.encode("utf-8")) <= limit:
+            fitted, low = candidate, middle + 1
+        else:
+            high = middle - 1
+    return _context_message({**message, "content": fitted}, "projected message")
 
 
 def _safe_checkpoint_messages(
@@ -3620,16 +3727,15 @@ def _safe_checkpoint_messages(
                 + _ROLLING_CONTEXT_CLOSE
                 if safe_nested != nested else content
             )
-        elif content.startswith("<cambium-parent-context>\n"):
-            rows = content.splitlines(keepends=True)
-            copied["content"] = "".join(
-                "parent summary: " + projection.redact_text(row[len("parent summary: "):])
-                if row.startswith("parent summary: ") else projection.redactor.redact_escaped(row)
-                for row in rows
+        elif content.startswith(
+            ("Child task result:\n", "Child task: ", "<cambium-parent-context>\n")
+        ):
+            copied["content"] = _map_envelope_prose(
+                projection.redactor.redact_escaped(content), projection.redact_text
             )
         else:
             copied["content"] = projection.redact_text(content)
-        projected.append(copied)
+        projected.append(_fit_checkpoint_message(copied))
     return projected
 
 
@@ -5460,7 +5566,11 @@ def _write_checkpoint_file(
     if suspension_reason is not None:
         payload["suspension_reason"] = suspension_reason
     payload = cast(dict[str, Any], redactor.redact_mapping(payload))
-    _atomic_json_write(path, json.dumps(payload, sort_keys=True, indent=2))
+    payload["transcript"] = [_fit_checkpoint_message(message) for message in payload["transcript"]]
+    content = json.dumps(payload, sort_keys=True, indent=2)
+    if len(content.encode("utf-8")) > MAX_LINE_BYTES * 4:
+        raise ContextForkError("checkpoint exceeds the size cap")
+    _atomic_json_write(path, content)
     return path
 
 
@@ -5918,6 +6028,8 @@ def _write_epoch_checkpoint(
             )
         ),
     )
+    for field in ("provider_messages", "continuation_suffix"):
+        payload[field] = [_fit_checkpoint_message(message) for message in payload[field]]
     redacted = payload != asdict(replace(checkpoint, checkpoint_ref=placeholder_ref))
     if redacted:
         redacted_provider_messages = payload["provider_messages"]

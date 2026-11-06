@@ -25,6 +25,130 @@ from cambium.supervisor import _Runtime
 from cambium.tools import SHELL_OUTPUT_HEAD_BYTES, SHELL_OUTPUT_TAIL_BYTES
 
 
+def _cut_e_from_real_read(worktree, config):
+    from cambium import tools
+
+    secret = "e-SYNTHETIC-CUT-93827"
+    cut = tools.READ_BATCH_MAX_BYTES_PER_FILE - len(tools.READ_TRUNCATION_MARKER.encode())
+    (worktree / "source").write_text("x" * (cut - 1) + secret + "z" * 100)
+    result = asyncio.run(tools.run_tool(
+        "read_batch", {"paths": ["source"]}, tools.ToolContext(worktree, redactor=config.redactor)
+    ))
+    assert result.ok and result.fragments == {"e"}
+    worker._tool_observation("read_batch", result, config.persistence)
+    return secret
+
+
+@pytest.mark.parametrize("expanded", [False, True])
+def test_cut_literal_preserves_recursive_action_controls_and_child_references(tmp_path, expanded):
+    worktree = _make_worktree(tmp_path / "repo")
+    secret = "e-SYNTHETIC-CUT-93827"
+    config = _agent_config(worktree, redactor=Redactor(secret_values=[secret]),
+                           checkpoint_root=tmp_path / "checkpoints")
+    _cut_e_from_real_read(worktree, config)
+    spec = {"task": "inspect e and " + secret, "context_mode": "semantic", "placement": "spread",
+            "model_candidates": ["feature-model"], "authorized_providers": ["example-provider"],
+            "requirements": {"required_capabilities": ["code_editing"],
+                             "nested": {"model": "feature-model", "provider": "example-provider"}}}
+    if expanded:
+        spec["task"] += " e" * 4000
+    calls = [
+        {"name": "delegate", "arguments": {"child_task_id": "feature-e", "kind": "feature",
+                                            "spec": spec}},
+        {"name": "git_op", "arguments": {"op": "commit", "args": "e " + secret}},
+        {"name": "repo_query", "arguments": {"action": "references", "method": "definition",
+                                              "path": "feature-e.py", "query": "e " + secret}},
+        {"name": "branch_history", "arguments": {"action": "tool", "task_id": "feature-e",
+                                                  "ref": "tool:feature-e:1:1:0"}},
+        {"name": "inspect_state", "arguments": {"task_id": "feature-e"}},
+        {"name": "read_batch", "arguments": {"paths": ["feature-e.py"]}},
+        {"name": "write_file", "arguments": {"path": "feature-e.py", "content": "e " + secret}},
+    ]
+    action = worker._parse_agent_action(json.dumps({"type": "tool_call", "calls": calls}))
+    raw_action = worker._canonical_action_message(action)
+    child = worker._child_result_lines({"status": "succeeded", "summary": "e " + secret + (
+                                        " e" * 20000 if expanded else ""),
+                                        "commits": ["e" * 40], "files_changed": ["feature-e.py"]})
+    messages = [{"role": "system", "content": "system"}, raw_action,
+                {"role": "user", "content": child}]
+    checkpoint = worker._write_epoch_checkpoint(
+        config, turn=1, epoch=1, provider_messages=messages, continuation_suffix=messages[1:],
+        provider=None, model="feature-model", tools_sha256="e" * 64,
+    )
+    loaded = worker._load_epoch_checkpoint(config, checkpoint.checkpoint_ref, expect_task_id=True)
+    parsed = worker._parse_agent_action(loaded.provider_messages[1]["content"])
+    assert len(loaded.provider_messages[1]["content"].encode()) <= worker.MAX_ACTION_CONTENT_BYTES
+    if expanded:
+        assert parsed["calls"][0]["arguments"]["spec"]["task"].endswith("…[truncated]")
+    expected_ids = worker._resume_child_task_ids([*messages, *messages[1:]])
+    assert expected_ids == ["feature-e", "feature-e"]
+    assert worker._resume_child_task_ids(loaded.full_messages) == expected_ids
+    assert loaded.admitted_child_task_ids == expected_ids
+    for original, safe in zip(action["calls"], parsed["calls"], strict=True):
+        assert safe["name"] == original["name"]
+        if safe["name"] == "delegate":
+            assert safe["arguments"]["child_task_id"] == "feature-e"
+            assert safe["arguments"]["kind"] == "feature"
+            assert {k: v for k, v in safe["arguments"]["spec"].items() if k != "task"} == {
+                k: v for k, v in spec.items() if k != "task"
+            }
+        for field in ("op", "action", "method", "path", "paths", "ref", "task_id"):
+            assert safe["arguments"].get(field) == original["arguments"].get(field)
+    safe_child = loaded.provider_messages[2]["content"]
+    assert "status: succeeded" in safe_child and "commits: " + "e" * 40 in safe_child
+    assert "files changed: feature-e.py" in safe_child and "summary: *** ***" in safe_child
+    assert secret not in json.dumps(loaded.full_messages)
+    assert raw_action == worker._canonical_action_message(action)
+    assert loaded.cache_key.redacted
+    assert loaded.cache_key.full_sha256 == worker._messages_sha256(loaded.full_messages)
+
+
+def test_expanded_durable_observations_fit_before_all_checkpoint_publication(tmp_path, monkeypatch):
+    from cambium import tools
+
+    worktree = _make_worktree(tmp_path / "repo")
+    secret = "e-SYNTHETIC-CUT-93827"
+    cut = tools.READ_BATCH_MAX_BYTES_PER_FILE - len(tools.READ_TRUNCATION_MARKER.encode())
+    (worktree / "source").write_text("x" * (cut - 1) + secret + "z" * 100)
+    for name in ("a", "b"):
+        (worktree / name).write_text("e " * 16384)
+    monkeypatch.setenv("CAMBIUM_SESSION_ID", str(tmp_path))
+    config = _agent_config(worktree, redactor=Redactor(secret_values=[secret]),
+                           checkpoint_root=tmp_path / "checkpoints")
+    actions = [json.dumps({"type": "tool_call", "name": "read_batch",
+                           "arguments": {"paths": paths}}) for paths in (["source"], ["a", "b"])]
+    router = _ScriptedRouter([*actions, '{"type":"finish","summary":"done","objective_met":true}'])
+    result = asyncio.run(_drive_loop(config, worktree, router, _FakeWriter()))
+    assert result["status"] == "succeeded", result.get("failure_reason")
+    expected = tools._truncate_text(
+        "--- a ---\n" + "e " * 16384 + "\n\n--- b ---\n" + "e " * 16384,
+        tools.MAX_OUTPUT_BYTES, tools.OUTPUT_TRUNCATION_MARKER,
+    )
+    raw_observation = worker._tool_observation("read_batch", tools.ToolResult(True, expected))
+    assert any(m["content"] == raw_observation for m in router.prompts[-1]["messages"])
+    fitted = []
+    for path in config.checkpoint_root.rglob("*.json"):
+        ref = str(path.relative_to(config.checkpoint_root))
+        if path.name.startswith("turn-"):
+            messages = worker._load_turn_checkpoint(config, ref)["transcript"]
+        else:
+            checkpoint = worker._load_epoch_checkpoint(config, ref, expect_task_id=True)
+            messages = checkpoint.full_messages
+            assert checkpoint.cache_key.redacted
+            assert checkpoint.cache_key.full_sha256 == worker._messages_sha256(messages)
+            fork = replace(config, context_fork={"checkpoint_ref": ref})
+            assert worker._resolve_fork_prefix(fork, [], "loopback-model") == (
+                None, "checkpoint redacted"
+            )
+        for message in messages:
+            worker._context_message(message, "readback")
+            if "--- a ---" in message["content"]:
+                fitted.append(message["content"])
+    assert fitted and all(text.endswith("…[truncated]") for text in fitted)
+    assert all(len(text.encode()) <= worker.MAX_OBSERVATION_BYTES for text in fitted)
+    assert all(text.startswith("tool read_batch ok=True\n") for text in fitted)
+
+
 @pytest.mark.parametrize("mode", ["normal", "bounded", "deferred", "summary"])
 def test_cut_fragments_never_enter_checkpoints_but_remain_live(tmp_path, monkeypatch, mode):
     worktree = _make_worktree(tmp_path / "repo")
