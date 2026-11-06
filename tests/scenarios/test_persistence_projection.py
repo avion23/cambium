@@ -135,7 +135,7 @@ def test_short_fragments_do_not_rewrite_message_controls_or_frame_identity():
     assert [message["role"] for message in safe] == [message["role"] for message in raw]
     action = json.loads(safe[1]["content"])
     assert action == {
-        "type": "tool_call", "name": "read_batch", "arguments": {"paths": ["***.txt"]}
+        "type": "tool_call", "name": "read_batch", "arguments": {"paths": ["e.txt"]}
     }
     assert safe[2]["content"].startswith("<cambium-loop-state>turn=1 epoch=1\n")
     assert safe[2]["content"].endswith("</cambium-loop-state>")
