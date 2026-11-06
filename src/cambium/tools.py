@@ -170,7 +170,7 @@ class ToolContext:
 
 @dataclass(frozen=True, slots=True)
 class ToolResult:
-    """The bounded LLM projection plus any exact durable output artifact."""
+    """Model projection plus its independent safe persistence projection."""
 
     ok: bool
     output: str = ""
@@ -179,6 +179,8 @@ class ToolResult:
     output_ref: str | None = None
     output_sha256: str | None = None
     output_bytes: int | None = None
+    # Safe projection is redacted before any output slicing; None means absent.
+    safe_output: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,6 +191,7 @@ class _Outcome:
     output_ref: str | None = None
     output_sha256: str | None = None
     output_bytes: int | None = None
+    safe_output: str | None = None
 
 
 class _ToolFailure(Exception):
@@ -781,6 +784,7 @@ async def _run_shell_process(
             if isinstance(exc, asyncio.CancelledError):
                 raise
             timeout_error = subprocess.TimeoutExpired(command, timeout, output=output)
+            timeout_error.safe_output = safe_output
             timeout_error.output_ref = output_ref
             timeout_error.output_sha256 = output_sha256
             timeout_error.output_bytes = output_bytes
@@ -802,6 +806,7 @@ async def _run_shell_process(
         returncode = process.returncode
         if returncode is None:  # the process has exited; None would mean still running
             timeout_error = subprocess.TimeoutExpired(command, timeout, output=output)
+            timeout_error.safe_output = safe_output
             timeout_error.output_ref = output_ref
             timeout_error.output_sha256 = output_sha256
             timeout_error.output_bytes = output_bytes
@@ -810,6 +815,7 @@ async def _run_shell_process(
             )
             raise timeout_error
         completed = subprocess.CompletedProcess(command, returncode, output, "")
+        completed.safe_output = safe_output
         completed.output_ref = output_ref
         completed.output_sha256 = output_sha256
         completed.output_bytes = output_bytes
@@ -908,6 +914,7 @@ async def _git_op(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
             output_ref=getattr(exc, "output_ref", None),
             output_sha256=getattr(exc, "output_sha256", None),
             output_bytes=getattr(exc, "output_bytes", None),
+            safe_output=getattr(exc, "safe_output", None),
         )
     except OSError as exc:
         raise _ToolFailure(f"could not run git {op}: {exc}") from exc
@@ -919,6 +926,7 @@ async def _git_op(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
         "output_ref": getattr(result, "output_ref", None),
         "output_sha256": getattr(result, "output_sha256", None),
         "output_bytes": getattr(result, "output_bytes", None),
+        "safe_output": getattr(result, "safe_output", None),
     }
     if (
         op == "diff"
@@ -937,6 +945,16 @@ async def _git_op(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
             "git diff found differences (exit status 1)\n" + output,
             MAX_OUTPUT_BYTES,
             OUTPUT_TRUNCATION_MARKER,
+        )
+        safe_output = artifact["safe_output"]
+        artifact["safe_output"] = (
+            _truncate_text(
+                "git diff found differences (exit status 1)\n" + safe_output,
+                MAX_OUTPUT_BYTES,
+                OUTPUT_TRUNCATION_MARKER,
+            )
+            if isinstance(safe_output, str)
+            else None
         )
         return _Outcome(True, output, **artifact)
     if result.returncode != 0:
@@ -971,6 +989,7 @@ async def _run_shell(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
             output_ref=getattr(exc, "output_ref", None),
             output_sha256=getattr(exc, "output_sha256", None),
             output_bytes=getattr(exc, "output_bytes", None),
+            safe_output=getattr(exc, "safe_output", None),
         )
     except FileNotFoundError as exc:
         raise _ToolFailure(f"command not found: {command[0]!r}") from exc
@@ -982,6 +1001,7 @@ async def _run_shell(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
         "output_ref": getattr(result, "output_ref", None),
         "output_sha256": getattr(result, "output_sha256", None),
         "output_bytes": getattr(result, "output_bytes", None),
+        "safe_output": getattr(result, "safe_output", None),
     }
     if result.returncode != 0:
         return _Outcome(
@@ -1169,10 +1189,17 @@ async def _branch_history(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
     session_dir = os.environ.get("CAMBIUM_SESSION_ID")
     if not session_dir:
         raise _ToolFailure("branch history requires a supervised session")
-    return _Outcome(
-        True,
-        await asyncio.to_thread(query_branch_history, session_dir, args, redactor=ctx.redactor),
+    model_output = await asyncio.to_thread(
+        query_branch_history,
+        session_dir,
+        args,
+        redactor=ctx.redactor,
+        model_context=True,
     )
+    safe_output = await asyncio.to_thread(
+        query_branch_history, session_dir, args, redactor=ctx.redactor
+    )
+    return _Outcome(True, model_output, safe_output=safe_output)
 
 
 async def _inspect_state(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
@@ -1183,7 +1210,7 @@ async def _inspect_state(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
         raise _ToolFailure("state inspection requires a supervised session")
     task_id = args.get("task_id") or os.environ.get("CAMBIUM_TASK_ID")
     output = await asyncio.to_thread(state_text, session_dir, task_id)
-    return _Outcome(True, ctx.redactor.redact_escaped(output))
+    return _Outcome(True, output, safe_output=ctx.redactor.redact_escaped(output))
 
 
 async def _delegate(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
@@ -1250,6 +1277,7 @@ async def _run_read_result(args: dict[str, Any], ctx: ToolContext) -> ToolResult
         output=outcome.output,
         error=outcome.error,
         duration_ms=_duration_ms(started_ns),
+        safe_output=outcome.safe_output,
     )
 
 
@@ -1426,6 +1454,7 @@ async def run_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> ToolRes
         output_ref=outcome.output_ref,
         output_sha256=outcome.output_sha256,
         output_bytes=outcome.output_bytes,
+        safe_output=outcome.safe_output,
     )
 
 
