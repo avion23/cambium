@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
+import re
 from dataclasses import replace
 from pathlib import Path
 
@@ -141,6 +143,12 @@ def test_short_fragments_do_not_rewrite_message_controls_or_frame_identity():
     for message in safe[2:]:
         assert 'branch_id="e"' in message["content"]
         assert "observed e" not in message["content"]
+        content = message["content"]
+        start = content.index("<cambium-situation ")
+        end = content.index("</cambium-situation>") + len("</cambium-situation>")
+        lines = content[start:end].splitlines()
+        digest = re.search(r'frame_sha256="([0-9a-f]{64})"', lines[0])[1]
+        assert digest == hashlib.sha256("\n".join(lines[1:-1]).encode()).hexdigest()
 
 
 def test_finish_summary_caps_record_fragments_before_persistence():

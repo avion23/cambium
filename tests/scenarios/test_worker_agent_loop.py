@@ -76,6 +76,10 @@ def test_cut_fragments_never_enter_checkpoints_but_remain_live(tmp_path, monkeyp
     outcome = asyncio.run(_drive_loop(config, worktree, router, writer))
     assert outcome["status"] == "succeeded", outcome.get("failure_reason")
     assert any(prefix in json.dumps(prompt) for prompt in router.prompts)
+    if mode == "summary":
+        live_summaries = [worker.parse_summary_message(message)
+                          for message in router.prompts[-1]["messages"]]
+        assert any(entry is not None and prefix in entry.outcome for entry in live_summaries)
     if mode == "normal":
         observation = next(m for m in router.prompts[1]["messages"]
                            if m["content"].startswith("tool run_shell"))
