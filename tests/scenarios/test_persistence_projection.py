@@ -4,12 +4,15 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from cambium import summary_trunk, tools
+from cambium import summary_trunk, tools, worker
+from cambium.branch_state import BranchState
 from cambium.redact import PersistenceProjection, Redactor
+from cambium.situation import render_situation_frame
 
 
 def test_cut_intersections_are_recursive_local_and_utf8_aware() -> None:
@@ -23,6 +26,8 @@ def test_cut_intersections_are_recursive_local_and_utf8_aware() -> None:
     assert projection.fragments == {secret[:10], secret[:3]}
     assert projection.redact_text("copied " + secret[:3]) == "copied ***"
     assert redactor.secret_values == {secret}
+    projection.remember(["e"])
+    assert projection.redact_text(secret) == "***"  # Never split the enclosing known value.
     isolated = projection.fork()
     isolated.observe_slice(source, 0, 8)
     assert "S" in isolated.fragments and "S" not in projection.fragments
@@ -63,7 +68,8 @@ def test_shell_head_tail_fragments_preserve_raw_and_safe_spill(tmp_path: Path, m
     monkeypatch.setenv("CAMBIUM_SESSION_ID", str(tmp_path))
     secret = "SYNTHETIC-SHELL-ONLY-93827"
     split = 13
-    raw = (b"x" * (tools.SHELL_OUTPUT_HEAD_BYTES - split) + secret.encode() + b"z" * 70000
+    raw = (b"\xff" + b"x" * (tools.SHELL_OUTPUT_HEAD_BYTES - split - 1)
+           + secret.encode() + b"z" * 70000
            + secret.encode() + b"y" * (tools.SHELL_OUTPUT_TAIL_BYTES - len(secret) + split))
     context = tools.ToolContext(tmp_path, redactor=Redactor(secret_values=[secret]))
     output, safe, ref, digest, count = tools._shell_output(io.BytesIO(raw), io.BytesIO(), context)
@@ -104,3 +110,51 @@ def test_summary_cut_hook_and_typed_short_literal_projection() -> None:
         summary_trunk.parse_summary_response(
             content.replace("literal e", "invented e"), expected, projection=projection
         )
+
+
+def test_short_fragments_do_not_rewrite_message_controls_or_frame_identity():
+    projection = PersistenceProjection(Redactor(secret_values=["e-SYNTHETIC-93827"]))
+    projection.observe_slice("e-SYNTHETIC-93827", 0, 1)
+    state = BranchState()
+    state = replace(state, identity=replace(state.identity, branch_id="e"),
+                    mission=replace(state.mission, objective="observed e"))
+    frame = render_situation_frame(state)
+    raw = [
+        {"role": "system", "content": "system schema and tools"},
+        {"role": "assistant", "content": json.dumps(
+            {"type": "tool_call", "name": "read_batch", "arguments": {"paths": ["e.txt"]}}
+        )},
+        {"role": "user", "content": "<cambium-loop-state>turn=1 epoch=1\n" + frame
+                                     + "</cambium-loop-state>"},
+        {"role": "user", "content": "tool inspect_state ok=True\n" + frame},
+    ]
+    safe = worker._safe_checkpoint_messages(raw, projection)
+    assert safe[0] == raw[0]
+    assert [message["role"] for message in safe] == [message["role"] for message in raw]
+    action = json.loads(safe[1]["content"])
+    assert action == {
+        "type": "tool_call", "name": "read_batch", "arguments": {"paths": ["***.txt"]}
+    }
+    assert safe[2]["content"].startswith("<cambium-loop-state>turn=1 epoch=1\n")
+    assert safe[2]["content"].endswith("</cambium-loop-state>")
+    assert safe[3]["content"].startswith('tool inspect_state ok=True\n<cambium-situation ')
+    for message in safe[2:]:
+        assert 'branch_id="e"' in message["content"]
+        assert "observed e" not in message["content"]
+
+
+def test_finish_summary_caps_record_fragments_before_persistence():
+    secret = "SYNTHETIC-FINAL-ONLY-93827"
+    projection = PersistenceProjection(Redactor(secret_values=[secret]))
+    response = "x" * (worker.MAX_SUMMARY_CHARS - 12) + secret + " tail"
+    action = {"type": "finish", "summary": response, "objective_met": True}
+    live = worker._canonical_action_message(action, projection)
+    terminal = worker._terminal_action_record(action, projection)
+    assert projection.fragments
+    safe = worker._safe_checkpoint_messages([live], projection)[0]
+    safe_action = json.loads(safe["content"])
+    assert safe_action["type"] == "finish" and safe_action["objective_met"] is True
+    assert action["summary"] == response
+    safe_terminal = worker._project_action(terminal, projection)
+    assert all(fragment not in safe_action["summary"] and fragment not in safe_terminal["summary"]
+               for fragment in projection.fragments)

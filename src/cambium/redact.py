@@ -1445,6 +1445,18 @@ class Redactor:
                 merged.append((start, end))
         return merged
 
+    def redact_with_spans(self, text: str, spans: Sequence[tuple[int, int]]) -> str:
+        """Mask extra prose intervals without fragmenting a recognized secret.
+
+        All intervals refer to the same original text. Replacing a short
+        derived literal first could otherwise destroy an enclosing credential's
+        recognizable shape and leak the rest of that credential.
+        """
+        if not spans:
+            return self.redact_escaped(text)
+        safe = _replace_spans(text, [*self.sensitive_spans(text), *spans], self.replacement)
+        return self.redact_escaped(safe)
+
     def _redact_exact_values(self, text: str) -> str:
         if self._exact_value_pattern is None:
             return text
@@ -1597,12 +1609,11 @@ class PersistenceProjection:
                                      replacement=self.redactor.replacement)
 
     def redact_text(self, text: str) -> str:
-        text = self._derived.redact_escaped(self._derived.redact(text))
-        return self.redactor.redact_escaped(text)
+        return self.redactor.redact_with_spans(text, self._derived.sensitive_spans(text))
 
     def observe_slice(
         self, text: str, start: int, stop: int, *, byte_offsets: bool = False,
-        errors: str = "ignore",
+        errors: str = "ignore", source_errors: str = "strict",
     ) -> None:
         """Remember only sensitive intersections actually exposed by this cut.
 
@@ -1610,7 +1621,7 @@ class PersistenceProjection:
         enumeration, minimum length, raw/safe alignment or persisted registry.
         Byte offsets refer to UTF-8 text and use the caller's decoding policy.
         """
-        source = text.encode("utf-8") if byte_offsets else text
+        source = text.encode("utf-8", errors=source_errors) if byte_offsets else text
         start, stop, _ = slice(start, stop).indices(len(source))
         if start >= stop or (start == 0 and stop == len(source)):
             return
@@ -1619,7 +1630,7 @@ class PersistenceProjection:
         if byte_offsets:
             previous = position = 0
             for endpoint in sorted({point for span in spans for point in span}):
-                position += len(text[previous:endpoint].encode("utf-8"))
+                position += len(text[previous:endpoint].encode("utf-8", errors=source_errors))
                 offsets[endpoint] = position
                 previous = endpoint
         fragments: set[str] = set()

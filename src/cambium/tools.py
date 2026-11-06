@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import codecs
 import hashlib
+import html
 import io
 import os
 import re
@@ -709,10 +710,16 @@ def _shell_output(
     text = raw.decode("utf-8", errors="replace")
     safe = ctx.projection.redact_text(text).encode("utf-8")
     if len(raw) > output_limit:
-        ctx.projection.observe_slice(text, 0, SHELL_OUTPUT_HEAD_BYTES,
-                                     byte_offsets=True, errors="replace")
-        ctx.projection.observe_slice(text, max(0, len(raw) - SHELL_OUTPUT_TAIL_BYTES), len(raw),
-                                     byte_offsets=True, errors="replace")
+        # Surrogateescape preserves original byte coordinates even when a
+        # process emits invalid UTF-8 before the head/tail boundary.
+        cut_source = raw.decode("utf-8", errors="surrogateescape")
+        ctx.projection.observe_slice(cut_source, 0, SHELL_OUTPUT_HEAD_BYTES,
+                                     byte_offsets=True, errors="replace",
+                                     source_errors="surrogateescape")
+        ctx.projection.observe_slice(
+            cut_source, max(0, len(raw) - SHELL_OUTPUT_TAIL_BYTES), len(raw),
+            byte_offsets=True, errors="replace", source_errors="surrogateescape",
+        )
 
     output_ref: str | None = None
     output_sha256: str | None = None
@@ -1258,8 +1265,26 @@ async def _branch_history(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
     return _Outcome(True, model_output, safe_output=safe_output)
 
 
-def _redact_situation_frame(frame: str, redactor: Redactor) -> str:
+def _redact_situation_frame(
+    frame: str, redactor: Redactor, projection: PersistenceProjection | None = None,
+) -> str:
     safe = redactor.redact(frame)
+    if projection is not None:
+        # These are the renderer's prose leaves, not its header, child IDs,
+        # lifecycle enums, source coordinates, hashes or field names.
+        prose = {"objective", "constraint", "done_when", "verification_contract", "verification",
+                 "last_meaningful_delta", "failure_reason", "summary", "obligation", "blocker",
+                 "context_status"}
+        rows = safe.splitlines(keepends=True)
+        for index, row in enumerate(rows):
+            match = re.match(r"(  ([a-z_]+)(?:\[\d+\])?: )(.*?)(\n?)$", row)
+            if match is None or match[2] not in prose:
+                continue
+            value = html.unescape(match[3])
+            projected = projection.redact_text(value)
+            if projected != value:
+                rows[index] = match[1] + html.escape(projected, quote=False) + match[4]
+        safe = "".join(rows)
     if safe == frame:
         return safe
     lines = safe.rstrip("\n").splitlines()
@@ -1280,7 +1305,9 @@ async def _inspect_state(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
         raise _ToolFailure("state inspection requires a supervised session")
     task_id = args.get("task_id") or os.environ.get("CAMBIUM_TASK_ID")
     output = await asyncio.to_thread(state_text, session_dir, task_id)
-    return _Outcome(True, output, safe_output=_redact_situation_frame(output, ctx.redactor))
+    return _Outcome(True, output, safe_output=_redact_situation_frame(
+        output, ctx.redactor, ctx.projection
+    ))
 
 
 async def _delegate(args: dict[str, Any], ctx: ToolContext) -> _Outcome:

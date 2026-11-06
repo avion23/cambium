@@ -685,7 +685,9 @@ def project_summary_entry(entry: SummaryEntry, projection: PersistenceProjection
     cannot invent exact evidence: sensitive verbatim items are omitted visibly.
     """
     updates: dict[str, Any] = {
-        "objective": projection.redact_text(entry.objective),
+        "objective": (
+            entry.objective if is_k0_entry(entry) else projection.redact_text(entry.objective)
+        ),
         "outcome": projection.redact_text(entry.outcome),
     }
     for field in SUMMARY_LIST_FIELDS:
@@ -1019,7 +1021,8 @@ def _k0_source_sha256(entries: Sequence[SummaryEntry]) -> str:
 
 
 def k0_entry(
-    entries: Sequence[SummaryEntry], projection: K0Projection | None = None
+    entries: Sequence[SummaryEntry], projection: K0Projection | None = None,
+    *, persistence: PersistenceProjection | None = None,
 ) -> SummaryEntry:
     """Encode K0 with the existing bounded ``SummaryEntry`` wire shape."""
     normalized = tuple(
@@ -1144,6 +1147,8 @@ def k0_entry(
                 )
             )
         )
+    if persistence is not None:
+        observe_summary_cuts(entry_mapping(entry), fitted, persistence)
     return fitted
 
 
@@ -1153,7 +1158,8 @@ def is_k0_entry(entry: SummaryEntry) -> bool:
 
 
 def rollover_summary_trunk(
-    trunk_messages: Sequence[Mapping[str, Any]], *, stable_head_messages: int = 2
+    trunk_messages: Sequence[Mapping[str, Any]], *, stable_head_messages: int = 2,
+    persistence: PersistenceProjection | None = None,
 ) -> tuple[list[dict[str, str]], K0Projection, tuple[SummaryEntry, ...]]:
     """Replace an active flat trunk with one K0 entry and preserve its head.
 
@@ -1170,7 +1176,7 @@ def rollover_summary_trunk(
     if not entries:
         raise SummaryTrunkError("cannot roll over a trunk with no summary entries")
     compacted = entries
-    replacement = k0_entry(compacted)
+    replacement = k0_entry(compacted, persistence=persistence)
     # ``k0_entry`` revalidates and may fit a dense projection to the wire
     # byte bound.  Return the state represented by that materialized entry,
     # not an unfit pre-wire projection.

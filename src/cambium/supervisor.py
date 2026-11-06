@@ -1220,6 +1220,8 @@ def _ensure_response_state(state: Any) -> None:
         state.response_durable_final_index = None
     if not hasattr(state, "response_redaction_done"):
         state.response_redaction_done = False
+    if not hasattr(state, "response_redaction_spans"):
+        state.response_redaction_spans = {}
 
 
 def _claimed_identity_mismatch(msg: Mapping[str, Any], task_id: str, generation: int) -> str | None:
@@ -3564,6 +3566,9 @@ class _GenerationState:
     # validation.  They never enter the reusable provider context or the
     # bounded result envelope.
     response_chunks: dict[int, tuple[str, bool]] = dataclass_field(default_factory=dict)
+    response_redaction_spans: dict[int, tuple[tuple[int, int], ...]] = dataclass_field(
+        default_factory=dict
+    )
     response_next_index: int = 0
     response_bytes: int = 0
     response_final_index: int | None = None
@@ -9351,9 +9356,26 @@ class _Runtime:
                 got_request_id=msg.get("request_id"),
             )
         index, text, final = parsed
+        wire_spans = msg.get("redaction_spans", [])
+        spans: list[tuple[int, int]] = []
+        end = 0
+        if not isinstance(wire_spans, list) or len(wire_spans) > len(text):
+            return await self._reject_response_chunk(state, "response redaction spans invalid")
+        for pair in wire_spans:
+            if (
+                not isinstance(pair, list) or len(pair) != 2
+                or any(type(value) is not int for value in pair)
+                or not (end <= pair[0] < pair[1] <= len(text))
+            ):
+                return await self._reject_response_chunk(state, "response redaction spans invalid")
+            spans.append((pair[0], pair[1]))
+            end = pair[1]
         previous = state.response_chunks.get(index)
         if index < state.response_next_index:
-            if previous == (text, final):
+            if (
+                previous == (text, final)
+                and state.response_redaction_spans.get(index, ()) == tuple(spans)
+            ):
                 await self.emit(
                     "protocol",
                     task_id=state.task_id,
@@ -9400,6 +9422,7 @@ class _Runtime:
                 limit=MAX_RESPONSE_SESSION_BYTES,
             )
         state.response_chunks[index] = (text, final)
+        state.response_redaction_spans[index] = tuple(spans)
         state.response_next_index += 1
         state.response_bytes += chunk_bytes
         if final:
@@ -9425,9 +9448,15 @@ class _Runtime:
         if state.response_next_index <= 0:
             return False
         raw = "".join(state.response_chunks[index][0] for index in range(state.response_next_index))
+        spans = []
+        position = 0
+        for index in range(state.response_next_index):
+            spans.extend((position + start, position + end)
+                         for start, end in state.response_redaction_spans.get(index, ()))
+            position += len(state.response_chunks[index][0])
         redactor = getattr(self, "_redactor", None)
         try:
-            redacted = redactor.redact(raw) if redactor is not None else raw
+            redacted = (redactor or Redactor()).redact_with_spans(raw, spans)
             durable_chunks = _split_response_chunks(
                 redacted,
                 total_limit=MAX_RESPONSE_DURABLE_TOTAL_BYTES,
@@ -12843,7 +12872,7 @@ def _aggregate_suspended_progress(results: Sequence[TaskResult]) -> dict[str, An
             type(turns) is not int
             or turns < 0
             or (tokens is not None and (type(tokens) is not int or tokens < 0))
-            or not isinstance(evidence, (list, tuple))
+            or not isinstance(evidence, list | tuple)
             or not all(isinstance(commit, str) for commit in evidence)
             or progress["next_action"] != "resume_from_checkpoint"
         ):
