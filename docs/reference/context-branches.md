@@ -53,6 +53,14 @@ unredacted checkpoint material or claims provider-cache identity or a cache hit.
 The undeclared harness compatibility path may still fall back automatically. A
 fresh session's first delegation has no checkpoint at all yet.
 
+Fresh model context preserves original task, state, and tool text within the
+existing output limits. Credential masking belongs to durable records and
+operator/observer projections, not live model input. Private worker-supervisor
+IPC is transport, not an operator log. History retrieval preserves originals
+that are still available; it cannot reconstruct text already masked in stored
+checkpoints or artifacts, and no separate raw history is saved to bypass that
+boundary.
+
 | `context_mode` | Meaning |
 | --- | --- |
 | `trunk` | Complete compatible unredacted parent checkpoint prefix; requires `inherit` |

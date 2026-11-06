@@ -30,7 +30,7 @@ vocabulary.
 | `tool_finished` | `supervisor.py` | Records the finish of an effectful-tool invocation, including its outcome and duration. |
 | `tool_event` | `worker.py`; forwarded by `supervisor.py` | Redacted bounded tool invocation/result with turn, outcome, command, and duration. |
 | `tool_output_artifact` | `supervisor.py` | Records a durable pointer to the stored tool-output artifact, with its SHA-256 digest and byte count. |
-| `tool_output_delta` | `worker.py`; forwarded by `supervisor.py` | Records a bounded, terminal-safe tool-output tail after complete-output redaction, with tool, turn, and stream name. Process text waits for completion, timeout or cancellation so secrets split across reads cannot escape; activity/heartbeats remain live. Full safe output remains in the tool result or spill artifact. |
+| `tool_output_delta` | `worker.py`; forwarded by `supervisor.py` | Records a bounded, terminal-safe tool-output tail after complete-output redaction, with tool, turn, and stream name. Process text waits for completion, timeout or cancellation so secrets split across reads cannot escape; activity/heartbeats remain live. The model receives its original bounded projection; the independently masked `safe_output` projection and spill artifact serve persistence and displays. |
 | `usage_event` | `worker.py`; forwarded by `supervisor.py` | Redacted provider call usage, cost, latency, rate, quota, and context accounting. |
 | `provider_boundary_degraded` | `supervisor.py` (worker message in `worker.py`) | Records a provider call that failed at the worker boundary with its typed `error_type`. |
 | `checkpoint` | `worker.py`; forwarded by `supervisor.py` | Records an ordinary turn checkpoint reference and commits-so-far. |
