@@ -22,6 +22,7 @@ from cambium.fencing import write_generation
 from cambium.redact import Redactor
 from cambium.store import EventStore
 from cambium.supervisor import _Runtime
+from cambium.tools import SHELL_OUTPUT_HEAD_BYTES, SHELL_OUTPUT_TAIL_BYTES
 
 
 class _FakeWriter:
@@ -440,15 +441,87 @@ def test_session_redactor_reaches_shell_spills_and_history(
         if message["content"].startswith("tool branch_history")
     )
     assert "tool branch_history ok=True" in history_observation
-    assert "legacy evidence: ***" in history_observation
-    assert marker not in history_observation
+    assert f"legacy evidence: {marker}" in history_observation
     assert "tool_output_artifact:" in history_observation
 
 
-def test_terminal_model_response_is_masked_before_worker_stdout(
+def test_split_shell_secret_stays_raw_live_but_safe_in_both_checkpoint_types(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    marker = "SYNTHETIC-TERMINAL-OUTPUT-93827"
+    monkeypatch.setenv("CAMBIUM_SESSION_ID", str(tmp_path))
+    marker = "SYNTHETIC-FRAGMENT-93827-ABCDEFGH"
+    split = 17
+    marker_prefix, marker_suffix = marker[:split], marker[split:]
+    redactor = Redactor(secret_values=[marker])
+    worktree = _make_worktree(tmp_path / "repo")
+    config = _agent_config(
+        worktree,
+        checkpoint_root=tmp_path / ".cambium/checkpoints",
+        redactor=redactor,
+    )
+    script = (
+        f"import sys;m={marker_prefix!r}+{marker_suffix!r};"
+        f"sys.stdout.write('A'*{SHELL_OUTPUT_HEAD_BYTES - split}"
+        f"+m+'B'*70000+m+'C'*{SHELL_OUTPUT_TAIL_BYTES - (len(marker) - split)})"
+    )
+    action = {
+        "type": "tool_call",
+        "calls": [
+            {
+                "name": "run_shell",
+                "arguments": {"cmd": [sys.executable, "-c", script]},
+            }
+        ],
+    }
+    writer = _FakeWriter()
+    router = _ScriptedRouter(
+        [json.dumps(action), '{"type":"finish","summary":"done","objective_met":true}']
+    )
+    outcome = asyncio.run(_drive_loop(config, worktree, router, writer))
+
+    assert outcome["status"] == "succeeded", outcome
+    provider_observation = next(
+        message["content"]
+        for message in router.prompts[1]["messages"]
+        if message["content"].startswith("tool run_shell")
+    )
+    assert marker_prefix in provider_observation and marker_suffix in provider_observation
+    assert marker not in provider_observation
+    turn_checkpoint = tmp_path / ".cambium/checkpoints/loop-agent/turn-001.json"
+    transcript = json.loads(turn_checkpoint.read_text())["transcript"]
+    observation = next(
+        message["content"]
+        for message in transcript
+        if message["content"].startswith("tool run_shell")
+    )
+    assert marker[:split] not in observation and marker[split:] not in observation
+    spills = list((tmp_path / ".cambium/spill").glob("*.txt"))
+    assert len(spills) == 1
+    assert marker.encode() not in spills[0].read_bytes()
+    context_events = [
+        message for message in writer.messages() if message["type"] == "context_checkpoint"
+    ]
+    assert context_events and context_events[-1]["cache_key"]["redacted"] is True
+    checkpoint = worker._load_epoch_checkpoint(
+        config, context_events[-1]["checkpoint_ref"], expect_task_id=True
+    )
+    assert checkpoint.cache_key.redacted is True
+    fork_config = _agent_config(
+        worktree,
+        checkpoint_root=config.checkpoint_root,
+        context_fork={"checkpoint_ref": checkpoint.checkpoint_ref},
+    )
+    assert worker._resolve_fork_prefix(fork_config, [], "loopback-model") == (
+        None,
+        "checkpoint redacted",
+    )
+
+
+def test_terminal_model_response_is_redacted_at_supervisor_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = "QZ"
+    raw_response = marker * (3 * 1024 * 1024 // len(marker))
     worktree = _make_worktree(tmp_path / "repo")
     config = _agent_config(worktree, redactor=Redactor(secret_values=[marker]))
     writer = _FakeWriter()
@@ -457,13 +530,13 @@ def test_terminal_model_response_is_masked_before_worker_stdout(
         return {
             "status": "succeeded",
             "failure_reason": None,
-            "summary": marker,
-            "response": f"quoted {marker}",
-            "diff": marker,
+            "summary": "done",
+            "response": raw_response,
+            "diff": "",
             "commits": [],
             "files_changed": [],
             "diff_truncated": False,
-            "terminal_action": {"type": "finish", "summary": marker},
+            "terminal_action": {"type": "finish", "summary": "done"},
         }
 
     monkeypatch.setattr(worker, "do_work", fake_do_work)
@@ -477,13 +550,65 @@ def test_terminal_model_response_is_masked_before_worker_stdout(
             threading.Event(),
             config,
         )
+        assert outcome["response"] == raw_response
         await worker._emit_terminal_outcome(writer, outcome)
 
     asyncio.run(exercise())
     messages = writer.messages()
-    assert any(message["type"] == "response_chunk" for message in messages)
-    assert marker not in json.dumps(messages)
-    assert "***" in json.dumps(messages)
+    chunks = [message for message in messages if message["type"] == "response_chunk"]
+    assert chunks and marker in "".join(message["text"] for message in chunks)
+
+    runtime = object.__new__(_Runtime)
+    runtime._redactor = config.redactor
+    runtime._response_session_bytes = 0
+    runtime._response_session_durable_bytes = 0
+    emitted: list[tuple[str, dict[str, Any]]] = []
+
+    async def emit(kind: str, **payload: Any) -> None:
+        emitted.append((kind, payload))
+
+    runtime.emit = emit
+    state = SimpleNamespace(
+        task_id="loop-agent",
+        generation=1,
+        run_rid="synthetic-response",
+        protocol_failure=None,
+        envelope=None,
+    )
+    async def deliver_chunks() -> None:
+        for message in chunks:
+            assert not await _Runtime._handle_response_chunk_message(runtime, state, message)
+
+    asyncio.run(deliver_chunks())
+    assert state.response_redaction_done
+    expected_bytes = len(config.redactor.redact_escaped(raw_response).encode("utf-8"))
+    assert state.response_durable_bytes == expected_bytes == 4_718_592
+    assert state.response_bytes == len(raw_response.encode("utf-8"))
+
+
+def test_tool_command_metadata_redacts_before_the_display_cap(tmp_path: Path) -> None:
+    marker = "SYNTHETIC-COMMAND-93827-" + "x" * 180
+    config = _agent_config(
+        _make_worktree(tmp_path / "repo"),
+        redactor=Redactor(secret_values=[marker]),
+    )
+    writer = _FakeWriter()
+
+    asyncio.run(
+        worker._emit_tool_event(
+            writer,
+            config,
+            "run_shell",
+            {"cmd": ["x" * (worker.MAX_CMD_BYTES - 12) + marker]},
+            1,
+            worker.ToolResult(ok=True),
+        )
+    )
+
+    command = writer.messages()[0]["cmd"]
+    assert len(command.encode()) <= worker.MAX_CMD_BYTES
+    assert marker not in command
+    assert "***" in command
 
 
 def _is_summary_prompt(prompt: dict[str, Any]) -> bool:
