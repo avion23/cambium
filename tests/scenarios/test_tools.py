@@ -17,6 +17,8 @@ import pytest
 
 from cambium.redact import Redactor
 from cambium.tools import (
+    SHELL_OUTPUT_HEAD_BYTES,
+    SHELL_OUTPUT_TAIL_BYTES,
     ToolContext,
     ToolPermissionPolicy,
     run_tool,
@@ -106,6 +108,8 @@ def test_process_output_fragments_cannot_reassemble_secrets_in_durable_deltas(
             assert result.ok
             assert "tail-diagnostic" in result.output
             assert shaped in result.output and registered in result.output
+            assert result.safe_output is not None
+            assert shaped not in result.safe_output and registered not in result.safe_output
         finally:
             if not task.done():
                 task.cancel()
@@ -127,6 +131,30 @@ def test_process_output_fragments_cannot_reassemble_secrets_in_durable_deltas(
         assert result.output_sha256 == hashlib.sha256(expected).hexdigest()
 
     asyncio.run(exercise())
+
+
+def test_shell_safe_persistence_projection_precedes_head_tail_slicing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CAMBIUM_SESSION_ID", str(tmp_path))
+    marker = "SYNTHETIC-LONG-REGISTERED-93827" + "Q" * 20_000
+    redactor = Redactor(secret_values=[marker])
+    result = _run(
+        "run_shell",
+        {"cmd": [sys.executable, "-c", "import sys;sys.stdout.write(sys.argv[1])", marker]},
+        ToolContext(tmp_path, redactor=redactor),
+    )
+
+    prefix = marker[:SHELL_OUTPUT_HEAD_BYTES]
+    suffix = marker[-SHELL_OUTPUT_TAIL_BYTES:]
+    assert result.ok
+    assert prefix in result.output and suffix in result.output
+    # Redacting the already-sliced LLM projection cannot recognize the source token.
+    persisted_raw_projection = redactor.redact_escaped(result.output)
+    assert prefix in persisted_raw_projection and suffix in persisted_raw_projection
+    assert result.safe_output == "***"
+    assert result.output_ref is not None
+    assert b"Q" not in (tmp_path / result.output_ref).read_bytes()
 
 
 def _git(repo: Path, *args: str, input: str | None = None) -> str:
@@ -179,9 +207,28 @@ def test_git_model_projection_is_raw_while_spill_is_redacted(
     )
 
     assert marker in result.output
+    assert result.safe_output is not None and marker not in result.safe_output
     assert result.output_ref is not None
     spill = tmp_path / result.output_ref
     assert marker.encode() not in spill.read_bytes()
+
+
+def test_inspect_state_keeps_raw_model_view_and_separate_safe_projection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = "SYNTHETIC-STATE-93827"
+    monkeypatch.setenv("CAMBIUM_SESSION_ID", str(tmp_path))
+    monkeypatch.setattr("cambium.state_view.state_text", lambda *_args: f"objective: {marker}")
+
+    result = _run(
+        "inspect_state",
+        {},
+        ToolContext(tmp_path, redactor=Redactor(secret_values=[marker])),
+    )
+
+    assert result.ok
+    assert marker in result.output
+    assert result.safe_output == "objective: ***"
 
 
 @pytest.mark.slow

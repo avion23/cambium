@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from cambium.branch_history import query_branch_history
 from cambium.redact import Redactor
 from cambium.tools import ToolContext, run_tool
 
@@ -151,9 +152,30 @@ def test_history_redacts_legacy_artifacts_before_pagination(
             )
         )
         assert result.ok, result.error
-        assert shaped not in result.output and registered not in result.output
-        artifact = result.output.split("tool_output_artifact:\n", 1)[1].split("\n", 1)[1]
+        assert shaped in result.output and registered in result.output
+        assert result.safe_output is not None
+        assert shaped not in result.safe_output and registered not in result.safe_output
+        artifact = result.safe_output.split("tool_output_artifact:\n", 1)[1].split("\n", 1)[1]
         page = artifact.split("\nnext_output_offset=", 1)[0]
         assert page == expected[offset : offset + 7].decode()
+    operator_result = query_branch_history(
+        session,
+        {"action": "tool", "ref": "tool:child:1:2:0", "output_offset": 0, "output_limit": 7},
+        redactor=redactor,
+    )
+    assert shaped not in operator_result and registered not in operator_result
     # Retrieval redacts its projection without rewriting historical evidence.
     assert spill.read_bytes() == raw
+
+
+def test_model_history_does_not_unmask_redacted_checkpoints(tmp_path: Path) -> None:
+    marker = "SYNTHETIC-PERSISTED-HISTORY-93827"
+    session = _write_session(tmp_path, evidence="quote: ***")
+    result = query_branch_history(
+        session,
+        {"action": "transcript", "task_id": "child"},
+        redactor=Redactor(secret_values=[marker]),
+        model_context=True,
+    )
+    assert "quote: ***" in result
+    assert marker not in result
