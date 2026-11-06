@@ -350,6 +350,11 @@ REPEATED_EVIDENCE_DIRECTIVE = (
     "If that earlier result is still visible and covers the task, return finish now. Otherwise "
     "read only the missing or changed context; do not reopen unchanged evidence."
 )
+REPEATED_EVIDENCE_FINALIZATION_DIRECTIVE = (
+    "The completed read matched a prior successful result for the same evidence scope. "
+    "Finalization is requested: do not read or start new work; return finish now from the "
+    "available evidence, setting objective_met=false and stating any blocker if incomplete."
+)
 
 
 class TaskStatus(StrEnum):
@@ -4595,7 +4600,10 @@ class _ProgressDetector:
             message = messages[index]
             index += 1
             if message.get("role") == "user":
-                if message.get("content") == REPEATED_EVIDENCE_DIRECTIVE:
+                if message.get("content") in {
+                    REPEATED_EVIDENCE_DIRECTIVE,
+                    REPEATED_EVIDENCE_FINALIZATION_DIRECTIVE,
+                }:
                     self._repeat_warning_sent = True
                 continue
             if message.get("role") != "assistant":
@@ -9554,14 +9562,16 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     tools=tools,
                     model_identity=model_identity,
                 )
-                if (
-                    progress_detector.repeated_evidence
-                    and not _finalization_due(
-                        turn, finalized, budget_new_tokens, soft_cap, config
+                if progress_detector.repeated_evidence:
+                    repeat_directive = (
+                        REPEATED_EVIDENCE_FINALIZATION_DIRECTIVE
+                        if _finalization_due(
+                            turn, finalized, budget_new_tokens, soft_cap, config
+                        )
+                        else REPEATED_EVIDENCE_DIRECTIVE
                     )
-                ):
                     context_continuation, transcript = _append_context_message(
-                        {"role": "user", "content": REPEATED_EVIDENCE_DIRECTIVE},
+                        {"role": "user", "content": repeat_directive},
                         base_messages,
                         context_continuation,
                         transcript,
