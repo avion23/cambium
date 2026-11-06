@@ -352,8 +352,11 @@ REPEATED_EVIDENCE_DIRECTIVE = (
 )
 REPEATED_EVIDENCE_FINALIZATION_DIRECTIVE = (
     "The completed read matched a prior successful result for the same evidence scope. "
-    "Finalization is requested: do not read or start new work; return finish now from the "
-    "available evidence, setting objective_met=false and stating any blocker if incomplete."
+    "If available evidence covers the objective, finish now. Otherwise complete only the current "
+    "step and any missing or changed context or bounded verification needed for correctness, "
+    "within the remaining turn, token, and wall limits; do not repeat covered reads or start "
+    "unrelated work. Then finish truthfully, setting objective_met=false and stating the blocker "
+    "if those limits prevent completion."
 )
 _REPLAY_CONTROL_MESSAGES = frozenset(
     {REPEATED_EVIDENCE_DIRECTIVE, REPEATED_EVIDENCE_FINALIZATION_DIRECTIVE}
