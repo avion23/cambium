@@ -31,6 +31,7 @@ __all__ = [
     "REDACT_KEYS",
     "REDACT_VALUES",
     "Redactor",
+    "PersistenceProjection",
     "WORKER_RESULT_STRUCTURAL_FIELDS",
     "build_session_redactor",
     "build_worker_env",
@@ -1408,6 +1409,42 @@ class Redactor:
             self._secret_values = updated
             self._exact_value_pattern = _exact_value_pattern(updated)
 
+    def sensitive_spans(self, text: str) -> list[tuple[int, int]]:
+        """Recognized source intervals, before a caller clips or renders text.
+
+        These are original-text offsets, not a diff against replacement text.
+        Contextual fields are conservative whole-value boundaries (including
+        cookie attributes); this does not change normal redaction policy.
+        """
+        if text in self._whole_values:
+            return [(0, len(text))]
+        spans = (
+            [(match.start(), match.end()) for match in self._exact_value_pattern.finditer(text)]
+            if self._exact_value_pattern is not None else []
+        )
+        if "\\" in text:
+            for value in self._secret_values:
+                spans.extend(_escaped_value_spans(text, value))
+            if any(_decodes_to(text, value) for value in self._whole_values):
+                return [(0, len(text))]
+        if self._patterns == DEFAULT_PATTERNS:
+            spans.extend(_literal_spans(text))
+            if "\\" in text:
+                spans.extend(_escaped_literal_spans(text))
+            spans.extend((start, end) for start, end, _ in _context_edits(text, self.replacement))
+        else:
+            for pattern in self._patterns:
+                spans.extend((match.start(), match.end()) for match in pattern.finditer(text))
+        merged: list[tuple[int, int]] = []
+        for start, end in sorted(spans):
+            if start == end:
+                continue
+            if merged and start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+            else:
+                merged.append((start, end))
+        return merged
+
     def _redact_exact_values(self, text: str) -> str:
         if self._exact_value_pattern is None:
             return text
@@ -1531,6 +1568,75 @@ class Redactor:
         """Convenience wrapper around :func:`is_secret_name`."""
 
         return is_secret_name(name)
+
+
+class PersistenceProjection:
+    """One owner's ephemeral cut literals, never a global redaction policy.
+
+    Tool invocations fork this object and return immutable fragment sets for
+    the worker to merge. Only prose goes through ``redact_text``; protocol
+    keys, identities and semantic references remain their schema owner's job.
+    """
+
+    def __init__(self, redactor: Redactor, fragments: Iterable[str] = ()) -> None:
+        self.redactor = redactor
+        self._derived = Redactor(patterns=(), secret_values=fragments,
+                                 replacement=redactor.replacement)
+
+    @property
+    def fragments(self) -> frozenset[str]:
+        return self._derived.secret_values
+
+    def fork(self) -> PersistenceProjection:
+        return PersistenceProjection(self.redactor, self.fragments)
+
+    def remember(self, fragments: Iterable[str]) -> None:
+        combined = self.fragments | frozenset(fragments)
+        if combined != self.fragments:
+            self._derived = Redactor(patterns=(), secret_values=combined,
+                                     replacement=self.redactor.replacement)
+
+    def redact_text(self, text: str) -> str:
+        text = self._derived.redact_escaped(self._derived.redact(text))
+        return self.redactor.redact_escaped(text)
+
+    def observe_slice(
+        self, text: str, start: int, stop: int, *, byte_offsets: bool = False,
+        errors: str = "ignore",
+    ) -> None:
+        """Remember only sensitive intersections actually exposed by this cut.
+
+        A repeated cut also matches previous derived literals. No substring
+        enumeration, minimum length, raw/safe alignment or persisted registry.
+        Byte offsets refer to UTF-8 text and use the caller's decoding policy.
+        """
+        source = text.encode("utf-8") if byte_offsets else text
+        start, stop, _ = slice(start, stop).indices(len(source))
+        if start >= stop or (start == 0 and stop == len(source)):
+            return
+        spans = sorted(self.redactor.sensitive_spans(text) + self._derived.sensitive_spans(text))
+        offsets: dict[int, int] = {}
+        if byte_offsets:
+            previous = position = 0
+            for endpoint in sorted({point for span in spans for point in span}):
+                position += len(text[previous:endpoint].encode("utf-8"))
+                offsets[endpoint] = position
+                previous = endpoint
+        fragments: set[str] = set()
+        for left, right in spans:
+            if byte_offsets:
+                # Convert only match endpoints; offsets never refer to the
+                # independently shortened safe projection.
+                left, right = offsets[left], offsets[right]
+            begin, end = max(start, left), min(stop, right)
+            if begin >= end or (begin == left and end == right):
+                continue
+            fragment = source[begin:end]
+            if isinstance(fragment, bytes):
+                fragment = fragment.decode("utf-8", errors=errors)
+            if fragment:
+                fragments.add(fragment)
+        self.remember(fragments)
 
 
 def build_session_redactor(

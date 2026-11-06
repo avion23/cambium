@@ -13,6 +13,44 @@ from cambium.redact import Redactor
 from cambium.tools import ToolContext, run_tool
 
 
+def test_paged_artifact_returns_cut_provenance_without_another_query(tmp_path, monkeypatch):
+    secret = "SYNTHETIC-HISTORY-ONLY-93827"
+    session = _write_session(tmp_path, evidence="available " + secret)
+    monkeypatch.setenv("CAMBIUM_SESSION_ID", str(session))
+    artifact = (secret + "\nend\n").encode()
+    spill = session / ".cambium/spill/available.txt"
+    spill.parent.mkdir()
+    spill.write_bytes(artifact)
+    events_path = session / ".cambium/events.db"
+    with events_path.open("a") as handle:
+        handle.write(json.dumps({
+            "seq": 6, "kind": "tool_output_artifact", "task_id": "child",
+            "payload": {"task_id": "child", "generation": 1, "turn": 2, "batch_index": 0,
+                        "output_ref": ".cambium/spill/available.txt",
+                        "output_sha256": hashlib.sha256(artifact).hexdigest(),
+                        "output_bytes": len(artifact)},
+        }) + "\n")
+    counts = {"_events": 0, "_regular_json": 0, "_artifact_pages": 0}
+    for name in counts:
+        original = getattr(branch_history, name)
+
+        def counted(*args, _name=name, _original=original, **kwargs):
+            counts[_name] += 1
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(branch_history, name, counted)
+    result = asyncio.run(run_tool(
+        "branch_history",
+        {"action": "tool", "ref": "tool:child:1:2:0", "output_offset": 4, "output_limit": 7},
+        ToolContext(tmp_path, redactor=Redactor(secret_values=[secret])),
+    ))
+    assert result.ok and counts == {"_events": 1, "_regular_json": 1, "_artifact_pages": 1}
+    assert secret in result.output and secret not in result.safe_output
+    assert secret[4:11] in result.fragments
+    assert secret[4:11] not in result.safe_output
+    assert spill.read_bytes() == artifact
+
+
 def _write_session(
     tmp_path: Path, *, name: str = "session", evidence: str = "parser evidence"
 ) -> Path:

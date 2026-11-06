@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
 
-from .redact import Redactor
+from .redact import PersistenceProjection, Redactor
 from .store import StoreError, iter_event_pages
 
 MAX_HISTORY_ROWS = 64
@@ -347,13 +347,19 @@ def _ordered_branches(branches: dict[str, _Branch]) -> list[_Branch]:
     )
 
 
-def _bounded(text: str, limit: int = MAX_HISTORY_OUTPUT_BYTES) -> str:
+def _bounded(
+    text: str, limit: int = MAX_HISTORY_OUTPUT_BYTES,
+    projection: PersistenceProjection | None = None,
+) -> str:
     raw = text.encode("utf-8")
     if len(raw) <= limit:
         return text
     marker = "\n... [branch history truncated]"
     keep = max(0, limit - len(marker.encode("utf-8")))
-    return raw[:keep].decode("utf-8", errors="ignore") + marker
+    prefix = raw[:keep].decode("utf-8", errors="ignore")
+    if projection is not None:
+        projection.observe_slice(text, 0, len(prefix))
+    return prefix + marker
 
 
 def _page(header: str, rows: Sequence[str], offset: int, total: int) -> str:
@@ -612,6 +618,7 @@ def _artifact_pages(
     offset: int,
     limit: int,
     redactor: Redactor,
+    projection: PersistenceProjection | None = None,
 ) -> tuple[str, int | None, str, int | None]:
     """Read raw and redacted pages from one verified artifact snapshot."""
     output_ref = event.payload.get("output_ref")
@@ -663,12 +670,15 @@ def _artifact_pages(
                 )
             handle.seek(0)
             content = handle.read().decode("utf-8", errors="replace")
-            safe_bytes = redactor.redact_escaped(content).encode("utf-8")
+            projection = projection or PersistenceProjection(redactor)
+            safe_bytes = projection.redact_text(content).encode("utf-8")
             raw_bytes = content.encode("utf-8")
             raw_start = min(offset, len(raw_bytes))
             safe_start = min(offset, len(safe_bytes))
             raw_page = raw_bytes[raw_start : raw_start + limit]
             safe_page = safe_bytes[safe_start : safe_start + limit]
+            projection.observe_slice(content, raw_start, raw_start + len(raw_page),
+                                     byte_offsets=True, errors="replace")
     except OSError as exc:
         raise BranchHistoryError("tool output artifact cannot be read") from exc
     return (
@@ -687,6 +697,7 @@ def _read_tool_pair(
     output_offset: int,
     output_limit: int,
     redactor: Redactor,
+    projection: PersistenceProjection,
 ) -> tuple[str, str]:
     task_id, generation, turn, batch_index, session = _parse_tool_ref(ref)
     latest_tool: tuple[_Event, _Event] | None = None
@@ -754,9 +765,9 @@ def _read_tool_pair(
         f"tool={tool_name} ok={str(tool_ok).lower()} ",
         f"cmd={raw_tool.payload.get('cmd', '-')}",
         "assistant_action:",
-        _bounded(raw_action, MAX_MESSAGE_BYTES),
+        _bounded(raw_action, MAX_MESSAGE_BYTES, projection),
         "tool_observation:",
-        _bounded(raw_observation, MAX_MESSAGE_BYTES),
+        _bounded(raw_observation, MAX_MESSAGE_BYTES, projection),
     ]
     safe_lines = [
         str(ref),
@@ -778,6 +789,7 @@ def _read_tool_pair(
             offset=output_offset,
             limit=output_limit,
             redactor=redactor,
+            projection=projection,
         )
         for lines, event, page, next_offset in (
             (raw_lines, raw_artifact, raw_page, raw_next),
@@ -796,12 +808,13 @@ def _read_tool_pair(
             )
             if next_offset is not None:
                 lines.append(f"next_output_offset={next_offset}")
-    return _bounded("\n".join(raw_lines)), _bounded("\n".join(safe_lines))
+    return _bounded("\n".join(raw_lines), projection=projection), _bounded("\n".join(safe_lines))
 
 
 def _latest_transcript_pair(
     event_pairs: Iterable[tuple[_Event, _Event]], task_id: str, offset: int, limit: int,
     redactor: Redactor,
+    projection: PersistenceProjection,
 ) -> tuple[str, str]:
     checkpoint_pair: tuple[_Event, _Event] | None = None
     for raw_event, safe_event in event_pairs:
@@ -824,14 +837,14 @@ def _latest_transcript_pair(
         for message in raw_messages
     ]
 
-    def render(messages: Sequence[Mapping[str, str]]) -> str:
+    def render(messages: Sequence[Mapping[str, str]], *, raw: bool = False) -> str:
         lines = [f"branch={branch_ref(task_id)} messages={len(messages)}"]
         for index, message in enumerate(messages):
-            content = _bounded(message["content"], MAX_MESSAGE_BYTES)
+            content = _bounded(message["content"], MAX_MESSAGE_BYTES, projection if raw else None)
             lines.append(f"[{index}] {message['role']}\n{content}")
         return _page(lines[0], lines[1 + offset : 1 + offset + limit], offset, len(messages))
 
-    return render(raw_messages), render(safe_messages)
+    return render(raw_messages, raw=True), render(safe_messages)
 
 
 def _model_context_history_pair(
@@ -842,6 +855,7 @@ def _model_context_history_pair(
     limit: int,
     arguments: Mapping[str, Any],
     redactor: Redactor,
+    projection: PersistenceProjection,
 ) -> tuple[str, str]:
     event_pairs = (
         (
@@ -870,10 +884,11 @@ def _model_context_history_pair(
             output_offset=output_offset,
             output_limit=output_limit,
             redactor=redactor,
+            projection=projection,
         )
     if task_id is None:
         raise BranchHistoryError("branch_history action=transcript requires task_id")
-    return _latest_transcript_pair(event_pairs, task_id, offset, limit, redactor)
+    return _latest_transcript_pair(event_pairs, task_id, offset, limit, redactor, projection)
 
 
 def query_branch_history(
@@ -882,6 +897,7 @@ def query_branch_history(
     *,
     redactor: Redactor | None = None,
     model_context: bool = False,
+    projection: PersistenceProjection | None = None,
 ) -> str | tuple[str, str]:
     """Read history for the operator by default or preserve source text for a model."""
     action_value = arguments.get("action")
@@ -899,6 +915,7 @@ def query_branch_history(
     if type(model_context) is not bool:
         raise BranchHistoryError("model_context must be a boolean")
     redactor = redactor if redactor is not None else Redactor()
+    projection = projection or PersistenceProjection(redactor)
     offset = _non_negative_offset(arguments.get("offset"))
     limit = _positive_limit(arguments.get("limit"))
     task_id = arguments.get("task_id")
@@ -906,7 +923,7 @@ def query_branch_history(
         raise BranchHistoryError("task_id must be a non-empty string")
 
     model_projection, safe_projection = _model_context_history_pair(
-        root, action, task_id, offset, limit, arguments, redactor
+        root, action, task_id, offset, limit, arguments, redactor, projection
     )
     return (model_projection, safe_projection) if model_context else safe_projection
 
