@@ -388,7 +388,10 @@ def test_session_redactor_reaches_shell_spills_and_history(
                 await _persist_loop_history(tmp_path, writer)
                 # Legacy checkpoints may contain unredacted registered values.
                 path = tmp_path / ".cambium/checkpoints/loop-agent/turn-001.json"
-                payload = json.loads(path.read_text())
+                checkpoint_text = path.read_text()
+                assert marker not in checkpoint_text
+                assert marker.encode() not in (tmp_path / ".cambium/events.db").read_bytes()
+                payload = json.loads(checkpoint_text)
                 observation = next(
                     message
                     for message in payload["transcript"]
@@ -427,8 +430,10 @@ def test_session_redactor_reaches_shell_spills_and_history(
         raw = artifact.read_bytes()
         assert marker.encode() not in raw
         assert b"head ***" in raw and b"tail ***" in raw
-    for prompt in router.prompts[1:]:
-        assert marker not in json.dumps(prompt)
+    assert all(marker in json.dumps(prompt) for prompt in router.prompts[1:])
+    assert f"head {marker}" in json.dumps(router.prompts[1])
+    assert f"tail {marker}" in json.dumps(router.prompts[1])
+    assert marker not in json.dumps(writer.messages())
     history_observation = next(
         message["content"]
         for message in router.prompts[2]["messages"]
@@ -436,7 +441,49 @@ def test_session_redactor_reaches_shell_spills_and_history(
     )
     assert "tool branch_history ok=True" in history_observation
     assert "legacy evidence: ***" in history_observation
+    assert marker not in history_observation
     assert "tool_output_artifact:" in history_observation
+
+
+def test_terminal_model_response_is_masked_before_worker_stdout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = "SYNTHETIC-TERMINAL-OUTPUT-93827"
+    worktree = _make_worktree(tmp_path / "repo")
+    config = _agent_config(worktree, redactor=Redactor(secret_values=[marker]))
+    writer = _FakeWriter()
+
+    async def fake_do_work(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {
+            "status": "succeeded",
+            "failure_reason": None,
+            "summary": marker,
+            "response": f"quoted {marker}",
+            "diff": marker,
+            "commits": [],
+            "files_changed": [],
+            "diff_truncated": False,
+            "terminal_action": {"type": "finish", "summary": marker},
+        }
+
+    monkeypatch.setattr(worker, "do_work", fake_do_work)
+
+    async def exercise() -> None:
+        outcome = await worker._run_task(
+            writer,
+            {"request_id": "synthetic-response"},
+            "loop-agent",
+            1,
+            threading.Event(),
+            config,
+        )
+        await worker._emit_terminal_outcome(writer, outcome)
+
+    asyncio.run(exercise())
+    messages = writer.messages()
+    assert any(message["type"] == "response_chunk" for message in messages)
+    assert marker not in json.dumps(messages)
+    assert "***" in json.dumps(messages)
 
 
 def _is_summary_prompt(prompt: dict[str, Any]) -> bool:
@@ -563,6 +610,88 @@ def test_summary_unknown_field_retry_succeeds_after_one_correction(
     assert any(message["type"] == "context_checkpoint" for message in messages)
     assert not any(message["type"] == "compaction_deferred" for message in messages)
     assert not any(message["type"] == "compaction_failed" for message in messages)
+
+
+def test_content_flagged_summary_retry_preserves_raw_context_but_checkpoints_redact(
+    tmp_path: Path,
+) -> None:
+    marker = "SYNTHETIC-SUMMARY-CONTEXT-93827"
+    worktree = _make_worktree(tmp_path / "repo")
+    (worktree / "alpha.txt").write_text(f"quote: {marker}\n", encoding="utf-8")
+    redactor = Redactor(secret_values=[marker])
+    config = _agent_config(
+        worktree,
+        context_reuse=True,
+        rolling_compact=True,
+        rolling_compact_threshold_high=1,
+        checkpoint_root=tmp_path / "checkpoints",
+        redactor=redactor,
+        task=f"inspect {marker}",
+        max_turns=10,
+    )
+
+    class ContentFlagged(Exception):
+        outcome = "content_flagged"
+
+    class ContentFlaggedRouter(_SummaryFlushRouter):
+        def __init__(self) -> None:
+            super().__init__(
+                responses=[
+                    '{"type":"tool_call","name":"read_batch",'
+                    '"arguments":{"paths":["alpha.txt"]}}',
+                    '{"type":"finish","summary":"done","objective_met":true}',
+                ]
+            )
+            self.flagged = False
+
+        async def call(
+            self,
+            tier: ProviderTier,
+            prompt: dict[str, Any],
+            *,
+            model: str | None = None,
+            budget_usd: float | None = None,
+            allow_model_substitution: bool = False,
+            max_call_budget_s: float | None = None,
+        ) -> _FakeCallResult:
+            if _is_summary_prompt(prompt) and not self.flagged:
+                self.flagged = True
+                self.prompts.append(prompt)
+                self.max_call_budget_s.append(max_call_budget_s)
+                raise ContentFlagged("synthetic policy rejection")
+            result = await super().call(
+                tier,
+                prompt,
+                model=model,
+                budget_usd=budget_usd,
+                allow_model_substitution=allow_model_substitution,
+                max_call_budget_s=max_call_budget_s,
+            )
+            if _is_summary_prompt(prompt):
+                summary = json.loads(result.content)
+                summary["objective"] = marker
+                summary["outcome"] = f"quoted {marker}"
+                result.content = json.dumps(summary, sort_keys=True, separators=(",", ":"))
+            return result
+
+    writer = _FakeWriter()
+    router = ContentFlaggedRouter()
+    outcome = asyncio.run(_drive_loop(config, worktree, router, writer))
+
+    assert outcome["status"] == "succeeded", outcome
+    summary_prompts = [prompt for prompt in router.prompts if _is_summary_prompt(prompt)]
+    assert len(summary_prompts) == 2
+    assert summary_prompts[0] == summary_prompts[1]
+    assert marker in json.dumps(summary_prompts[0])
+    agent_prompts = [prompt for prompt in router.prompts if not _is_summary_prompt(prompt)]
+    assert f"objective: inspect {marker}" in json.dumps(agent_prompts[0])
+    assert marker in json.dumps(agent_prompts[1])
+    checkpoints = list((tmp_path / "checkpoints").rglob("*.json"))
+    assert checkpoints and all(marker not in path.read_text() for path in checkpoints)
+    emitted = writer.messages()
+    assert marker not in json.dumps(emitted)
+    epoch_events = [message for message in emitted if message["type"] == "context_checkpoint"]
+    assert epoch_events and all(message["cache_key"]["redacted"] for message in epoch_events)
 
 
 @pytest.mark.parametrize(
@@ -897,7 +1026,7 @@ def test_redacted_checkpoint_suspends_and_resumes_semantically(tmp_path: Path) -
     assert resumed_router.bindings[0][0] == 1  # bound only after the semantic request
     resumed_prompt = json.dumps(resumed_router.prompts[0])
     assert "source_session=***" in resumed_prompt
-    assert "source_session=source_session" not in resumed_prompt
+    assert "source_session=source_session" in resumed_prompt
 
 
 # ---------------------------------------------------------------------------
