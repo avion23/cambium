@@ -78,3 +78,9 @@ vocabulary.
 
 `requires_commit` is an envelope field, not an event kind: the supervisor
 passes it from the task spec and the worker echoes it in `result_envelope`.
+
+Worker response chunks may carry transient `redaction_spans`: ordered character
+ranges for task-local, cut-derived sensitive fragments. The supervisor validates
+them under the same request/generation fence and applies them before durable
+chunking. These ranges and the raw response are not persisted or sent to
+observers; raw-ingress and redacted-durable byte budgets remain separate.

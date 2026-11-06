@@ -61,6 +61,10 @@ that are still available; it cannot reconstruct text already masked in stored
 checkpoints or artifacts, and no separate raw history is saved to bypass that
 boundary.
 
+Read windows still bound the text sent to the model. The current privacy
+recognizer reads each text source once into memory before selecting that window,
+so it can identify secrets crossing a cut; it does not save a separate raw copy.
+
 | `context_mode` | Meaning |
 | --- | --- |
 | `trunk` | Complete compatible unredacted parent checkpoint prefix; requires `inherit` |
