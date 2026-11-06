@@ -354,19 +354,64 @@ def _atomic_write(path: Path, content: str) -> None:
 
 
 def _line_window(
-    lines: list[str],
+    text: str,
     start_line: int,
     max_lines: int,
-    total_lines: int,
-    *,
-    truncated: bool,
-) -> str:
-    selected = lines[:max_lines]
-    total = f"at least {total_lines}" if truncated else str(total_lines)
-    if not selected:
-        return f"showing no lines from {start_line}; file has {total} lines\n"
-    end_line = start_line + len(selected) - 1
-    return f"showing lines {start_line}-{end_line} of {total}\n" + "".join(selected)
+) -> tuple[str, int]:
+    # Keep one selected range, not a second full-file list of line strings.
+    selected_start: int | None = None
+    selected_end = 0
+    selected_count = selected_chars = 0
+    begin = position = total_lines = 0
+    with io.StringIO(text, newline="") as handle:
+        for line_number, line in enumerate(handle, 1):
+            position += len(line)
+            if line_number < start_line:
+                begin = position
+            elif line_number < start_line + max_lines:
+                selected_count += 1
+                if selected_start is None:
+                    selected_start = position - len(line)
+                if selected_chars <= READ_BATCH_MAX_BYTES_PER_FILE + 1:
+                    selected_end = min(
+                        position, selected_start + READ_BATCH_MAX_BYTES_PER_FILE + 1
+                    )
+                selected_chars += len(line)
+            total_lines = line_number
+    if total_lines:
+        # StringIO's last line may be the entire source if it has no newline.
+        del line
+
+    if not selected_count:
+        header = f"showing no lines from {start_line}; file has {total_lines} lines\n"
+        return (
+            _truncate_text(header, READ_BATCH_MAX_BYTES_PER_FILE, READ_TRUNCATION_MARKER),
+            begin,
+        )
+
+    assert selected_start is not None
+    end_line = start_line + selected_count - 1
+    header = f"showing lines {start_line}-{end_line} of {total_lines}\n"
+    parts = [header]
+    chars = len(header)
+    byte_count = len(header.encode("utf-8"))
+    # Materialize only enough text to detect and render the existing byte cap.
+    left = selected_start
+    while left < selected_end:
+        end = min(selected_end, left + READ_BATCH_MAX_BYTES_PER_FILE + 1 - chars)
+        part = text[left:end]
+        parts.append(part)
+        chars += len(part)
+        byte_count += len(part.encode("utf-8"))
+        left = end
+        if byte_count > READ_BATCH_MAX_BYTES_PER_FILE:
+            break
+
+    window = "".join(parts)
+    return (
+        _truncate_text(window, READ_BATCH_MAX_BYTES_PER_FILE, READ_TRUNCATION_MARKER),
+        begin,
+    )
 
 
 def _read_file_sync(
@@ -388,30 +433,17 @@ def _read_file_sync(
             start_line = offset if offset is not None else 1
             max_lines = limit if limit is not None else MAX_READ_LINES
             with path.open("r", encoding="utf-8", newline="") as handle:
-                lines = handle.readlines()
-            text = "".join(lines)
-            selected = lines[start_line - 1 : start_line - 1 + max_lines]
-            window = _line_window(selected, start_line, max_lines, len(lines), truncated=False)
-            output = _truncate_text(window, READ_BATCH_MAX_BYTES_PER_FILE, READ_TRUNCATION_MARKER)
-            header = window.partition("\n")[0] + "\n"
-            visible = output.removesuffix(READ_TRUNCATION_MARKER)[len(header):]
-            begin = sum(len(line) for line in lines[:start_line - 1])
+                text = handle.read()
+            output, begin = _line_window(text, start_line, max_lines)
+            header = output.partition("\n")[0] + "\n"
+            visible = output.removesuffix(READ_TRUNCATION_MARKER)[len(header) :]
             projection.observe_slice(text, begin, begin + len(visible))
-            safe_lines = io.StringIO(projection.redact_text(text), newline="").readlines()
+            safe_text = projection.redact_text(text)
+            safe_output, _ = _line_window(safe_text, start_line, max_lines)
             return _Outcome(
                 ok=True,
                 output=output,
-                safe_output=_truncate_text(
-                    _line_window(
-                        safe_lines[start_line - 1 : start_line - 1 + max_lines],
-                        start_line,
-                        max_lines,
-                        len(safe_lines),
-                        truncated=False,
-                    ),
-                    READ_BATCH_MAX_BYTES_PER_FILE,
-                    READ_TRUNCATION_MARKER,
-                ),
+                safe_output=safe_output,
                 fragments=projection.fragments,
             )
 
@@ -419,7 +451,7 @@ def _read_file_sync(
             # Recognition must see the source before the first sampling cut.
             # The raw source lives only in this call, never in a spill/checkpoint.
             source = handle.read()
-            raw = source[:READ_BATCH_MAX_BYTES_PER_FILE + 1]
+            raw = source[: READ_BATCH_MAX_BYTES_PER_FILE + 1]
         # Validate the sampled bytes; only a cut-off final character may be incomplete.
         codecs.getincrementaldecoder("utf-8")().decode(
             raw, final=len(raw) <= READ_BATCH_MAX_BYTES_PER_FILE
@@ -433,18 +465,19 @@ def _read_file_sync(
     except OSError as exc:
         raise _ToolFailure(f"could not read {display_path}: {exc}") from exc
 
-    if len(raw) > READ_BATCH_MAX_BYTES_PER_FILE:
+    truncated = len(raw) > READ_BATCH_MAX_BYTES_PER_FILE
+    if truncated:
         output = _truncate_bytes(raw, READ_BATCH_MAX_BYTES_PER_FILE, READ_TRUNCATION_MARKER)
     else:
         output = _decode_utf8(raw, display_path)
     text = source.decode("utf-8", errors="replace")
-    visible = (
-        output.removesuffix(READ_TRUNCATION_MARKER)
-        if len(raw) > READ_BATCH_MAX_BYTES_PER_FILE else output
-    )
+    # Recognition uses the complete decoded source; don't pin its bytes during projection.
+    del source, raw
+    visible = output.removesuffix(READ_TRUNCATION_MARKER) if truncated else output
     projection.observe_slice(text, 0, len(visible))
-    safe = _truncate_text(projection.redact_text(text), READ_BATCH_MAX_BYTES_PER_FILE,
-                          READ_TRUNCATION_MARKER)
+    safe = _truncate_text(
+        projection.redact_text(text), READ_BATCH_MAX_BYTES_PER_FILE, READ_TRUNCATION_MARKER
+    )
     return _Outcome(ok=True, output=output, safe_output=safe, fragments=projection.fragments)
 
 
