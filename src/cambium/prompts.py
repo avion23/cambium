@@ -18,7 +18,7 @@ from .summary_trunk import (
     SUMMARY_VERBATIM_FIELD,
 )
 
-PROMPTS_VERSION = 26
+PROMPTS_VERSION = 27
 
 FINISH_ACTION_EXAMPLE = '{"type":"finish","summary":"...","objective_met":true}'
 
@@ -33,9 +33,13 @@ CODING_POLICY = (
     "criteria; check required public behavior, not unrelated imports. Verify your scope; "
     "the parent runs checks that need unfinished siblings. "
     "After joins, inspect accepted files and run the combined check. Use branch_history for exact "
-    "prior evidence. For edits, inspect the final diff once and run those checks; batch "
-    "independent final read/check calls in one action. Once requested work and relevant checks "
-    "are complete, finish without unrelated discovery or repeated status, diff, or checks. "
+    "prior evidence. For edits, inspect the final diff once and run relevant checks. Don't reread "
+    "unchanged regions already fully covered by reviewed evidence or batch duplicate evidence "
+    "merely because calls are independent. Read missing or partial context, or refresh evidence "
+    "that may have changed, when needed for correctness; read the full file when the diff does "
+    "not cover it. Batch independent final checks with the diff when useful. Once requested work "
+    "and relevant checks are complete, finish without unrelated discovery or repeated status, "
+    "diff, or checks. "
     "The turn budget includes the finish response."
 )
 SUMMARY_POLICY = (
