@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from cambium import branch_history
 from cambium.branch_history import query_branch_history
 from cambium.redact import Redactor
 from cambium.tools import ToolContext, run_tool
@@ -115,6 +116,23 @@ def test_history_redacts_legacy_artifacts_before_pagination(
     raw = f"start\n{shaped}\n{registered}\nend\n".encode()
     session = _write_session(tmp_path, evidence=raw.decode())
     monkeypatch.setenv("CAMBIUM_SESSION_ID", str(session))
+    event_reads: list[Path] = []
+    original_events = branch_history._events
+
+    def count_event_reads(root: Path):
+        event_reads.append(root)
+        yield from original_events(root)
+
+    monkeypatch.setattr(branch_history, "_events", count_event_reads)
+    artifact_reads = 0
+    original_artifact_pages = branch_history._artifact_pages
+
+    def count_artifact_reads(*args, **kwargs):
+        nonlocal artifact_reads
+        artifact_reads += 1
+        return original_artifact_pages(*args, **kwargs)
+
+    monkeypatch.setattr(branch_history, "_artifact_pages", count_artifact_reads)
     spill = session / ".cambium/spill/legacy.txt"
     spill.parent.mkdir()
     spill.write_bytes(raw)
@@ -158,6 +176,8 @@ def test_history_redacts_legacy_artifacts_before_pagination(
         artifact = result.safe_output.split("tool_output_artifact:\n", 1)[1].split("\n", 1)[1]
         page = artifact.split("\nnext_output_offset=", 1)[0]
         assert page == expected[offset : offset + 7].decode()
+    assert len(event_reads) == len(expected)
+    assert artifact_reads == len(expected)
     operator_result = query_branch_history(
         session,
         {"action": "tool", "ref": "tool:child:1:2:0", "output_offset": 0, "output_limit": 7},
@@ -171,11 +191,11 @@ def test_history_redacts_legacy_artifacts_before_pagination(
 def test_model_history_does_not_unmask_redacted_checkpoints(tmp_path: Path) -> None:
     marker = "SYNTHETIC-PERSISTED-HISTORY-93827"
     session = _write_session(tmp_path, evidence="quote: ***")
-    result = query_branch_history(
+    model_result, safe_result = query_branch_history(
         session,
         {"action": "transcript", "task_id": "child"},
         redactor=Redactor(secret_values=[marker]),
         model_context=True,
     )
-    assert "quote: ***" in result
-    assert marker not in result
+    assert "quote: ***" in model_result and marker not in model_result
+    assert "quote: ***" in safe_result and marker not in safe_result

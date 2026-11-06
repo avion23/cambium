@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -16,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from cambium.redact import Redactor
+from cambium.store import EventStore
 from cambium.tools import (
     SHELL_OUTPUT_HEAD_BYTES,
     SHELL_OUTPUT_TAIL_BYTES,
@@ -157,6 +159,28 @@ def test_shell_safe_persistence_projection_precedes_head_tail_slicing(
     assert b"Q" not in (tmp_path / result.output_ref).read_bytes()
 
 
+def test_timed_out_shell_keeps_raw_and_safe_projections_separate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CAMBIUM_SESSION_ID", str(tmp_path))
+    marker = "SYNTHETIC-TIMEOUT-REGISTERED-93827" + "R" * 20_000
+    redactor = Redactor(secret_values=[marker])
+    script = "import sys,time;sys.stdout.write(sys.argv[1]);sys.stdout.flush();time.sleep(10)"
+
+    result = _run(
+        "run_shell",
+        {"cmd": [sys.executable, "-c", script, marker], "timeout_s": 1},
+        ToolContext(tmp_path, redactor=redactor),
+    )
+
+    assert not result.ok and "timed out" in (result.error or "")
+    assert marker[:SHELL_OUTPUT_HEAD_BYTES] in result.output
+    assert marker[-SHELL_OUTPUT_TAIL_BYTES:] in result.output
+    assert result.safe_output == "***"
+    assert result.output_ref is not None
+    assert marker.encode() not in (tmp_path / result.output_ref).read_bytes()
+
+
 def _git(repo: Path, *args: str, input: str | None = None) -> str:
     return subprocess.run(
         ["git", "-C", str(repo), *args], input=input, text=True, capture_output=True, check=True
@@ -217,18 +241,26 @@ def test_inspect_state_keeps_raw_model_view_and_separate_safe_projection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     marker = "SYNTHETIC-STATE-93827"
-    monkeypatch.setenv("CAMBIUM_SESSION_ID", str(tmp_path))
-    monkeypatch.setattr("cambium.state_view.state_text", lambda *_args: f"objective: {marker}")
+    session = tmp_path / "session"
+    store = EventStore(session / ".cambium/events.db")
+    store.append({"kind": "task_assigned", "task_id": "root", "payload": {"task": marker}})
+    store.close()
+    monkeypatch.setenv("CAMBIUM_SESSION_ID", str(session))
 
     result = _run(
         "inspect_state",
-        {},
+        {"task_id": "root"},
         ToolContext(tmp_path, redactor=Redactor(secret_values=[marker])),
     )
 
     assert result.ok
     assert marker in result.output
-    assert result.safe_output == "objective: ***"
+    assert result.safe_output is not None and marker not in result.safe_output
+    for frame in (result.output, result.safe_output):
+        lines = frame.rstrip("\n").splitlines()
+        digest = re.search(r'frame_sha256="([0-9a-f]{64})"', lines[0])
+        assert digest is not None
+        assert digest.group(1) == hashlib.sha256("\n".join(lines[1:-1]).encode()).hexdigest()
 
 
 @pytest.mark.slow

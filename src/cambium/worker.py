@@ -3473,6 +3473,65 @@ def _tool_observation(name: str, result: ToolResult) -> str:
     return _bounded_text(f"tool {name} ok={result.ok}\n{body}", MAX_OBSERVATION_BYTES)
 
 
+def _safe_tool_observation(name: str, result: ToolResult, redactor: Redactor) -> str:
+    safe_output = (
+        result.safe_output
+        if result.safe_output is not None
+        else redactor.redact_escaped(result.output)
+    )
+    safe_error = redactor.redact_escaped(result.error) if result.error is not None else None
+    return _tool_observation(
+        name,
+        replace(result, output=safe_output, error=safe_error),
+    )
+
+
+def _remember_safe_tool_observation(
+    safe_observations: dict[str, str | None],
+    name: str,
+    result: ToolResult,
+    redactor: Redactor,
+) -> None:
+    model_observation = _tool_observation(name, result)
+    key = _sha256_hex(model_observation.encode("utf-8"))
+    safe_observation = _safe_tool_observation(name, result, redactor)
+    if key in safe_observations and safe_observations[key] != safe_observation:
+        # Same bounded model projection can represent different omitted source
+        # bytes. Never guess which safe projection belongs in the checkpoint.
+        safe_observations[key] = None
+        return
+    safe_observations[key] = safe_observation
+
+
+def _safe_checkpoint_messages(
+    messages: Sequence[Mapping[str, Any]],
+    safe_observations: Mapping[str, str | None] | None,
+    redactor: Redactor,
+) -> list[dict[str, Any]]:
+    projected: list[dict[str, Any]] = []
+    for message in messages:
+        copied = dict(message)
+        content = copied.get("content")
+        if not isinstance(content, str):
+            projected.append(copied)
+            continue
+        key = _sha256_hex(content.encode("utf-8"))
+        if safe_observations is not None and key in safe_observations:
+            safe_content = safe_observations[key]
+            if safe_content is None:
+                header, separator, _body = content.partition("\n")
+                safe_content = (
+                    f"{header}\n[tool output omitted: safe projection ambiguous]"
+                    if separator
+                    else "[tool output omitted: safe projection ambiguous]"
+                )
+            copied["content"] = safe_content
+        else:
+            copied["content"] = redactor.redact_escaped(content)
+        projected.append(copied)
+    return projected
+
+
 def _parse_provider_action(result: CallResult) -> tuple[CallResult, dict[str, Any]]:
     """Normalize one action once, not speculative later completion text."""
     native = _native_tool_action(result)
@@ -4589,15 +4648,16 @@ def _record_situation_tool(
     )
 
 
-def _safe_cmd(name: str, args: dict[str, Any]) -> str:
-    """Return only public command text already intended for live narration."""
+def _safe_cmd(name: str, args: dict[str, Any], redactor: Redactor) -> str:
+    """Redact the full public command before bounding its observer projection."""
     if name != "run_shell":
         return ""
     cmd = args.get("cmd")
     if isinstance(cmd, list):
-        return _cap_utf8(" ".join(str(token) for token in cmd), MAX_CMD_BYTES)
+        raw = " ".join(str(token) for token in cmd)
+        return _cap_utf8(redactor.redact_escaped(raw), MAX_CMD_BYTES)
     if isinstance(cmd, str):
-        return _cap_utf8(cmd, MAX_CMD_BYTES)
+        return _cap_utf8(redactor.redact_escaped(cmd), MAX_CMD_BYTES)
     return ""
 
 
@@ -4615,8 +4675,8 @@ async def _emit_tool_event(
         "task_id": config.task_id,
         "generation": config.generation,
         "tool": name,
-        "cmd": (config.redactor or _checkpoint_redactor(config.provider_env_keys)).redact_escaped(
-            _safe_cmd(name, args)
+        "cmd": _safe_cmd(
+            name, args, config.redactor or _checkpoint_redactor(config.provider_env_keys)
         ),
         "turn": turn,
         "batch_index": batch_index,
@@ -5084,6 +5144,7 @@ def _write_checkpoint_file(
     budget_new_tokens: int | None = None,
     previous_prompt_tokens: int | None = None,
     previous_usage_source: tuple[str, str] | None = None,
+    safe_tool_observations: Mapping[str, str | None] | None = None,
 ) -> Path | None:
     if config.checkpoint_root is None:
         return None
@@ -5129,6 +5190,7 @@ def _write_checkpoint_file(
         and suspension_reason not in ("token_budget", "turn_limit")
     ):
         consecutive_compaction_deferrals = 1
+    redactor = config.redactor or _checkpoint_redactor(config.provider_env_keys)
     directory = config.checkpoint_root / _safe_task_id(config.task_id)
     path = directory / f"turn-{turn:03d}.json"
     payload: dict[str, Any] = {
@@ -5137,7 +5199,11 @@ def _write_checkpoint_file(
         "task": config.task,
         "generation": config.generation,
         "turn": turn,
-        "transcript": _strip_situation_frame(_strip_finalization_directive(transcript)),
+        "transcript": _safe_checkpoint_messages(
+            _strip_situation_frame(_strip_finalization_directive(transcript)),
+            safe_tool_observations,
+            redactor,
+        ),
         "usage": usage,
         "commits_so_far": commits_so_far,
         "workspace_hash": _workspace_hash(config.worktree),
@@ -5161,7 +5227,6 @@ def _write_checkpoint_file(
         }
     if suspension_reason is not None:
         payload["suspension_reason"] = suspension_reason
-    redactor = config.redactor or _checkpoint_redactor(config.provider_env_keys)
     payload = cast(dict[str, Any], redactor.redact_mapping(payload))
     _atomic_json_write(path, json.dumps(payload, sort_keys=True, indent=2))
     return path
@@ -5203,6 +5268,7 @@ async def _persist_checkpoint(
     budget_new_tokens: int,
     previous_prompt_tokens: int,
     previous_usage_source: tuple[str, str] | None,
+    safe_tool_observations: Mapping[str, str | None] | None = None,
 ) -> Path | None:
     path = await asyncio.to_thread(
         _write_checkpoint_file,
@@ -5219,6 +5285,7 @@ async def _persist_checkpoint(
         budget_new_tokens=budget_new_tokens,
         previous_prompt_tokens=previous_prompt_tokens,
         previous_usage_source=previous_usage_source,
+        safe_tool_observations=safe_tool_observations,
     )
     if path is not None:
         await _emit_checkpoint(writer, config, turn, path, commits_so_far)
@@ -5467,6 +5534,7 @@ def _write_epoch_checkpoint(
     wall_deadline: float | None = None,
     created_at: float | None = None,
     inherited_redacted: bool = False,
+    safe_tool_observations: Mapping[str, str | None] | None = None,
 ) -> ContextCheckpoint | None:
     """Write one immutable content-addressed epoch checkpoint (plan §5.2-5.3).
 
@@ -5591,12 +5659,21 @@ def _write_epoch_checkpoint(
     prefix = f"epoch-{epoch:03d}-{address_pre}"
     placeholder_ref = f"{safe_task}/{prefix}-{'0' * 16}.json"
     redactor = config.redactor or _checkpoint_redactor(config.provider_env_keys)
+    persisted_checkpoint = replace(
+        checkpoint,
+        provider_messages=_safe_checkpoint_messages(
+            checkpoint.provider_messages, safe_tool_observations, redactor
+        ),
+        continuation_suffix=_safe_checkpoint_messages(
+            checkpoint.continuation_suffix, safe_tool_observations, redactor
+        ),
+    )
     payload = cast(
         dict[str, Any],
         redactor.redact_mapping(
             asdict(
                 replace(
-                    checkpoint,
+                    persisted_checkpoint,
                     checkpoint_ref=placeholder_ref,
                 )
             )
@@ -6629,6 +6706,7 @@ async def _bound_context_continuation(
     wall_deadline: float,
     base_messages: tuple[dict[str, Any], ...] | None,
     context_continuation: list[dict[str, Any]],
+    safe_tool_observations: Mapping[str, str | None],
     current_epoch_checkpoint: ContextCheckpoint | None,
     inherited_redacted: bool,
     epoch_count: int,
@@ -7254,6 +7332,7 @@ async def _bound_context_continuation(
             previous_prompt_tokens=previous_prompt_tokens,
             cumulative_usage=cumulative_usage,
             wall_deadline=absolute_wall_deadline,
+            safe_tool_observations=safe_tool_observations,
         )
         if checkpoint is None:
             raise ContextForkError("summary flush has no checkpoint root")
@@ -7423,6 +7502,8 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
     finalization_grace_used = False
     final_synthesis_call = False
     transcript: list[dict[str, Any]] = []
+    safe_tool_observations: dict[str, str | None] = {}
+    outcome["_safe_tool_observations"] = safe_tool_observations
     tools = _exposed_tool_schemas(config)
     redactor = config.redactor or _checkpoint_redactor(config.provider_env_keys)
     repository, branch = _situation_git_identity(worktree)
@@ -7499,6 +7580,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
             budget_new_tokens=budget_new_tokens,
             previous_prompt_tokens=previous_prompt_tokens,
             previous_usage_source=previous_usage_source,
+            safe_tool_observations=safe_tool_observations,
         )
         if stop.is_set():
             return _loop_result(
@@ -8073,6 +8155,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         wall_deadline=wall_deadline,
                         base_messages=base_messages,
                         context_continuation=context_continuation,
+                        safe_tool_observations=safe_tool_observations,
                         current_epoch_checkpoint=current_epoch_checkpoint,
                         inherited_redacted=inherited_redacted,
                         epoch_count=epoch_count,
@@ -8558,6 +8641,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         budget_new_tokens=budget_new_tokens,
                         previous_prompt_tokens=previous_prompt_tokens,
                         previous_usage_source=previous_usage_source,
+                        safe_tool_observations=safe_tool_observations,
                     )
                     last_turn_checkpoint = turn
                     await send(
@@ -8697,6 +8781,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         "provider_compat": terminal_compat,
                         "provider_boundary": terminal_boundary,
                         "inherited_redacted": inherited_redacted,
+                        "safe_tool_observations": safe_tool_observations,
                         "code_changed": code_changed,
                         "verified_after_change": verified_after_change,
                         "verification_failed": verification_failed,
@@ -8761,17 +8846,17 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             )
                     batch_messages: list[dict[str, Any]] = [action_message]
                     for call, denial in zip(tool_calls, denials, strict=True):
+                        tool_result = ToolResult(
+                            ok=False,
+                            error=denial or "not executed: batch contained a denied action",
+                        )
+                        _remember_safe_tool_observation(
+                            safe_tool_observations, call["name"], tool_result, redactor
+                        )
                         batch_messages.append(
                             {
                                 "role": "user",
-                                "content": _tool_observation(
-                                    call["name"],
-                                    ToolResult(
-                                        ok=False,
-                                        error=denial
-                                        or "not executed: batch contained a denied action",
-                                    ),
-                                ),
+                                "content": _tool_observation(call["name"], tool_result),
                             }
                         )
                     if base_messages is None:
@@ -8853,6 +8938,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             budget_new_tokens=budget_new_tokens,
                             previous_prompt_tokens=previous_prompt_tokens,
                             previous_usage_source=previous_usage_source,
+                            safe_tool_observations=safe_tool_observations,
                         )
                         last_turn_checkpoint = turn
                     if stop.is_set():
@@ -9076,7 +9162,11 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     progress_tool_results.append(
                         ({"name": name, "arguments": _arguments}, tool_result.ok, result_content)
                     )
-                    observation = {"role": "user", "content": _tool_observation(name, tool_result)}
+                    observation_content = _tool_observation(name, tool_result)
+                    _remember_safe_tool_observation(
+                        safe_tool_observations, name, tool_result, redactor
+                    )
+                    observation = {"role": "user", "content": observation_content}
                     batch_messages.append(observation)
                 if batch_cancelled:
                     batch_messages.extend(
@@ -9193,6 +9283,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             budget_new_tokens=budget_new_tokens,
                             previous_prompt_tokens=previous_prompt_tokens,
                             previous_usage_source=previous_usage_source,
+                            safe_tool_observations=safe_tool_observations,
                         )
                         last_turn_checkpoint = turn
                         batch_deadline_exceeded = time.monotonic() >= wall_deadline
@@ -9295,6 +9386,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             wall_deadline=wall_deadline,
                             base_messages=base_messages,
                             context_continuation=context_continuation,
+                            safe_tool_observations=safe_tool_observations,
                             current_epoch_checkpoint=current_epoch_checkpoint,
                             inherited_redacted=inherited_redacted,
                             epoch_count=epoch_count,
@@ -9422,6 +9514,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             provider_compat=provider_compat,
                             provider_boundary=provider_boundaries.get(result.provider),
                             inherited_redacted=inherited_redacted,
+                            safe_tool_observations=safe_tool_observations,
                             code_changed=code_changed,
                             verified_after_change=verified_after_change,
                             verification_failed=verification_failed,
@@ -9471,6 +9564,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     budget_new_tokens=budget_new_tokens,
                     previous_prompt_tokens=previous_prompt_tokens,
                     previous_usage_source=previous_usage_source,
+                    safe_tool_observations=safe_tool_observations,
                 )
                 return {
                     **outcome,
@@ -9930,6 +10024,7 @@ def _finalize_worktree(
             ),
             code_changed=True,
             no_progress_actions=int(loop_outcome.get("no_progress_actions", 0)),
+            safe_tool_observations=loop_outcome.get("_safe_tool_observations"),
         )
         terminal_checkpoint = _write_terminal_epoch()
         outcome.update(
@@ -10185,7 +10280,7 @@ async def _run_task(
         outcome["status"] = TaskStatus.CANCELLED.value
         outcome["failure_reason"] = "task cancelled before terminal result"
     redactor = config.redactor or _checkpoint_redactor(config.provider_env_keys)
-    for field in ("diff", "failure_reason", "response", "summary"):
+    for field in ("diff", "failure_reason", "summary"):
         value = outcome.get(field)
         if isinstance(value, str):
             outcome[field] = redactor.redact_escaped(value)

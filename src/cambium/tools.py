@@ -12,6 +12,7 @@ import codecs
 import hashlib
 import io
 import os
+import re
 import shlex
 import signal
 import stat
@@ -1189,17 +1190,28 @@ async def _branch_history(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
     session_dir = os.environ.get("CAMBIUM_SESSION_ID")
     if not session_dir:
         raise _ToolFailure("branch history requires a supervised session")
-    model_output = await asyncio.to_thread(
+    model_output, safe_output = await asyncio.to_thread(
         query_branch_history,
         session_dir,
         args,
         redactor=ctx.redactor,
         model_context=True,
     )
-    safe_output = await asyncio.to_thread(
-        query_branch_history, session_dir, args, redactor=ctx.redactor
-    )
     return _Outcome(True, model_output, safe_output=safe_output)
+
+
+def _redact_situation_frame(frame: str, redactor: Redactor) -> str:
+    safe = redactor.redact(frame)
+    if safe == frame:
+        return safe
+    lines = safe.rstrip("\n").splitlines()
+    digest = hashlib.sha256("\n".join(lines[1:-1]).encode("utf-8")).hexdigest()
+    lines[0], replacements = re.subn(
+        r'frame_sha256="[0-9a-f]{64}"', f'frame_sha256="{digest}"', lines[0], count=1
+    )
+    if replacements != 1:
+        raise ValueError("inspect_state safe projection has an invalid frame digest")
+    return "\n".join(lines) + "\n"
 
 
 async def _inspect_state(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
@@ -1210,7 +1222,7 @@ async def _inspect_state(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
         raise _ToolFailure("state inspection requires a supervised session")
     task_id = args.get("task_id") or os.environ.get("CAMBIUM_TASK_ID")
     output = await asyncio.to_thread(state_text, session_dir, task_id)
-    return _Outcome(True, output, safe_output=ctx.redactor.redact_escaped(output))
+    return _Outcome(True, output, safe_output=_redact_situation_frame(output, ctx.redactor))
 
 
 async def _delegate(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
