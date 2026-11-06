@@ -362,25 +362,38 @@ def _line_window(
     selected_start: int | None = None
     selected_end = 0
     selected_count = selected_chars = 0
-    begin = position = total_lines = 0
-    with io.StringIO(text, newline="") as handle:
-        for line_number, line in enumerate(handle, 1):
-            position += len(line)
-            if line_number < start_line:
-                begin = position
-            elif line_number < start_line + max_lines:
-                selected_count += 1
-                if selected_start is None:
-                    selected_start = position - len(line)
-                if selected_chars <= READ_BATCH_MAX_BYTES_PER_FILE + 1:
-                    selected_end = min(
-                        position, selected_start + READ_BATCH_MAX_BYTES_PER_FILE + 1
-                    )
-                selected_chars += len(line)
-            total_lines = line_number
-    if total_lines:
-        # StringIO's last line may be the entire source if it has no newline.
-        del line
+    begin = total_lines = line_start = 0
+    for newline in re.finditer(r"\r\n|\r|\n", text):
+        line_end = newline.end()
+        line_number = total_lines + 1
+        if line_number < start_line:
+            begin = line_end
+        elif line_number < start_line + max_lines:
+            selected_count += 1
+            if selected_start is None:
+                selected_start = line_start
+            if selected_chars <= READ_BATCH_MAX_BYTES_PER_FILE + 1:
+                selected_end = min(
+                    line_end, selected_start + READ_BATCH_MAX_BYTES_PER_FILE + 1
+                )
+            selected_chars += line_end - line_start
+        total_lines = line_number
+        line_start = line_end
+
+    if line_start < len(text):
+        line_number = total_lines + 1
+        if line_number < start_line:
+            begin = len(text)
+        elif line_number < start_line + max_lines:
+            selected_count += 1
+            if selected_start is None:
+                selected_start = line_start
+            if selected_chars <= READ_BATCH_MAX_BYTES_PER_FILE + 1:
+                selected_end = min(
+                    len(text), selected_start + READ_BATCH_MAX_BYTES_PER_FILE + 1
+                )
+            selected_chars += len(text) - line_start
+        total_lines = line_number
 
     if not selected_count:
         header = f"showing no lines from {start_line}; file has {total_lines} lines\n"
@@ -392,22 +405,9 @@ def _line_window(
     assert selected_start is not None
     end_line = start_line + selected_count - 1
     header = f"showing lines {start_line}-{end_line} of {total_lines}\n"
-    parts = [header]
-    chars = len(header)
-    byte_count = len(header.encode("utf-8"))
-    # Materialize only enough text to detect and render the existing byte cap.
-    left = selected_start
-    while left < selected_end:
-        end = min(selected_end, left + READ_BATCH_MAX_BYTES_PER_FILE + 1 - chars)
-        part = text[left:end]
-        parts.append(part)
-        chars += len(part)
-        byte_count += len(part.encode("utf-8"))
-        left = end
-        if byte_count > READ_BATCH_MAX_BYTES_PER_FILE:
-            break
-
-    window = "".join(parts)
+    # Cap by characters: UTF-8 uses at least one byte per character, so this
+    # prefix is sufficient for the byte trimmer without copying the whole window.
+    window = header + text[selected_start:selected_end]
     return (
         _truncate_text(window, READ_BATCH_MAX_BYTES_PER_FILE, READ_TRUNCATION_MARKER),
         begin,
