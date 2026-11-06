@@ -198,6 +198,7 @@ from cambium.summary_trunk import (
     summary_trunk_tokens,
 )
 from cambium.tools import (
+    READ_BATCH_MAX_FILES,
     ToolContext,
     ToolPermissionPolicy,
     ToolResult,
@@ -223,7 +224,6 @@ MAX_NO_PROGRESS_ACTIONS = 2
 MAX_CONSECUTIVE_INVALID_ACTIONS = 3
 # Content identities keep repeated reads from masquerading as progress without
 # retaining unbounded tool output.
-MAX_PROGRESS_CONTENT_HASHES = 8
 MAX_PROGRESS_CONTENT_BYTES = 256 * 1024
 _READ_RESULT_HEADER_RE = re.compile(r"(?m)^--- [^\r\n]* ---\r?\n")
 _READ_WINDOW_RE = re.compile(
@@ -3956,9 +3956,9 @@ class _ProgressDetector:
     __slots__ = (
         "max_no_progress_actions",
         "progress_window",
+        "_progress_history_limit",
         "_recent_signatures",
         "_recent_non_read_signatures",
-        "_recent_content_hashes",
         "_recent_read_pairs",
         "_branch_snapshots",
         "_inspect_snapshots",
@@ -3973,10 +3973,12 @@ class _ProgressDetector:
             raise ValueError("progress detector limits must be positive")
         self.max_no_progress_actions = max_no_progress_actions
         self.progress_window = progress_window
+        self._progress_history_limit = (
+            MAX_TOOL_CALLS_PER_BATCH * READ_BATCH_MAX_FILES * progress_window
+        )
         self._recent_signatures: deque[str] = deque(maxlen=progress_window)
-        self._recent_non_read_signatures: deque[str] = deque(maxlen=MAX_PROGRESS_CONTENT_HASHES)
-        self._recent_content_hashes: deque[str] = deque(maxlen=MAX_PROGRESS_CONTENT_HASHES)
-        self._recent_read_pairs: deque[tuple[str, str]] = deque(maxlen=MAX_PROGRESS_CONTENT_HASHES)
+        self._recent_non_read_signatures: deque[str] = deque(maxlen=self._progress_history_limit)
+        self._recent_read_pairs: deque[tuple[str, str]] = deque(maxlen=self._progress_history_limit)
         self._branch_snapshots: dict[
             str,
             tuple[
@@ -3999,7 +4001,7 @@ class _ProgressDetector:
     ) -> None:
         if signature in self._branch_snapshots:
             del self._branch_snapshots[signature]
-        elif len(self._branch_snapshots) >= MAX_PROGRESS_CONTENT_HASHES:
+        elif len(self._branch_snapshots) >= self._progress_history_limit:
             del self._branch_snapshots[next(iter(self._branch_snapshots))]
         self._branch_snapshots[signature] = (
             rows,
@@ -4082,7 +4084,7 @@ class _ProgressDetector:
             else:
                 inspect_values = (current_tool, last_delta, lifecycle, last_event)
             self._inspect_snapshots[signature] = inspect_values
-            if len(self._inspect_snapshots) > MAX_PROGRESS_CONTENT_HASHES:
+            if len(self._inspect_snapshots) > self._progress_history_limit:
                 del self._inspect_snapshots[next(iter(self._inspect_snapshots))]
         normalized = _normalize_progress_content(
             result_content,
@@ -4098,103 +4100,245 @@ class _ProgressDetector:
         bounded = encoded[:MAX_PROGRESS_CONTENT_BYTES]
         return hashlib.sha256(len(encoded).to_bytes(8, "big") + bounded).hexdigest()
 
-    def _read_call_identity(
+    @staticmethod
+    def _read_batch_sections(
+        paths: Sequence[Any], result_content: str
+    ) -> list[tuple[str, str]] | None:
+        """Split only unambiguous read_batch path envelopes; otherwise decline."""
+        if not paths or len(paths) > READ_BATCH_MAX_FILES or not all(
+            isinstance(path, str) and "\n" not in path and "\r" not in path for path in paths
+        ):
+            return None
+        sections: list[tuple[str, str]] = []
+        cursor = 0
+        for index, path in enumerate(paths):
+            header = f"--- {path} ---\n"
+            if index:
+                separator = f"\n\n{header}"
+                if not result_content.startswith(separator, cursor):
+                    return None
+                cursor += len(separator)
+            elif not result_content.startswith(header):
+                return None
+            else:
+                cursor = len(header)
+
+            if index + 1 < len(paths):
+                next_header = f"\n\n--- {paths[index + 1]} ---\n"
+                next_start = result_content.find(next_header, cursor)
+                if next_start < 0 or result_content.find(next_header, next_start + 1) >= 0:
+                    return None
+                sections.append((path, result_content[cursor:next_start]))
+                cursor = next_start
+            else:
+                sections.append((path, result_content[cursor:]))
+        return sections
+
+    def _read_call_identities(
         self, call: Mapping[str, Any], result_content: str
-    ) -> tuple[str, str]:
-        """Identify one successful evidence call by effective scope and result."""
+    ) -> tuple[tuple[str, str], ...]:
+        """Identify successful read evidence by path, effective coverage and bytes."""
         name = call.get("name")
         arguments = call.get("arguments")
-        identity: Mapping[str, Any] = call
-        hash_content = result_content
-
-        if (
-            name == "read_batch"
-            and isinstance(arguments, Mapping)
-            and isinstance(arguments.get("paths"), list)
-            and len(arguments["paths"]) == 1
-            and isinstance(arguments["paths"][0], str)
-        ):
-            path = arguments["paths"][0]
-            prefix = f"--- {path} ---\n"
-            if result_content.startswith(prefix):
-                body = result_content[len(prefix) :]
-                coverage: Mapping[str, Any] | str
-                window = _READ_WINDOW_RE.match(body) if (
-                    "offset" in arguments or "limit" in arguments
-                ) else None
-                if window is not None:
-                    start = int(window.group("start"))
-                    end = int(window.group("end"))
-                    total = int(window.group("total"))
-                    content = body[window.end() :]
-                    complete = (
-                        start == 1
-                        and end == total
-                        and window.group("at_least") is None
-                        and "... [file truncated]" not in content
-                        and "... [output truncated]" not in content
-                    )
-                    if complete:
+        if name == "read_batch" and isinstance(arguments, Mapping):
+            paths = arguments.get("paths")
+            sections = (
+                self._read_batch_sections(paths, result_content)
+                if isinstance(paths, list)
+                else None
+            )
+            if sections is not None:
+                identities = []
+                for path, body in sections:
+                    window = _READ_WINDOW_RE.match(body) if (
+                        "offset" in arguments or "limit" in arguments
+                    ) else None
+                    content = body
+                    if window is not None:
+                        start = int(window.group("start"))
+                        end = int(window.group("end"))
+                        total = int(window.group("total"))
+                        content = body[window.end() :]
+                        complete = (
+                            start == 1
+                            and end == total
+                            and window.group("at_least") is None
+                            and "... [file truncated]" not in content
+                            and "... [output truncated]" not in content
+                        )
+                        coverage: Mapping[str, Any] | str = (
+                            "complete"
+                            if complete
+                            else {
+                                "start": start,
+                                "end": end,
+                                "total": total,
+                                "at_least": window.group("at_least") is not None,
+                            }
+                        )
+                    elif (
+                        ("offset" in arguments or "limit" in arguments)
+                        and _EMPTY_READ_WINDOW_RE.fullmatch(body)
+                    ):
                         coverage = "complete"
-                        hash_content = content
+                        content = ""
+                    elif "offset" not in arguments and "limit" not in arguments:
+                        complete = (
+                            "... [file truncated]" not in body
+                            and "... [output truncated]" not in body
+                        )
+                        coverage = "complete" if complete else "unresolved-full-read"
                     else:
                         coverage = {
-                            "start": start,
-                            "end": end,
-                            "total": total,
-                            "at_least": window.group("at_least") is not None,
+                            "offset": arguments.get("offset"),
+                            "limit": arguments.get("limit"),
                         }
-                        hash_content = content
-                elif (
-                    "offset" in arguments or "limit" in arguments
-                ) and _EMPTY_READ_WINDOW_RE.fullmatch(body):
-                    coverage = "complete"
-                    hash_content = ""
-                elif "offset" not in arguments and "limit" not in arguments:
-                    complete = (
-                        "... [file truncated]" not in body
-                        and "... [output truncated]" not in body
-                    )
-                    coverage = "complete" if complete else "unresolved-full-read"
-                    hash_content = body
-                else:
-                    coverage = {
-                        "offset": arguments.get("offset"),
-                        "limit": arguments.get("limit"),
+                    scope = {
+                        "type": "tool_call",
+                        "calls": [
+                            {
+                                "name": "read_batch",
+                                "arguments": {"path": path, "coverage": coverage},
+                            }
+                        ],
                     }
-                    hash_content = body
-                identity = {
-                    "name": "read_batch",
-                    "path": path,
-                    "coverage": coverage,
-                }
+                    signature = _progress_signature(None, scope)
+                    identities.append((signature, _exact_progress_content_hash(content)))
+                return tuple(identities)
 
-        signature = _progress_signature(None, {"type": "tool_call", "calls": [identity]})
+        signature = _progress_signature(None, {"type": "tool_call", "calls": [call]})
         if name == "read_batch":
-            result_hash = _exact_progress_content_hash(hash_content)
-        else:
-            result_hash = self._read_result_hash(signature, result_content, (call,))
-        return signature, result_hash
+            return ((signature, _exact_progress_content_hash(result_content)),)
+        return ((signature, self._read_result_hash(signature, result_content, (call,))),)
 
-    def _remember_read_result(
-        self, call: Mapping[str, Any], result_content: str
-    ) -> bool:
-        signature, result_hash = self._read_call_identity(call, result_content)
-        pair = (signature, result_hash)
-        repeated = pair in self._recent_read_pairs
-        self._recent_content_hashes.append(result_hash)
-        self._recent_read_pairs.append(pair)
-        return not repeated
+    def _invalidate_read_identities(self) -> None:
+        """Invalidate active evidence after an explicit successful file mutation."""
+        self._recent_read_pairs.clear()
+        self.repeated_evidence = False
+        self._repeat_warning_sent = False
 
     def clear_read_evidence(self) -> None:
-        """Forget evidence no longer present in the active raw context."""
-        self._recent_content_hashes.clear()
-        self._recent_read_pairs.clear()
+        """Forget evidence and self-observation baselines absent from raw context."""
+        self._invalidate_read_identities()
         self._branch_snapshots.clear()
         self._inspect_snapshots.clear()
         self._bookkeeping_read_count = 0
-        self.repeated_evidence = False
-        self._repeat_warning_sent = False
+
+    def mark_repeat_warning_sent(self) -> None:
+        self._repeat_warning_sent = True
+
+    def _record_tool_results(
+        self, tool_results: Sequence[tuple[Mapping[str, Any], bool, str]]
+    ) -> tuple[bool, bool]:
+        """Apply one completed batch against a stable pre-batch evidence snapshot."""
+        prior_pairs = list(self._recent_read_pairs)
+        seen_pairs: set[tuple[str, str]] = set()
+        staged_pairs: list[tuple[str, str]] = []
+        prior_non_read = list(self._recent_non_read_signatures)
+        seen_non_read: set[str] = set()
+        staged_non_read: list[str] = []
+        novel_read = False
+        novel_non_read = False
+        repeated_evidence = False
+
+        branch_before = dict(self._branch_snapshots)
+        inspect_before = dict(self._inspect_snapshots)
+        bookkeeping_before = self._bookkeeping_read_count
+        branch_updates: dict[str, Any] = {}
+        inspect_updates: dict[str, tuple[str, str, str, str]] = {}
+
+        for call, ok, result_content in tool_results:
+            name = call.get("name")
+            arguments = call.get("arguments")
+            if name in _EDIT_TOOL_NAMES and ok:
+                self._invalidate_read_identities()
+                prior_pairs.clear()
+                seen_pairs.clear()
+                staged_pairs.clear()
+                novel_read = False
+                repeated_evidence = False
+
+            if _is_evidence_read_call(call):
+                if ok:
+                    self._branch_snapshots = dict(branch_before)
+                    self._inspect_snapshots = dict(inspect_before)
+                    self._bookkeeping_read_count = bookkeeping_before
+                    identities = self._read_call_identities(call, result_content)
+                    for pair in identities:
+                        signature, _result_hash = pair
+                        pair_is_new = pair not in prior_pairs and pair not in seen_pairs
+                        if pair_is_new:
+                            novel_read = True
+                            repeated_evidence = False
+                            self._repeat_warning_sent = False
+                        elif not self._repeat_warning_sent:
+                            repeated_evidence = True
+                        if pair not in seen_pairs:
+                            staged_pairs.append(pair)
+                        seen_pairs.add(pair)
+
+                    if name == "branch_history" and isinstance(arguments, Mapping):
+                        if arguments.get("action") == "branches":
+                            snapshot = (
+                                self._branch_snapshots.get(identities[0][0])
+                                if identities
+                                else None
+                            )
+                            if snapshot is not None:
+                                branch_updates[identities[0][0]] = snapshot
+                    elif name == "inspect_state" and identities:
+                        snapshot = self._inspect_snapshots.get(identities[0][0])
+                        if snapshot is not None:
+                            inspect_updates[identities[0][0]] = snapshot
+                continue
+
+            signature = _progress_signature(None, {"type": "tool_call", "calls": [call]})
+            if signature not in prior_non_read and signature not in seen_non_read:
+                novel_non_read = True
+            if signature not in seen_non_read:
+                staged_non_read.append(signature)
+            seen_non_read.add(signature)
+
+        self._branch_snapshots = branch_before
+        for signature, snapshot in branch_updates.items():
+            self._branch_snapshots.pop(signature, None)
+            self._branch_snapshots[signature] = snapshot
+        while len(self._branch_snapshots) > self._progress_history_limit:
+            del self._branch_snapshots[next(iter(self._branch_snapshots))]
+
+        self._inspect_snapshots = inspect_before
+        for signature, snapshot in inspect_updates.items():
+            self._inspect_snapshots.pop(signature, None)
+            self._inspect_snapshots[signature] = snapshot
+        while len(self._inspect_snapshots) > self._progress_history_limit:
+            del self._inspect_snapshots[next(iter(self._inspect_snapshots))]
+
+        bookkeeping_calls = sum(
+            1
+            for call, _ok, _content in tool_results
+            if call.get("name") in {"branch_history", "inspect_state"}
+        )
+        self._bookkeeping_read_count = bookkeeping_before + bookkeeping_calls
+
+        recent_pairs = list(self._recent_read_pairs)
+        for pair in staged_pairs:
+            if pair in recent_pairs:
+                recent_pairs.remove(pair)
+            recent_pairs.append(pair)
+            if len(recent_pairs) > self._progress_history_limit:
+                recent_pairs.pop(0)
+        self._recent_read_pairs = deque(recent_pairs, maxlen=self._progress_history_limit)
+        recent_non_read = list(self._recent_non_read_signatures)
+        for signature in staged_non_read:
+            if signature in recent_non_read:
+                recent_non_read.remove(signature)
+            recent_non_read.append(signature)
+            if len(recent_non_read) > self._progress_history_limit:
+                recent_non_read.pop(0)
+        self._recent_non_read_signatures = deque(
+            recent_non_read, maxlen=self._progress_history_limit
+        )
+        return novel_read or novel_non_read, repeated_evidence
 
     def observe(
         self,
@@ -4212,33 +4356,7 @@ class _ProgressDetector:
                 tool_calls = []
 
         if tool_calls:
-            evidence_novel = False
-            non_read_novel = False
-            repeated_evidence = False
-            for call, ok, result_content in tool_results or ():
-                name = call.get("name")
-                if name in _EDIT_TOOL_NAMES and ok:
-                    self.clear_read_evidence()
-                    evidence_novel = False
-                    repeated_evidence = False
-                if _is_evidence_read_call(call):
-                    if ok:
-                        read_novel = self._remember_read_result(call, result_content)
-                        evidence_novel = read_novel or evidence_novel
-                        if read_novel:
-                            self._repeat_warning_sent = False
-                        elif not self._repeat_warning_sent:
-                            repeated_evidence = True
-                            self._repeat_warning_sent = True
-                    continue
-                call_signature = _progress_signature(
-                    None, {"type": "tool_call", "calls": [call]}
-                )
-                if call_signature not in self._recent_non_read_signatures:
-                    non_read_novel = True
-                self._recent_non_read_signatures.append(call_signature)
-            self.repeated_evidence = repeated_evidence
-            novel = evidence_novel or non_read_novel
+            novel, self.repeated_evidence = self._record_tool_results(tool_results or ())
         else:
             self.repeated_evidence = False
             novel = bool(signature) and signature not in self._recent_signatures
@@ -4250,17 +4368,20 @@ class _ProgressDetector:
         )
 
     def restore(self, messages: Sequence[Mapping[str, Any]]) -> None:
-        """Seed per-call evidence identities present in a checkpoint transcript."""
+        """Replay the same ordered result transitions from a checkpoint transcript."""
         self.clear_read_evidence()
         self._recent_signatures.clear()
         self._recent_non_read_signatures.clear()
         self.no_progress_actions = 0
-        self._repeat_warning_sent = any(
-            message.get("role") == "user"
-            and message.get("content") == REPEATED_EVIDENCE_DIRECTIVE
-            for message in messages
-        )
-        for index, message in enumerate(messages):
+        self._repeat_warning_sent = False
+        index = 0
+        while index < len(messages):
+            message = messages[index]
+            index += 1
+            if message.get("role") == "user":
+                if message.get("content") == REPEATED_EVIDENCE_DIRECTIVE:
+                    self._repeat_warning_sent = True
+                continue
             if message.get("role") != "assistant":
                 continue
             content = message.get("content")
@@ -4271,6 +4392,7 @@ class _ProgressDetector:
             except ValueError:
                 signature = _progress_signature(content)
                 tool_calls: list[dict[str, Any]] = []
+                action = {}
             else:
                 signature = _progress_signature(None, action=action)
                 try:
@@ -4282,7 +4404,8 @@ class _ProgressDetector:
             if not tool_calls or action.get("type") != "tool_call":
                 continue
 
-            result_index = index + 1
+            result_index = index
+            tool_results: list[tuple[Mapping[str, Any], bool, str]] = []
             for call in tool_calls:
                 if result_index >= len(messages):
                     break
@@ -4296,15 +4419,16 @@ class _ProgressDetector:
                 if match is None or match.group("name") != call.get("name"):
                     break
                 result_index += 1
-                result_content = observation_content[match.end() :]
-                if _is_evidence_read_call(call):
-                    if match.group("ok") == "True":
-                        self._remember_read_result(call, result_content)
-                    continue
-                call_signature = _progress_signature(
-                    None, {"type": "tool_call", "calls": [call]}
+                tool_results.append(
+                    (
+                        call,
+                        match.group("ok") == "True",
+                        observation_content[match.end() :],
+                    )
                 )
-                self._recent_non_read_signatures.append(call_signature)
+            self._record_tool_results(tool_results)
+            self.repeated_evidence = False
+            index = result_index
 
 
 def _context_state_message(
@@ -9226,6 +9350,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         transcript,
                         config,
                     )
+                    progress_detector.mark_repeat_warning_sent()
                 (
                     finalized,
                     forced_finalization,
