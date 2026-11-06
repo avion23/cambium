@@ -355,6 +355,9 @@ REPEATED_EVIDENCE_FINALIZATION_DIRECTIVE = (
     "Finalization is requested: do not read or start new work; return finish now from the "
     "available evidence, setting objective_met=false and stating any blocker if incomplete."
 )
+_REPLAY_CONTROL_MESSAGES = frozenset(
+    {REPEATED_EVIDENCE_DIRECTIVE, REPEATED_EVIDENCE_FINALIZATION_DIRECTIVE}
+)
 
 
 class TaskStatus(StrEnum):
@@ -3686,6 +3689,11 @@ def _safe_checkpoint_messages(
             copied["content"] = (
                 render_summary_message(safe_entry)["content"] if safe_entry != entry else content
             )
+        # Exact standalone worker messages are replay tokens, not user prose.
+        # User tasks are wrapped and tool observations carry headers, so neither
+        # may inherit this exemption through a prefix or substring match.
+        elif message.get("role") == "user" and content in _REPLAY_CONTROL_MESSAGES:
+            copied["content"] = content
         elif message.get("role") == "system":
             copied["content"] = projection.redactor.redact_escaped(content)
         elif message.get("role") == "assistant":
@@ -4600,10 +4608,7 @@ class _ProgressDetector:
             message = messages[index]
             index += 1
             if message.get("role") == "user":
-                if message.get("content") in {
-                    REPEATED_EVIDENCE_DIRECTIVE,
-                    REPEATED_EVIDENCE_FINALIZATION_DIRECTIVE,
-                }:
+                if message.get("content") in _REPLAY_CONTROL_MESSAGES:
                     self._repeat_warning_sent = True
                 continue
             if message.get("role") != "assistant":
@@ -5540,16 +5545,17 @@ def _write_checkpoint_file(
     redactor = config.redactor or _checkpoint_redactor(config.provider_env_keys)
     directory = config.checkpoint_root / _safe_task_id(config.task_id)
     path = directory / f"turn-{turn:03d}.json"
+    safe_transcript = _safe_checkpoint_messages(
+        _strip_situation_frame(_strip_finalization_directive(transcript)),
+        _persistence(config),
+    )
     payload: dict[str, Any] = {
         "schema": CHECKPOINT_SCHEMA,
         "task_id": config.task_id,
         "task": _persistence(config).redact_text(config.task),
         "generation": config.generation,
         "turn": turn,
-        "transcript": _safe_checkpoint_messages(
-            _strip_situation_frame(_strip_finalization_directive(transcript)),
-            _persistence(config),
-        ),
+        "transcript": safe_transcript,
         "usage": usage,
         "commits_so_far": commits_so_far,
         "workspace_hash": _workspace_hash(config.worktree),
@@ -5573,7 +5579,11 @@ def _write_checkpoint_file(
         }
     if suspension_reason is not None:
         payload["suspension_reason"] = suspension_reason
+    # Messages already passed the provenance-aware projection above. Redact
+    # checkpoint metadata separately so replay controls stay byte-identical.
+    safe_transcript = payload.pop("transcript")
     payload = cast(dict[str, Any], redactor.redact_mapping(payload))
+    payload["transcript"] = safe_transcript
     payload["transcript"] = [_fit_checkpoint_message(message) for message in payload["transcript"]]
     content = json.dumps(payload, sort_keys=True, indent=2)
     if len(content.encode("utf-8")) > MAX_LINE_BYTES * 4:
@@ -6016,26 +6026,30 @@ def _write_epoch_checkpoint(
     prefix = f"epoch-{epoch:03d}-{address_pre}"
     placeholder_ref = f"{safe_task}/{prefix}-{'0' * 16}.json"
     redactor = config.redactor or _checkpoint_redactor(config.provider_env_keys)
+    safe_provider_messages = _safe_checkpoint_messages(
+        checkpoint.provider_messages, _persistence(config)
+    )
+    safe_continuation_suffix = _safe_checkpoint_messages(
+        checkpoint.continuation_suffix, _persistence(config)
+    )
     persisted_checkpoint = replace(
         checkpoint,
-        provider_messages=_safe_checkpoint_messages(
-            checkpoint.provider_messages, _persistence(config)
-        ),
-        continuation_suffix=_safe_checkpoint_messages(
-            checkpoint.continuation_suffix, _persistence(config)
-        ),
+        provider_messages=safe_provider_messages,
+        continuation_suffix=safe_continuation_suffix,
     )
-    payload = cast(
-        dict[str, Any],
-        redactor.redact_mapping(
-            asdict(
-                replace(
-                    persisted_checkpoint,
-                    checkpoint_ref=placeholder_ref,
-                )
-            )
-        ),
+    payload_source = asdict(
+        replace(
+            persisted_checkpoint,
+            checkpoint_ref=placeholder_ref,
+        )
     )
+    # Message arrays are already projected; do not run the whole-payload
+    # redactor over replay controls a second time.
+    payload_source.pop("provider_messages")
+    payload_source.pop("continuation_suffix")
+    payload = cast(dict[str, Any], redactor.redact_mapping(payload_source))
+    payload["provider_messages"] = safe_provider_messages
+    payload["continuation_suffix"] = safe_continuation_suffix
     for field in ("provider_messages", "continuation_suffix"):
         payload[field] = [_fit_checkpoint_message(message) for message in payload[field]]
     redacted = payload != asdict(replace(checkpoint, checkpoint_ref=placeholder_ref))
