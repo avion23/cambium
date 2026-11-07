@@ -184,6 +184,7 @@ from cambium.situation import (
 from cambium.summary_trunk import (
     SUMMARY_CONTROL_CLOSE,
     SUMMARY_CONTROL_OPEN,
+    InvalidVerbatimEvidence,
     SummaryEntry,
     SummaryTrunkError,
     append_summary_entry,
@@ -3171,6 +3172,21 @@ def _correct_summary_contract_prompt(
         ),
     }
     return retry_prompt
+
+
+def _omit_verbatim_evidence_item(content: str, index: int) -> str | None:
+    """Remove one known-invalid optional evidence item without editing other fields."""
+    try:
+        decoded = json.loads(content)
+    except (json.JSONDecodeError, RecursionError):
+        return None
+    if not isinstance(decoded, dict):
+        return None
+    evidence = decoded.get("verbatim_evidence")
+    if not isinstance(evidence, list) or not 0 <= index < len(evidence):
+        return None
+    decoded["verbatim_evidence"] = [*evidence[:index], *evidence[index + 1 :]]
+    return json.dumps(decoded, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
 
 
 def _parent_envelope_lines(parent_envelope: dict[str, Any]) -> str:
@@ -7505,6 +7521,52 @@ async def _bound_context_continuation(
                 )
                 break
             except SummaryTrunkError as exc:
+                if isinstance(exc, InvalidVerbatimEvidence) and summary_result is not None:
+                    evidence_content = summary_result.content
+                    omitted_indices: list[int] = []
+                    evidence_error: SummaryTrunkError = exc
+                    while isinstance(evidence_error, InvalidVerbatimEvidence):
+                        corrected_content = _omit_verbatim_evidence_item(
+                            evidence_content, evidence_error.index
+                        )
+                        if corrected_content is None:
+                            break
+                        omitted_indices.append(evidence_error.index)
+                        evidence_content = corrected_content
+                        try:
+                            summary_entry = parse_summary_response(
+                                evidence_content,
+                                expectation,
+                                projection=_persistence(config),
+                            )
+                        except SummaryTrunkError as next_error:
+                            evidence_error = next_error
+                        else:
+                            if writer is not None:
+                                safe_omission = _bounded_text(
+                                    (config.redactor or _checkpoint_redactor(
+                                        config.provider_env_keys
+                                    )).redact(
+                                        "summary_optional_evidence_omitted: "
+                                        "field=verbatim_evidence; indices="
+                                        + ",".join(map(str, omitted_indices))
+                                        + "; reason=not present in raw tail"
+                                    ),
+                                    256,
+                                )
+                                await send(
+                                    writer,
+                                    {
+                                        "type": "log",
+                                        "task_id": config.task_id,
+                                        "generation": config.generation,
+                                        "message": safe_omission,
+                                    },
+                                )
+                            break
+                    if summary_entry is not None:
+                        break
+                    exc = evidence_error
                 # Share the validator's allowlisted schema/rule diagnosis with
                 # durable logging and the existing one-correction retry. Never
                 # expose raw exception text or rejected model content.

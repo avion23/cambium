@@ -81,6 +81,16 @@ class SummaryTrunkError(ValueError):
     """A summary trunk, control block, or model-produced entry is invalid."""
 
 
+class InvalidVerbatimEvidence(SummaryTrunkError):
+    """One optional verbatim item is not a byte-exact excerpt of the raw tail."""
+
+    def __init__(self, index: int) -> None:
+        self.index = index
+        super().__init__(
+            f"summary entry verbatim_evidence[{index}] is not present in the raw tail"
+        )
+
+
 def summary_contract_reason(error: SummaryTrunkError) -> str:
     """Expose only known validation facts to durable logs and model repair.
 
@@ -477,9 +487,7 @@ def _validate_verbatim_evidence(items: Sequence[str], raw_tail_contents: Sequenc
         raise SummaryTrunkError("summary entry verbatim_evidence requires the supplied raw tail")
     for index, item in enumerate(items):
         if not any(item in content for content in raw_tail_contents):
-            raise SummaryTrunkError(
-                f"summary entry verbatim_evidence[{index}] is not present in the raw tail"
-            )
+            raise InvalidVerbatimEvidence(index)
 
 
 def _positive_int(value: Any, field: str, *, allow_zero: bool = False) -> int:
