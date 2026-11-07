@@ -7523,15 +7523,31 @@ async def _bound_context_continuation(
             except SummaryTrunkError as exc:
                 if isinstance(exc, InvalidVerbatimEvidence) and summary_result is not None:
                     evidence_content = summary_result.content
+                    try:
+                        original_response = json.loads(evidence_content)
+                    except (json.JSONDecodeError, RecursionError):
+                        original_response = None
+                    original_evidence = (
+                        original_response.get("verbatim_evidence")
+                        if isinstance(original_response, dict)
+                        else None
+                    )
+                    original_indices = (
+                        list(range(len(original_evidence)))
+                        if isinstance(original_evidence, list)
+                        else []
+                    )
                     omitted_indices: list[int] = []
                     evidence_error: SummaryTrunkError = exc
                     while isinstance(evidence_error, InvalidVerbatimEvidence):
+                        if not 0 <= evidence_error.index < len(original_indices):
+                            break
                         corrected_content = _omit_verbatim_evidence_item(
                             evidence_content, evidence_error.index
                         )
                         if corrected_content is None:
                             break
-                        omitted_indices.append(evidence_error.index)
+                        omitted_indices.append(original_indices.pop(evidence_error.index))
                         evidence_content = corrected_content
                         try:
                             summary_entry = parse_summary_response(
@@ -7548,7 +7564,7 @@ async def _bound_context_continuation(
                                         config.provider_env_keys
                                     )).redact(
                                         "summary_optional_evidence_omitted: "
-                                        "field=verbatim_evidence; indices="
+                                        "field=verbatim_evidence; original_item_indices="
                                         + ",".join(map(str, omitted_indices))
                                         + "; reason=not present in raw tail"
                                     ),
