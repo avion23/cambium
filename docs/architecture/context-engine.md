@@ -131,6 +131,13 @@ pre-fold checkpoint. One semantic batch shares one fold, not one summary request
 per child. The conditions live in `worker._bound_context_continuation` and
 `worker._run_agent_loop`.
 
+Per-task context settings (`max_transcript_chars`, `rolling_compact`,
+`rolling_compact_threshold_high`, and `cast_policy`) can be supplied through
+`OneShotConfig` or a plan task. The supervisor forwards them in both worker init
+and task messages, including restart/reuse paths. Unset one-shot values are
+omitted, retaining the worker's production defaults; explicit `false` values
+are not replaced by the context-reuse default.
+
 Checkpointing is local persistence. Summarizing is a paid model operation.
 Keeping them separate means a completed short task does not fail merely because
 an unnecessary summary provider is unavailable. Both a one-call finish and a

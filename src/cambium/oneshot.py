@@ -30,6 +30,7 @@ from .auth import (
     effective_home,
     scrub_environment,
 )
+from .context_policy import CastPolicy
 from .ipc import MAX_LINE_BYTES
 from .provider_config import (
     AuthMode,
@@ -151,8 +152,23 @@ class OneShotConfig:
     # Cache-first context reuse is enabled for operator-facing one-shot runs.
     context_reuse: bool = True
     prompt_policy: Mapping[str, str] | None = None
+    # Omit unset values so the worker remains the owner of context defaults.
+    max_transcript_chars: int | None = None
+    rolling_compact: bool | None = None
+    rolling_compact_threshold_high: int | None = None
+    cast_policy: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
+        for name in ("max_transcript_chars", "rolling_compact_threshold_high"):
+            value = getattr(self, name)
+            if value is not None and (type(value) is not int or value <= 0):
+                raise ValueError(f"{name} must be a positive integer")
+        if self.rolling_compact is not None and type(self.rolling_compact) is not bool:
+            raise ValueError("rolling_compact must be a boolean")
+        if self.cast_policy is not None:
+            if not isinstance(self.cast_policy, Mapping):
+                raise ValueError("cast_policy must be a mapping")
+            CastPolicy.from_mapping(self.cast_policy)
         for name, value in (
             ("max_wall_s", self.max_wall_s),
             ("interactive_wall_budget_s", self.interactive_wall_budget_s),
@@ -980,6 +996,12 @@ def build_plan(
         spec["_provider_pinned"] = True
     if config.prompt_policy is not None:
         spec["prompt_policy"] = dict(config.prompt_policy)
+    for name in (
+        "max_transcript_chars", "rolling_compact", "rolling_compact_threshold_high", "cast_policy"
+    ):
+        value = getattr(config, name)
+        if value is not None:
+            spec[name] = dict(value) if isinstance(value, Mapping) else value
     if config.authorized_providers:
         spec["authorized_providers"] = list(config.authorized_providers)
     if config.assigned_provider is not None:

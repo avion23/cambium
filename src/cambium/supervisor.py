@@ -5860,6 +5860,14 @@ class _Runtime:
             "max_tokens": int(spec.get("max_tokens", DEFAULT_MAX_TOKENS)),
             "max_wall_s": wall_budget,
         }
+        for name in (
+            "max_transcript_chars",
+            "rolling_compact",
+            "rolling_compact_threshold_high",
+            "cast_policy",
+        ):
+            if name in spec:
+                payload[name] = spec[name]
         if isinstance(spec.get("requirements"), dict) and spec["requirements"]:
             payload["requirements"] = dict(spec["requirements"])
         if spec.get("requires_commit") is not None:
@@ -8766,6 +8774,14 @@ class _Runtime:
         if self._context_reuse:
             init_msg["context_reuse"] = True
             init_msg["rolling_compact"] = True
+        for name in (
+            "max_transcript_chars",
+            "rolling_compact",
+            "rolling_compact_threshold_high",
+            "cast_policy",
+        ):
+            if name in spec:
+                init_msg[name] = spec[name]
         if isinstance(spec.get("context_fork"), dict):
             init_msg["context_fork"] = spec["context_fork"]
         if isinstance(spec.get("summary_trunk_ref"), str):
