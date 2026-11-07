@@ -10,7 +10,7 @@ from typing import Any
 
 from .branch_state import _TERMINAL_LIFECYCLES, BranchState, Child
 
-SITUATION_PROJECTION_VERSION = 1
+SITUATION_PROJECTION_VERSION = 2
 SECTION_ORDER = (
     "MISSION",
     "AUTHORITY",
@@ -185,13 +185,17 @@ def _scalar(label: str, value: Any) -> str:
     return f"  {label}: {_text(value)}"
 
 
+def _scalars(*pairs: tuple[str, Any]) -> list[str]:
+    return [_scalar(label, value) for label, value in pairs if value is not None]
+
+
 def _collection(label: str, values: tuple[str, ...] | list[str]) -> list[str]:
     return [f"  {label}[{index}]: {_text(value)}" for index, value in enumerate(values)]
 
 
 def _mission_rows(state: BranchState) -> list[str]:
     return [
-        _scalar("objective", state.mission.objective),
+        *_scalars(("objective", state.mission.objective)),
         *_collection("constraint", state.mission.constraints),
         *_collection("done_when", state.mission.done_when),
         *_collection("verification_contract", state.mission.verification_contract),
@@ -200,12 +204,14 @@ def _mission_rows(state: BranchState) -> list[str]:
 
 def _authority_rows(state: BranchState) -> list[str]:
     return [
-        _scalar("repo", state.authority.repo),
-        _scalar("worktree", state.authority.worktree),
-        _scalar("branch", state.authority.branch),
+        *_scalars(
+            ("repo", state.authority.repo),
+            ("worktree", state.authority.worktree),
+            ("branch", state.authority.branch),
+        ),
         *_collection("writable_scope", state.authority.writable_scope),
-        *_collection("tool", state.authority.tools),
         *_collection("authorized_provider", state.authority.authorized_providers),
+        *_collection("tool", state.authority.tools),
     ]
 
 
@@ -214,29 +220,31 @@ def _accepted_rows(state: BranchState) -> list[str]:
     if not verification_rows:
         verification_rows = [_scalar("verification", "unknown")]
     return [
-        _scalar("lifecycle", state.lifecycle.value),
-        _scalar("context_epoch", state.context.epoch),
-        _scalar("checkpoint_ref", state.context.checkpoint_ref),
-        _scalar("context_lineage", state.context.lineage),
-        _scalar("base_head", state.artifacts.base_head),
-        _scalar("worktree_head", state.artifacts.worktree_head),
-        _scalar("accepted_integration_head", state.artifacts.accepted_integration_head),
-        _scalar("dirty", state.artifacts.dirty),
-        _scalar("provider_lease", state.resources.provider_lease),
+        *_scalars(
+            ("lifecycle", state.lifecycle.value),
+            ("context_epoch", state.context.epoch),
+            ("checkpoint_ref", state.context.checkpoint_ref),
+            ("context_lineage", state.context.lineage),
+            ("base_head", state.artifacts.base_head),
+            ("worktree_head", state.artifacts.worktree_head),
+            ("accepted_integration_head", state.artifacts.accepted_integration_head),
+            ("dirty", state.artifacts.dirty),
+            ("provider_lease", state.resources.provider_lease),
+        ),
         *verification_rows,
     ]
 
 
 def _delta_rows(state: BranchState) -> list[str]:
     result = state.result
-    return [
-        _scalar("last_meaningful_delta", state.control.last_meaningful_delta),
-        _scalar("last_event", state.last_event_kind),
-        _scalar("current_tool", state.current_tool),
-        _scalar("result", result.status if result is not None else None),
-        _scalar("failure_reason", result.failure_reason if result is not None else None),
-        _scalar("summary", result.summary if result is not None else None),
-    ]
+    return _scalars(
+        ("last_meaningful_delta", state.control.last_meaningful_delta),
+        ("last_event", state.last_event_kind),
+        ("current_tool", state.current_tool),
+        ("result", result.status if result is not None else None),
+        ("failure_reason", result.failure_reason if result is not None else None),
+        ("summary", result.summary if result is not None else None),
+    )
 
 
 def _open_rows(state: BranchState) -> list[str]:
@@ -336,12 +344,9 @@ def _resources_rows(state: BranchState) -> list[str]:
         _label, value = pair
         return value is not None and value != "unknown"
 
-    # Recorded values lead so measured evidence survives per-section item
-    # caps; unknown placeholders follow instead of displacing it.
-    ordered = [pair for pair in pairs if _recorded(pair)] + [
-        pair for pair in pairs if not _recorded(pair)
-    ]
-    return [_scalar(label, value) for label, value in ordered]
+    # The frame declares missing scalars unknown. Do not spend item/byte caps
+    # repeating placeholders instead of recorded facts, including zero/false.
+    return [_scalar(label, value) for label, value in pairs if _recorded((label, value))]
 
 
 def _anchors_rows(state: BranchState) -> list[str]:
@@ -398,6 +403,7 @@ def _frame_header(state: BranchState, digest: str) -> str:
         "generation": state.generation,
         "context_epoch": state.context_epoch,
         "artifact_head": state.artifact_head,
+        "missing_scalar": "unknown",
     }
     encoded = " ".join(
         f'{key}="{html.escape(_header_text(value), quote=True)}"'

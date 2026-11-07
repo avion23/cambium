@@ -75,7 +75,11 @@ ANCHORS
 ```
 
 Default limits are 12 KiB for the whole frame, 2 KiB per section, and 12 items
-per section. Unknown values stay `unknown`. Live children are kept ahead of
+per section. Projection v2 declares `missing_scalar="unknown"` in its header
+and omits unreported scalar rows instead of repeating placeholders. Explicit
+zero/false values, known facts, and unknown verification status remain visible.
+Authority/provider scope precedes the tool-name list under item caps.
+Live children are kept ahead of
 completed children when space is tight; omitted detail points to
 `branch_history` instead of inventing another state API.
 
@@ -128,14 +132,14 @@ CLI exit 3, and a generic timed-out task is `failed` with its typed timeout
 phase. The result must not carry a resumability claim. See the context-engine
 reference for the allocation, cumulative-accounting, and D/H deadline rules.
 
-Within RESOURCES, recorded values are
-ordered before unknown placeholders so measured evidence survives the
-per-section item cap.
+Within RESOURCES, only recorded values occupy the per-section item cap;
+unreported pressure/cache/quota fields are unknown, not assumed healthy or zero.
 
 The header carries projection version, source watermark, frame digest,
 branch/generation, context epoch, and artifact identity. The frame is a
 projection, not a second truth store. Recorded `inspect_state` output is a normal
-tool observation; generated loop-state frames are transient request material.
+tool observation. Generated loop-state frames remain immutable in raw history
+until folding, with a fresh current frame appended to every action request.
 
 ## `inspect_state`
 
