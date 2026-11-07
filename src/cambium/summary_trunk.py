@@ -1264,9 +1264,8 @@ def build_summary_request(
                 "max_item_bytes": SUMMARY_MAX_VERBATIM_ITEM_BYTES,
                 "max_total_bytes": SUMMARY_MAX_VERBATIM_BYTES,
                 "instruction": (
-                    "Copy each compact evidence/artifact string byte-for-byte from one "
-                    "message in the new raw range; omit the field when no exact snippet "
-                    "is useful."
+                    "Copy useful snippets byte-for-byte from one message in the new raw "
+                    "range; omit when none are useful."
                 ),
             },
             "instruction": (
