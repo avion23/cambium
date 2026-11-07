@@ -1848,11 +1848,13 @@ def _strip_embedded_tool_schema(prompt: Mapping[str, Any]) -> dict[str, Any]:
     receive the same schemas through the top-level function tools, so sending
     the serialized copy in the system message would duplicate every schema.
     The input prompt stays unchanged because one router call can retry it on a
-    text-only fallback provider.
+    text-only fallback provider. When a tool-less request carries the worker's
+    embedded schema, strip only an exact exposed-schema suffix; unrelated prompt
+    text remains untouched.
     """
     tools = prompt.get("tools")
     messages = prompt.get("messages")
-    if not isinstance(tools, list) or not isinstance(messages, list) or not messages:
+    if not isinstance(messages, list) or not messages:
         return dict(prompt)
     first = messages[0]
     if not isinstance(first, Mapping) or first.get("role") not in {"system", "developer"}:
@@ -1860,12 +1862,40 @@ def _strip_embedded_tool_schema(prompt: Mapping[str, Any]) -> dict[str, Any]:
     content = first.get("content")
     if not isinstance(content, str):
         return dict(prompt)
-    schema = json.dumps(tools, sort_keys=True)
-    suffix = f"\n{schema}"
-    if content.endswith(suffix):
-        content = content[: -len(suffix)]
-    elif content == schema:
-        content = ""
+    if isinstance(tools, list):
+        schemas = [json.dumps(tools, sort_keys=True)]
+    elif "tools" not in prompt:
+        # CAST summaries omit top-level tools but inherit the worker system
+        # head. Match only the worker's current permission-filtered schemas.
+        worker_schemas = copy.deepcopy(TOOL_SCHEMAS)
+        git_tool = next((tool for tool in worker_schemas if tool.get("name") == "git_op"), None)
+        if git_tool is None:
+            return dict(prompt)
+        try:
+            op_enum = git_tool["parameters"]["properties"]["op"]["enum"]
+        except (KeyError, TypeError):
+            return dict(prompt)
+        if not isinstance(op_enum, list):
+            return dict(prompt)
+        # Mirrors worker.INSPECTION_GIT_OPS; a schema drift merely stops matching.
+        git_tool["parameters"]["properties"]["op"]["enum"] = [
+            operation for operation in op_enum if operation in {"status", "diff", "log"}
+        ]
+        schema_variants = (
+            worker_schemas,
+            [tool for tool in worker_schemas if tool.get("name") != "run_shell"],
+        )
+        schemas = [json.dumps(schema, sort_keys=True) for schema in schema_variants]
+    else:
+        return dict(prompt)
+    for schema in schemas:
+        suffix = f"\n{schema}"
+        if content.endswith(suffix):
+            content = content[: -len(suffix)]
+            break
+        if content == schema:
+            content = ""
+            break
     else:
         return dict(prompt)
     first_copy = dict(first)
