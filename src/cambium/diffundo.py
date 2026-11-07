@@ -1848,9 +1848,9 @@ def _strip_embedded_tool_schema(prompt: Mapping[str, Any]) -> dict[str, Any]:
     receive the same schemas through the top-level function tools, so sending
     the serialized copy in the system message would duplicate every schema.
     The input prompt stays unchanged because one router call can retry it on a
-    text-only fallback provider. When a tool-less request carries the worker's
-    embedded schema, strip only an exact exposed-schema suffix; unrelated prompt
-    text remains untouched.
+    text-only fallback provider. Tool-less CAST summary requests may also carry
+    the worker's embedded schema. Other tool-less requests retain that schema
+    for textual action replay.
     """
     tools = prompt.get("tools")
     messages = prompt.get("messages")
@@ -1865,6 +1865,14 @@ def _strip_embedded_tool_schema(prompt: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(tools, list):
         schemas = [json.dumps(tools, sort_keys=True)]
     elif "tools" not in prompt:
+        final = messages[-1]
+        if not (
+            isinstance(final, Mapping)
+            and final.get("role") == "user"
+            and isinstance(final.get("content"), str)
+            and final["content"].startswith("<cambium-summary-control>\n")
+        ):
+            return dict(prompt)
         # CAST summaries omit top-level tools but inherit the worker system
         # head. Match only the worker's current permission-filtered schemas.
         worker_schemas = copy.deepcopy(TOOL_SCHEMAS)
