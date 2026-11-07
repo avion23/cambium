@@ -95,9 +95,11 @@ to existing `branch_history` operations, not unsupported inspection arguments.
 
 The worker also renders a bounded local SituationFrame into its final user-role
 loop-state message. It uses BranchState semantics over worker-local observations;
-its local watermark is not a durable event-store sequence. Ordinary turn
-snapshots strip generated loop-state frames, but preserve tool observations,
-including explicit `inspect_state` output. Immutable epoch checkpoints retain
+its local watermark is not a durable event-store sequence. Sent loop-state frames
+remain in raw history and turn snapshots until a context fold, so later requests
+extend rather than rewrite the previous input. Summary prompts exclude these
+generated views, but preserve tool observations, including explicit `inspect_state`
+output. Immutable epoch checkpoints retain
 exact provider-sent bytes for prefix identity. `inspect_state` reads the durable
 view shared with the operator. Neither path makes an extra provider request.
 

@@ -70,30 +70,20 @@ SSE; its bearer token and optional ChatGPT account id come only from an
 injected ``CredentialSource`` (a codex provider without one fails closed).
 All blocking I/O runs off the event loop via ``asyncio.to_thread``.
 
-**Codex prefix caching is provider-side — no in-repo churn source exists.**
-Measured across the harness the codex responses endpoint reports
-``cached_tokens`` on only 7/56 calls (12.5%), with sparse, non-monotonic
-per-turn hits (e.g. 4/24 in one session), while the same byte-stable
-in-session prompt prefix hits on essentially every call after the first on
-the chat providers (opencode-go 109/110, zai 48/49). The prefix Cambium sends
-to codex is byte-stable in-session: ``prompt_prefix_bytes`` is constant per
-session (e.g. 24/24 calls at 5385), ``_codex_request_body`` emits a fixed
-field order with no per-call timestamps or ids, and the leading ``developer``
-item stays byte-identical as the transcript grows. The parse path is proven
-correct (the reported hits decode to ``provider_cache_hit=True``); the sparse
-``cached_tokens`` is the codex backend's own behavior, not a prefix churn or
-a parse failure.
+**Codex cache continuity includes the complete conversation.** A stable
+developer message alone is insufficient: replacing the previous request's
+loop-state suffix capped observed hits at 1,920 tokens in no-summary turns.
+Keeping those sent frames in the bounded raw history restored growing-prefix
+hits in a controlled live replay. The worker retains them until the range is
+folded, and renders a fresh current frame on every action. Cache availability
+still belongs to the provider; only reported usage proves a hit.
 
-**Cache-control fields are rejected by this endpoint (live-probed).** The
-GPT-5.6 caching controls from the standard Responses API are not accepted by
-the consumer ``/backend-api/codex/responses`` endpoint: ``prompt_cache_options``
-returns ``400 Unsupported parameter: prompt_cache_options`` and
-``prompt_cache_breakpoint`` returns ``400 prompt_cache_breakpoint is not
-supported on this model``. ``prompt_cache_key`` is accepted but reports
-``cached_tokens: 0`` even for a byte-identical 24k-token prefix re-sent three
-times, so it does not enable caching here either. Do not emit these fields:
-the endpoint's sparse caching is its own behavior and cannot be controlled
-from the request shape. The worker bounds transcript growth directly instead.
+The transport already owns a stable ``session-id`` header. Exact replays can
+cache essentially the complete input without a body ``prompt_cache_key``;
+adding that field is not an established fix for conversation rewrites. The
+consumer endpoint also differs from the standard Responses API: earlier probes
+rejected ``prompt_cache_options`` and ``prompt_cache_breakpoint``. Do not infer
+that all request-shape changes are cache-neutral from those older probes.
 """
 
 from __future__ import annotations
@@ -1939,8 +1929,9 @@ def _codex_request_body(provider: ProviderConfig, prompt: dict[str, Any]) -> dic
     The body serializes deterministically: fixed insertion order, no per-call
     timestamps or request ids, and a byte-stable leading ``developer`` item
     for the system prompt, so the request head cannot churn the provider's
-    exact-prefix cache key (D8c). The codex backend's sparse
-    ``cached_tokens`` is provider-side (see module docstring).
+    exact-prefix cache key (D8c). The caller must also preserve already-sent
+    conversation items between context folds; a stable head alone is not proof
+    of growing-prefix cache continuity (see module docstring).
     """
     if provider.supports_native_tools:
         prompt = _strip_embedded_tool_schema(prompt)

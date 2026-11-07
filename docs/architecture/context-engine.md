@@ -233,15 +233,19 @@ Distinguish the storage objects:
 An automatically generated SituationFrame is a transient view, not new evidence.
 The worker sends a freshly rendered full bounded frame with every agent-action
 request, including after a resume and across context epochs. Each frame carries
-provenance for that request and is not accumulated in raw history. Summary
-calls never receive the generated action frame: they use their own summary
+provenance for that request. Already-sent frames remain immutable in the bounded
+raw tail and turn checkpoints until that range is folded: removing an old frame
+rewrites the conversation and breaks growing-prefix caching on Codex even when
+the preceding messages are unchanged. The newest frame is current; older frames
+describe earlier turns. They count toward the existing raw-tail limits. Summary
+calls exclude these generated views and use their own summary
 prompt over the completed raw evidence range, so their inputs remain the
 immutable completed evidence and trunk. The compact
 loop-status suffix retains the live budget, turn, epoch, code-change,
 verification, progress and token-accounting constraints. An explicit
 `inspect_state` call is different: its returned view is a recorded tool
-observation and remains in history and the raw tail. Checkpoint cleanup removes
-only the generated loop-state frame; it must not delete similarly formatted
+observation and remains in history and the raw tail. Summary input filtering
+excludes only generated loop-state messages; it must not delete similarly formatted
 tool results or user text. The same bounded renderer serves model and operator
 inspection without creating a second state store.
 

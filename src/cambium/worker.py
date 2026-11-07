@@ -3506,9 +3506,9 @@ def _build_agent_prompt(
         {"role": "system", "content": "\n".join(system_lines)},
         _task_message(task),
     ]
-    messages.extend(transcript)
     if parent_envelope:
         messages.append(_parent_envelope_message(parent_envelope))
+    messages.extend(transcript)
     if messages[-1].get("role") != "user":
         # Some providers (e.g. ZAI/GLM) reject payloads whose last message is
         # not a user message: an assistant action leaves the transcript ending
@@ -3899,36 +3899,6 @@ def _final_synthesis_message() -> dict[str, str]:
 def _strip_finalization_directive(messages: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     """Keep the transient directive out of durable epoch messages."""
     return [message for message in messages if message.get("content") != FINAL_SYNTHESIS_DIRECTIVE]
-
-
-def _strip_situation_frame_content(content: str) -> str:
-    """Remove generated loop-state frames, never recorded tool or user evidence."""
-    if not content.startswith("<cambium-loop-state>"):
-        return content
-    frame_start = content.find("\n<cambium-situation ")
-    if frame_start < 0:
-        return content
-    frame_end = content.find("</cambium-situation>", frame_start)
-    if frame_end < 0:
-        return content
-    frame_end += len("</cambium-situation>")
-    if content.startswith("\n", frame_end):
-        frame_end += 1
-    return content[:frame_start] + content[frame_end:]
-
-
-def _strip_situation_frame(
-    messages: Sequence[Mapping[str, Any]],
-) -> list[dict[str, Any]]:
-    """Copy messages with embedded transient situation frames removed."""
-    stripped: list[dict[str, Any]] = []
-    for message in messages:
-        copied = dict(message)
-        content = copied.get("content")
-        if isinstance(content, str):
-            copied["content"] = _strip_situation_frame_content(content)
-        stripped.append(copied)
-    return stripped
 
 
 def _phase_failure(reason: str, *, final_synthesis: bool) -> str:
@@ -5549,7 +5519,7 @@ def _write_checkpoint_file(
     directory = config.checkpoint_root / _safe_task_id(config.task_id)
     path = directory / f"turn-{turn:03d}.json"
     safe_transcript = _safe_checkpoint_messages(
-        _strip_situation_frame(_strip_finalization_directive(transcript)),
+        _strip_finalization_directive(transcript),
         _persistence(config),
     )
     payload: dict[str, Any] = {
@@ -7326,7 +7296,14 @@ async def _bound_context_continuation(
             )
         summary_prompt, expectation = build_summary_request(
             trunk_messages,
-            raw_tail,
+            [
+                message for message in raw_tail
+                if not (
+                    message.get("role") == "user"
+                    and isinstance(message.get("content"), str)
+                    and message["content"].startswith("<cambium-loop-state>")
+                )
+            ],
             through_turn=summary_through_turn,
             summary_policy=(config.prompt_policy or {}).get("summary"),
         )
@@ -8684,6 +8661,16 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 situation_frame=situation_frame,
             )
             prompt["messages"].append(state_message)
+            # Keep everything already sent until the raw range is folded.
+            # Removing the old frame breaks Codex growing-prefix caching even
+            # when the messages preceding that frame remain byte-identical.
+            context_continuation, transcript = _append_context_message(
+                state_message,
+                base_messages,
+                context_continuation,
+                transcript,
+                config,
+            )
             final_synthesis_call = finalized
             # Keep the object handed to the router immutable for checkpointing.
             # A provider adapter is allowed to normalize its local request, but
