@@ -18,7 +18,7 @@ from .summary_trunk import (
     SUMMARY_VERBATIM_FIELD,
 )
 
-PROMPTS_VERSION = 29
+PROMPTS_VERSION = 30
 
 FINISH_ACTION_EXAMPLE = '{"type":"finish","summary":"...","objective_met":true}'
 
@@ -40,13 +40,12 @@ CODING_POLICY = (
 SUMMARY_POLICY = (
     SUMMARY_FINDING_PRESERVATION_CONTRACT + " Drop routine noise and duplicate reads. "
     "Be concise and delta-focused: record each distinct new or corrected durable point once in "
-    "its proper field, using only context needed for later decisions. Keep requirements, bounds, "
-    "grammar/output formats, correction links, failed approaches, exact reproduction/evidence, "
-    "verification status, and precise open actions intact; omit unchanged background and repeated "
-    "wording. "
+    "its proper field, using only context needed for later decisions. "
+    "Preserve actual requirements, bounds, grammar/output formats needed for remaining work, "
+    "not merely that a source defines them; also preserve correction links, failed approaches, "
+    "exact reproduction/evidence, verification status, and precise open actions. "
+    "Omit unchanged background and repeated wording. "
     "Record corrected conclusions in decisions_superseded or facts_invalidated. "
-    "Preserve the actual requirements, bounds, grammar, and output formats needed for the "
-    "remaining work, not merely a statement that a source defines them. "
     "Keep unfinished work and its next concrete action in open_items, most important first."
 )
 
