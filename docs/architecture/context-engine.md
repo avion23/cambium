@@ -98,14 +98,21 @@ new source range**. `S3` records its semantic delta. Neither `S1` nor `S2` is
 rewritten or treated as new raw evidence. The next fold covers `R2`, not `R1`.
 The published prefix through `S2` therefore remains byte-identical. The old
 request's raw suffix is replaced, so reuse is of that common prefix, not a
-promise that the entire next request is cached.
+promise that the entire next request is cached. A summary request carries no
+tools, so native serialization omits the coding head's embedded tool-schema
+copy; the coding head itself and the trunk are untouched, and text-only
+fallback still receives the original prompt.
 
 An entry may include an optional `verbatim_evidence` list for compact source
 artifacts, such as one log line or a small JSON value. Each item must occur
 byte-for-byte in one message of that fold's raw range. The parser rejects an
 absent, invented, or over-sized claim. The limits are four items, 512 UTF-8
 bytes per item, and 1,536 bytes in total. This evidence is semantic payload;
-it does not change the raw-range digest or grant exact/cache identity.
+it does not change the raw-range digest or grant exact/cache identity. An
+otherwise valid entry whose evidence items fail this raw-range check is not
+sent back for a paid repair round: the worker omits the offending items,
+logs their original indices, and re-parses the remaining fields. Required
+fields never take this path.
 
 An epoch number identifies a published checkpoint snapshot. Ordinary folds
 advance that number too; it does not mean that every epoch change rewrites the
