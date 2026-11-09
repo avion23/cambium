@@ -137,7 +137,7 @@ output counts mean unknown throughput.
 
 **Routing debt:** usage history normalized by `token_window_allowance`, with
 existing decay. The fallback allowance of 20 million tokens and 24-hour debt
-decay are balancing defaults, **not evidence of a provider's weekly allowance or
+half-life are balancing defaults, **not evidence of a provider's weekly allowance or
 reset**. Do not display or reason about them as an account quota.
 
 **Quota windows:** `QuotaLedger` reserves and reconciles declared token/request

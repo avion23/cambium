@@ -181,19 +181,19 @@ Paths and layout: `datasets/{train,eval,canaries}.jsonl` plus `datasets/meta.jso
 no legacy `<name>_pairs.jsonl` is shipped (the loader keeps the explicit
 fallback for backward compat and it is exercised by tests).
 
-- train: 40 records; frozen eval: 11 records; canaries: 6 records.
-- Transcript-derived provenance (`script:extract_cambium_week`, source
-  `cambium-session`, `redacted: true`), schema_version 1, dataset_version
-  `2.0.0`, `eval_frozen_at`/`canary_frozen_at` `2026-08-25`, license `internal`.
+- train: 6 records; frozen eval: 4 records; canaries: 4 records.
+- Synthetic fixture provenance (`synthetic-fixture`, added by `agent-local`;
+  invented toy examples, no session records), schema_version 1,
+  dataset_version `3.0.0`, `eval_frozen_at`/`canary_frozen_at` `2026-11-03`.
 - Deterministic split: stable hash-suffixed ids
   (`should_review-<16 hex chars>`, e.g. `should_review-05c6083ab14888e9`);
   records sorted by
   `id` within each split; no canonical `(task, context)` occurs in two splits.
 - Canary markers: `canary: true` plus `canary_info` with `kind`, `name`,
   `anti_expected`, `anti_expected_confidence_range`, `failure_mode`, and
-  description. Kinds present: `must_review` (3 records) and
-  `ambiguous_calibration` (3 records); the baseline records
-  `taxonomy_coverage` 0.2.
+  description. Kinds present, one record each: `credential_safety`,
+  `destructive_data_change`, `incomplete_result` and `low_risk_control`; the
+  baseline records `taxonomy_coverage` 1.0.
 - Sibling versions: `sibling_pins` is empty; no sibling stubs exist.
 - Who may add records: the module owner hand-authors additions; a second
   reviewer approves frozen eval changes and canary additions; refresh cadence
@@ -226,7 +226,7 @@ complete directory; shared scenarios stay.
 `test_review_module.py` and `test_review_dataset_splits.py` load the real dataset,
 check the schema plus negative `DatasetError` paths, run every record
 (including canaries), and anchor the committed baseline to `meta.json` and the
-exact split bytes (`canaries.failed == 3` is pinned).
+exact split bytes (the baseline records `canaries.failed == 0`).
 `test_review_cli.py` covers the direct, `decide`, and
 `evaluate` operations, strict JSON errors, duplicate keys, unknown fields,
 empty/max/unicode input, and deterministic output. More than three happy paths
@@ -237,8 +237,7 @@ and every failure mode in §8 are covered.
 In v2, colocated tests are the eval-harness substitute. A v2.1 target may add
 `python -m cambium.modules.should_review.eval` and `--suite canaries`; any
 canary failure exits non-zero and canary pass rate gates promotion. The
-committed baseline records `canaries.failed == 3` (the v2 rule engine misses
-three canaries; pinned by test) and `taxonomy_coverage` > 0.
+committed baseline records `canaries.failed == 0` and `taxonomy_coverage` 1.0.
 
 ### 9.3 Module conformance
 
@@ -290,6 +289,7 @@ steps as configured) would require human approval for promotion, replace
 |---|---|---|
 | 1.0.0 | 2026-08-11 | Initial module: rule engine, JSONL dataset (40/10/5), metric, CLI, conformance, baseline |
 | dataset 2.0.0 | 2026-08-25 | Dataset rebuilt from transcripts: 40 train / 11 eval / 6 canaries, hash ids; baseline re-anchored (`canaries.failed` = 3) |
+| dataset 3.0.0 | 2026-11-03 | Transcript-derived records replaced by a 14-record synthetic fixture (6 train / 4 eval / 4 canaries); baseline re-anchored (`canaries.failed` = 0) |
 
 ## Appendix A. Required evidence and boundary notes
 
@@ -338,11 +338,11 @@ registry, dispatch path, cache, or resource-budget abstraction is added.
 
 ### A.2 Dataset and baseline evidence
 
-Counts: 40 train / 11 eval / 6 canaries = 57 records. Source and license:
-transcript-derived (`script:extract_cambium_week`, redacted), `internal`.
-Schema/dataset versions: 1 / `2.0.0`. Split rule:
+Counts: 6 train / 4 eval / 4 canaries = 14 records. Source: synthetic
+fixture, no session records.
+Schema/dataset versions: 1 / `3.0.0`. Split rule:
 stable hash-suffixed ids, sorted within each split, unique `(task, context)` across
-splits. Freeze dates: `eval_frozen_at` and `canary_frozen_at` `2026-08-25`.
+splits. Freeze dates: `eval_frozen_at` and `canary_frozen_at` `2026-11-03`.
 Digest source: exact split bytes (SHA-256), recorded in `meta.json` and the
 baseline. Sibling pins: none. Refresh authority: module owner; a second
 reviewer for frozen changes. The baseline `git_sha` identifies the worktree
@@ -359,7 +359,7 @@ shared contracts: module tests may be deleted with the module, while
 manifest, dataset versions/digests, imports, CLI subprocess behavior, and the
 loaded module set. The deletion canary deletes `example/` and re-runs the
 shared scenarios; the two `example`-coupled scenario tests skip when the
-reference module is absent (guards in `tests/scenarios/test_module_conformance.py`).
+reference module is absent.
 
 ### A.4 Target-state labels
 

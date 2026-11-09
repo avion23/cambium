@@ -172,10 +172,9 @@ is a missing integration or redundant protocol requirement instead.
 
 ## Focused checks
 
-`test_prompt_replacement.py` exercises policy pinning, artifact loading and the
-GEPA deployment path with controlled outcomes. It does not establish a real
-prompt quality gain. Live frontend tests exercise actual provider calls, tools,
-publication and continuation. `cambium optimize prompts --optimizer zero`
+No offline test covers policy pinning, artifact loading or the GEPA deployment
+path. Live frontend tests exercise actual provider calls, tools, publication
+and continuation. `cambium optimize prompts --optimizer zero`
 provides the repeatable real-task path; the larger GEPA search is operator-run.
 
 No successful dry run, saved artifact or green classifier suite proves that
