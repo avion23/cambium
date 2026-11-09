@@ -34,9 +34,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, ClassVar, Protocol
 
-from cambium.auth import is_credential_like_name, is_provider_env_name
+from cambium.auth import is_credential_like_name
 from cambium.jsonutil import reject_duplicate_keys, reject_json_constant
-from cambium.redact import Redactor, is_secret_name
 
 MODULE_CONTRACT_VERSION = 1
 MODULE_MANIFEST_FILENAME = "module.json"
@@ -98,46 +97,6 @@ def _module_env(source_root: str | Path | None) -> dict[str, str]:
         existing = env.get("PYTHONPATH")
         env["PYTHONPATH"] = os.pathsep.join(part for part in (source, existing) if part)
     return env
-
-
-def _is_secret_shaped(value: str) -> bool:
-    """Return whether *value* is a compact machine token.
-
-    Prose-like values contain a space (natural-language phrases such as a
-    benign status string); they are only redacted as a whole string so equal
-    benign diagnostics are preserved.  Everything else is treated as a compact
-    token and redacted wherever it appears, including control characters,
-    quotes, and backslashes that JSON serialization rewrites.
-    """
-    if " " in value:
-        return False
-    if len(value) >= 16:
-        return True
-    return any(
-        character.isdigit() or character.isupper() or character in "-_./+=:" for character in value
-    )
-
-
-def _module_redactor() -> Redactor:
-    """Return a redactor registered with credential values in the parent env.
-
-    Defense in depth for diagnostics: even if a module echoes a credential it
-    obtained from outside the harness, its value is redacted before the output
-    is embedded in an exception message.  Secret-shaped values are registered
-    for substring redaction; prose-like values are registered as whole strings
-    so equal benign text is not destroyed.  Callers must build this before
-    spawning the module subprocess so a concurrent environment mutation cannot
-    change the registered values mid-run.
-    """
-    secret_values: set[str] = set()
-    whole_values: set[str] = set()
-    for name, value in os.environ.items():
-        if value and (is_provider_env_name(name) or is_secret_name(name)):
-            if _is_secret_shaped(value):
-                secret_values.add(value)
-            else:
-                whole_values.add(value)
-    return Redactor(secret_values=secret_values, whole_values=whole_values)
 
 
 class ModuleBoundaryError(ValueError):
@@ -272,36 +231,8 @@ def load_module_manifest(
     )
 
 
-def _redact_structured(value: object, redactor: Redactor) -> str:
-    """Re-serialize a decoded JSON value with credential values redacted.
-
-    Redaction runs on the decoded values, so the re-serialized text cannot
-    carry a credential in any JSON escape encoding: short escapes, ``\\uXXXX``
-    with either hex case, or a per-character mix are all rewritten before
-    matching.  ``json.dumps`` chooses the wire escapes, not the module.
-    """
-    redacted = redactor.redact_mapping(value)
-    return json.dumps(redacted, ensure_ascii=False)
-
-
-def _redact_wire_output(text: str, redactor: Redactor) -> str:
-    """Redact credential values from raw module wire output.
-
-    Valid JSON is decoded to the object level and re-serialized after
-    structured redaction; free-form text is redacted with escape-aware
-    matching.  In both cases the decoded value is matched, never the
-    escape-encoded wire form.
-    """
-    try:
-        decoded = json.loads(text)
-    except json.JSONDecodeError:
-        return redactor.redact_escaped(text)
-    return _redact_structured(decoded, redactor)
-
-
-def _cli_detail(stdout: str, stderr: str, redactor: Redactor) -> str:
+def _cli_detail(stdout: str, stderr: str) -> str:
     detail = stderr.strip() or stdout.strip() or "no diagnostic output"
-    detail = _redact_wire_output(detail, redactor)
     return detail if len(detail) <= 500 else f"{detail[:497]}..."
 
 
@@ -345,9 +276,6 @@ def run_module_cli(
         raise ModuleCLIError(f"module {cli_module!r}: request is not JSON: {exc}") from exc
 
     env = _module_env(source_root)
-    # Snapshot the parent credential values BEFORE spawning: the child must
-    # not run while the registered values can still change under it.
-    redactor = _module_redactor()
 
     try:
         result = subprocess.run(
@@ -376,11 +304,11 @@ def run_module_cli(
         if status is not None:
             raise ModuleSplitError(
                 f"module {cli_module!r}: CLI reported split {status}: "
-                f"{_cli_detail(result.stdout, result.stderr, redactor)}"
+                f"{_cli_detail(result.stdout, result.stderr)}"
             )
         raise ModuleCLIError(
             f"module {cli_module!r}: CLI exited {result.returncode}: "
-            f"{_cli_detail(result.stdout, result.stderr, redactor)}"
+            f"{_cli_detail(result.stdout, result.stderr)}"
         )
 
     try:
@@ -396,11 +324,11 @@ def run_module_cli(
         if status is not None:
             raise ModuleSplitError(
                 f"module {cli_module!r}: CLI reported split {status}: "
-                f"{_cli_detail(result.stdout, result.stderr, redactor)}"
+                f"{_cli_detail(result.stdout, result.stderr)}"
             )
         raise ModuleCLIError(
             f"module {cli_module!r}: CLI returned an error object: "
-            f"{_redact_structured(output, redactor)}"
+            f"{json.dumps(output, ensure_ascii=False)}"
         )
     return output
 

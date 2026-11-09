@@ -9,7 +9,6 @@ import pytest
 import cambium.supervisor as supervisor_module
 import cambium.worker as worker_module
 from cambium.fencing import read_generation, write_generation
-from cambium.redact import Redactor
 from cambium.store import EventStore
 from cambium.supervisor import MAX_SALVAGE_BYTES, TaskResult, WorktreeRecoveryError, _Runtime
 from cambium.worker import _workspace_hash
@@ -34,7 +33,7 @@ def test_private_base_is_not_pruned_when_unpublished(tmp_path, force):
     assert _git(worktree, "status", "--porcelain") == ""
     generation = 7
     write_generation(worktree, generation)
-    runtime = _Runtime(session, None, redactor=Redactor())
+    runtime = _Runtime(session, None)
 
     async def prune_with_owned_worker():
         proc = None
@@ -116,7 +115,7 @@ def _resume_fixture(tmp_path):
 
 def test_workspace_hash_allows_unchanged_exact_resume(tmp_path):
     worktree, session, spec, _checkpoint = _resume_fixture(tmp_path)
-    runtime = _Runtime(session, None, redactor=Redactor())
+    runtime = _Runtime(session, None)
 
     payload = asyncio.run(runtime._checkpoint_resume_payload(spec))
 
@@ -138,7 +137,7 @@ def test_resume_rejects_worktree_not_on_the_exact_task_branch(tmp_path, head):
     else:
         _git(worktree, "checkout", "-q", "--detach", "HEAD")
         assert _git(worktree, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
-    runtime = _Runtime(session, None, redactor=Redactor())
+    runtime = _Runtime(session, None)
 
     assert asyncio.run(runtime._checkpoint_resume_payload(spec)) is None
     assert read_generation(worktree) == generation
@@ -154,7 +153,7 @@ def test_resume_rejects_absent_or_empty_expected_branch(tmp_path, branch):
         del spec["branch"]
     else:
         spec["branch"] = branch
-    runtime = _Runtime(session, None, redactor=Redactor())
+    runtime = _Runtime(session, None)
 
     assert asyncio.run(runtime._checkpoint_resume_payload(spec)) is None
     assert read_generation(worktree) == generation
@@ -163,7 +162,7 @@ def test_resume_rejects_absent_or_empty_expected_branch(tmp_path, branch):
 
 def test_workspace_hash_rejects_changed_head_and_recovery_preserves_work(tmp_path):
     repo, session, spec, _checkpoint = _resume_fixture(tmp_path)
-    runtime = _Runtime(session, None, redactor=Redactor())
+    runtime = _Runtime(session, None)
     (repo / "head-change.txt").write_text("new HEAD\n")
     _git(repo, "add", "head-change.txt")
     _git(repo, "commit", "-m", "advance HEAD")
@@ -197,14 +196,14 @@ def test_workspace_hash_rejects_changed_checkpoint_untracked_file(tmp_path, chan
         untracked.write_bytes(b"changed bytes\x00\xff")
     else:
         untracked.unlink()
-    runtime = _Runtime(session, None, redactor=Redactor())
+    runtime = _Runtime(session, None)
 
     assert asyncio.run(runtime._checkpoint_resume_payload(spec)) is None
 
 
 def test_workspace_hash_rejects_same_path_binary_content_change(tmp_path):
     repo, session, spec, _checkpoint = _resume_fixture(tmp_path)
-    runtime = _Runtime(session, None, redactor=Redactor())
+    runtime = _Runtime(session, None)
     (repo / "binary.bin").write_bytes(b"revision A\x00\xff")
     _git(repo, "add", "binary.bin")
     checkpoint = session / ".cambium" / "checkpoints" / spec["task_id"] / "turn-001.json"
@@ -272,7 +271,7 @@ def _rebased_publication_worktree(tmp_path):
     _git(repo, "worktree", "remove", str(main_worktree))
 
     store = EventStore(session / ".cambium" / "events.db")
-    runtime = _Runtime(session, store, redactor=Redactor())
+    runtime = _Runtime(session, store)
     runtime.set_session_tasks([spec])
     runtime._results[spec["task_id"]] = TaskResult(
         task_id=spec["task_id"],
@@ -428,7 +427,7 @@ def test_workspace_checkpoint_resumes_when_identity_is_unchanged(tmp_path):
     workspace_hash = _workspace_hash(worktree)
     assert workspace_hash is not None
     _write_turn_checkpoint(session, spec, workspace_hash)
-    runtime = _Runtime(session, None, redactor=Redactor())
+    runtime = _Runtime(session, None)
 
     resume = asyncio.run(runtime._checkpoint_resume_payload(spec))
 
@@ -453,7 +452,7 @@ def test_changed_head_refuses_resume_and_recovery_preserves_work(tmp_path):
     untracked_file = worktree / "untracked-after-head.bin"
     untracked_bytes = b"untracked work after changed HEAD\x00\xfe"
     untracked_file.write_bytes(untracked_bytes)
-    runtime = _Runtime(session, None, redactor=Redactor())
+    runtime = _Runtime(session, None)
 
     assert asyncio.run(runtime._checkpoint_resume_payload(spec)) is None
     with pytest.raises(WorktreeRecoveryError, match="unaccepted_commit"):
@@ -475,7 +474,7 @@ def test_untracked_workspace_changes_refuse_checkpoint_resume(tmp_path, change):
         untracked.write_bytes(b"changed same file path\x00\xfe")
     else:
         untracked.unlink()
-    runtime = _Runtime(session, None, redactor=Redactor())
+    runtime = _Runtime(session, None)
 
     assert asyncio.run(runtime._checkpoint_resume_payload(spec)) is None
 
@@ -493,12 +492,12 @@ def test_same_path_binary_content_change_refuses_checkpoint_resume(tmp_path):
     _git(worktree, "add", "tracked.bin")
     second = _workspace_hash(worktree)
     assert second is not None and second != first
-    runtime = _Runtime(session, None, redactor=Redactor())
+    runtime = _Runtime(session, None)
     assert asyncio.run(runtime._checkpoint_resume_payload(spec)) is None
 
 
 @pytest.mark.parametrize("cleanup", ["recovery", "cancellation"])
-def test_destructive_salvage_retains_full_work_and_sanitizes_diagnostics(tmp_path, cleanup):
+def test_destructive_salvage_retains_full_work(tmp_path, cleanup):
     (
         repo,
         session,
@@ -514,7 +513,7 @@ def test_destructive_salvage_retains_full_work_and_sanitizes_diagnostics(tmp_pat
     async def observe(event):
         events.append(json.dumps(event))
 
-    runtime = _Runtime(session, None, on_event=observe, redactor=Redactor())
+    runtime = _Runtime(session, None, on_event=observe)
 
     if cleanup == "recovery":
         generation = 2
@@ -553,21 +552,11 @@ def test_destructive_salvage_retains_full_work_and_sanitizes_diagnostics(tmp_pat
     diff = (artifacts_dir / "workspace.diff").read_bytes()
     metadata_bytes = (artifacts_dir / "salvage.json").read_bytes()
     metadata = json.loads(metadata_bytes)
-    artifacts = diff + metadata_bytes
-    assert tracked_credential.encode() not in artifacts
-    assert untracked_credential.encode() not in artifacts
-    assert diff.count(b"***") >= 2
     assert b"keep-staged-content" in diff
     assert b"keep-unstaged-content" in diff
     assert b"keep-untracked-content" in diff
-    assert metadata["sanitized"] is True
     assert metadata["truncated"] is True
     assert len(diff) <= MAX_SALVAGE_BYTES
-    assert metadata["sanitization_rule_class"] == (
-        "Redactor registered secret values and configured patterns"
-    )
-    assert tracked_credential not in "\n".join(events)
-    assert untracked_credential not in "\n".join(events)
     assert metadata["complete_work_retained"] is False
     assert metadata["worktree_path"] == str(worktree)
     assert "retention_ref" not in metadata or metadata["retention_ref"] is None
@@ -615,8 +604,8 @@ def test_failed_retention_leaves_worktree_and_surfaces_incomplete_ref(tmp_path):
     async def observe(event):
         events.append(json.loads(json.dumps(event)))
 
-    runtime = _Runtime(session, None, on_event=observe, redactor=Redactor())
-    restarted = _Runtime(session, None, on_event=observe, redactor=Redactor())
+    runtime = _Runtime(session, None, on_event=observe)
+    restarted = _Runtime(session, None, on_event=observe)
     for recovery_runtime in (runtime, restarted):
         with pytest.raises(WorktreeRecoveryError, match=r"deferred \(dirty\)"):
             asyncio.run(recovery_runtime._recover_worktree(spec, generation=2))
@@ -654,7 +643,7 @@ def test_failed_retention_leaves_worktree_and_surfaces_incomplete_ref(tmp_path):
     ignored.unlink()
     with pytest.raises(WorktreeRecoveryError, match=r"deferred \(dirty\)"):
         asyncio.run(
-            _Runtime(session, None, redactor=Redactor())._recover_worktree(
+            _Runtime(session, None)._recover_worktree(
                 spec, generation=2
             )
         )
@@ -695,7 +684,7 @@ def test_recovery_preserves_unignored_generation_fence(tmp_path, monkeypatch):
     monkeypatch.setattr(
         supervisor_module, "_kill_worktree_process_groups", inject_during_process_group_sweep
     )
-    runtime = _Runtime(session, None, on_event=observe, redactor=Redactor())
+    runtime = _Runtime(session, None, on_event=observe)
 
     with pytest.raises(WorktreeRecoveryError, match=r"deferred \(dirty\)"):
         asyncio.run(runtime._recover_worktree(spec))
@@ -737,7 +726,7 @@ def test_ensure_preserves_unregistered_binary_directory_inside_repo(tmp_path):
         "base_commit": base_commit,
         "branch": "task/fp2-unregistered",
     }
-    runtime = _Runtime(session, None, redactor=Redactor())
+    runtime = _Runtime(session, None)
 
     with pytest.raises(WorktreeRecoveryError):
         asyncio.run(runtime._ensure_worktree(spec))
@@ -763,7 +752,7 @@ def test_pending_stash_does_not_reuse_older_generation_ref_after_restart(tmp_pat
     original_head = _git(worktree, "rev-parse", "HEAD")
     original_ref = _git(repo, "rev-parse", "refs/heads/task/fp3")
     assert original_head == original_ref
-    restarted = _Runtime(session, None, redactor=Redactor())
+    restarted = _Runtime(session, None)
     with pytest.raises(WorktreeRecoveryError, match=r"deferred \(unaccepted_commit\)"):
         asyncio.run(restarted._recover_worktree(spec, generation=1))
     asyncio.run(restarted._prune_worktree(spec, force=force))
@@ -793,7 +782,7 @@ def test_forced_cleanup_recovers_pending_stash_before_fence_advance(tmp_path):
     async def observe(event):
         events.append(json.dumps(event))
 
-    runtime = _Runtime(session, None, on_event=observe, redactor=Redactor())
+    runtime = _Runtime(session, None, on_event=observe)
     asyncio.run(runtime._prune_worktree(spec, force=True))
 
     assert read_generation(worktree) == 6
@@ -817,12 +806,9 @@ def test_forced_cleanup_recovers_pending_stash_before_fence_advance(tmp_path):
     sidecar = session / "salvage" / "fp3-sanitize" / "5" / "salvage.json"
     metadata_bytes = sidecar.read_bytes()
     metadata = json.loads(metadata_bytes)
-    diff = sidecar.with_name("workspace.diff").read_bytes()
     assert metadata["complete_work_retained"] is False
     assert metadata["worktree_path"] == str(worktree)
     assert "retention_ref" not in metadata or metadata["retention_ref"] is None
-    assert tracked_credential.encode() not in diff + metadata_bytes
-    assert untracked_credential.encode() not in diff + metadata_bytes
     deferred = [
         json.loads(event)
         for event in events
@@ -854,7 +840,7 @@ def test_dirty_ignored_restart_does_not_overwrite_pending_stash_marker(tmp_path)
     write_generation(worktree, 5)
 
     for generation in (5, 6):
-        runtime = _Runtime(session, None, redactor=Redactor())
+        runtime = _Runtime(session, None)
         asyncio.run(runtime._prune_worktree(spec, force=True))
         assert read_generation(worktree) == generation + 1
         assert worktree.is_dir()
@@ -906,7 +892,7 @@ def test_ensure_preserves_unregistered_clean_task_worktree(tmp_path, monkeypatch
         repo_common = repo / repo_common
     assert worktree_common.resolve() == repo_common.resolve()
 
-    runtime = _Runtime(session, None, redactor=Redactor())
+    runtime = _Runtime(session, None)
     original_git_stdout = runtime._git_stdout
 
     async def omit_actual_worktree(path, *args, check=True):
@@ -959,7 +945,7 @@ def test_recovery_defers_without_aborting_amended_interactive_rebase(tmp_path):
         marker = worktree / marker
     assert marker.exists()
 
-    runtime = _Runtime(session, None, redactor=Redactor())
+    runtime = _Runtime(session, None)
     with pytest.raises(WorktreeRecoveryError, match="git_operation"):
         asyncio.run(runtime._recover_worktree(spec, generation=1))
 

@@ -5,239 +5,20 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
-import sys
 import threading
-from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 
-from cambium import branch_history, worker
+from cambium import worker
 from cambium.diffundo import (
     ProviderTier,
 )
 from cambium.fencing import write_generation
-from cambium.redact import Redactor
 from cambium.store import EventStore
 from cambium.supervisor import _Runtime
-from cambium.tools import SHELL_OUTPUT_HEAD_BYTES, SHELL_OUTPUT_TAIL_BYTES
-
-
-def _cut_e_from_real_read(worktree, config):
-    from cambium import tools
-
-    secret = "e-SYNTHETIC-CUT-93827"
-    cut = tools.READ_BATCH_MAX_BYTES_PER_FILE - len(tools.READ_TRUNCATION_MARKER.encode())
-    (worktree / "source").write_text("x" * (cut - 1) + secret + "z" * 100)
-    result = asyncio.run(tools.run_tool(
-        "read_batch", {"paths": ["source"]}, tools.ToolContext(worktree, redactor=config.redactor)
-    ))
-    assert result.ok and result.fragments == {"e"}
-    worker._tool_observation("read_batch", result, config.persistence)
-    return secret
-
-
-@pytest.mark.parametrize("expanded", [False, True])
-def test_cut_literal_preserves_recursive_action_controls_and_child_references(tmp_path, expanded):
-    worktree = _make_worktree(tmp_path / "repo")
-    secret = "e-SYNTHETIC-CUT-93827"
-    config = _agent_config(worktree, redactor=Redactor(secret_values=[secret]),
-                           checkpoint_root=tmp_path / "checkpoints")
-    _cut_e_from_real_read(worktree, config)
-    spec = {"task": "inspect e and " + secret, "context_mode": "semantic", "placement": "spread",
-            "model_candidates": ["feature-model"], "authorized_providers": ["example-provider"],
-            "requirements": {"required_capabilities": ["code_editing"],
-                             "nested": {"model": "feature-model", "provider": "example-provider"}}}
-    if expanded:
-        spec["task"] += " e" * 4000
-    calls = [
-        {"name": "delegate", "arguments": {"child_task_id": "feature-e", "kind": "feature",
-                                            "spec": spec}},
-        {"name": "git_op", "arguments": {"op": "commit", "args": "e " + secret}},
-        {"name": "repo_query", "arguments": {"action": "references", "method": "definition",
-                                              "path": "feature-e.py", "query": "e " + secret}},
-        {"name": "branch_history", "arguments": {"action": "tool", "task_id": "feature-e",
-                                                  "ref": "tool:feature-e:1:1:0"}},
-        {"name": "inspect_state", "arguments": {"task_id": "feature-e"}},
-        {"name": "read_batch", "arguments": {"paths": ["feature-e.py"]}},
-        {"name": "write_file", "arguments": {"path": "feature-e.py", "content": "e " + secret}},
-    ]
-    action = worker._parse_agent_action(json.dumps({"type": "tool_call", "calls": calls}))
-    raw_action = worker._canonical_action_message(action)
-    child = worker._child_result_lines({"status": "succeeded", "summary": "e " + secret + (
-                                        " e" * 20000 if expanded else ""),
-                                        "commits": ["e" * 40], "files_changed": ["feature-e.py"]})
-    messages = [{"role": "system", "content": "system"}, raw_action,
-                {"role": "user", "content": child}]
-    checkpoint = worker._write_epoch_checkpoint(
-        config, turn=1, epoch=1, provider_messages=messages, continuation_suffix=messages[1:],
-        provider=None, model="feature-model", tools_sha256="e" * 64,
-    )
-    loaded = worker._load_epoch_checkpoint(config, checkpoint.checkpoint_ref, expect_task_id=True)
-    parsed = worker._parse_agent_action(loaded.provider_messages[1]["content"])
-    assert len(loaded.provider_messages[1]["content"].encode()) <= worker.MAX_ACTION_CONTENT_BYTES
-    if expanded:
-        assert parsed["calls"][0]["arguments"]["spec"]["task"].endswith("…[truncated]")
-    expected_ids = worker._resume_child_task_ids([*messages, *messages[1:]])
-    assert expected_ids == ["feature-e", "feature-e"]
-    assert worker._resume_child_task_ids(loaded.full_messages) == expected_ids
-    assert loaded.admitted_child_task_ids == expected_ids
-    for original, safe in zip(action["calls"], parsed["calls"], strict=True):
-        assert safe["name"] == original["name"]
-        if safe["name"] == "delegate":
-            assert safe["arguments"]["child_task_id"] == "feature-e"
-            assert safe["arguments"]["kind"] == "feature"
-            assert {k: v for k, v in safe["arguments"]["spec"].items() if k != "task"} == {
-                k: v for k, v in spec.items() if k != "task"
-            }
-        for field in ("op", "action", "method", "path", "paths", "ref", "task_id"):
-            assert safe["arguments"].get(field) == original["arguments"].get(field)
-    safe_child = loaded.provider_messages[2]["content"]
-    assert "status: succeeded" in safe_child and "commits: " + "e" * 40 in safe_child
-    assert "files changed: feature-e.py" in safe_child and "summary: *** ***" in safe_child
-    assert secret not in json.dumps(loaded.full_messages)
-    assert raw_action == worker._canonical_action_message(action)
-    assert loaded.cache_key.redacted
-    assert loaded.cache_key.full_sha256 == worker._messages_sha256(loaded.full_messages)
-
-
-def test_expanded_durable_observations_fit_before_all_checkpoint_publication(tmp_path, monkeypatch):
-    from cambium import tools
-
-    worktree = _make_worktree(tmp_path / "repo")
-    secret = "e-SYNTHETIC-CUT-93827"
-    cut = tools.READ_BATCH_MAX_BYTES_PER_FILE - len(tools.READ_TRUNCATION_MARKER.encode())
-    (worktree / "source").write_text("x" * (cut - 1) + secret + "z" * 100)
-    for name in ("a", "b"):
-        (worktree / name).write_text("e " * 16384)
-    monkeypatch.setenv("CAMBIUM_SESSION_ID", str(tmp_path))
-    config = _agent_config(worktree, redactor=Redactor(secret_values=[secret]),
-                           checkpoint_root=tmp_path / "checkpoints")
-    actions = [json.dumps({"type": "tool_call", "name": "read_batch",
-                           "arguments": {"paths": paths}}) for paths in (["source"], ["a", "b"])]
-    router = _ScriptedRouter([*actions, '{"type":"finish","summary":"done","objective_met":true}'])
-    result = asyncio.run(_drive_loop(config, worktree, router, _FakeWriter()))
-    assert result["status"] == "succeeded", result.get("failure_reason")
-    expected = tools._truncate_text(
-        "--- a ---\n" + "e " * 16384 + "\n\n--- b ---\n" + "e " * 16384,
-        tools.MAX_OUTPUT_BYTES, tools.OUTPUT_TRUNCATION_MARKER,
-    )
-    raw_observation = worker._tool_observation("read_batch", tools.ToolResult(True, expected))
-    assert any(m["content"] == raw_observation for m in router.prompts[-1]["messages"])
-    fitted = []
-    for path in config.checkpoint_root.rglob("*.json"):
-        ref = str(path.relative_to(config.checkpoint_root))
-        if path.name.startswith("turn-"):
-            messages = worker._load_turn_checkpoint(config, ref)["transcript"]
-        else:
-            checkpoint = worker._load_epoch_checkpoint(config, ref, expect_task_id=True)
-            messages = checkpoint.full_messages
-            assert checkpoint.cache_key.redacted
-            assert checkpoint.cache_key.full_sha256 == worker._messages_sha256(messages)
-            fork = replace(config, context_fork={"checkpoint_ref": ref})
-            assert worker._resolve_fork_prefix(fork, [], "loopback-model") == (
-                None, "checkpoint redacted"
-            )
-        for message in messages:
-            worker._context_message(message, "readback")
-            if "--- a ---" in message["content"]:
-                fitted.append(message["content"])
-    assert fitted and all(text.endswith("…[truncated]") for text in fitted)
-    assert all(len(text.encode()) <= worker.MAX_OBSERVATION_BYTES for text in fitted)
-    assert all(text.startswith("tool read_batch ok=True\n") for text in fitted)
-
-
-@pytest.mark.parametrize("mode", ["normal", "bounded", "deferred", "summary"])
-def test_cut_fragments_never_enter_checkpoints_but_remain_live(tmp_path, monkeypatch, mode):
-    worktree = _make_worktree(tmp_path / "repo")
-    secret = "SYNTHETIC-FRAGMENT-93827-ABCDEFGH"
-    split = 17
-    prefix, suffix = secret[:split], secret[split:]
-    raw = (b"A" * (SHELL_OUTPUT_HEAD_BYTES - split) + secret.encode() + b"B" * 70000
-           + secret.encode() + b"C" * (SHELL_OUTPUT_TAIL_BYTES - len(suffix)))
-    (worktree / "payload.txt").write_bytes(raw)
-    (worktree / "emit.py").write_text(
-        "from pathlib import Path; import sys; sys.stdout.write(Path('payload.txt').read_text())"
-    )
-    monkeypatch.setenv("CAMBIUM_SESSION_ID", str(tmp_path))
-    action = json.dumps({"type": "tool_call", "name": "run_shell",
-                         "arguments": {"cmd": [sys.executable, "emit.py"]}})
-    finish = '{"type":"finish","summary":"done","objective_met":true}'
-
-    class ExcerptRouter(_SummaryFlushRouter):
-        async def call(self, tier, prompt, *, model=None, budget_usd=None,
-                       allow_model_substitution=False, max_call_budget_s=None):
-            result = await super().call(
-                tier, prompt, model=model, budget_usd=budget_usd,
-                allow_model_substitution=allow_model_substitution,
-                max_call_budget_s=max_call_budget_s,
-            )
-            if _is_summary_prompt(prompt):
-                source = next(m["content"] for m in prompt["messages"]
-                              if m["content"].startswith("tool run_shell"))
-                assert prefix in source and secret not in source
-                summary = json.loads(result.content)
-                summary["outcome"] = "Observed prefix: " + prefix
-                result.content = json.dumps(summary)
-            return result
-
-    options = {"context_reuse": True, "checkpoint_root": tmp_path / "checkpoints",
-               "redactor": Redactor(secret_values=[secret])}
-    if mode == "bounded":
-        options.update(rolling_compact=False, max_transcript_chars=5000)
-    elif mode in {"deferred", "summary"}:
-        options.update(rolling_compact=True, rolling_compact_threshold_high=1)
-    config = _agent_config(worktree, **options)
-    if mode == "deferred":
-        router = _SummaryFlushRouter(invalid_objective_summaries=2, responses=[action, finish])
-    elif mode == "summary":
-        router = ExcerptRouter(responses=[action, finish])
-    else:
-        router = _ScriptedRouter([action, finish])
-    writer = _FakeWriter()
-    outcome = asyncio.run(_drive_loop(config, worktree, router, writer))
-    assert outcome["status"] == "succeeded", outcome.get("failure_reason")
-    assert any(prefix in json.dumps(prompt) for prompt in router.prompts)
-    if mode == "summary":
-        live_summaries = [worker.parse_summary_message(message)
-                          for message in router.prompts[-1]["messages"]]
-        assert any(entry is not None and prefix in entry.outcome for entry in live_summaries)
-    if mode == "normal":
-        observation = next(m for m in router.prompts[1]["messages"]
-                           if m["content"].startswith("tool run_shell"))
-        worker._write_epoch_checkpoint(
-            config, turn=3, epoch=3,
-            provider_messages=[{"role": "system", "content": "system"}, observation],
-            continuation_suffix=[observation], provider=None, model="loopback-model",
-            tools_sha256="a" * 64,
-        )
-    paths = list((tmp_path / "checkpoints").rglob("*.json"))
-    assert paths
-    for path in paths:
-        content = path.read_text()
-        assert prefix not in content and suffix not in content, path
-        if path.name.startswith("epoch-"):
-            checkpoint = worker._load_epoch_checkpoint(
-                config, str(path.relative_to(config.checkpoint_root)), expect_task_id=True
-            )
-            assert checkpoint.cache_key.redacted
-            assert checkpoint.cache_key.full_sha256 == worker._messages_sha256(
-                checkpoint.full_messages
-            )
-            fork = replace(config, context_fork={"checkpoint_ref": checkpoint.checkpoint_ref})
-            assert worker._resolve_fork_prefix(fork, [], "loopback-model") == (
-                None, "checkpoint redacted"
-            )
-    assert prefix not in json.dumps(writer.messages())
-    assert suffix not in json.dumps(writer.messages())
-    session = tmp_path / "operator"
-    asyncio.run(_persist_loop_history(session, writer))
-    operator = branch_history.query_branch_history(
-        session, {"action": "transcript", "task_id": "loop-agent"}, redactor=config.redactor
-    )
-    assert prefix not in operator and suffix not in operator
 
 
 @pytest.mark.parametrize("ambiguous", [False, True])
@@ -284,18 +65,10 @@ def test_resumed_large_read_compares_model_visible_observation(tmp_path):
                for prompt in router.prompts for m in prompt["messages"])
 
 
-@pytest.mark.parametrize("mode", ["derived", "expansion"])
-def test_response_projection_keeps_raw_wire_and_supervisor_budgets(tmp_path, monkeypatch, mode):
+def test_multi_chunk_response_reaches_the_event_store_unchanged(tmp_path, monkeypatch):
     worktree = _make_worktree(tmp_path / "repo")
-    fragment = "SYNTHETIC-PARTIAL-93827"
-    secret = fragment + "-original"
-    redactor = Redactor(secret_values=[secret] if mode == "derived" else ["QZ"])
-    config = _agent_config(worktree, redactor=redactor)
-    if mode == "derived":
-        config.persistence.observe_slice(secret, 0, len(fragment))
-        response = "x" * (worker.MAX_RESPONSE_CHUNK_BYTES - 7) + fragment + " tail"
-    else:
-        response = "QZ" * (3 * 1024 * 1024 // 2)
+    config = _agent_config(worktree)
+    response = "QZ" * (3 * 1024 * 1024 // 2)
 
     async def fake_work(*args, **kwargs):
         return {"status": "succeeded", "summary": "done", "response": response,
@@ -316,10 +89,9 @@ def test_response_projection_keeps_raw_wire_and_supervisor_budgets(tmp_path, mon
         assert "".join(msg["text"] for msg in chunks) == response
         assert outcome["response_bytes"] == len(response.encode())
         runtime = object.__new__(_Runtime)
-        runtime._redactor = redactor
         runtime._response_session_bytes = runtime._response_session_durable_bytes = 0
         runtime._event_append_lock = asyncio.Lock()
-        runtime._store = EventStore(tmp_path / "events.db", redactor=redactor)
+        runtime._store = EventStore(tmp_path / "events.db")
         observed = []
         runtime._on_event = observed.append
         state = SimpleNamespace(task_id="loop-agent", generation=1, run_rid="projection-response",
@@ -336,17 +108,9 @@ def test_response_projection_keeps_raw_wire_and_supervisor_budgets(tmp_path, mon
                               if event["kind"] == "response_chunk")
             assert state.response_bytes == len(response.encode())
             assert state.response_durable_bytes == len(durable.encode())
-            assert "redaction_spans" not in json.dumps(observed)
-            if mode == "derived":
-                assert fragment not in durable
-                assert durable == response.replace(fragment, "***")
-            else:
-                assert "QZ" not in durable and len(durable.encode()) == 4718592
+            assert durable == response
         finally:
             runtime._store.close()
-        assert (fragment.encode() if mode == "derived" else b"QZ") not in (
-            tmp_path / "events.db"
-        ).read_bytes()
 
     asyncio.run(exercise())
 
@@ -662,281 +426,6 @@ async def _persist_loop_history(session: Path, writer: _FakeWriter) -> None:
         store.close()
 
 
-def test_context_redactor_reaches_secret_fields_in_nested_containers() -> None:
-    cases = (
-        ('access_token = "assignment-secret"', 'access_token = "***"'),
-        ('{"refresh_token": "quoted-key-secret"}', '{"refresh_token": "***"}'),
-        ('PROBE = {"id_token": "container-secret"}', 'PROBE = {"id_token": "***"}'),
-        (
-            'PROBE = ["safe", {"metadata": {"refresh_token": "list-secret"}}]',
-            'PROBE = ["safe", {"metadata": {"refresh_token": "***"}}]',
-        ),
-    )
-    redactor = Redactor()
-    for source, expected in cases:
-        assert redactor.redact_escaped(source) == expected
-
-
-def test_session_redactor_reaches_shell_spills_and_history(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    worktree = _make_worktree(tmp_path / "repo")
-    monkeypatch.setenv("CAMBIUM_SESSION_ID", str(tmp_path))
-    marker = "SYNTHETIC-REGISTERED-ONLY-93827"
-    assert Redactor().redact(marker) == marker
-    redactor = Redactor(secret_values=[marker])
-    (worktree / "emit_check.py").write_text(
-        "import unittest\nclass Check(unittest.TestCase):\n"
-        f" def test_output(self):\n  print('head ' + {marker!r})\n"
-        f"  print('z'*18000)\n  print('tail ' + {marker!r})\n"
-    )
-    config = _agent_config(
-        worktree, checkpoint_root=tmp_path / ".cambium/checkpoints", redactor=redactor
-    )
-    call = {
-        "name": "run_shell",
-        "arguments": {
-            "cmd": [sys.executable, "-m", "unittest", "emit_check"],
-        },
-    }
-    writer = _FakeWriter()
-
-    class HistoryRouter(_ScriptedRouter):
-        async def call(
-            self,
-            tier: ProviderTier,
-            prompt: dict[str, Any],
-            *,
-            model: str | None = None,
-            budget_usd: float | None = None,
-            allow_model_substitution: bool = False,
-        ) -> _FakeCallResult:
-            if len(self.prompts) == 1:
-                await _persist_loop_history(tmp_path, writer)
-                # Legacy checkpoints may contain unredacted registered values.
-                path = tmp_path / ".cambium/checkpoints/loop-agent/turn-001.json"
-                checkpoint_text = path.read_text()
-                assert marker not in checkpoint_text
-                assert marker.encode() not in (tmp_path / ".cambium/events.db").read_bytes()
-                payload = json.loads(checkpoint_text)
-                observation = next(
-                    message
-                    for message in payload["transcript"]
-                    if message["content"].startswith("tool run_shell")
-                )
-                observation["content"] = observation["content"].replace(
-                    "\n", f"\nlegacy evidence: {marker}\n", 1
-                )
-                path.write_text(json.dumps(payload))
-            return await super().call(
-                tier,
-                prompt,
-                model=model,
-                budget_usd=budget_usd,
-                allow_model_substitution=allow_model_substitution,
-            )
-
-    router = HistoryRouter(
-        [
-            json.dumps({"type": "tool_call", "calls": [call]}),
-            json.dumps(
-                {
-                    "name": "branch_history",
-                    "arguments": {"action": "tool", "ref": "tool:loop-agent:1:1:0"},
-                }
-            ),
-            '{"type":"finish","summary":"evidence retrieved","objective_met":true}',
-        ]
-    )
-    outcome = asyncio.run(_drive_loop(config, worktree, router, writer))
-
-    assert outcome["status"] == "succeeded", outcome
-    artifacts = list((tmp_path / ".cambium/spill").glob("*.txt"))
-    assert len(artifacts) == 1
-    for artifact in artifacts:
-        raw = artifact.read_bytes()
-        assert marker.encode() not in raw
-        assert b"head ***" in raw and b"tail ***" in raw
-    assert all(marker in json.dumps(prompt) for prompt in router.prompts[1:])
-    assert f"head {marker}" in json.dumps(router.prompts[1])
-    assert f"tail {marker}" in json.dumps(router.prompts[1])
-    assert marker not in json.dumps(writer.messages())
-    history_observation = next(
-        message["content"]
-        for message in router.prompts[2]["messages"]
-        if message["content"].startswith("tool branch_history")
-    )
-    assert "tool branch_history ok=True" in history_observation
-    assert f"legacy evidence: {marker}" in history_observation
-    assert "tool_output_artifact:" in history_observation
-
-
-def test_split_shell_secret_stays_raw_live_but_safe_in_both_checkpoint_types(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("CAMBIUM_SESSION_ID", str(tmp_path))
-    marker = "SYNTHETIC-FRAGMENT-93827-ABCDEFGH"
-    split = 17
-    marker_prefix, marker_suffix = marker[:split], marker[split:]
-    redactor = Redactor(secret_values=[marker])
-    worktree = _make_worktree(tmp_path / "repo")
-    config = _agent_config(
-        worktree,
-        checkpoint_root=tmp_path / ".cambium/checkpoints",
-        redactor=redactor,
-    )
-    script = (
-        f"import sys;m={marker_prefix!r}+{marker_suffix!r};"
-        f"sys.stdout.write('A'*{SHELL_OUTPUT_HEAD_BYTES - split}"
-        f"+m+'B'*70000+m+'C'*{SHELL_OUTPUT_TAIL_BYTES - (len(marker) - split)})"
-    )
-    action = {
-        "type": "tool_call",
-        "calls": [
-            {
-                "name": "run_shell",
-                "arguments": {"cmd": [sys.executable, "-c", script]},
-            }
-        ],
-    }
-    writer = _FakeWriter()
-    router = _ScriptedRouter(
-        [json.dumps(action), '{"type":"finish","summary":"done","objective_met":true}']
-    )
-    outcome = asyncio.run(_drive_loop(config, worktree, router, writer))
-
-    assert outcome["status"] == "succeeded", outcome
-    provider_observation = next(
-        message["content"]
-        for message in router.prompts[1]["messages"]
-        if message["content"].startswith("tool run_shell")
-    )
-    assert marker_prefix in provider_observation and marker_suffix in provider_observation
-    assert marker not in provider_observation
-    turn_checkpoint = tmp_path / ".cambium/checkpoints/loop-agent/turn-001.json"
-    transcript = json.loads(turn_checkpoint.read_text())["transcript"]
-    observation = next(
-        message["content"]
-        for message in transcript
-        if message["content"].startswith("tool run_shell")
-    )
-    assert marker[:split] not in observation and marker[split:] not in observation
-    spills = list((tmp_path / ".cambium/spill").glob("*.txt"))
-    assert len(spills) == 1
-    assert marker.encode() not in spills[0].read_bytes()
-    context_events = [
-        message for message in writer.messages() if message["type"] == "context_checkpoint"
-    ]
-    assert context_events and context_events[-1]["cache_key"]["redacted"] is True
-    checkpoint = worker._load_epoch_checkpoint(
-        config, context_events[-1]["checkpoint_ref"], expect_task_id=True
-    )
-    assert checkpoint.cache_key.redacted is True
-    fork_config = _agent_config(
-        worktree,
-        checkpoint_root=config.checkpoint_root,
-        context_fork={"checkpoint_ref": checkpoint.checkpoint_ref},
-    )
-    assert worker._resolve_fork_prefix(fork_config, [], "loopback-model") == (
-        None,
-        "checkpoint redacted",
-    )
-
-
-def test_terminal_model_response_is_redacted_at_supervisor_boundary(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    marker = "QZ"
-    raw_response = marker * (3 * 1024 * 1024 // len(marker))
-    worktree = _make_worktree(tmp_path / "repo")
-    config = _agent_config(worktree, redactor=Redactor(secret_values=[marker]))
-    writer = _FakeWriter()
-
-    async def fake_do_work(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
-        return {
-            "status": "succeeded",
-            "failure_reason": None,
-            "summary": "done",
-            "response": raw_response,
-            "diff": "",
-            "commits": [],
-            "files_changed": [],
-            "diff_truncated": False,
-            "terminal_action": {"type": "finish", "summary": "done"},
-        }
-
-    monkeypatch.setattr(worker, "do_work", fake_do_work)
-
-    async def exercise() -> None:
-        outcome = await worker._run_task(
-            writer,
-            {"request_id": "synthetic-response"},
-            "loop-agent",
-            1,
-            threading.Event(),
-            config,
-        )
-        assert outcome["response"] == raw_response
-        await worker._emit_terminal_outcome(writer, outcome)
-
-    asyncio.run(exercise())
-    messages = writer.messages()
-    chunks = [message for message in messages if message["type"] == "response_chunk"]
-    assert chunks and marker in "".join(message["text"] for message in chunks)
-
-    runtime = object.__new__(_Runtime)
-    runtime._redactor = config.redactor
-    runtime._response_session_bytes = 0
-    runtime._response_session_durable_bytes = 0
-    emitted: list[tuple[str, dict[str, Any]]] = []
-
-    async def emit(kind: str, **payload: Any) -> None:
-        emitted.append((kind, payload))
-
-    runtime.emit = emit
-    state = SimpleNamespace(
-        task_id="loop-agent",
-        generation=1,
-        run_rid="synthetic-response",
-        protocol_failure=None,
-        envelope=None,
-    )
-    async def deliver_chunks() -> None:
-        for message in chunks:
-            assert not await _Runtime._handle_response_chunk_message(runtime, state, message)
-
-    asyncio.run(deliver_chunks())
-    assert state.response_redaction_done
-    expected_bytes = len(config.redactor.redact_escaped(raw_response).encode("utf-8"))
-    assert state.response_durable_bytes == expected_bytes == 4_718_592
-    assert state.response_bytes == len(raw_response.encode("utf-8"))
-
-
-def test_tool_command_metadata_redacts_before_the_display_cap(tmp_path: Path) -> None:
-    marker = "SYNTHETIC-COMMAND-93827-" + "x" * 180
-    config = _agent_config(
-        _make_worktree(tmp_path / "repo"),
-        redactor=Redactor(secret_values=[marker]),
-    )
-    writer = _FakeWriter()
-
-    asyncio.run(
-        worker._emit_tool_event(
-            writer,
-            config,
-            "run_shell",
-            {"cmd": ["x" * (worker.MAX_CMD_BYTES - 12) + marker]},
-            1,
-            worker.ToolResult(ok=True),
-        )
-    )
-
-    command = writer.messages()[0]["cmd"]
-    assert len(command.encode()) <= worker.MAX_CMD_BYTES
-    assert marker not in command
-    assert "***" in command
-
-
 def _is_summary_prompt(prompt: dict[str, Any]) -> bool:
     messages = prompt.get("messages")
     if not isinstance(messages, list):
@@ -1063,20 +552,18 @@ def test_summary_unknown_field_retry_succeeds_after_one_correction(
     assert not any(message["type"] == "compaction_failed" for message in messages)
 
 
-def test_content_flagged_summary_retry_preserves_raw_context_but_checkpoints_redact(
+def test_content_flagged_summary_retry_preserves_raw_context(
     tmp_path: Path,
 ) -> None:
     marker = "SYNTHETIC-SUMMARY-CONTEXT-93827"
     worktree = _make_worktree(tmp_path / "repo")
     (worktree / "alpha.txt").write_text(f"quote: {marker}\n", encoding="utf-8")
-    redactor = Redactor(secret_values=[marker])
     config = _agent_config(
         worktree,
         context_reuse=True,
         rolling_compact=True,
         rolling_compact_threshold_high=1,
         checkpoint_root=tmp_path / "checkpoints",
-        redactor=redactor,
         task=f"inspect {marker}",
         max_turns=10,
     )
@@ -1138,11 +625,7 @@ def test_content_flagged_summary_retry_preserves_raw_context_but_checkpoints_red
     assert f"objective: inspect {marker}" in json.dumps(agent_prompts[0])
     assert marker in json.dumps(agent_prompts[1])
     checkpoints = list((tmp_path / "checkpoints").rglob("*.json"))
-    assert checkpoints and all(marker not in path.read_text() for path in checkpoints)
-    emitted = writer.messages()
-    assert marker not in json.dumps(emitted)
-    epoch_events = [message for message in emitted if message["type"] == "context_checkpoint"]
-    assert epoch_events and all(message["cache_key"]["redacted"] for message in epoch_events)
+    assert checkpoints
 
 
 @pytest.mark.parametrize(
@@ -1338,146 +821,6 @@ def test_failed_compaction_at_context_limit_pauses_before_next_agent_call(
     checkpoint = worker._load_turn_checkpoint(config, outcome["checkpoint_ref"])
     assert checkpoint["usage"] == outcome["usage"]
     assert not any(message["type"] == "compaction_failed" for message in writer.messages())
-
-
-def test_redacted_checkpoint_suspends_and_resumes_semantically(tmp_path: Path) -> None:
-    worktree = _make_worktree(tmp_path / "repo")
-    checkpoint_root = tmp_path / ".cambium/checkpoints"
-    redactor = Redactor()
-    task = "Keep source_session=source_session in mind while inspecting the files."
-    config = _agent_config(
-        worktree,
-        task=task,
-        checkpoint_root=checkpoint_root,
-        context_reuse=True,
-        redactor=redactor,
-    )
-    delegate = json.dumps(
-        {
-            "type": "tool_call",
-            "name": "delegate",
-            "arguments": {
-                "child_task_id": "child-1",
-                "spec": {
-                    "task": "Inspect the files and report findings.",
-                    "context_mode": "semantic",
-                    "placement": "spread",
-                },
-            },
-        }
-    )
-    writer = _FakeWriter()
-    router = _LineageSummaryRouter([delegate])
-
-    suspended = asyncio.run(
-        _drive_loop(config, worktree, cast(_ScriptedRouter, router), writer)
-    )
-
-    assert suspended["status"] == "suspended", suspended
-    assert "context_suspend_failed: checkpoint redacted" != suspended["failure_reason"]
-    checkpoint = worker._load_epoch_checkpoint(
-        config, suspended["checkpoint_ref"], expect_task_id=True
-    )
-    assert checkpoint.cache_key.redacted is True
-    assert "source_session=source_session" in json.dumps(router.prompts[0])
-    persisted = json.dumps(checkpoint.full_messages)
-    assert "source_session=***" in persisted
-    assert "source_session=source_session" not in persisted
-    checkpoint_events = [
-        message
-        for message in writer.messages()
-        if message["type"] in {"context_checkpoint", "context_epoch_advanced"}
-    ]
-    assert checkpoint_events
-    assert checkpoint_events[-1]["cache_key"]["redacted"] is True
-
-    fork_config = _agent_config(
-        worktree,
-        checkpoint_root=checkpoint_root,
-        context_fork={"checkpoint_ref": checkpoint.checkpoint_ref},
-    )
-    assert worker._resolve_fork_prefix(fork_config, [], "loopback-model") == (
-        None,
-        "checkpoint redacted",
-    )
-    compatible, reason = worker._fork_cache_compatible(
-        {"fanout_config": {}},
-        {"cache_key": asdict(checkpoint.cache_key)},
-        frozenset(),
-    )
-    assert not compatible and reason == "checkpoint redacted"
-
-    resume = {
-        "checkpoint_ref": checkpoint.checkpoint_ref,
-        "epoch": checkpoint.epoch,
-        "child_ids": ["child-1"],
-        "child_usage": [None],
-        "child_results": [{"status": "succeeded", "summary": "child complete"}],
-        "child_results_truncated": False,
-        "workspace_changed": False,
-        "rejection_feedback": "",
-    }
-    resumed_config = _agent_config(
-        worktree,
-        task=task,
-        checkpoint_root=checkpoint_root,
-        redactor=redactor,
-        resume=resume,
-    )
-    resumed_router = _LineageSummaryRouter(
-        ['{"type":"finish","summary":"resumed semantically","objective_met":true}'],
-        cache_identity=checkpoint.cache_key.cache_identity,
-    )
-    resumed_writer = _FakeWriter()
-    resumed = asyncio.run(
-        _drive_loop(
-            resumed_config,
-            worktree,
-            cast(_ScriptedRouter, resumed_router),
-            resumed_writer,
-        )
-    )
-
-    assert resumed["status"] == "succeeded", resumed
-    resumed_checkpoint_events = [
-        message
-        for message in resumed_writer.messages()
-        if message["type"] in {"context_checkpoint", "context_epoch_advanced"}
-    ]
-    assert resumed_checkpoint_events
-    assert resumed_checkpoint_events[-1]["cache_key"]["redacted"] is True
-    resumed_checkpoint_refs = [
-        message["checkpoint_ref"]
-        for message in resumed_checkpoint_events
-        if message.get("checkpoint_ref")
-    ]
-    assert resumed_checkpoint_refs
-    resumed_checkpoint = worker._load_epoch_checkpoint(
-        resumed_config, resumed_checkpoint_refs[-1], expect_task_id=True
-    )
-    assert resumed_checkpoint.cache_key.redacted is True
-    resumed_fork_config = _agent_config(
-        worktree,
-        checkpoint_root=checkpoint_root,
-        context_fork={"checkpoint_ref": resumed_checkpoint.checkpoint_ref},
-    )
-    assert worker._resolve_fork_prefix(resumed_fork_config, [], "loopback-model") == (
-        None,
-        "checkpoint redacted",
-    )
-    compatible, reason = worker._fork_cache_compatible(
-        {"fanout_config": {}},
-        {"cache_key": asdict(resumed_checkpoint.cache_key)},
-        frozenset(),
-    )
-    assert not compatible and reason == "checkpoint redacted"
-    assert resumed_router.rotations == 1
-    assert resumed_router.cache_identity != checkpoint.cache_key.cache_identity
-    assert len(resumed_router.bindings) == 1
-    assert resumed_router.bindings[0][0] == 1  # bound only after the semantic request
-    resumed_prompt = json.dumps(resumed_router.prompts[0])
-    assert "source_session=***" in resumed_prompt
-    assert "source_session=source_session" in resumed_prompt
 
 
 # ---------------------------------------------------------------------------

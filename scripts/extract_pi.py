@@ -38,7 +38,6 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from cambium.redact import Redactor  # noqa: E402
 
 try:  # Keep the script usable even when the optional module package is absent.
     from cambium.modules.example.decide import should_decompose as _module_decide  # noqa: E402
@@ -110,7 +109,7 @@ FILE_RE = re.compile(
 )
 ITEM_RE = re.compile(r"(?m)(?:^\s*[-*+]\s+|\b\d+[).]\s+)")
 
-# Redactor handles provider-shaped credentials and PII.  These additional
+# _LITERAL_PATTERNS handles provider-shaped credentials and PII.  These additional
 # passes cover secrets commonly pasted into shell commands and the explicit
 # privacy requirements for this extraction.
 HOME_PATH_RE = re.compile(
@@ -418,14 +417,60 @@ def _iter_strings(value: object, *, _depth: int = 0) -> Iterator[str]:
             yield from _iter_strings(child, _depth=_depth + 1)
 
 
-def _redact_text(value: str, redactor: Redactor) -> str:
+# Provider-shaped credentials and e-mail addresses kept out of dataset records.
+_MAX_PEM_SCAN_CHARS = 1 << 20
+_LITERAL_SOURCES: tuple[str, ...] = (
+    # OpenAI, Anthropic, OpenRouter, and compatible ``sk-`` credentials.
+    r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])",
+    # NVIDIA NIM.
+    r"(?<![A-Za-z0-9_-])nvapi-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])",
+    # Google API keys.
+    r"(?<![A-Za-z0-9_-])AIza[A-Za-z0-9_-]{35,}(?![A-Za-z0-9_-])",
+    # GitHub classic and fine-grained personal access tokens.
+    r"(?<![A-Za-z0-9_])ghp_[A-Za-z0-9]{36,}(?![A-Za-z0-9_])",
+    r"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{82,}(?![A-Za-z0-9_])",
+    # AWS access-key IDs.  The length is exact; a longer value is handled by
+    # a contextual name rather than by leaking its unmatched suffix.
+    r"(?<![A-Za-z0-9_])A(?:KIA|SIA)[0-9A-Z]{16}(?![0-9A-Z])",
+    # Other provider prefixes seen in OpenAI-compatible tooling.
+    r"(?<![A-Za-z0-9_-])(?:gsk_|xai-|pplx-|r8_|hf_|xoxb-|xapp-)[A-Za-z0-9_-]{20,}"
+    r"(?![A-Za-z0-9_-])",
+    # Opaque authorization credentials.  Short values are caught by the
+    # Authorization header/context rule below; the standalone threshold keeps
+    # prose such as "Bearer bonds" and "Basic algebra" intact.
+    r"(?i:\bBearer[ \t]+[A-Za-z0-9._~+/\-]{16,})",
+    r"(?i:\bBasic[ \t]+[A-Za-z0-9+/]{16,}={0,2})",
+    # JWTs: the ``eyJ`` header is a strong discriminator.  The segments may be
+    # short in test fixtures and in compact tokens, so do not impose an
+    # arbitrary six-character minimum on the payload/signature segments.
+    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{1,}\."
+    r"[A-Za-z0-9_-]{1,}(?![A-Za-z0-9_-])",
+    # PEM private keys, including RSA/EC/OPENSSH/PGP and encrypted variants.
+    r"-----BEGIN (?:[A-Z0-9][A-Z0-9 ]* )?PRIVATE KEY(?: BLOCK)?-----"
+    rf"(?:(?!-----BEGIN)[\s\S]){{0,{_MAX_PEM_SCAN_CHARS}}}?"
+    r"-----END (?:[A-Z0-9][A-Z0-9 ]* )?PRIVATE KEY(?: BLOCK)?-----",
+    # Credentials embedded in an absolute HTTP(S) URL.  The password can be
+    # short and punctuation-heavy; the @ delimiter makes this unambiguous.
+    r"(?i:\bhttps?://[^\s/@]+:[^\s/@]+@)",
+    # PII is not a secret-key shape, but it is not allowed into event text.
+    r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+@"
+    r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z])",
+)
+
+_LITERAL_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(source) for source in _LITERAL_SOURCES
+)
+
+
+def _redact_text(value: str) -> str:
     """Apply normalized secret, path, token, and base64 sweeps to free text."""
 
     # Match only after decoding/normalizing.  We emit this conservative
     # normalized copy rather than risk carrying an obfuscated original into a
     # training record.
     text = _redaction_normalise(value)
-    text = redactor.redact(text)
+    for pattern in _LITERAL_PATTERNS:
+        text = pattern.sub("[REDACTED]", text)
     text = _redact_compact_key_runs(text)
     text = PRIVATE_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", text)
     text = HEADER_SECRET_RE.sub("[REDACTED_HEADER]", text)
@@ -446,10 +491,10 @@ def _redact_text(value: str, redactor: Redactor) -> str:
     return _normalise_text(text)
 
 
-def _safe_task(value: str, redactor: Redactor) -> str:
+def _safe_task(value: str) -> str:
     """Redact and bound one user task while preserving its useful beginning."""
 
-    text = _redact_text(value, redactor)
+    text = _redact_text(value)
     if len(text) <= MAX_TASK_LENGTH:
         return text
     return text[: MAX_TASK_LENGTH - 14].rstrip() + " [TRUNCATED]"
@@ -781,10 +826,9 @@ def _record(
     message_index: int,
     message_timestamp_ms: int | None,
     extracted_at: str,
-    redactor: Redactor,
 ) -> dict[str, object]:
-    safe_task = _safe_task(task, redactor)
-    context = _redact_text(_outcome_context(stats), redactor)[:MAX_CONTEXT_LENGTH]
+    safe_task = _safe_task(task)
+    context = _redact_text(_outcome_context(stats))[:MAX_CONTEXT_LENGTH]
     source_digest = _digest(str(source_path))
     session_digest = _digest(stats.session_id or str(source_path))
     record_digest = _digest(json.dumps([safe_task, context, label], ensure_ascii=False))
@@ -927,7 +971,6 @@ def extract(
     if not sessions_dir.is_dir():
         raise FileNotFoundError(f"sessions directory does not exist: {sessions_dir}")
     now = extracted_at or datetime.now(UTC).isoformat()
-    redactor = Redactor(replacement="[REDACTED]")
     existing_tasks = _load_existing_tasks(existing_queue)
     drafts: list[CandidateDraft] = []
     files = sorted(path for path in sessions_dir.rglob("*.jsonl") if path.is_file())
@@ -967,7 +1010,6 @@ def extract(
                 message_index=message_index,
                 message_timestamp_ms=message_timestamp_ms,
                 extracted_at=now,
-                redactor=redactor,
             )
             if not _sweep_safe(record):
                 unsafe_records += 1

@@ -42,17 +42,6 @@ the concrete implementation:
 Event rows and WAL checkpoints use the writer thread's connection; eviction
 reservations use a short-lived, full-synchronous metadata connection before a
 replacement can enter the queue. Readers use their own short-lived connections.
-
-Redaction is optional for backward compatibility: when an event store is
-constructed with a ``cambium.redact.Redactor``, the event envelope uses its
-explicit protocol redaction API before it enters the bounded queue and again
-immediately before the INSERT in the writer; nested payloads use generic
-recursive redaction. The supervisor may pass an internal pre-redacted event
-for response chunks; that marker skips both additional passes only after the
-supervisor has already assembled and redacted the complete response. Without
-one, the event is persisted unchanged.
-``build_session_redactor`` is the single place a session constructs the shared
-redactor.
 """
 
 from __future__ import annotations
@@ -72,8 +61,6 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any, cast
-
-from .redact import EVENT_RECORD_STRUCTURAL_FIELDS, Redactor
 
 try:
     fcntl: Any
@@ -776,19 +763,14 @@ def _release_writer_lock(fd: int) -> None:
 class _Pending:
     """One in-flight append: the writer signals completion and any failure."""
 
-    __slots__ = ("event", "exc", "already_redacted")
+    __slots__ = ("event", "exc")
 
-    def __init__(self, *, already_redacted: bool = False) -> None:
+    def __init__(self) -> None:
         self.event = threading.Event()
         self.exc: BaseException | None = None
-        self.already_redacted = already_redacted
 
 
 _QueueItem = tuple[int, str, tuple[Any, ...], _Pending]
-
-
-class _PreRedactedEvent(dict[str, Any]):
-    """Internal event envelope whose payload was redacted before persistence."""
 
 
 class _BoundedEventQueue:
@@ -966,7 +948,6 @@ class EventStore:
         max_queue_size: int = 10_000,
         critical_timeout_s: float = 10.0,
         checkpoint_busy_retry_s: float = 10.0,
-        redactor: Redactor | None = None,
     ) -> None:
         if max_queue_size < 1:
             raise ValueError("max_queue_size must be >= 1")
@@ -974,8 +955,6 @@ class EventStore:
             raise ValueError("critical_timeout_s must be > 0")
         if checkpoint_busy_retry_s <= 0:
             raise ValueError("checkpoint_busy_retry_s must be > 0")
-        if redactor is not None and not isinstance(redactor, Redactor):
-            raise TypeError("redactor must be a cambium.redact.Redactor")
         self._path = Path(path)
         self._path.parent.mkdir(parents=True, exist_ok=True)
         _make_private_dir(self._path.parent)
@@ -983,7 +962,6 @@ class EventStore:
         self._fsync_interval_s = fsync_interval_s
         self._critical_timeout_s = critical_timeout_s
         self._checkpoint_busy_retry_s = checkpoint_busy_retry_s
-        self._redactor = redactor
         self._queue: _BoundedEventQueue = _BoundedEventQueue(max_queue_size)
         self._lock = threading.Lock()
         self._close_lock = threading.Lock()
@@ -1016,16 +994,7 @@ class EventStore:
             return self._dropped
 
     def append(self, event: dict[str, Any]) -> int | None:
-        already_redacted = isinstance(event, _PreRedactedEvent)
         event = _validate_append_record(event)
-        if self._redactor is not None and not already_redacted:
-            event = cast(
-                dict[str, Any],
-                self._redactor.redact_protocol_record(
-                    event, structural_fields=EVENT_RECORD_STRUCTURAL_FIELDS
-                ),
-            )
-            event = _validate_append_record(event)
         kind = cast(str, event["kind"])
         try:
             payload = json.dumps(event["payload"])
@@ -1040,7 +1009,7 @@ class EventStore:
             event.get("generation"),
             event.get("request_id"),
         )
-        pending = _Pending(already_redacted=already_redacted)
+        pending = _Pending()
         critical = kind in CRITICAL_KINDS
         deadline = time.monotonic() + self._critical_timeout_s
         seq_holder: list[int] = []
@@ -1129,38 +1098,6 @@ class EventStore:
 
     def events_after(self, seq: int) -> list[dict[str, Any]]:
         return _read_sqlite_events(self._path, _READER_BUSY_TIMEOUT_MS, seq)
-
-    def _redact_row(self, row: tuple, *, already_redacted: bool = False) -> tuple:
-        if self._redactor is None or already_redacted:
-            return row
-        try:
-            payload = json.loads(row[0])
-        except (TypeError, ValueError):
-            # Undecodable payloads are left untouched; substring redaction of
-            # the encoded text would corrupt them further.
-            payload = row[0]
-        else:
-            payload = json.dumps(self._redactor.redact_mapping(payload))
-        metadata = self._redactor.redact_protocol_record(
-            {
-                "ts": row[1],
-                "monotonic_ms": row[2],
-                "task_id": row[3],
-                "worker_id": row[4],
-                "generation": row[5],
-                "request_id": row[6],
-            },
-            structural_fields=EVENT_RECORD_STRUCTURAL_FIELDS,
-        )
-        return (
-            payload,
-            metadata["ts"],
-            metadata["monotonic_ms"],
-            metadata["task_id"],
-            metadata["worker_id"],
-            metadata["generation"],
-            metadata["request_id"],
-        )
 
     def _record_dropped(self, count: int) -> None:
         if count <= 0:
@@ -1494,7 +1431,6 @@ class EventStore:
                 if self._stop_requested.is_set():
                     _abort_current_item(item, cur_pending)
                     break
-                row = self._redact_row(row, already_redacted=pending.already_redacted)
                 conn.execute(_INSERT, (seq, kind, *row))
                 cur_inserted = True
                 dirty = True

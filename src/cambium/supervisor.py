@@ -120,12 +120,6 @@ from .oauth import (
     OAuthStore,
     TokenManager,
 )
-from .redact import (
-    EVENT_RECORD_STRUCTURAL_FIELDS,
-    WORKER_RESULT_STRUCTURAL_FIELDS,
-    Redactor,
-    build_session_redactor,
-)
 from .results import EXIT_CODES, Result, write_result
 from .routing import (
     DebtStore,
@@ -143,7 +137,6 @@ from .store import (
     CRITICAL_KINDS,
     EventStore,
     StoreError,
-    _PreRedactedEvent,
     iter_event_pages,
     max_event_seq_file,
     read_events_file,
@@ -1218,10 +1211,8 @@ def _ensure_response_state(state: Any) -> None:
         state.response_durable_bytes = 0
     if not hasattr(state, "response_durable_final_index"):
         state.response_durable_final_index = None
-    if not hasattr(state, "response_redaction_done"):
-        state.response_redaction_done = False
-    if not hasattr(state, "response_redaction_spans"):
-        state.response_redaction_spans = {}
+    if not hasattr(state, "response_flushed"):
+        state.response_flushed = False
 
 
 def _claimed_identity_mismatch(msg: Mapping[str, Any], task_id: str, generation: int) -> str | None:
@@ -2157,7 +2148,6 @@ def _worker_environment(
     session_dir: Path | None = None,
     provider_environment: Mapping[str, str] | None = None,
     oauth_store: OAuthStore | None = None,
-    redactor: Redactor | None = None,
 ) -> dict[str, str]:
     """Build a strict worker env with authorized provider credentials.
 
@@ -2165,9 +2155,7 @@ def _worker_environment(
     account id are ensured fresh once at spawn from the supervisor's
     ``TokenManager`` and injected as ``CAMBIUM_OAUTH_ACCESS_<PROVIDER>`` /
     ``CAMBIUM_OAUTH_ACCOUNT_<PROVIDER>``. Worker processes never receive the
-    refresh token. Injected access tokens are registered with the session
-    redactor via ``register_secret`` so a rotated token stays redacted in
-    every later event record.
+    refresh token.
     """
     _validate_provider_environment([spec], provider_environment, oauth_store=oauth_store)
     source = dict(os.environ)
@@ -2177,7 +2165,7 @@ def _worker_environment(
             value = provider_environment.get(name)
             if value is not None:
                 source[name] = value
-    oauth_environment, oauth_access_values = _oauth_worker_environment(spec, source, oauth_store)
+    oauth_environment, _oauth_access_values = _oauth_worker_environment(spec, source, oauth_store)
     for name, value in oauth_environment.items():
         source[name] = value
         allowed_provider_keys.add(name)
@@ -2196,9 +2184,6 @@ def _worker_environment(
     )
     if spec.get("fanout_config") is not None:
         env["CAMBIUM_PROVIDERS"] = _provider_config_path(source, spec)
-    if redactor is not None:
-        for value in oauth_access_values:
-            redactor.register_secret(value)
     return env
 
 
@@ -2260,31 +2245,6 @@ def _strip_sensitive_env(
         worktree=worktree,
         overrides=overrides,
     )
-
-
-def _session_redactor(
-    specs: list[dict[str, Any]],
-    provider_environment: Mapping[str, str] | None = None,
-    *,
-    oauth_store: OAuthStore | None = None,
-) -> Redactor:
-    """Build one session redactor from explicitly authorized provider values.
-
-    The registry covers every value ``_worker_environment`` can forward from
-    the declared ``provider_env_keys``. Every non-empty value is registered for
-    substring redaction regardless of its naming or value shape. OAuth access
-    tokens are ensured fresh and registered at spawn time (per task) via
-    ``register_secret``, so rotated tokens never reach a durable event.
-    """
-    _validate_provider_environment(specs, provider_environment, oauth_store=oauth_store)
-    secret_values: list[str] = []
-    for spec in specs:
-        for key in _provider_env_keys(spec):
-            value = _provider_environment_value(key, provider_environment)
-            if not isinstance(value, str) or not value:
-                continue
-            secret_values.append(value)
-    return build_session_redactor(secret_values)
 
 
 def _interactive_turn_event_stores(session_dir: Path) -> list[tuple[int, Path]]:
@@ -3566,9 +3526,6 @@ class _GenerationState:
     # validation.  They never enter the reusable provider context or the
     # bounded result envelope.
     response_chunks: dict[int, tuple[str, bool]] = dataclass_field(default_factory=dict)
-    response_redaction_spans: dict[int, tuple[tuple[int, int], ...]] = dataclass_field(
-        default_factory=dict
-    )
     response_next_index: int = 0
     response_bytes: int = 0
     response_final_index: int | None = None
@@ -3581,7 +3538,7 @@ class _GenerationState:
     response_durable_next_index: int = 0
     response_durable_bytes: int = 0
     response_durable_final_index: int | None = None
-    response_redaction_done: bool = False
+    response_flushed: bool = False
 
 
 class _Runtime:
@@ -3597,7 +3554,6 @@ class _Runtime:
         store: Any,
         on_event: EventSink | None = None,
         *,
-        redactor: Redactor | None = None,
         resource_thresholds: dict[str, Any] | None = None,
         provider_environment: Mapping[str, str] | None = None,
         max_concurrent_tasks: int | None = 0,
@@ -3614,7 +3570,6 @@ class _Runtime:
         self._session_dir = Path(session_dir)
         self._store = store
         self._on_event = on_event
-        self._redactor = redactor
         self._resource_thresholds = (
             None if resource_thresholds is None else dict(resource_thresholds)
         )
@@ -3741,14 +3696,6 @@ class _Runtime:
         """
         return self._last_envelope
 
-    def _redact_envelope(self, envelope: dict[str, Any]) -> dict[str, Any]:
-        if self._redactor is None:
-            return dict(envelope)
-        redacted = self._redactor.redact_protocol_record(
-            envelope, structural_fields=WORKER_RESULT_STRUCTURAL_FIELDS
-        )
-        return cast(dict[str, Any], redacted)
-
     # -- event path ---------------------------------------------------------
 
     def _next_rid(self) -> str:
@@ -3762,7 +3709,6 @@ class _Runtime:
         task_id: str | None = None,
         generation: int | None = None,
         request_id: str | None = None,
-        _already_redacted: bool = False,
         _observer_failure_is_fatal: bool | None = None,
         _deferred_observers: list[tuple[dict[str, Any], bool]] | None = None,
         **payload: Any,
@@ -3777,15 +3723,7 @@ class _Runtime:
             "monotonic_ms": time.monotonic_ns() // 1_000_000,
             "payload": dict(payload),
         }
-        if self._redactor is not None and not _already_redacted:
-            redacted_record = self._redactor.redact_protocol_record(
-                record, structural_fields=EVENT_RECORD_STRUCTURAL_FIELDS
-            )
-            record = cast(dict[str, Any], redacted_record)
-            kind = cast(str, record["kind"])
         durable_record = self._copy_event(record)
-        if _already_redacted:
-            durable_record = _PreRedactedEvent(durable_record)
         if self._store is not None:
             try:
                 async with self._event_append_lock:
@@ -4777,7 +4715,6 @@ class _Runtime:
         diff = await self._git_diff_bytes(worktree, base)
         if not dirty and not diff and not include_empty:
             return None
-        redactor = self._redactor if self._redactor is not None else Redactor()
         changed = await self._git(
             worktree,
             "diff",
@@ -4795,13 +4732,10 @@ class _Runtime:
             if (path := _porcelain_path(line)) and not _status_line_is_fence(line)
         )
         files_changed = [
-            _cap_utf8(redactor.redact_escaped(path), MAX_ENVELOPE_FIELD_CHARS)
+            _cap_utf8(path, MAX_ENVELOPE_FIELD_CHARS)
             for path in sorted(paths)
             if path and not _status_line_is_fence(f"?? {path}")
         ][:MAX_ENVELOPE_ITEMS]
-        diff = redactor.redact_escaped(
-            diff.decode("utf-8", errors="surrogateescape")
-        ).encode("utf-8", errors="surrogateescape")
         bounded, truncated = _bounded_salvage_diff(diff)
         metadata = {
             "task_id": task_id,
@@ -4810,8 +4744,6 @@ class _Runtime:
             "branch": spec["branch"],
             "captured_at": time.time(),
             "truncated": truncated,
-            "sanitized": True,
-            "sanitization_rule_class": "Redactor registered secret values and configured patterns",
             "complete_work_retained": False,
             "worktree_path": spec["worktree_path"],
             "files_changed": files_changed,
@@ -5832,14 +5764,12 @@ class _Runtime:
         session_dir = self._session_dir if self is not None else None
         provider_environment = self._provider_environment if self is not None else None
         oauth_store = self._oauth_store if self is not None else None
-        redactor = self._redactor if self is not None else None
         return _worker_environment(
             spec,
             generation,
             session_dir=session_dir,
             provider_environment=provider_environment,
             oauth_store=oauth_store,
-            redactor=redactor,
         )
 
     def _run_payload(
@@ -6775,7 +6705,7 @@ class _Runtime:
         }
         if reason is not None:
             record["reason"] = reason
-        record["proposal"] = self._redact_proposal(proposal)
+        record["proposal"] = dict(proposal)
         try:
             await asyncio.to_thread(
                 self._conversations.append,
@@ -6787,16 +6717,6 @@ class _Runtime:
             )
         except (ConversationStoreError, RuntimeError) as exc:
             raise ConversationAppendError("conversation store append failed") from exc
-
-    def _redact_proposal(self, proposal: dict[str, Any]) -> dict[str, Any]:
-        """Redact a propose_child wire record without flattening its structure."""
-        if self._redactor is None:
-            return dict(proposal)
-        redacted = self._redactor.redact_protocol_record(
-            proposal,
-            structural_fields=("request_id", "parent_task_id", "child_task_id", "kind"),
-        )
-        return cast(dict[str, Any], redacted)
 
     async def _admit_port_proposals(
         self,
@@ -7168,16 +7088,6 @@ class _Runtime:
                             "provider capacity wait exceeded task wall budget"
                         ) from exc
 
-    def _redact_checkpoint_message(self, message: dict[str, str]) -> dict[str, str]:
-        """Redact one provider message before it enters or leaves recovery."""
-        if self._redactor is None:
-            return dict(message)
-        redacted = self._redactor.redact_protocol_record(
-            message,
-            structural_fields=("role", "phase"),
-        )
-        return {**message, "content": cast(str, redacted["content"])}
-
     async def _record_context_checkpoint_conversation(
         self, task_id: str, checkpoint_ref: str, epoch: int
     ) -> None:
@@ -7199,13 +7109,12 @@ class _Runtime:
             *checkpoint["provider_messages"],
             *checkpoint["continuation_suffix"],
         ):
-            redacted = self._redact_checkpoint_message(message)
             try:
                 await asyncio.to_thread(
                     self._conversations.append,
                     task_id,
-                    redacted["role"],
-                    redacted["content"],
+                    message["role"],
+                    message["content"],
                     kind="turn",
                     meta=meta,
                 )
@@ -7256,14 +7165,8 @@ class _Runtime:
                 {
                     "checkpoint_ref": checkpoint_ref,
                     "epoch": epoch,
-                    "provider_messages": [
-                        self._redact_checkpoint_message(message)
-                        for message in loaded["provider_messages"]
-                    ],
-                    "continuation_suffix": [
-                        self._redact_checkpoint_message(message)
-                        for message in loaded["continuation_suffix"]
-                    ],
+                    "provider_messages": [dict(m) for m in loaded["provider_messages"]],
+                    "continuation_suffix": [dict(m) for m in loaded["continuation_suffix"]],
                 }
             )
         return {
@@ -7880,7 +7783,7 @@ class _Runtime:
                     spec["_fresh_budget_window"] = False
                 sanitized_envelope: dict[str, Any] | None = None
                 if outcome.envelope is not None and outcome.correlated:
-                    sanitized_envelope = self._redact_envelope(outcome.envelope)
+                    sanitized_envelope = dict(outcome.envelope)
                     worker_summary = _envelope_text(sanitized_envelope, "summary")
                     # A correlated envelope from a crashed generation is only
                     # provisional. Retain it for the result only after that
@@ -7906,9 +7809,7 @@ class _Runtime:
                         outcome.envelope.get("status") if outcome.envelope is not None else None
                     )
                     parent_envelope = (
-                        self._redact_envelope(
-                            self._strict_envelope(spec, cast(dict[str, Any], outcome.envelope))
-                        )
+                        dict(self._strict_envelope(spec, cast(dict[str, Any], outcome.envelope)))
                         if outcome.envelope is not None
                         else {}
                     )
@@ -8995,8 +8896,6 @@ class _Runtime:
         async for raw in stderr:
             line = raw.decode("utf-8", "replace").rstrip("\n")
             if line.strip():
-                if self._redactor is not None:
-                    line = self._redactor.redact_escaped(line)
                 state.stderr_tail = line[:512]
                 await self.emit(
                     "log",
@@ -9159,7 +9058,7 @@ class _Runtime:
         # whole-response redaction; replay then exposes safe text with
         # ``complete=False`` rather than leaking raw buffered content.
         if getattr(state, "response_next_index", 0) > 0 and not getattr(
-            state, "response_redaction_done", False
+            state, "response_flushed", False
         ):
             await self._flush_response_chunks(state)
         # Stream EOF can race the child watcher. Give an actually exited child
@@ -9371,26 +9270,9 @@ class _Runtime:
                 got_request_id=msg.get("request_id"),
             )
         index, text, final = parsed
-        wire_spans = msg.get("redaction_spans", [])
-        spans: list[tuple[int, int]] = []
-        end = 0
-        if not isinstance(wire_spans, list) or len(wire_spans) > len(text):
-            return await self._reject_response_chunk(state, "response redaction spans invalid")
-        for pair in wire_spans:
-            if (
-                not isinstance(pair, list) or len(pair) != 2
-                or any(type(value) is not int for value in pair)
-                or not (end <= pair[0] < pair[1] <= len(text))
-            ):
-                return await self._reject_response_chunk(state, "response redaction spans invalid")
-            spans.append((pair[0], pair[1]))
-            end = pair[1]
         previous = state.response_chunks.get(index)
         if index < state.response_next_index:
-            if (
-                previous == (text, final)
-                and state.response_redaction_spans.get(index, ()) == tuple(spans)
-            ):
+            if previous == (text, final):
                 await self.emit(
                     "protocol",
                     task_id=state.task_id,
@@ -9437,7 +9319,6 @@ class _Runtime:
                 limit=MAX_RESPONSE_SESSION_BYTES,
             )
         state.response_chunks[index] = (text, final)
-        state.response_redaction_spans[index] = tuple(spans)
         state.response_next_index += 1
         state.response_bytes += chunk_bytes
         if final:
@@ -9458,30 +9339,22 @@ class _Runtime:
         chunks form a safe replay prefix.
         """
         _ensure_response_state(state)
-        if state.response_redaction_done:
+        if state.response_flushed:
             return False
         if state.response_next_index <= 0:
             return False
         raw = "".join(state.response_chunks[index][0] for index in range(state.response_next_index))
-        spans = []
-        position = 0
-        for index in range(state.response_next_index):
-            spans.extend((position + start, position + end)
-                         for start, end in state.response_redaction_spans.get(index, ()))
-            position += len(state.response_chunks[index][0])
-        redactor = getattr(self, "_redactor", None)
         try:
-            redacted = (redactor or Redactor()).redact_with_spans(raw, spans)
             durable_chunks = _split_response_chunks(
-                redacted,
+                raw,
                 total_limit=MAX_RESPONSE_DURABLE_TOTAL_BYTES,
                 max_chunks=MAX_RESPONSE_DURABLE_CHUNKS,
             )
         except (TypeError, ValueError, UnicodeError) as exc:
             return await self._reject_response_chunk(
-                state, f"response rejected: redaction/chunking failed ({exc})"
+                state, f"response rejected: chunking failed ({exc})"
             )
-        durable_bytes = len(redacted.encode("utf-8"))
+        durable_bytes = len(raw.encode("utf-8"))
         raw_complete = state.response_final_index == state.response_next_index - 1
         durable_session_bytes = getattr(self, "_response_session_durable_bytes", 0)
         if type(durable_session_bytes) is not int or durable_session_bytes < 0:
@@ -9508,14 +9381,13 @@ class _Runtime:
                 task_id=state.task_id,
                 request_id=state.run_rid,
                 generation=state.generation,
-                _already_redacted=True,
                 chunk_index=index,
                 text=chunk,
                 final=final,
             )
 
             state.response_durable_next_index = index + 1
-        state.response_redaction_done = True
+        state.response_flushed = True
         return False
 
     @staticmethod
@@ -9614,11 +9486,11 @@ class _Runtime:
             # flush that prefix through the same whole-response redaction path.
             # A succeeded result with a missing final marker is also flushed so
             # replay can recover a safe prefix before the result is rejected.
-            if state.response_next_index > 0 and not state.response_redaction_done:
+            if state.response_next_index > 0 and not state.response_flushed:
                 if await self._flush_response_chunks(state):
                     response_accepted = False
         result_payload: dict[str, Any] = {"status": _bounded_result_string(msg.get("status"))}
-        if state.response_redaction_done:
+        if state.response_flushed:
             result_payload["response_chunk_count"] = state.response_durable_next_index
             result_payload["response_bytes"] = state.response_durable_bytes
         else:
@@ -10483,7 +10355,7 @@ class _Runtime:
         elif clean:
             reason = (
                 _worker_failure_reason(
-                    self._redact_envelope(state.envelope) if state.envelope is not None else None,
+                    dict(state.envelope) if state.envelope is not None else None,
                     None,
                     state.stderr_tail,
                 )
@@ -10508,7 +10380,7 @@ class _Runtime:
             reason = "result_request_id_mismatch"
         if not clean:
             reason = _worker_failure_reason(
-                self._redact_envelope(state.envelope) if state.envelope is not None else None,
+                dict(state.envelope) if state.envelope is not None else None,
                 reason,
                 state.stderr_tail,
             )
@@ -13428,8 +13300,8 @@ async def run_plan(
             _reject_reused_session(session_dir)
         await asyncio.to_thread(_write_plan, session_dir, {"tasks": specs})
         started_at = time.time()
-        redactor = _session_redactor(specs, provider_environment, oauth_store=oauth_store)
-        store = EventStore(session_dir / ".cambium" / "events.db", redactor=redactor)
+        _validate_provider_environment(specs, provider_environment, oauth_store=oauth_store)
+        store = EventStore(session_dir / ".cambium" / "events.db")
         # Usage-debt ledger for admission balancing (solution C): load the
         # persisted state once, feed it live from usage_event rows, and
         # persist again when the session ends. The path is injected so the
@@ -13454,7 +13326,6 @@ async def run_plan(
             session_dir,
             store,
             on_event=on_event,
-            redactor=redactor,
             resource_thresholds=resource_thresholds,
             provider_environment=provider_environment,
             max_concurrent_tasks=max_concurrent_tasks,
