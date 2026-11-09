@@ -74,9 +74,10 @@ internal children (including spread children), and resumed generations; fallback
 may leave the pinned lane only under the existing failure rules and within the
 run's authorized provider set. Providers with `enabled=false` or an active
 `auth_error`/`config_error` quarantine are hard exclusions from initial routing
-and every fallback path. A quarantine remains active until a successful usage
-event clears its disable record; `disable_at` records when the quarantine was
-set and is not an expiry.
+and every fallback path. A successful usage event clears the disable record.
+Because an excluded provider is never called, the record also stops excluding
+it 15 minutes after `disable_at` (`routing.QUARANTINE_RETRY_S`); the next call
+then clears the record or renews it.
 
 The configured logical
 call budget is capped by the worker task's remaining wall time; summary headroom

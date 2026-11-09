@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+import time
 import urllib.error
 import urllib.request
 from typing import cast
@@ -33,7 +34,7 @@ def test_real_death_fallback_skips_hard_excluded_lanes(hard_exclusion: str) -> N
         _config("fallback", fallback, "FALLBACK", model="m", priority=2),
     )
     debt = (
-        {"excluded": {"disable_reason": "auth_error: stale credential"}}
+        {"excluded": {"disable_reason": "auth_error: stale credential", "disable_at": time.time()}}
         if hard_exclusion == "auth_quarantine"
         else None
     )
@@ -64,7 +65,12 @@ def test_all_providers_failed_reports_hard_exclusion_reasons() -> None:
             _config("excluded", excluded, "EXCLUDED", model="m", priority=1),
         ),
         primary_provider="pinned",
-        debt={"excluded": {"disable_reason": "auth_error: stale credential"}},
+        debt={
+            "excluded": {
+                "disable_reason": "auth_error: stale credential",
+                "disable_at": time.time(),
+            }
+        },
         pause_timeout_s=0.01,
     )
     try:

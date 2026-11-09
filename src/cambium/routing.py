@@ -76,6 +76,10 @@ from .selection import DEFAULT_WEIGHTS, QualityWeights, order_candidates
 DEFAULT_TOKEN_WINDOW_ALLOWANCE = 20_000_000
 DEFAULT_ROUTING_STATE_PATH = Path.home() / ".config" / "cambium" / "routing-state.json"
 _ROUTING_STATE_VERSION = 1
+# A quarantined provider is excluded from every selector, so no success can
+# ever clear its record. After this interval it becomes eligible again: the
+# next call either succeeds and clears the record or fails and renews it.
+QUARANTINE_RETRY_S = 900.0
 
 _REQUIREMENT_KEYS = frozenset(
     {
@@ -629,20 +633,31 @@ def _retry_at(entry: Any) -> float | None:
     return float(value)
 
 
-def _provider_is_quarantined(provider_name: str, debt: Mapping[str, Any] | None) -> bool:
-    """Return whether routing debt carries a proven auth/config quarantine."""
+def _provider_is_quarantined(
+    provider_name: str, debt: Mapping[str, Any] | None, *, now: float | None = None
+) -> bool:
+    """Return whether routing debt carries a recent auth/config quarantine.
+
+    A record older than ``QUARANTINE_RETRY_S``, or one without a usable
+    timestamp, no longer excludes the provider; see that constant.
+    """
     if debt is None:
         return False
     entry = debt.get(provider_name)
-    reason = (
-        entry.get("disable_reason")
-        if isinstance(entry, Mapping)
-        else getattr(entry, "disable_reason", None)
-    )
-    return isinstance(reason, str) and reason.partition(":")[0] in {
+    if isinstance(entry, Mapping):
+        reason, disabled_at = entry.get("disable_reason"), entry.get("disable_at")
+    else:
+        reason = getattr(entry, "disable_reason", None)
+        disabled_at = getattr(entry, "disable_at", None)
+    if not isinstance(reason, str) or reason.partition(":")[0] not in {
         "auth_error",
         "config_error",
-    }
+    }:
+        return False
+    if type(disabled_at) not in (int, float) or not math.isfinite(disabled_at):
+        return False
+    current = time.time() if now is None else now
+    return current - disabled_at < QUARANTINE_RETRY_S
 
 
 def _provider_exclusion_reason(provider: Any, debt: Mapping[str, Any] | None) -> str | None:
