@@ -2491,9 +2491,8 @@ def _parse_agent_action(content: str) -> dict[str, Any]:
     if not text:
         raise ValueError("empty agent action")
     encoded_size = len(text.encode("utf-8"))
-    # Finish summaries are the one provider action allowed to carry the full
-    # user-facing response. Other actions retain the small context/repair
-    # bound so malformed tool payloads cannot bloat the reusable transcript.
+    # A valid action may be as large as one provider response. Rejected
+    # content is bounded separately before it is echoed for repair.
     if encoded_size > MAX_RESPONSE_TOTAL_BYTES:
         raise ValueError("agent action exceeds the response resource limit")
     fence = _FENCED_ACTION_RE.match(text)
@@ -2517,8 +2516,6 @@ def _parse_agent_action(content: str) -> dict[str, Any]:
         parsed["type"] = "tool_call"
     action_type = parsed.get("type")
     if action_type == "tool_call":
-        if encoded_size > MAX_ACTION_CONTENT_BYTES:
-            raise ValueError("agent action exceeds the field cap")
         if "calls" in parsed:
             required = frozenset({"type", "calls"})
             shape = "type/calls"
