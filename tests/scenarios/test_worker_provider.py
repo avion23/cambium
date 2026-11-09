@@ -1116,7 +1116,7 @@ def test_explicit_budget_resume_keeps_window_across_restart_and_reallocates(
 def test_worker_read_edit_fenced_finish_streams_shell_to_supervisor_and_tui(
     tmp_path, monkeypatch
 ) -> None:
-    """Read/edit/verify/finish publishes once; redacted verification output reaches the TUI."""
+    """Read/edit/verify/finish publishes once; verification output reaches the TUI."""
     _reset_server()
     server = _FakeOpenAIServer()
     try:
@@ -1280,16 +1280,15 @@ def test_worker_read_edit_fenced_finish_streams_shell_to_supervisor_and_tui(
         assert "output-sentinel-7x9q" not in event_text
 
         deltas = [event for event in events if event["kind"] == "tool_output_delta"]
-        assert len(deltas) == 1
+        assert deltas
         assert all(event["payload"]["tool"] == "run_shell" for event in deltas)
         assert all(event["payload"]["stream"] == "stdout" for event in deltas)
         assert all(len(event["payload"]["delta"].encode("utf-8")) <= 2048 for event in deltas)
-        # Process fragments are withheld until complete-output redaction: only
-        # the bounded final two lines are projected, before the terminal result.
+        # Process output streams while the command runs, as bounded tails,
+        # and every delta precedes the terminal result.
         result_event = next(event for event in events if event["kind"] == "result")
-        assert deltas[0]["seq"] < result_event["seq"]
-        joined_deltas = "".join(event["payload"]["delta"] for event in deltas)
-        assert joined_deltas.splitlines() == ["delta-18", "delta-19"]
+        assert all(event["seq"] < result_event["seq"] for event in deltas)
+        assert deltas[-1]["payload"]["delta"].splitlines()[-1] == "delta-19"
         # Live output stays in normal scrollback; no fixed frame or operator
         # rail is painted around the timeline.
         assert "┌ Cambium · conversation" not in output

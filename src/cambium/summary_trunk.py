@@ -16,8 +16,6 @@ from dataclasses import asdict, dataclass, replace
 from dataclasses import field as dataclass_field
 from typing import Any
 
-from .redact import PersistenceProjection
-
 SUMMARY_ENTRY_OPEN = "<cambium-summary-entry>\n"
 SUMMARY_ENTRY_CLOSE = "\n</cambium-summary-entry>"
 SUMMARY_ENTRY_PROVENANCE = "cambium-summary-provenance: rendered-v1\n"
@@ -686,60 +684,6 @@ def render_summary_message(entry: SummaryEntry) -> dict[str, str]:
     }
 
 
-def project_summary_entry(entry: SummaryEntry, projection: PersistenceProjection) -> SummaryEntry:
-    """Mask prose without rewriting control identity or semantic references.
-
-    The live entry and its verbatim validation stay untouched. A masked copy
-    cannot invent exact evidence: sensitive verbatim items are omitted visibly.
-    """
-    updates: dict[str, Any] = {
-        "objective": (
-            entry.objective if is_k0_entry(entry) else projection.redact_text(entry.objective)
-        ),
-        "outcome": projection.redact_text(entry.outcome),
-    }
-    for field in SUMMARY_LIST_FIELDS:
-        items = getattr(entry, field)
-        if field == SUMMARY_VERBATIM_FIELD:
-            kept = tuple(item for item in items if projection.redact_text(item) == item)
-            updates[field] = kept
-            if kept != items:
-                updates["outcome"] = "[sensitive verbatim evidence omitted] " + updates["outcome"]
-            continue
-        projected: list[str] = []
-        for item in items:
-            label = _SEMANTIC_ID_RE.match(item)
-            end = len(label[1]) if label is not None else 0
-            projected.append(item[:end] + projection.redact_text(item[end:]))
-        updates[field] = tuple(projected)
-    return _entry_from_mapping(entry_mapping(replace(entry, **updates)))
-
-
-def observe_summary_cuts(
-    source: Mapping[str, Any], entry: SummaryEntry, projection: PersistenceProjection,
-) -> None:
-    """Observe the final retained prefixes, not speculative fitting attempts."""
-    for field in ("objective", "outcome", *SUMMARY_LIST_FIELDS):
-        if field == SUMMARY_VERBATIM_FIELD:
-            continue  # Exact evidence is validated, never clipped.
-        original = source.get(field, [])
-        final = getattr(entry, field)
-        if field in ("objective", "outcome"):
-            originals, finals = [original], [final]
-        else:
-            originals = list(original) if isinstance(original, list | tuple) else [original]
-            finals = list(final)
-        for before, after in zip(originals, finals, strict=False):
-            before = _coerced_summary_text(before)
-            before = before.encode("utf-8", errors="backslashreplace").decode("utf-8")
-            if not after.endswith(SUMMARY_TRUNCATION_MARKER):
-                continue
-            prefix = after[:-len(SUMMARY_TRUNCATION_MARKER)]
-            start = len(before) - len(before.lstrip()) if field in ("objective", "outcome") else 0
-            if prefix and before[start:].startswith(prefix) and len(prefix) < len(before) - start:
-                projection.observe_slice(before, start, start + len(prefix))
-
-
 def _summary_payload(content: str) -> str | None:
     if not content.startswith(SUMMARY_ENTRY_OPEN) or not content.endswith(SUMMARY_ENTRY_CLOSE):
         return None
@@ -1030,7 +974,6 @@ def _k0_source_sha256(entries: Sequence[SummaryEntry]) -> str:
 
 def k0_entry(
     entries: Sequence[SummaryEntry], projection: K0Projection | None = None,
-    *, persistence: PersistenceProjection | None = None,
 ) -> SummaryEntry:
     """Encode K0 with the existing bounded ``SummaryEntry`` wire shape."""
     normalized = tuple(
@@ -1155,8 +1098,6 @@ def k0_entry(
                 )
             )
         )
-    if persistence is not None:
-        observe_summary_cuts(entry_mapping(entry), fitted, persistence)
     return fitted
 
 
@@ -1167,7 +1108,6 @@ def is_k0_entry(entry: SummaryEntry) -> bool:
 
 def rollover_summary_trunk(
     trunk_messages: Sequence[Mapping[str, Any]], *, stable_head_messages: int = 2,
-    persistence: PersistenceProjection | None = None,
 ) -> tuple[list[dict[str, str]], K0Projection, tuple[SummaryEntry, ...]]:
     """Replace an active flat trunk with one K0 entry and preserve its head.
 
@@ -1184,7 +1124,7 @@ def rollover_summary_trunk(
     if not entries:
         raise SummaryTrunkError("cannot roll over a trunk with no summary entries")
     compacted = entries
-    replacement = k0_entry(compacted, persistence=persistence)
+    replacement = k0_entry(compacted)
     # ``k0_entry`` revalidates and may fit a dense projection to the wire
     # byte bound.  Return the state represented by that materialized entry,
     # not an unfit pre-wire projection.
@@ -1301,8 +1241,6 @@ def parse_summary_response(
     content: str,
     expected: SummaryExpectation,
     raw_tail: Sequence[Mapping[str, Any]] | None = None,
-    *,
-    projection: PersistenceProjection | None = None,
 ) -> SummaryEntry:
     """Validate model-owned summary CONTENT and stamp OUR identity onto it.
 
@@ -1370,10 +1308,7 @@ def parse_summary_response(
                 normalized[field] = list(verbatim_items)
             else:
                 normalized[field] = list(_bounded_items(value, field))
-        entry = _entry_from_mapping(normalized)
-        if projection is not None:
-            observe_summary_cuts(decoded, entry, projection)
-        return entry
+        return _entry_from_mapping(normalized)
     except SummaryTrunkError:
         raise
     except Exception as exc:

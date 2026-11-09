@@ -26,7 +26,7 @@ def test_paged_artifact_returns_cut_provenance_without_another_query(tmp_path, m
                         "output_sha256": hashlib.sha256(artifact).hexdigest(),
                         "output_bytes": len(artifact)},
         }) + "\n")
-    counts = {"_events": 0, "_regular_json": 0, "_artifact_pages": 0}
+    counts = {"_events": 0, "_regular_json": 0, "_artifact_page": 0}
     for name in counts:
         original = getattr(branch_history, name)
 
@@ -40,7 +40,7 @@ def test_paged_artifact_returns_cut_provenance_without_another_query(tmp_path, m
         {"action": "tool", "ref": "tool:child:1:2:0", "output_offset": 4, "output_limit": 7},
         ToolContext(tmp_path),
     ))
-    assert result.ok and counts == {"_events": 1, "_regular_json": 1, "_artifact_pages": 1}
+    assert result.ok and counts == {"_events": 1, "_regular_json": 1, "_artifact_page": 1}
     assert secret[4:11] in result.output
     assert spill.read_bytes() == artifact
 

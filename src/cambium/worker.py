@@ -168,7 +168,6 @@ from cambium.lint_diag import LintDiag
 from cambium.prompts import FINISH_ACTION_EXAMPLE, coding_prompt, validate_policy
 from cambium.prompts import SUMMARY_PROTOCOL_LINES as _SUMMARY_PROTOCOL_LINES
 from cambium.provider_config import AuthMode, load_providers
-from cambium.redact import PersistenceProjection, Redactor, build_session_redactor
 from cambium.schemas import (
     FINISH_ACTION_SCHEMA,
     NATIVE_CONTROL_TOOL_SCHEMAS,
@@ -190,11 +189,8 @@ from cambium.summary_trunk import (
     append_summary_entry,
     build_summary_request,
     entry_mapping,
-    parse_summary_message,
     parse_summary_response,
     partition_summary_trunk,
-    project_summary_entry,
-    render_summary_message,
     rollover_summary_trunk,
     semantic_summary_messages,
     summary_contract_reason,
@@ -206,7 +202,6 @@ from cambium.tools import (
     ToolContext,
     ToolPermissionPolicy,
     ToolResult,
-    _redact_situation_frame,
     is_parallel_shell_call,
     run_shell_batch,
     run_tool,
@@ -414,10 +409,10 @@ class CacheKeyDescriptor:
     user message, so its full hash is different from this checkpoint hash.
     ``cache_identity`` is the opaque provider transport/session lineage; it is
     empty when the selected provider exposes no supported identity field.
-    ``redacted`` records whether the session redactor altered any byte of the
-    persisted checkpoint. A redacted checkpoint may supply semantic context
-    continuity from its persisted, already-redacted text, but exact
-    cache-compatible fork/reuse remains disallowed.
+    ``redacted`` (historical field name) records that the persisted messages
+    differ from the bytes sent to the provider because an oversized message was
+    fitted to the checkpoint caps. Such a checkpoint may supply semantic context
+    continuity, but exact cache-compatible fork/reuse remains disallowed.
     """
 
     provider: str | None
@@ -1196,22 +1191,6 @@ def _provider_env_keys(value: Any) -> tuple[str, ...]:
     return tuple(value)
 
 
-def _checkpoint_redactor(provider_env_keys: tuple[str, ...], credentials: Any = None) -> Redactor:
-    """Build the worker's immutable redactor from its authorized credentials."""
-    secret_values = [
-        value
-        for key in provider_env_keys
-        if isinstance(value := os.environ.get(key), str) and value
-    ]
-    if isinstance(credentials, dict):
-        secret_values.extend(
-            value
-            for key, value in credentials.items()
-            if key in provider_env_keys and isinstance(value, str) and value
-        )
-    return build_session_redactor(secret_values)
-
-
 def _provider_path() -> Path:
     configured = os.environ.get("CAMBIUM_PROVIDERS")
     if not configured:
@@ -1539,10 +1518,6 @@ class AgentConfig:
     authorized_providers_explicit: bool = False
     debt: Mapping[str, Any] | None = None
     provider_env_keys: tuple[str, ...] = ()
-    redactor: Redactor | None = None
-    persistence: PersistenceProjection | None = dataclass_field(
-        default=None, repr=False, compare=False
-    )
     # Dynamic child admission: the parent's strict-key envelope (summary,
     # files_changed, commits, ...) rendered as a bounded prompt block so a
     # child starts from the parent's outcome without inheriting its session.
@@ -1573,10 +1548,6 @@ class AgentConfig:
 
     def __post_init__(self) -> None:
         """Derive threshold defaults for direct in-process configurations."""
-        if self.persistence is None:
-            object.__setattr__(self, "persistence", PersistenceProjection(
-                self.redactor or _checkpoint_redactor(self.provider_env_keys)
-            ))
         if not isinstance(self.cast_policy, CastPolicy):
             raise ValueError("cast_policy must be a CastPolicy")
         if type(self.requires_commit) is not bool:
@@ -1693,7 +1664,6 @@ class AgentConfig:
             requires_commit=_strict_bool(init.get("requires_commit"), "init requires_commit"),
             max_transcript_chars=max_transcript_chars,
             provider_env_keys=provider_env_keys,
-            redactor=_checkpoint_redactor(provider_env_keys, init.get("credentials")),
             parent_envelope=_validate_parent_envelope(init.get("parent_envelope")),
             prompt_policy=(
                 validate_policy(init["prompt_policy"]) if "prompt_policy" in init else None
@@ -1811,7 +1781,6 @@ def _merge_task_config(
         requires_commit=requires_commit,
         max_transcript_chars=config.max_transcript_chars,
         provider_env_keys=config.provider_env_keys,
-        redactor=config.redactor,
         parent_envelope=parent_envelope,
         prompt_policy=config.prompt_policy,
         context_reuse=config.context_reuse,
@@ -1880,7 +1849,6 @@ def _config_from_run(run: dict[str, Any]) -> AgentConfig:
         requires_commit=_strict_bool(run.get("requires_commit"), "run_task requires_commit"),
         max_transcript_chars=max_transcript_chars,
         provider_env_keys=provider_env_keys,
-        redactor=_checkpoint_redactor(provider_env_keys, run.get("credentials")),
         parent_envelope=_validate_parent_envelope(run.get("parent_envelope")),
         prompt_policy=(validate_policy(run["prompt_policy"]) if "prompt_policy" in run else None),
         context_reuse=_strict_bool(run.get("context_reuse"), "run_task context_reuse"),
@@ -2091,16 +2059,11 @@ async def _call_provider(
     return await caller(*args, **kwargs)
 
 
-def _cap_utf8(
-    text: str, limit: int, projection: PersistenceProjection | None = None,
-) -> str:
+def _cap_utf8(text: str, limit: int) -> str:
     raw = text.encode("utf-8")
     if len(raw) <= limit:
         return text
-    prefix = raw[:limit].decode("utf-8", errors="ignore")
-    if projection is not None:
-        projection.observe_slice(text, 0, len(prefix))
-    return prefix
+    return raw[:limit].decode("utf-8", errors="ignore")
 
 
 def _bounded_text(text: str, limit: int) -> str:
@@ -2171,12 +2134,9 @@ def _split_response_chunks(
     return tuple(chunks)
 
 
-def _user_summary(text: str, projection: PersistenceProjection | None = None) -> str:
+def _user_summary(text: str) -> str:
     """Return the compact result/envelope summary derived from a final response."""
-    summary = _bounded_user_text(text, MAX_SUMMARY_CHARS)
-    if projection is not None and len(text.strip().encode("utf-8")) > MAX_SUMMARY_CHARS:
-        projection.observe_slice(text.strip(), 0, len(summary.removesuffix("…")))
-    return summary
+    return _bounded_user_text(text, MAX_SUMMARY_CHARS)
 
 
 def _user_response(text: str) -> str:
@@ -2761,9 +2721,7 @@ def _turn_groups(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     return groups
 
 
-def _bound_observation(
-    content: str, limit: int, projection: PersistenceProjection | None = None,
-) -> str:
+def _bound_observation(content: str, limit: int) -> str:
     """Bound one wrapped tool observation to ``limit`` chars.
 
     Only the observation body is truncated; the ``tool NAME ok=...`` header
@@ -2784,13 +2742,8 @@ def _bound_observation(
     reservation = f"\n[{len(body)} observation char(s) omitted]"
     room = body_budget - len(reservation)
     if room <= 0:
-        truncated = _cap_utf8(body, body_budget)
-        if projection is not None:
-            projection.observe_slice(body, 0, len(truncated))
-        return header + truncated
+        return header + _cap_utf8(body, body_budget)
     truncated = _cap_utf8(body, room)
-    if projection is not None:
-        projection.observe_slice(body, 0, len(truncated))
     omitted = len(body) - len(truncated)
     return header + truncated + f"\n[{omitted} observation char(s) omitted]"
 
@@ -2821,7 +2774,6 @@ def _fit_turns_to_budget(
     budget: int,
     measure: Callable[[list[dict[str, Any]]], int],
     drop_head: bool = False,
-    projection: PersistenceProjection | None = None,
 ) -> list[dict[str, Any]]:
     """Assemble ``plan`` + counted marker + ``tail`` within ``budget``.
 
@@ -2858,7 +2810,7 @@ def _fit_turns_to_budget(
         if newest is not None and newest[0] == 0:
             _, _, observation = newest
             content = str(observation["content"])
-            bounded = _bound_observation(content, max(0, len(content) - overflow), projection)
+            bounded = _bound_observation(content, max(0, len(content) - overflow))
             if bounded != content:
                 groups[0] = [
                     {**message, "content": bounded} if message is observation else message
@@ -2876,7 +2828,6 @@ def _summarize_transcript(
     *,
     measure: Callable[[list[dict[str, Any]]], int] = _transcript_chars,
     drop_head: bool = False,
-    projection: PersistenceProjection | None = None,
 ) -> list[dict[str, Any]]:
     """Bound the transcript to ``budget`` without calling the LLM.
 
@@ -2900,7 +2851,6 @@ def _summarize_transcript(
         tail_capacity = max(0, max_messages - reserved)
         tail = tail[-tail_capacity:] if tail_capacity else []
     dropped = len(transcript) - len(tail) - (1 if plan is not None else 0)
-    local_projection = projection.fork() if projection is not None else None
     fitted = _fit_turns_to_budget(
         plan=plan,
         tail=tail,
@@ -2908,7 +2858,6 @@ def _summarize_transcript(
         budget=budget,
         measure=measure,
         drop_head=drop_head,
-        projection=local_projection,
     )
     if max_messages is not None and len(fitted) > max_messages:
         # The plan outranks the marker under an extreme message-count guard.
@@ -2921,15 +2870,9 @@ def _summarize_transcript(
             None,
         )
         del fitted[marker_index if marker_index is not None else -1]
-    if projection is not None and local_projection is not None:
-        projection.remember(
-            fragment for fragment in local_projection.fragments
-            if any(fragment in str(message.get("content", "")) for message in fitted)
-        )
     return fitted
 
 
-_READ_TOOL_NAMES = frozenset({"read_file", "read_batch"})
 # Read-only calls whose returned evidence can establish progress. Keep this
 # separate from the file-read set because the latter also drives transcript
 # compaction by path.
@@ -2970,147 +2913,6 @@ _CONCURRENT_TOOL_NAMES = frozenset(
         "inspect_state",
     }
 )
-
-
-def _call_paths(name: str, arguments: dict[str, Any]) -> list[str]:
-    """The file paths a tool call reads or writes (identifiers, not bodies)."""
-    if name == "read_batch":
-        paths = arguments.get("paths")
-        if isinstance(paths, list):
-            return [path for path in paths if isinstance(path, str)]
-        return []
-    path = arguments.get("path")
-    return [path] if isinstance(path, str) else []
-
-
-def _strip_for_fold(continuation: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Tier-1 deterministic semantic stripping for fold rendering (plan §9.1.7).
-
-    Obsolete read bodies (every path re-read or edited by a later turn)
-    collapse to a one-line on-disk pointer; passing run_shell outputs
-    superseded by a later passing run collapse to a one-line status. Edits,
-    failures, the latest passing verification, identifiers, and the plan
-    survive. Pure (inputs never mutated), whole messages only, idempotent:
-    the markers regenerate byte-identically on a second pass.
-    """
-    calls: list[tuple[int, int, str, dict[str, Any], bool]] = []
-    for index, message in enumerate(continuation):
-        if message.get("role") != "assistant":
-            continue
-        content = message.get("content")
-        if not isinstance(content, str):
-            continue
-        try:
-            action = json.loads(content)
-        except (json.JSONDecodeError, RecursionError):
-            continue
-        if not isinstance(action, dict) or action.get("type") != "tool_call":
-            continue
-        try:
-            tool_calls = _normalize_tool_calls(action)
-        except ValueError:
-            continue
-        next_observation = index + 1
-        for tool_call in tool_calls:
-            name = tool_call["name"]
-            arguments = tool_call["arguments"]
-            obs_index = next_observation
-            while obs_index < len(continuation):
-                candidate = continuation[obs_index]
-                if candidate.get("role") == "assistant":
-                    break
-                obs_content = candidate.get("content")
-                if (
-                    candidate.get("role") == "user"
-                    and isinstance(obs_content, str)
-                    and (match := _OBSERVATION_HEADER_RE.match(obs_content)) is not None
-                    and match.group("name") == name
-                ):
-                    calls.append((index, obs_index, name, arguments, match.group("ok") == "True"))
-                    next_observation = obs_index + 1
-                    break
-                obs_index += 1
-            else:
-                break
-
-    # suffix_paths[p] = paths read or edited by any call after position p.
-    suffix_paths: list[set[str]] = [set() for _ in range(len(calls) + 1)]
-    for position in range(len(calls) - 1, -1, -1):
-        _, _, name, arguments, _ = calls[position]
-        suffix_paths[position] = set(suffix_paths[position + 1])
-        if name in _READ_TOOL_NAMES or name in _EDIT_TOOL_NAMES:
-            suffix_paths[position].update(_call_paths(name, arguments))
-    last_passing_shell = max(
-        (obs_index for _, obs_index, name, _, ok in calls if name == "run_shell" and ok),
-        default=None,
-    )
-    rewrites: dict[int, str] = {}
-    for position, (_, obs_index, name, arguments, ok) in enumerate(calls):
-        content = str(continuation[obs_index]["content"])
-        header = content[: content.index("\n") + 1]
-        if name in _READ_TOOL_NAMES and ok:
-            paths = _call_paths(name, arguments)
-            if paths and all(path in suffix_paths[position + 1] for path in paths):
-                rewrites[obs_index] = (
-                    f"{header}[{name}: {', '.join(paths)} (omitted - file on disk)]"
-                )
-        elif name == "run_shell" and ok and obs_index != last_passing_shell:
-            rewrites[obs_index] = (
-                f"{header}[run_shell: passed (output omitted - superseded by a later run)]"
-            )
-    if not rewrites:
-        return list(continuation)
-    return [
-        {**message, "content": rewrites[index]} if index in rewrites else message
-        for index, message in enumerate(continuation)
-    ]
-
-
-_ROLLING_CONTEXT_OPEN = "<cambium-rolling-context>\n"
-_ROLLING_CONTEXT_CLOSE = "\n</cambium-rolling-context>"
-
-
-def _render_rolling_compaction(
-    continuation: list[dict[str, Any]], budget: int,
-    projection: PersistenceProjection | None = None,
-) -> list[dict[str, str]]:
-    """Render a deterministic bounded continuation summary as user data.
-
-    Tier-1 stripping (§9.1.7) drops obsolete read bodies and superseded
-    passing run outputs first; ``_summarize_transcript`` then applies the
-    retention and turn-atomic bounding semantics against the exact
-    serialized size, so the embedded JSON always parses. The wrapper
-    overhead is reserved up front: the ``<cambium-rolling-context>`` closing
-    tag is never cut. Compacted, untrusted observations stay user-role data
-    and never gain system authority.
-    """
-    budget = min(budget, MAX_OBSERVATION_BYTES)
-    inner_budget = budget - len(_ROLLING_CONTEXT_OPEN) - len(_ROLLING_CONTEXT_CLOSE)
-
-    def measure(messages: list[dict[str, Any]]) -> int:
-        return len(
-            json.dumps(
-                messages,
-                ensure_ascii=False,
-                separators=(",", ":"),
-                sort_keys=True,
-            )
-        )
-
-    summarized = _summarize_transcript(
-        _strip_for_fold(continuation),
-        max(0, inner_budget),
-        max_messages=MAX_CONTEXT_MESSAGES,
-        measure=measure,
-        drop_head=True,
-        projection=projection,
-    )
-    content = (
-        _ROLLING_CONTEXT_OPEN
-        + json.dumps(summarized, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-        + _ROLLING_CONTEXT_CLOSE
-    )
-    return [{"role": "user", "content": content}]
 
 
 def _correct_summary_contract_prompt(
@@ -3206,10 +3008,7 @@ def _parent_envelope_message(parent_envelope: dict[str, Any]) -> dict[str, str]:
     }
 
 
-def _child_task_lines(
-    task: str, parent_envelope: dict[str, Any] | None,
-    projection: PersistenceProjection | None = None,
-) -> str:
+def _child_task_lines(task: str, parent_envelope: dict[str, Any] | None) -> str:
     """Render the bounded child task block appended to a forked epoch.
 
     The child task plus the parent-outcome block become ONE user-role data
@@ -3217,8 +3016,6 @@ def _child_task_lines(
     already validated by ``_validate_parent_envelope``.
     """
     lines = [f"Child task: {_bounded_text(task, MAX_ENVELOPE_FIELD_CHARS)}"]
-    if projection is not None:
-        _cap_utf8(task, MAX_ENVELOPE_FIELD_CHARS, projection)
     if parent_envelope:
         lines.extend(
             [
@@ -3355,7 +3152,7 @@ def _resolve_fork_prefix(
     if cache_key.model != model or descriptor["model"] != model:
         return None, "model mismatch"
     forked = _build_forked_prompt(
-        checkpoint, _child_task_lines(config.task, config.parent_envelope, _persistence(config))
+        checkpoint, _child_task_lines(config.task, config.parent_envelope)
     )
     try:
         if prompt_prefix_bytes({"messages": checkpoint.provider_messages}) != (
@@ -3509,26 +3306,11 @@ def _build_agent_prompt(
     return {"messages": messages, "tools": tools}
 
 
-def _tool_observation(
-    name: str, result: ToolResult, projection: PersistenceProjection | None = None,
-) -> str:
+def _tool_observation(name: str, result: ToolResult) -> str:
     body = result.output
     if not result.ok and result.error:
         body = f"{result.error}\n{body}" if body else result.error
-    source = f"tool {name} ok={result.ok}\n{body}"
-    observation = _bounded_text(source, MAX_OBSERVATION_BYTES)
-    if projection is not None:
-        local = projection.fork()
-        local.remember(result.fragments)
-        local.observe_slice(source, 0, len(_cap_utf8(source, MAX_OBSERVATION_BYTES)))
-        projection.remember(fragment for fragment in local.fragments if fragment in observation)
-    return observation
-
-
-def _persistence(config: AgentConfig) -> PersistenceProjection:
-    # Initialized with the task owner and retained by dataclasses.replace.
-    assert config.persistence is not None
-    return config.persistence
+    return _bounded_text(f"tool {name} ok={result.ok}\n{body}", MAX_OBSERVATION_BYTES)
 
 
 def _map_prose_values(value: Any, transform: Callable[[str], str]) -> Any:
@@ -3572,13 +3354,6 @@ def _map_action_prose(
         if isinstance(spec.get("task"), str):
             spec["task"] = transform(spec["task"])
     return result
-
-
-def _project_action(action: Mapping[str, Any], projection: PersistenceProjection) -> dict[str, Any]:
-    # Retain the established full-secret policy, including otherwise opaque
-    # argument data. Only the cut-derived policy is restricted to prose leaves.
-    safe = cast(dict[str, Any], projection.redactor.redact_mapping(dict(action)))
-    return _map_action_prose(safe, projection.redact_text)
 
 
 def _map_envelope_prose(content: str, transform: Callable[[str], str]) -> str:
@@ -3665,84 +3440,13 @@ def _fit_checkpoint_message(message: dict[str, Any]) -> dict[str, Any]:
     return _context_message({**message, "content": fitted}, "projected message")
 
 
-def _safe_checkpoint_messages(
-    messages: Sequence[Mapping[str, Any]],
-    projection: PersistenceProjection,
-) -> list[dict[str, Any]]:
-    projected: list[dict[str, Any]] = []
-    for message in messages:
-        copied = dict(message)
-        content = copied.get("content")
-        if not isinstance(content, str):
-            projected.append(copied)
-            continue
-        entry = parse_summary_message(message)
-        if entry is not None:
-            safe_entry = project_summary_entry(entry, projection)
-            copied["content"] = (
-                render_summary_message(safe_entry)["content"] if safe_entry != entry else content
-            )
-        # Exact standalone worker messages are replay tokens, not user prose.
-        # User tasks are wrapped and tool observations carry headers, so neither
-        # may inherit this exemption through a prefix or substring match.
-        elif message.get("role") == "user" and content in _REPLAY_CONTROL_MESSAGES:
-            copied["content"] = content
-        elif message.get("role") == "system":
-            copied["content"] = projection.redactor.redact_escaped(content)
-        elif message.get("role") == "assistant":
-            try:
-                action = json.loads(content)
-            except (ValueError, RecursionError):
-                action = None
-            if isinstance(action, dict):
-                safe_action = _project_action(action, projection)
-                copied["content"] = (
-                    json.dumps(safe_action, ensure_ascii=False, separators=(",", ":"))
-                    if safe_action != action else content
-                )
-            else:
-                copied["content"] = projection.redact_text(content)
-        elif match := _OBSERVATION_HEADER_RE.match(content):
-            body = content[match.end():]
-            safe_body = (
-                _redact_situation_frame(body, projection.redactor, projection)
-                if match.group("name") == "inspect_state" and body.startswith("<cambium-situation ")
-                else projection.redact_text(body)
-            )
-            copied["content"] = match[0] + safe_body
-        elif content.startswith("<cambium-task>\nTask: ") and content.endswith("\n</cambium-task>"):
-            copied["content"] = _task_message(projection.redact_text(
-                content[len("<cambium-task>\nTask: "):-len("\n</cambium-task>")]
-            ))["content"]
-        elif content.startswith("<cambium-loop-state>"):
-            safe = projection.redactor.redact_escaped(content)
-            start = safe.find("<cambium-situation ")
-            end = safe.find("</cambium-situation>", start)
-            if start >= 0 and end >= 0:
-                end += len("</cambium-situation>")
-                safe = safe[:start] + _redact_situation_frame(
-                    safe[start:end], projection.redactor, projection
-                ).rstrip("\n") + safe[end:]
-            copied["content"] = safe
-        elif content.startswith(_ROLLING_CONTEXT_OPEN) and content.endswith(_ROLLING_CONTEXT_CLOSE):
-            nested = json.loads(content[len(_ROLLING_CONTEXT_OPEN):-len(_ROLLING_CONTEXT_CLOSE)])
-            safe_nested = _safe_checkpoint_messages(nested, projection)
-            copied["content"] = (
-                _ROLLING_CONTEXT_OPEN
-                + json.dumps(safe_nested, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-                + _ROLLING_CONTEXT_CLOSE
-                if safe_nested != nested else content
-            )
-        elif content.startswith(
-            ("Child task result:\n", "Child task: ", "<cambium-parent-context>\n")
-        ):
-            copied["content"] = _map_envelope_prose(
-                projection.redactor.redact_escaped(content), projection.redact_text
-            )
-        else:
-            copied["content"] = projection.redact_text(content)
-        projected.append(_fit_checkpoint_message(copied))
-    return projected
+def _fit_checkpoint_messages(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        _fit_checkpoint_message(dict(message))
+        if isinstance(message.get("content"), str)
+        else dict(message)
+        for message in messages
+    ]
 
 
 def _parse_provider_action(result: CallResult) -> tuple[CallResult, dict[str, Any]]:
@@ -3868,13 +3572,11 @@ def _router_cache_identity(router: Any) -> str:
     return value if isinstance(value, str) else ""
 
 
-def _canonical_action_message(
-    action: dict[str, Any], projection: PersistenceProjection | None = None,
-) -> dict[str, str]:
+def _canonical_action_message(action: dict[str, Any]) -> dict[str, str]:
     """Persist the canonical action without copying a long final response into context."""
     persisted = dict(action)
     if persisted.get("type") == "finish" and isinstance(persisted.get("summary"), str):
-        persisted["summary"] = _user_summary(persisted["summary"], projection)
+        persisted["summary"] = _user_summary(persisted["summary"])
     return {
         "role": "assistant",
         "content": json.dumps(persisted, separators=(",", ":")),
@@ -4115,17 +3817,6 @@ def _normalize_progress_content(
     if saw_tool_calls_count:
         lines.insert(0, f"tool_calls={retained_tool_rows}")
     return "\n".join(lines)
-
-
-def _progress_content_hash(
-    content: str,
-    tool_calls: Sequence[Mapping[str, Any]] | None = None,
-) -> str:
-    """Hash a normalized, bounded UTF-8 result body and its full byte length."""
-    content = _normalize_progress_content(content, tool_calls)
-    encoded = content.encode("utf-8")
-    bounded = encoded[:MAX_PROGRESS_CONTENT_BYTES]
-    return hashlib.sha256(len(encoded).to_bytes(8, "big") + bounded).hexdigest()
 
 
 def _exact_progress_content_hash(content: str) -> str:
@@ -4958,16 +4649,16 @@ def _record_situation_tool(
     )
 
 
-def _safe_cmd(name: str, args: dict[str, Any], projection: PersistenceProjection) -> str:
-    """Redact the full public command before bounding its observer projection."""
+def _display_cmd(name: str, args: dict[str, Any]) -> str:
+    """Return the bounded shell command shown to observers."""
     if name != "run_shell":
         return ""
     cmd = args.get("cmd")
     if isinstance(cmd, list):
         raw = " ".join(str(token) for token in cmd)
-        return _cap_utf8(projection.redact_text(raw), MAX_CMD_BYTES)
+        return _cap_utf8(raw, MAX_CMD_BYTES)
     if isinstance(cmd, str):
-        return _cap_utf8(projection.redact_text(cmd), MAX_CMD_BYTES)
+        return _cap_utf8(cmd, MAX_CMD_BYTES)
     return ""
 
 
@@ -4985,9 +4676,7 @@ async def _emit_tool_event(
         "task_id": config.task_id,
         "generation": config.generation,
         "tool": name,
-        "cmd": _safe_cmd(
-            name, args, _persistence(config)
-        ),
+        "cmd": _display_cmd(name, args),
         "turn": turn,
         "batch_index": batch_index,
         "ok": bool(tool_result.ok),
@@ -5431,11 +5120,6 @@ async def _emit_usage_event(
         payload["epoch"] = epoch
     if fork_of is not None:
         payload["fork_of"] = fork_of
-    failure_reason = payload.get("failure_reason")
-    if isinstance(failure_reason, str):
-        payload["failure_reason"] = (
-            config.redactor or _checkpoint_redactor(config.provider_env_keys)
-        ).redact_escaped(failure_reason)
     await send(writer, payload)
 
 
@@ -5499,20 +5183,15 @@ def _write_checkpoint_file(
         and suspension_reason not in ("token_budget", "turn_limit")
     ):
         consecutive_compaction_deferrals = 1
-    redactor = config.redactor or _checkpoint_redactor(config.provider_env_keys)
     directory = config.checkpoint_root / _safe_task_id(config.task_id)
     path = directory / f"turn-{turn:03d}.json"
-    safe_transcript = _safe_checkpoint_messages(
-        _strip_finalization_directive(transcript),
-        _persistence(config),
-    )
     payload: dict[str, Any] = {
         "schema": CHECKPOINT_SCHEMA,
         "task_id": config.task_id,
-        "task": _persistence(config).redact_text(config.task),
+        "task": config.task,
         "generation": config.generation,
         "turn": turn,
-        "transcript": safe_transcript,
+        "transcript": _fit_checkpoint_messages(_strip_finalization_directive(transcript)),
         "usage": usage,
         "commits_so_far": commits_so_far,
         "workspace_hash": _workspace_hash(config.worktree),
@@ -5536,12 +5215,6 @@ def _write_checkpoint_file(
         }
     if suspension_reason is not None:
         payload["suspension_reason"] = suspension_reason
-    # Messages already passed the provenance-aware projection above. Redact
-    # checkpoint metadata separately so replay controls stay byte-identical.
-    safe_transcript = payload.pop("transcript")
-    payload = cast(dict[str, Any], redactor.redact_mapping(payload))
-    payload["transcript"] = safe_transcript
-    payload["transcript"] = [_fit_checkpoint_message(message) for message in payload["transcript"]]
     content = json.dumps(payload, sort_keys=True, indent=2)
     if len(content.encode("utf-8")) > MAX_LINE_BYTES * 4:
         raise ContextForkError("checkpoint exceeds the size cap")
@@ -5789,7 +5462,7 @@ def _write_cast_rollover_manifest(
     """
     if config.checkpoint_root is None:
         return None
-    raw: dict[str, Any] = {
+    payload: dict[str, Any] = {
         "schema": "cambium.cast-rollover.v1",
         "task_id": config.task_id,
         "generation": config.generation,
@@ -5798,13 +5471,6 @@ def _write_cast_rollover_manifest(
         "entries": [entry_mapping(entry) for entry in source_entries],
         "redacted": False,
     }
-    redactor = config.redactor or _checkpoint_redactor(config.provider_env_keys)
-    projected = {**raw, "entries": [
-        entry_mapping(project_summary_entry(entry, _persistence(config)))
-        for entry in source_entries
-    ]}
-    payload = cast(dict[str, Any], redactor.redact_mapping(projected))
-    payload["redacted"] = payload != raw
     content = json.dumps(
         payload,
         sort_keys=True,
@@ -5982,33 +5648,11 @@ def _write_epoch_checkpoint(
     safe_task = _safe_task_id(config.task_id)
     prefix = f"epoch-{epoch:03d}-{address_pre}"
     placeholder_ref = f"{safe_task}/{prefix}-{'0' * 16}.json"
-    redactor = config.redactor or _checkpoint_redactor(config.provider_env_keys)
-    safe_provider_messages = _safe_checkpoint_messages(
-        checkpoint.provider_messages, _persistence(config)
-    )
-    safe_continuation_suffix = _safe_checkpoint_messages(
-        checkpoint.continuation_suffix, _persistence(config)
-    )
-    persisted_checkpoint = replace(
-        checkpoint,
-        provider_messages=safe_provider_messages,
-        continuation_suffix=safe_continuation_suffix,
-    )
-    payload_source = asdict(
-        replace(
-            persisted_checkpoint,
-            checkpoint_ref=placeholder_ref,
-        )
-    )
-    # Message arrays are already projected; do not run the whole-payload
-    # redactor over replay controls a second time.
-    payload_source.pop("provider_messages")
-    payload_source.pop("continuation_suffix")
-    payload = cast(dict[str, Any], redactor.redact_mapping(payload_source))
-    payload["provider_messages"] = safe_provider_messages
-    payload["continuation_suffix"] = safe_continuation_suffix
-    for field in ("provider_messages", "continuation_suffix"):
-        payload[field] = [_fit_checkpoint_message(message) for message in payload[field]]
+    payload = asdict(replace(checkpoint, checkpoint_ref=placeholder_ref))
+    payload["provider_messages"] = _fit_checkpoint_messages(checkpoint.provider_messages)
+    payload["continuation_suffix"] = _fit_checkpoint_messages(checkpoint.continuation_suffix)
+    # A message that had to be fitted no longer equals the bytes sent to the
+    # provider, so the persisted checkpoint cannot claim exact prefix identity.
     redacted = payload != asdict(replace(checkpoint, checkpoint_ref=placeholder_ref))
     if redacted:
         redacted_provider_messages = payload["provider_messages"]
@@ -6133,13 +5777,7 @@ async def _emit_context_epoch_advanced(
             "checkpoint_ref": checkpoint.checkpoint_ref,
             "cache_key": asdict(checkpoint.cache_key),
             "folded_from_epoch": folded_from_epoch,
-            "reason": (
-                (config.redactor or _checkpoint_redactor(config.provider_env_keys)).redact_escaped(
-                    reason
-                )
-                if isinstance(reason, str)
-                else reason
-            ),
+            "reason": reason,
         },
     )
 
@@ -6152,7 +5790,7 @@ async def _emit_compaction_failed(
     epoch: int,
     reason: str,
 ) -> None:
-    safe_reason = _cap_utf8(_persistence(config).redact_text(reason), MAX_ENVELOPE_FIELD_CHARS)
+    safe_reason = _cap_utf8(reason, MAX_ENVELOPE_FIELD_CHARS)
     await send(
         writer,
         {
@@ -6174,7 +5812,7 @@ async def _emit_compaction_deferred(
     epoch: int,
     reason: str,
 ) -> None:
-    safe_reason = _cap_utf8(_persistence(config).redact_text(reason), MAX_ENVELOPE_FIELD_CHARS)
+    safe_reason = _cap_utf8(reason, MAX_ENVELOPE_FIELD_CHARS)
     await send(
         writer,
         {
@@ -6798,9 +6436,7 @@ def _loop_result(
     }
 
 
-def _terminal_action_record(
-    action: Mapping[str, Any], projection: PersistenceProjection | None = None,
-) -> dict[str, Any]:
+def _terminal_action_record(action: Mapping[str, Any]) -> dict[str, Any]:
     """Return the bounded terminal action metadata sent to the supervisor."""
     summary = action.get("summary")
     if not isinstance(summary, str):
@@ -6809,7 +6445,7 @@ def _terminal_action_record(
         "type": "finish",
         "objective_met": action.get("objective_met") is True,
         "summary_present": bool(summary),
-        "summary": _cap_utf8(summary, MAX_SUMMARY_CHARS, projection),
+        "summary": _cap_utf8(summary, MAX_SUMMARY_CHARS),
     }
 
 
@@ -6891,7 +6527,7 @@ def _append_context_message(
         transcript.append(message)
         if message.get("content") == FINAL_SYNTHESIS_DIRECTIVE:
             transcript = _summarize_transcript(
-                transcript, config.max_transcript_chars, projection=_persistence(config)
+                transcript, config.max_transcript_chars
             )
         return context_continuation, transcript
     context_continuation.append(message)
@@ -7125,7 +6761,6 @@ async def _bound_context_continuation(
                 context_continuation,
                 config.max_transcript_chars,
                 max_messages=MAX_CONTEXT_MESSAGES,
-                projection=_persistence(config),
             )
             if bounded == context_continuation:
                 return (
@@ -7468,9 +7103,7 @@ async def _bound_context_continuation(
                 declared_summary_model = router.declared_model(summary_result.provider)
                 if declared_summary_model and summary_result.model != declared_summary_model:
                     raise ContextForkError("summary response model mismatch")
-                summary_entry = parse_summary_response(
-                    summary_result.content, expectation, projection=_persistence(config)
-                )
+                summary_entry = parse_summary_response(summary_result.content, expectation)
                 break
             except SummaryTrunkError as exc:
                 if isinstance(exc, InvalidVerbatimEvidence) and summary_result is not None:
@@ -7503,23 +7136,17 @@ async def _bound_context_continuation(
                         evidence_content = corrected_content
                         try:
                             summary_entry = parse_summary_response(
-                                evidence_content,
-                                expectation,
-                                projection=_persistence(config),
+                                evidence_content, expectation
                             )
                         except SummaryTrunkError as next_error:
                             evidence_error = next_error
                         else:
                             if writer is not None:
                                 safe_omission = _bounded_text(
-                                    (config.redactor or _checkpoint_redactor(
-                                        config.provider_env_keys
-                                    )).redact(
-                                        "summary_optional_evidence_omitted: "
-                                        "field=verbatim_evidence; original_item_indices="
-                                        + ",".join(map(str, omitted_indices))
-                                        + "; reason=not present in raw tail"
-                                    ),
+                                    "summary_optional_evidence_omitted: "
+                                    "field=verbatim_evidence; original_item_indices="
+                                    + ",".join(map(str, omitted_indices))
+                                    + "; reason=not present in raw tail",
                                     256,
                                 )
                                 await send(
@@ -7539,8 +7166,7 @@ async def _bound_context_continuation(
                 # durable logging and the existing one-correction retry. Never
                 # expose raw exception text or rejected model content.
                 reason = summary_contract_reason(exc)
-                redactor = config.redactor or _checkpoint_redactor(config.provider_env_keys)
-                safe_reason = _bounded_text(redactor.redact(reason), 256)
+                safe_reason = _bounded_text(reason, 256)
                 if writer is not None:
                     await send(
                         writer,
@@ -7637,9 +7263,7 @@ async def _bound_context_continuation(
         before_entries = summary_entries(new_trunk)
         before_tokens = summary_trunk_tokens(new_trunk)
         if config.cast_policy.rollover_due(len(before_entries), before_tokens):
-            rolled_trunk, _projection, source_entries = rollover_summary_trunk(
-                new_trunk, persistence=_persistence(config)
-            )
+            rolled_trunk, _projection, source_entries = rollover_summary_trunk(new_trunk)
             after_entries = summary_entries(rolled_trunk)
             after_tokens = summary_trunk_tokens(rolled_trunk)
             config.cast_policy.validate_rollover(
@@ -7723,7 +7347,6 @@ async def _bound_context_continuation(
         checkpoint = _load_epoch_checkpoint(config, checkpoint.checkpoint_ref, expect_task_id=True)
     except Exception as exc:
         failure_reason = str(exc).strip() or exc.__class__.__name__
-        failure_reason = _persistence(config).redact_text(failure_reason)
         failure_reason = _cap_utf8(failure_reason, MAX_ENVELOPE_FIELD_CHARS)
         if writer is not None:
             await _emit_compaction_failed(
@@ -7886,7 +7509,6 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
     final_synthesis_call = False
     transcript: list[dict[str, Any]] = []
     tools = _exposed_tool_schemas(config)
-    redactor = config.redactor or _checkpoint_redactor(config.provider_env_keys)
     repository, branch = _situation_git_identity(worktree)
     situation_events = _initial_situation_events(config, worktree, repository, branch, tools)
     lint_diag = LintDiag()
@@ -8320,7 +7942,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     "request_id": run_request_id,
                     "task_id": config.task_id,
                     "generation": config.generation,
-                    "reason": _persistence(config).redact_text(fork_skip),
+                    "reason": fork_skip,
                 },
             )
 
@@ -8372,9 +7994,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         "request_id": run_request_id,
                         "task_id": config.task_id,
                         "generation": config.generation,
-                        "reason": _persistence(config).redact_text(
-                            f"semantic summary reuse failed: {exc}"
-                        ),
+                        "reason": f"semantic summary reuse failed: {exc}",
                     },
                 )
 
@@ -8483,7 +8103,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
             _require_generation(worktree, config.generation)
             if base_messages is None:
                 bounded_transcript = _summarize_transcript(
-                    transcript, config.max_transcript_chars, projection=_persistence(config)
+                    transcript, config.max_transcript_chars
                 )
                 if bounded_transcript != transcript:
                     progress_detector.clear_read_evidence()
@@ -9038,9 +8658,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             "task_id": config.task_id,
                             "generation": config.generation,
                             "turn": turn,
-                            "error": _cap_utf8(
-                                _persistence(config).redact_text(str(exc)), MAX_ENVELOPE_FIELD_CHARS
-                            ),
+                            "error": _cap_utf8(str(exc), MAX_ENVELOPE_FIELD_CHARS),
                             "consecutive_invalid_actions": consecutive_invalid_actions,
                         },
                     )
@@ -9067,7 +8685,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     )
                 continue
             consecutive_invalid_actions = 0
-            action_message = _canonical_action_message(action, _persistence(config))
+            action_message = _canonical_action_message(action)
             phase = getattr(result, "assistant_phase", None)
             if phase in {"commentary", "final_answer"}:
                 action_message["phase"] = phase
@@ -9097,13 +8715,13 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     model_identity=model_identity,
                 )
                 response_text = action["summary"]
-                summary_text = _user_summary(response_text, _persistence(config))
+                summary_text = _user_summary(response_text)
                 if not action["objective_met"]:
                     incomplete = {
                         **outcome,
                         "summary": summary_text,
                         "response": response_text,
-                        "terminal_action": _terminal_action_record(action, _persistence(config)),
+                        "terminal_action": _terminal_action_record(action),
                     }
                     reason = (
                         "forced finalization: investigation incomplete, no changes made"
@@ -9183,7 +8801,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     "status": "succeeded",
                     "summary": summary_text,
                     "response": response_text,
-                    "terminal_action": _terminal_action_record(action, _persistence(config)),
+                    "terminal_action": _terminal_action_record(action),
                     "turn": turn,
                     "usage": cumulative_usage,
                     "provider": terminal_provider,
@@ -9227,9 +8845,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         batch_messages.append(
                             {
                                 "role": "user",
-                                "content": _tool_observation(
-                                    call["name"], tool_result, _persistence(config)
-                                ),
+                                "content": _tool_observation(call["name"], tool_result),
                             }
                         )
                     if base_messages is None:
@@ -9364,8 +8980,6 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     with ToolContext(
                         worktree,
                         lint=lint_diag,
-                        redactor=redactor,
-                        projection=_persistence(config),
                         hard_deadline=wall_deadline,
                         policy=ToolPermissionPolicy(
                             shell=config.shell_permission,
@@ -9418,8 +9032,6 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         with ToolContext(
                             worktree,
                             lint=lint_diag,
-                            redactor=redactor,
-                            projection=_persistence(config),
                             hard_deadline=wall_deadline,
                             policy=ToolPermissionPolicy(
                                 shell=config.shell_permission,
@@ -9470,8 +9082,6 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     with ToolContext(
                         worktree,
                         lint=lint_diag,
-                        redactor=redactor,
-                        projection=_persistence(config),
                         hard_deadline=wall_deadline,
                         policy=ToolPermissionPolicy(
                             shell=config.shell_permission,
@@ -9519,7 +9129,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 batch_messages = [action_message]
                 progress_tool_results: list[tuple[Mapping[str, Any], bool, str]] = []
                 for name, _arguments, tool_result in batch_results:
-                    observation_content = _tool_observation(name, tool_result, _persistence(config))
+                    observation_content = _tool_observation(name, tool_result)
                     # Match restore(): evidence is the bounded observation the
                     # model sees, including its visible truncation/artifact data.
                     result_content = observation_content.partition("\n")[2]
@@ -10618,15 +10228,6 @@ async def _run_task(
     }:
         outcome["status"] = TaskStatus.CANCELLED.value
         outcome["failure_reason"] = "task cancelled before terminal result"
-    projection = _persistence(config)
-    outcome["_persistence_fragments"] = projection.fragments
-    for field in ("diff", "failure_reason", "summary"):
-        value = outcome.get(field)
-        if isinstance(value, str):
-            outcome[field] = projection.redact_text(value)
-    terminal_action = outcome.get("terminal_action")
-    if isinstance(terminal_action, Mapping):
-        outcome["terminal_action"] = _project_action(terminal_action, projection)
     return outcome
 
 
@@ -10742,20 +10343,7 @@ async def _emit_response_chunks(writer: asyncio.StreamWriter, outcome: dict[str,
     if isinstance(generation, bool) or not isinstance(generation, int) or generation <= 0:
         raise ValueError("response chunk generation is invalid")
     response_bytes = len(response.encode("utf-8"))
-    # Only offsets cross IPC, not a credential registry. Match the complete
-    # response before splitting so a fragment spanning chunks remains covered.
-    fragments = outcome.get("_persistence_fragments", ())
-    spans = Redactor(patterns=(), secret_values=fragments).sensitive_spans(response)
-    span_index = position = 0
     for index, text in enumerate(chunks):
-        end = position + len(text)
-        chunk_spans = []
-        while span_index < len(spans) and spans[span_index][0] < end:
-            left, right = spans[span_index]
-            chunk_spans.append([max(left, position) - position, min(right, end) - position])
-            if right > end:
-                break
-            span_index += 1
         await send(
             writer,
             {
@@ -10766,10 +10354,8 @@ async def _emit_response_chunks(writer: asyncio.StreamWriter, outcome: dict[str,
                 "chunk_index": index,
                 "text": text,
                 "final": index == len(chunks) - 1,
-                "redaction_spans": chunk_spans,
             },
         )
-        position = end
     outcome["response_chunk_count"] = len(chunks)
     outcome["response_bytes"] = response_bytes
 

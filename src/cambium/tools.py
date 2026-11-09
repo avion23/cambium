@@ -10,8 +10,6 @@ from __future__ import annotations
 import asyncio
 import codecs
 import hashlib
-import html
-import io
 import os
 import re
 import shlex
@@ -21,7 +19,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass
 from inspect import isawaitable
 from itertools import count
 from pathlib import Path
@@ -30,7 +28,6 @@ from typing import Any, cast
 from .auth import scrub_environment
 from .child_policy import ChildPolicyError
 from .lint_diag import LintDiag
-from .redact import PersistenceProjection, Redactor
 from .schemas import TOOL_SCHEMAS, validate_tool_call
 from .tasktree import TaskKind
 from .terminal import sanitize_terminal_text
@@ -154,14 +151,10 @@ class ToolContext:
     emit: ToolEventSink | None = None
     progress: ToolProgressSink | None = None
     policy: ToolPermissionPolicy | None = None
-    redactor: Redactor = field(default_factory=Redactor)
     hard_deadline: float | None = None
-    projection: PersistenceProjection | None = None
 
     def __post_init__(self) -> None:
         self.cwd = Path(self.cwd).resolve()
-        if self.projection is None:
-            self.projection = PersistenceProjection(self.redactor)
 
     def close(self) -> None:
         return None
@@ -175,8 +168,6 @@ class ToolContext:
 
 @dataclass(frozen=True, slots=True)
 class ToolResult:
-    """Model projection plus its independent safe persistence projection."""
-
     ok: bool
     output: str = ""
     error: str | None = None
@@ -184,9 +175,6 @@ class ToolResult:
     output_ref: str | None = None
     output_sha256: str | None = None
     output_bytes: int | None = None
-    # Safe projection is redacted before any output slicing; None means absent.
-    safe_output: str | None = None
-    fragments: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,8 +185,6 @@ class _Outcome:
     output_ref: str | None = None
     output_sha256: str | None = None
     output_bytes: int | None = None
-    safe_output: str | None = None
-    fragments: frozenset[str] = frozenset()
 
 
 class _ToolFailure(Exception):
@@ -212,16 +198,12 @@ def _duration_ms(started_ns: int) -> int:
     return max(0, (time.monotonic_ns() - started_ns) // 1_000_000)
 
 
-def _truncate_bytes(
-    raw: bytes, limit: int, marker: str, projection: PersistenceProjection | None = None,
-) -> str:
+def _truncate_bytes(raw: bytes, limit: int, marker: str) -> str:
     marker_bytes = marker.encode("utf-8")
     if len(raw) <= limit:
         return raw.decode("utf-8")
     prefix_limit = max(0, limit - len(marker_bytes))
     prefix = raw[:prefix_limit].decode("utf-8", errors="ignore")
-    if projection is not None:
-        projection.observe_slice(raw.decode("utf-8", errors="replace"), 0, len(prefix))
     return prefix + marker
 
 
@@ -236,10 +218,8 @@ def _decode_utf8(raw: bytes, display_path: str) -> str:
         raise _utf8_failure(display_path, exc) from exc
 
 
-def _truncate_text(
-    text: str, limit: int, marker: str, projection: PersistenceProjection | None = None,
-) -> str:
-    return _truncate_bytes(text.encode("utf-8"), limit, marker, projection)
+def _truncate_text(text: str, limit: int, marker: str) -> str:
+    return _truncate_bytes(text.encode("utf-8"), limit, marker)
 
 
 def _display_path(ctx: ToolContext, path: Path) -> str:
@@ -419,9 +399,7 @@ def _read_file_sync(
     display_path: str,
     offset: int | None = None,
     limit: int | None = None,
-    projection: PersistenceProjection | None = None,
 ) -> _Outcome:
-    projection = projection or PersistenceProjection(Redactor())
     try:
         mode = path.stat().st_mode
         if stat.S_ISDIR(mode):
@@ -434,24 +412,11 @@ def _read_file_sync(
             max_lines = limit if limit is not None else MAX_READ_LINES
             with path.open("r", encoding="utf-8", newline="") as handle:
                 text = handle.read()
-            output, begin = _line_window(text, start_line, max_lines)
-            header = output.partition("\n")[0] + "\n"
-            visible = output.removesuffix(READ_TRUNCATION_MARKER)[len(header) :]
-            projection.observe_slice(text, begin, begin + len(visible))
-            safe_text = projection.redact_text(text)
-            safe_output, _ = _line_window(safe_text, start_line, max_lines)
-            return _Outcome(
-                ok=True,
-                output=output,
-                safe_output=safe_output,
-                fragments=projection.fragments,
-            )
+            output, _begin = _line_window(text, start_line, max_lines)
+            return _Outcome(ok=True, output=output)
 
         with path.open("rb") as handle:
-            # Recognition must see the source before the first sampling cut.
-            # The raw source lives only in this call, never in a spill/checkpoint.
-            source = handle.read()
-            raw = source[: READ_BATCH_MAX_BYTES_PER_FILE + 1]
+            raw = handle.read(READ_BATCH_MAX_BYTES_PER_FILE + 1)
         # Validate the sampled bytes; only a cut-off final character may be incomplete.
         codecs.getincrementaldecoder("utf-8")().decode(
             raw, final=len(raw) <= READ_BATCH_MAX_BYTES_PER_FILE
@@ -465,20 +430,11 @@ def _read_file_sync(
     except OSError as exc:
         raise _ToolFailure(f"could not read {display_path}: {exc}") from exc
 
-    truncated = len(raw) > READ_BATCH_MAX_BYTES_PER_FILE
-    if truncated:
+    if len(raw) > READ_BATCH_MAX_BYTES_PER_FILE:
         output = _truncate_bytes(raw, READ_BATCH_MAX_BYTES_PER_FILE, READ_TRUNCATION_MARKER)
     else:
         output = _decode_utf8(raw, display_path)
-    text = source.decode("utf-8", errors="replace")
-    # Recognition uses the complete decoded source; don't pin its bytes during projection.
-    del source, raw
-    visible = output.removesuffix(READ_TRUNCATION_MARKER) if truncated else output
-    projection.observe_slice(text, 0, len(visible))
-    safe = _truncate_text(
-        projection.redact_text(text), READ_BATCH_MAX_BYTES_PER_FILE, READ_TRUNCATION_MARKER
-    )
-    return _Outcome(ok=True, output=output, safe_output=safe, fragments=projection.fragments)
+    return _Outcome(ok=True, output=output)
 
 
 async def _read_file(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
@@ -488,10 +444,7 @@ async def _read_file(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
     _reject_active_session_read(ctx, requested_path, path)
     offset = args.get("offset")
     limit = args.get("limit")
-    assert ctx.projection is not None
-    return await asyncio.to_thread(
-        _read_file_sync, path, display_path, offset, limit, ctx.projection.fork()
-    )
+    return await asyncio.to_thread(_read_file_sync, path, display_path, offset, limit)
 
 
 def _lint_feedback(ctx: ToolContext, path: Path) -> str:
@@ -603,7 +556,7 @@ _PROCESS_PROGRESS_MAX_LINES = 2
 
 
 def _bounded_process_delta(raw: bytes) -> str:
-    """Return a small, terminal-safe tail of already-redacted process output."""
+    """Return a small, terminal-safe tail of one process read."""
     text = sanitize_terminal_text(raw.decode("utf-8", errors="replace"))
     lines = text.splitlines()
     if len(lines) > _PROCESS_PROGRESS_MAX_LINES:
@@ -725,7 +678,7 @@ def _write_spill(
 
 def _shell_output(
     stdout: Any, stderr: Any, ctx: ToolContext, output_limit: int = SHELL_OUTPUT_MAX_BYTES
-) -> tuple[str, str, str | None, str | None, int | None]:
+) -> tuple[str, str | None, str | None, int | None]:
     stdout.seek(0, os.SEEK_END)
     stdout_size = stdout.tell()
     stderr.seek(0, os.SEEK_END)
@@ -736,59 +689,32 @@ def _shell_output(
         stdout.seek(stdout_size - 1)
         separator = b"" if stdout.read(1) == b"\n" else b"\n"
     total = stdout_size + len(separator) + stderr_size
-    # Redact the complete logical output before persistence or slicing: a
-    # credential may cross pipe reads, stream joins, or projection boundaries.
-    raw = _read_logical_slice(stdout, stdout_size, separator, stderr, stderr_size, 0, total)
-    assert ctx.projection is not None
-    text = raw.decode("utf-8", errors="replace")
-    safe = ctx.projection.redact_text(text).encode("utf-8")
-    if len(raw) > output_limit:
-        # Surrogateescape preserves original byte coordinates even when a
-        # process emits invalid UTF-8 before the head/tail boundary.
-        cut_source = raw.decode("utf-8", errors="surrogateescape")
-        ctx.projection.observe_slice(cut_source, 0, SHELL_OUTPUT_HEAD_BYTES,
-                                     byte_offsets=True, errors="replace",
-                                     source_errors="surrogateescape")
-        ctx.projection.observe_slice(
-            cut_source, max(0, len(raw) - SHELL_OUTPUT_TAIL_BYTES), len(raw),
-            byte_offsets=True, errors="replace", source_errors="surrogateescape",
-        )
+    if total <= output_limit:
+        raw = _read_logical_slice(stdout, stdout_size, separator, stderr, stderr_size, 0, total)
+        return raw.decode("utf-8", errors="replace"), None, None, None
 
-    output_ref: str | None = None
-    output_sha256: str | None = None
-    output_bytes: int | None = None
-    if len(raw) > output_limit or len(safe) > output_limit:
-        directory = _spill_directory(ctx)
-        spilled = _write_spill(io.BytesIO(safe), io.BytesIO(), b"", directory)
-        spill_path, output_sha256 = spilled if spilled is not None else (None, None)
-        output_ref = (
-            spill_path.relative_to(directory.parent.parent).as_posix()
-            if spill_path is not None
-            else None
-        )
-        output_bytes = len(safe) if output_ref is not None else None
-
-    def projection(data: bytes, *, redacted: bool) -> str:
-        if len(data) <= output_limit:
-            return data.decode("utf-8", errors="replace")
-        full_output = output_ref or "unavailable"
-        label = "redacted output" if redacted else "full redacted output"
-        marker = f"\n[... {len(data)} bytes truncated, {label}: {full_output} ...]\n"
-        head = data[:SHELL_OUTPUT_HEAD_BYTES]
-        tail = data[max(0, len(data) - SHELL_OUTPUT_TAIL_BYTES) :]
-        return (
-            head.decode("utf-8", errors="replace")
-            + marker
-            + tail.decode("utf-8", errors="replace")
-        )
-
-    return (
-        projection(raw, redacted=False),
-        projection(safe, redacted=True),
-        output_ref,
-        output_sha256,
-        output_bytes,
+    directory = _spill_directory(ctx)
+    spilled = _write_spill(stdout, stderr, separator, directory)
+    spill_path, output_sha256 = spilled if spilled is not None else (None, None)
+    output_ref = (
+        spill_path.relative_to(directory.parent.parent).as_posix()
+        if spill_path is not None
+        else None
     )
+    head = _read_logical_slice(
+        stdout, stdout_size, separator, stderr, stderr_size, 0, SHELL_OUTPUT_HEAD_BYTES
+    )
+    tail = _read_logical_slice(
+        stdout, stdout_size, separator, stderr, stderr_size,
+        total - SHELL_OUTPUT_TAIL_BYTES, SHELL_OUTPUT_TAIL_BYTES,
+    )
+    marker = (
+        f"\n[... {total} bytes truncated, full output: {output_ref or 'unavailable'} ...]\n"
+    )
+    output = (
+        head.decode("utf-8", errors="replace") + marker + tail.decode("utf-8", errors="replace")
+    )
+    return output, output_ref, output_sha256, total if output_ref is not None else None
 
 
 async def _run_shell_process(
@@ -798,10 +724,8 @@ async def _run_shell_process(
     ctx: ToolContext,
     output_limit: int = SHELL_OUTPUT_MAX_BYTES,
 ) -> subprocess.CompletedProcess[str]:
-    # Drain incrementally into the existing spool, but withhold process TEXT
-    # until complete-output redaction. Independently redacted chunks can expose
-    # a credential split across reads. Worker activity/heartbeats are unchanged;
-    # completion, timeout and cancellation emit one bounded, combined-output tail.
+    # Keep the complete result file-backed while reading pipes incrementally so
+    # long-running commands can report bounded progress before they exit.
     timeout = float(timeout_s)
     hard_limited = False
     if ctx.hard_deadline is not None:
@@ -830,8 +754,12 @@ async def _run_shell_process(
             start_new_session=True,
             limit=_PROCESS_CAPTURE_BYTES,
         )
-        stdout_task = asyncio.create_task(_capture_process_stream(process.stdout, stdout))
-        stderr_task = asyncio.create_task(_capture_process_stream(process.stderr, stderr))
+        stdout_task = asyncio.create_task(
+            _capture_process_stream(process.stdout, stdout, "stdout", ctx.progress)
+        )
+        stderr_task = asyncio.create_task(
+            _capture_process_stream(process.stderr, stderr, "stderr", ctx.progress)
+        )
         wait_task = asyncio.create_task(process.wait())
         completion = asyncio.gather(wait_task, stdout_task, stderr_task)
         if ctx.hard_deadline is not None:
@@ -852,18 +780,12 @@ async def _run_shell_process(
             await _bounded_process_drain(completion)
             stdout.flush()
             stderr.flush()
-            output, safe_output, output_ref, output_sha256, output_bytes = _shell_output(
+            output, output_ref, output_sha256, output_bytes = _shell_output(
                 stdout, stderr, ctx, output_limit
-            )
-            await _notify_progress(
-                ctx.progress,
-                "stdout",
-                safe_output.encode("utf-8")[-_PROCESS_PROGRESS_MAX_BYTES:],
             )
             if isinstance(exc, asyncio.CancelledError):
                 raise
             timeout_error = subprocess.TimeoutExpired(command, timeout, output=output)
-            timeout_error.safe_output = safe_output
             timeout_error.output_ref = output_ref
             timeout_error.output_sha256 = output_sha256
             timeout_error.output_bytes = output_bytes
@@ -874,18 +796,12 @@ async def _run_shell_process(
 
         stdout.flush()
         stderr.flush()
-        output, safe_output, output_ref, output_sha256, output_bytes = _shell_output(
+        output, output_ref, output_sha256, output_bytes = _shell_output(
             stdout, stderr, ctx, output_limit
-        )
-        await _notify_progress(
-            ctx.progress,
-            "stdout",
-            safe_output.encode("utf-8")[-_PROCESS_PROGRESS_MAX_BYTES:],
         )
         returncode = process.returncode
         if returncode is None:  # the process has exited; None would mean still running
             timeout_error = subprocess.TimeoutExpired(command, timeout, output=output)
-            timeout_error.safe_output = safe_output
             timeout_error.output_ref = output_ref
             timeout_error.output_sha256 = output_sha256
             timeout_error.output_bytes = output_bytes
@@ -894,7 +810,6 @@ async def _run_shell_process(
             )
             raise timeout_error
         completed = subprocess.CompletedProcess(command, returncode, output, "")
-        completed.safe_output = safe_output
         completed.output_ref = output_ref
         completed.output_sha256 = output_sha256
         completed.output_bytes = output_bytes
@@ -902,12 +817,15 @@ async def _run_shell_process(
         return completed
 
 
-async def _capture_process_stream(stream: Any, target: Any) -> None:
+async def _capture_process_stream(
+    stream: Any, target: Any, stream_name: str, progress: ToolProgressSink | None
+) -> None:
     while True:
         chunk = await stream.read(_PROCESS_READ_CHUNK_BYTES)
         if not chunk:
             return
         target.write(chunk)
+        await _notify_progress(progress, stream_name, chunk)
 
 
 async def _bounded_process_drain(completion: asyncio.Future[Any]) -> None:
@@ -980,8 +898,7 @@ async def _git_op(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
         )
     except subprocess.TimeoutExpired as exc:
         output = _truncate_text(
-            _process_output(exc.stdout, exc.stderr), MAX_OUTPUT_BYTES, OUTPUT_TRUNCATION_MARKER,
-            ctx.projection,
+            _process_output(exc.stdout, exc.stderr), MAX_OUTPUT_BYTES, OUTPUT_TRUNCATION_MARKER
         )
         return _Outcome(
             False,
@@ -994,20 +911,17 @@ async def _git_op(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
             output_ref=getattr(exc, "output_ref", None),
             output_sha256=getattr(exc, "output_sha256", None),
             output_bytes=getattr(exc, "output_bytes", None),
-            safe_output=getattr(exc, "safe_output", None),
         )
     except OSError as exc:
         raise _ToolFailure(f"could not run git {op}: {exc}") from exc
 
     output = _truncate_text(
-        _process_output(result.stdout, result.stderr), MAX_OUTPUT_BYTES, OUTPUT_TRUNCATION_MARKER,
-        ctx.projection,
+        _process_output(result.stdout, result.stderr), MAX_OUTPUT_BYTES, OUTPUT_TRUNCATION_MARKER
     )
     artifact = {
         "output_ref": getattr(result, "output_ref", None),
         "output_sha256": getattr(result, "output_sha256", None),
         "output_bytes": getattr(result, "output_bytes", None),
-        "safe_output": getattr(result, "safe_output", None),
     }
     if (
         op == "diff"
@@ -1026,17 +940,6 @@ async def _git_op(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
             "git diff found differences (exit status 1)\n" + output,
             MAX_OUTPUT_BYTES,
             OUTPUT_TRUNCATION_MARKER,
-            ctx.projection,
-        )
-        safe_output = artifact["safe_output"]
-        artifact["safe_output"] = (
-            _truncate_text(
-                "git diff found differences (exit status 1)\n" + safe_output,
-                MAX_OUTPUT_BYTES,
-                OUTPUT_TRUNCATION_MARKER,
-            )
-            if isinstance(safe_output, str)
-            else None
         )
         return _Outcome(True, output, **artifact)
     if result.returncode != 0:
@@ -1071,7 +974,6 @@ async def _run_shell(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
             output_ref=getattr(exc, "output_ref", None),
             output_sha256=getattr(exc, "output_sha256", None),
             output_bytes=getattr(exc, "output_bytes", None),
-            safe_output=getattr(exc, "safe_output", None),
         )
     except FileNotFoundError as exc:
         raise _ToolFailure(f"command not found: {command[0]!r}") from exc
@@ -1083,7 +985,6 @@ async def _run_shell(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
         "output_ref": getattr(result, "output_ref", None),
         "output_sha256": getattr(result, "output_sha256", None),
         "output_bytes": getattr(result, "output_bytes", None),
-        "safe_output": getattr(result, "safe_output", None),
     }
     if result.returncode != 0:
         return _Outcome(
@@ -1243,42 +1144,26 @@ async def _read_batch(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
 
     results = await asyncio.gather(*(_bounded_read(path) for path in paths))
     parts: list[str] = []
-    safe_parts: list[str] = []
-    assert ctx.projection is not None
     omitted = len(requested_paths) - len(paths)
     if omitted:
         parts.append(
             f"[read_batch capped at {READ_BATCH_MAX_FILES} files; {omitted} file(s) omitted]"
         )
-        safe_parts.append(parts[-1])
     ok = True
     for path, result in zip(paths, results, strict=True):
-        ctx.projection.remember(result.fragments)
         body = result.output if result.ok else (result.error or "read failed")
         parts.append(f"--- {path} ---\n{body}")
-        safe_body = result.safe_output if result.ok else ctx.projection.redact_text(body)
-        safe_parts.append(f"--- {ctx.projection.redact_text(path)} ---\n{safe_body}")
         if not result.ok:
             ok = False
-    output = _truncate_text("\n\n".join(parts), MAX_OUTPUT_BYTES, OUTPUT_TRUNCATION_MARKER,
-                            ctx.projection)
-    safe_output = _truncate_text(
-        "\n\n".join(safe_parts), MAX_OUTPUT_BYTES, OUTPUT_TRUNCATION_MARKER
-    )
-    return _Outcome(ok=ok, output=output, safe_output=safe_output,
-                    fragments=ctx.projection.fragments)
+    output = _truncate_text("\n\n".join(parts), MAX_OUTPUT_BYTES, OUTPUT_TRUNCATION_MARKER)
+    return _Outcome(ok=ok, output=output)
 
 
 async def _repo_query(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
     from .code_index import query_repository
 
     output = await asyncio.to_thread(query_repository, ctx.cwd, args)
-    assert ctx.projection is not None
-    safe = ctx.projection.redact_text(output)
-    return _Outcome(
-        True, _truncate_text(output, 16 * 1024, OUTPUT_TRUNCATION_MARKER, ctx.projection),
-        safe_output=_truncate_text(safe, 16 * 1024, OUTPUT_TRUNCATION_MARKER),
-    )
+    return _Outcome(True, _truncate_text(output, 16 * 1024, OUTPUT_TRUNCATION_MARKER))
 
 
 async def _branch_history(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
@@ -1287,47 +1172,8 @@ async def _branch_history(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
     session_dir = os.environ.get("CAMBIUM_SESSION_ID")
     if not session_dir:
         raise _ToolFailure("branch history requires a supervised session")
-    model_output, safe_output = await asyncio.to_thread(
-        query_branch_history,
-        session_dir,
-        args,
-        redactor=ctx.redactor,
-        model_context=True,
-        projection=ctx.projection,
-    )
-    return _Outcome(True, model_output, safe_output=safe_output)
-
-
-def _redact_situation_frame(
-    frame: str, redactor: Redactor, projection: PersistenceProjection | None = None,
-) -> str:
-    safe = redactor.redact(frame)
-    if projection is not None:
-        # These are the renderer's prose leaves, not its header, child IDs,
-        # lifecycle enums, source coordinates, hashes or field names.
-        prose = {"objective", "constraint", "done_when", "verification_contract", "verification",
-                 "last_meaningful_delta", "failure_reason", "summary", "obligation", "blocker",
-                 "context_status"}
-        rows = safe.splitlines(keepends=True)
-        for index, row in enumerate(rows):
-            match = re.match(r"(  ([a-z_]+)(?:\[\d+\])?: )(.*?)(\n?)$", row)
-            if match is None or match[2] not in prose:
-                continue
-            value = html.unescape(match[3])
-            projected = projection.redact_text(value)
-            if projected != value:
-                rows[index] = match[1] + html.escape(projected, quote=False) + match[4]
-        safe = "".join(rows)
-    if safe == frame:
-        return safe
-    lines = safe.rstrip("\n").splitlines()
-    digest = hashlib.sha256("\n".join(lines[1:-1]).encode("utf-8")).hexdigest()
-    lines[0], replacements = re.subn(
-        r'frame_sha256="[0-9a-f]{64}"', f'frame_sha256="{digest}"', lines[0], count=1
-    )
-    if replacements != 1:
-        raise ValueError("inspect_state safe projection has an invalid frame digest")
-    return "\n".join(lines) + "\n"
+    output = await asyncio.to_thread(query_branch_history, session_dir, args)
+    return _Outcome(True, output)
 
 
 async def _inspect_state(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
@@ -1338,9 +1184,7 @@ async def _inspect_state(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
         raise _ToolFailure("state inspection requires a supervised session")
     task_id = args.get("task_id") or os.environ.get("CAMBIUM_TASK_ID")
     output = await asyncio.to_thread(state_text, session_dir, task_id)
-    return _Outcome(True, output, safe_output=_redact_situation_frame(
-        output, ctx.redactor, ctx.projection
-    ))
+    return _Outcome(True, output)
 
 
 async def _delegate(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
@@ -1407,8 +1251,6 @@ async def _run_read_result(args: dict[str, Any], ctx: ToolContext) -> ToolResult
         output=outcome.output,
         error=outcome.error,
         duration_ms=_duration_ms(started_ns),
-        safe_output=outcome.safe_output,
-        fragments=outcome.fragments,
     )
 
 
@@ -1562,8 +1404,6 @@ async def run_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> ToolRes
             duration_ms=_duration_ms(started_ns),
         )
 
-    assert ctx.projection is not None
-    ctx = replace(ctx, projection=ctx.projection.fork())
     implementation = TOOL_DISPATCH[name]
     try:
         outcome = await implementation(args, ctx)
@@ -1587,11 +1427,6 @@ async def run_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> ToolRes
         output_ref=outcome.output_ref,
         output_sha256=outcome.output_sha256,
         output_bytes=outcome.output_bytes,
-        safe_output=outcome.safe_output,
-        fragments=frozenset(
-            fragment for fragment in outcome.fragments | ctx.projection.fragments
-            if fragment in outcome.output or fragment in (outcome.error or "")
-        ),
     )
 
 

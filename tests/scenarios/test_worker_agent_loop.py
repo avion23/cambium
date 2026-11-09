@@ -1,4 +1,4 @@
-"""Real shell spill/history redaction and served-summary usage accounting."""
+"""Worker loop behavior with scripted providers and real tools."""
 
 from __future__ import annotations
 

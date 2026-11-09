@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
 
-from .redact import PersistenceProjection, Redactor
 from .store import StoreError, iter_event_pages
 
 MAX_HISTORY_ROWS = 64
@@ -347,19 +346,13 @@ def _ordered_branches(branches: dict[str, _Branch]) -> list[_Branch]:
     )
 
 
-def _bounded(
-    text: str, limit: int = MAX_HISTORY_OUTPUT_BYTES,
-    projection: PersistenceProjection | None = None,
-) -> str:
+def _bounded(text: str, limit: int = MAX_HISTORY_OUTPUT_BYTES) -> str:
     raw = text.encode("utf-8")
     if len(raw) <= limit:
         return text
     marker = "\n... [branch history truncated]"
     keep = max(0, limit - len(marker.encode("utf-8")))
-    prefix = raw[:keep].decode("utf-8", errors="ignore")
-    if projection is not None:
-        projection.observe_slice(text, 0, len(prefix))
-    return prefix + marker
+    return raw[:keep].decode("utf-8", errors="ignore") + marker
 
 
 def _page(header: str, rows: Sequence[str], offset: int, total: int) -> str:
@@ -396,18 +389,11 @@ def _format_branches(rows: Sequence[_Branch], offset: int, limit: int) -> str:
     return _page(lines[0], lines[1:], offset, len(rows))
 
 
-def _list_branches_pair(
-    event_pairs: Iterable[tuple[_Event, _Event]], offset: int, limit: int
-) -> tuple[str, str]:
-    raw_branches: dict[str, _Branch] = {}
-    safe_branches: dict[str, _Branch] = {}
-    for raw_event, safe_event in event_pairs:
-        _record_branch_event(raw_branches, raw_event)
-        _record_branch_event(safe_branches, safe_event)
-    return (
-        _format_branches(_ordered_branches(raw_branches), offset, limit),
-        _format_branches(_ordered_branches(safe_branches), offset, limit),
-    )
+def _list_branches(events: Iterable[_Event], offset: int, limit: int) -> str:
+    branches: dict[str, _Branch] = {}
+    for event in events:
+        _record_branch_event(branches, event)
+    return _format_branches(_ordered_branches(branches), offset, limit)
 
 
 def _tool_identity(event: _Event) -> tuple[str, int, int, int]:
@@ -421,30 +407,20 @@ def _tool_identity(event: _Event) -> tuple[str, int, int, int]:
     )
 
 
-def _list_tools_pair(
-    event_pairs: Iterable[tuple[_Event, _Event]],
-    task_id: str | None,
-    offset: int,
-    limit: int,
-) -> tuple[str, str]:
-    raw_lines: list[str] = []
-    safe_lines: list[str] = []
+def _list_tools(events: Iterable[_Event], task_id: str | None, offset: int, limit: int) -> str:
+    lines: list[str] = []
     total = 0
-    for raw_event, safe_event in event_pairs:
+    for event in events:
         if (
-            raw_event.kind != "tool_event"
-            or raw_event.task_id is None
-            or (task_id is not None and raw_event.task_id != task_id)
+            event.kind != "tool_event"
+            or event.task_id is None
+            or (task_id is not None and event.task_id != task_id)
         ):
             continue
         if offset <= total < offset + limit:
-            raw_lines.append(_tool_row(raw_event))
-            safe_lines.append(_tool_row(safe_event))
+            lines.append(_tool_row(event))
         total += 1
-    return (
-        _page(f"tool_calls={total}", raw_lines, offset, total),
-        _page(f"tool_calls={total}", safe_lines, offset, total),
-    )
+    return _page(f"tool_calls={total}", lines, offset, total)
 
 
 def _tool_row(event: _Event) -> str:
@@ -611,16 +587,10 @@ def _validate_tool_observation(observation: str, tool: str, expected_ok: bool) -
         raise BranchHistoryError("recorded tool observation disagrees with the tool event")
 
 
-def _artifact_pages(
-    root: Path,
-    event: _Event,
-    *,
-    offset: int,
-    limit: int,
-    redactor: Redactor,
-    projection: PersistenceProjection | None = None,
-) -> tuple[str, int | None, str, int | None]:
-    """Read raw and redacted pages from one verified artifact snapshot."""
+def _artifact_page(
+    root: Path, event: _Event, *, offset: int, limit: int
+) -> tuple[str, int | None]:
+    """Read one byte page from a verified artifact snapshot."""
     output_ref = event.payload.get("output_ref")
     output_sha256 = event.payload.get("output_sha256")
     output_bytes = event.payload.get("output_bytes")
@@ -668,238 +638,122 @@ def _artifact_pages(
                 raise BranchHistoryError(
                     "tool output artifact digest does not match durable evidence"
                 )
-            handle.seek(0)
-            content = handle.read().decode("utf-8", errors="replace")
-            projection = projection or PersistenceProjection(redactor)
-            safe_bytes = projection.redact_text(content).encode("utf-8")
-            raw_bytes = content.encode("utf-8")
-            raw_start = min(offset, len(raw_bytes))
-            safe_start = min(offset, len(safe_bytes))
-            raw_page = raw_bytes[raw_start : raw_start + limit]
-            safe_page = safe_bytes[safe_start : safe_start + limit]
-            projection.observe_slice(content, raw_start, raw_start + len(raw_page),
-                                     byte_offsets=True, errors="replace")
+            start = min(offset, output_bytes)
+            handle.seek(start)
+            page = handle.read(limit)
     except OSError as exc:
         raise BranchHistoryError("tool output artifact cannot be read") from exc
-    return (
-        raw_page.decode("utf-8", errors="replace"),
-        raw_start + len(raw_page) if raw_start + len(raw_page) < len(raw_bytes) else None,
-        safe_page.decode("utf-8", errors="replace"),
-        safe_start + len(safe_page) if safe_start + len(safe_page) < len(safe_bytes) else None,
-    )
+    end = start + len(page)
+    return page.decode("utf-8", errors="replace"), end if end < output_bytes else None
 
 
-def _read_tool_pair(
-    event_pairs: Iterable[tuple[_Event, _Event]],
-    ref: Any,
-    *,
-    root: Path,
-    output_offset: int,
-    output_limit: int,
-    redactor: Redactor,
-    projection: PersistenceProjection,
-) -> tuple[str, str]:
+def _read_tool(
+    events: Iterable[_Event], ref: Any, *, root: Path, output_offset: int, output_limit: int
+) -> str:
     task_id, generation, turn, batch_index, session = _parse_tool_ref(ref)
-    latest_tool: tuple[_Event, _Event] | None = None
-    latest_artifact: tuple[_Event, _Event] | None = None
+    latest_tool: _Event | None = None
+    latest_artifact: _Event | None = None
     sessions: set[str] = set()
-    checkpoints: dict[str, tuple[_Event, _Event]] = {}
-    for raw_event, safe_event in event_pairs:
+    checkpoints: dict[str, _Event] = {}
+    for event in events:
         matching_identity = (
-            raw_event.task_id == task_id
-            and _tool_identity(raw_event) == (task_id, generation, turn, batch_index)
-            and (session is None or raw_event.session == session)
+            event.task_id == task_id
+            and _tool_identity(event) == (task_id, generation, turn, batch_index)
+            and (session is None or event.session == session)
         )
-        if raw_event.kind == "tool_event" and matching_identity:
-            latest_tool = raw_event, safe_event
-            sessions.add(raw_event.session)
-        elif raw_event.kind == "tool_output_artifact" and matching_identity:
-            latest_artifact = raw_event, safe_event
-            sessions.add(raw_event.session)
+        if event.kind == "tool_event" and matching_identity:
+            latest_tool = event
+            sessions.add(event.session)
+        elif event.kind == "tool_output_artifact" and matching_identity:
+            latest_artifact = event
+            sessions.add(event.session)
         if (
-            raw_event.kind == "checkpoint"
-            and raw_event.task_id == task_id
-            and (session is None or raw_event.session == session)
-            and _int(raw_event.payload, "generation") == generation
-            and _int(raw_event.payload, "turn") == turn
-            and isinstance(raw_event.payload.get("state_ref"), str)
+            event.kind == "checkpoint"
+            and event.task_id == task_id
+            and (session is None or event.session == session)
+            and _int(event.payload, "generation") == generation
+            and _int(event.payload, "turn") == turn
+            and isinstance(event.payload.get("state_ref"), str)
         ):
-            checkpoints[raw_event.session] = raw_event, safe_event
+            checkpoints[event.session] = event
     if latest_tool is None:
         raise BranchHistoryError(f"tool call not found: {ref}")
     if len(sessions) > 1:
         raise BranchHistoryError(
             "ambiguous tool ref across interactive turns; list tools for scoped refs"
         )
-    raw_tool, safe_tool = latest_tool
-    tool_name, tool_ok = _validate_tool_event(raw_tool)
-    checkpoint_pair = checkpoints.get(raw_tool.session)
-    if checkpoint_pair is None:
+    tool_name, tool_ok = _validate_tool_event(latest_tool)
+    checkpoint = checkpoints.get(latest_tool.session)
+    if checkpoint is None:
         raise BranchHistoryError(f"tool call has no matching checkpoint evidence: {ref}")
-    state_ref = checkpoint_pair[0].payload.get("state_ref")
+    state_ref = checkpoint.payload.get("state_ref")
     if not isinstance(state_ref, str) or not state_ref:
         raise BranchHistoryError(f"tool call checkpoint has no state_ref: {ref}")
-    raw_messages = _checkpoint_messages(
+    messages = _checkpoint_messages(
         Path(state_ref).expanduser(),
         task_id=task_id,
         generation=generation,
         turn=turn,
     )
-    safe_messages = [
-        {"role": message["role"], "content": redactor.redact_escaped(message["content"])}
-        for message in raw_messages
-    ]
-    raw_action, raw_observation = _extract_tool_exchange(raw_messages, tool_name, batch_index)
-    safe_action, safe_observation = _extract_tool_exchange(safe_messages, tool_name, batch_index)
-    if not raw_action:
+    action, observation = _extract_tool_exchange(messages, tool_name, batch_index)
+    if not action:
         raise BranchHistoryError(f"tool call has no matching assistant action: {ref}")
-    if not raw_observation:
+    if not observation:
         raise BranchHistoryError(f"tool call has no matching observation: {ref}")
-    _validate_tool_observation(raw_observation, tool_name, tool_ok)
-    _validate_tool_observation(safe_observation, tool_name, tool_ok)
+    _validate_tool_observation(observation, tool_name, tool_ok)
 
-    raw_lines = [
+    lines = [
         str(ref),
         f"branch={branch_ref(task_id)} generation={generation} turn={turn} "
         f"batch_index={batch_index}",
         f"tool={tool_name} ok={str(tool_ok).lower()} ",
-        f"cmd={raw_tool.payload.get('cmd', '-')}",
+        f"cmd={latest_tool.payload.get('cmd', '-')}",
         "assistant_action:",
-        _bounded(raw_action, MAX_MESSAGE_BYTES, projection),
+        _bounded(action, MAX_MESSAGE_BYTES),
         "tool_observation:",
-        _bounded(raw_observation, MAX_MESSAGE_BYTES, projection),
-    ]
-    safe_lines = [
-        str(ref),
-        f"branch={branch_ref(task_id)} generation={generation} turn={turn} "
-        f"batch_index={batch_index}",
-        f"tool={safe_tool.payload.get('tool', tool_name)} "
-        f"ok={str(bool(safe_tool.payload.get('ok'))).lower()} ",
-        f"cmd={safe_tool.payload.get('cmd', '-')}",
-        "assistant_action:",
-        _bounded(safe_action, MAX_MESSAGE_BYTES),
-        "tool_observation:",
-        _bounded(safe_observation, MAX_MESSAGE_BYTES),
+        _bounded(observation, MAX_MESSAGE_BYTES),
     ]
     if latest_artifact is not None:
-        raw_artifact, safe_artifact = latest_artifact
-        raw_page, raw_next, safe_page, safe_next = _artifact_pages(
-            root,
-            raw_artifact,
-            offset=output_offset,
-            limit=output_limit,
-            redactor=redactor,
-            projection=projection,
+        page, next_offset = _artifact_page(
+            root, latest_artifact, offset=output_offset, limit=output_limit
         )
-        for lines, event, page, next_offset in (
-            (raw_lines, raw_artifact, raw_page, raw_next),
-            (safe_lines, safe_artifact, safe_page, safe_next),
-        ):
-            payload = event.payload
-            lines.extend(
+        payload = latest_artifact.payload
+        lines.extend(
+            (
+                "tool_output_artifact:",
                 (
-                    "tool_output_artifact:",
-                    (
-                        f"ref={payload['output_ref']} sha256={payload['output_sha256']} "
-                        f"bytes={payload['output_bytes']} offset={output_offset}"
-                    ),
-                    page,
-                )
+                    f"ref={payload['output_ref']} sha256={payload['output_sha256']} "
+                    f"bytes={payload['output_bytes']} offset={output_offset}"
+                ),
+                page,
             )
-            if next_offset is not None:
-                lines.append(f"next_output_offset={next_offset}")
-    return _bounded("\n".join(raw_lines), projection=projection), _bounded("\n".join(safe_lines))
+        )
+        if next_offset is not None:
+            lines.append(f"next_output_offset={next_offset}")
+    return _bounded("\n".join(lines))
 
 
-def _latest_transcript_pair(
-    event_pairs: Iterable[tuple[_Event, _Event]], task_id: str, offset: int, limit: int,
-    redactor: Redactor,
-    projection: PersistenceProjection,
-) -> tuple[str, str]:
-    checkpoint_pair: tuple[_Event, _Event] | None = None
-    for raw_event, safe_event in event_pairs:
+def _latest_transcript(events: Iterable[_Event], task_id: str, offset: int, limit: int) -> str:
+    checkpoint: _Event | None = None
+    for event in events:
         if (
-            raw_event.kind == "checkpoint"
-            and raw_event.task_id == task_id
-            and isinstance(raw_event.payload.get("state_ref"), str)
+            event.kind == "checkpoint"
+            and event.task_id == task_id
+            and isinstance(event.payload.get("state_ref"), str)
         ):
-            checkpoint_pair = raw_event, safe_event
-    if checkpoint_pair is None:
+            checkpoint = event
+    if checkpoint is None:
         raise BranchHistoryError(f"branch has no retrievable checkpoint: {task_id}")
-    state_ref = checkpoint_pair[0].payload.get("state_ref")
-    if not isinstance(state_ref, str):
-        raise BranchHistoryError(f"branch checkpoint has no state_ref: {task_id}")
-    raw_messages = _checkpoint_messages(
-        Path(state_ref).expanduser()
-    )
-    safe_messages = [
-        {"role": message["role"], "content": redactor.redact_escaped(message["content"])}
-        for message in raw_messages
-    ]
-
-    def render(messages: Sequence[Mapping[str, str]], *, raw: bool = False) -> str:
-        lines = [f"branch={branch_ref(task_id)} messages={len(messages)}"]
-        for index, message in enumerate(messages):
-            content = _bounded(message["content"], MAX_MESSAGE_BYTES, projection if raw else None)
-            lines.append(f"[{index}] {message['role']}\n{content}")
-        return _page(lines[0], lines[1 + offset : 1 + offset + limit], offset, len(messages))
-
-    return render(raw_messages, raw=True), render(safe_messages)
+    messages = _checkpoint_messages(Path(checkpoint.payload["state_ref"]).expanduser())
+    lines = [f"branch={branch_ref(task_id)} messages={len(messages)}"]
+    for index, message in enumerate(messages):
+        content = _bounded(message["content"], MAX_MESSAGE_BYTES)
+        lines.append(f"[{index}] {message['role']}\n{content}")
+    return _page(lines[0], lines[1 + offset : 1 + offset + limit], offset, len(messages))
 
 
-def _model_context_history_pair(
-    root: Path,
-    action: HistoryAction,
-    task_id: str | None,
-    offset: int,
-    limit: int,
-    arguments: Mapping[str, Any],
-    redactor: Redactor,
-    projection: PersistenceProjection,
-) -> tuple[str, str]:
-    event_pairs = (
-        (
-            event,
-            _Event(
-                event.order,
-                event.kind,
-                redactor.redact_mapping(event.payload),
-                event.task_id,
-                event.session,
-            ),
-        )
-        for event in _events(root)
-    )
-    if action is HistoryAction.BRANCHES:
-        return _list_branches_pair(event_pairs, offset, limit)
-    if action is HistoryAction.TOOLS:
-        return _list_tools_pair(event_pairs, task_id, offset, limit)
-    if action is HistoryAction.TOOL:
-        output_offset = _non_negative_offset(arguments.get("output_offset"))
-        output_limit = _artifact_limit(arguments.get("output_limit"))
-        return _read_tool_pair(
-            event_pairs,
-            arguments.get("ref"),
-            root=root,
-            output_offset=output_offset,
-            output_limit=output_limit,
-            redactor=redactor,
-            projection=projection,
-        )
-    if task_id is None:
-        raise BranchHistoryError("branch_history action=transcript requires task_id")
-    return _latest_transcript_pair(event_pairs, task_id, offset, limit, redactor, projection)
-
-
-def query_branch_history(
-    session_dir: Path | str,
-    arguments: Mapping[str, Any],
-    *,
-    redactor: Redactor | None = None,
-    model_context: bool = False,
-    projection: PersistenceProjection | None = None,
-) -> str | tuple[str, str]:
-    """Read history for the operator by default or preserve source text for a model."""
+def query_branch_history(session_dir: Path | str, arguments: Mapping[str, Any]) -> str:
+    """Read existing branch, tool and transcript history; never reruns a tool."""
     action_value = arguments.get("action")
     if not isinstance(action_value, str):
         choices = ", ".join(action.value for action in HistoryAction)
@@ -912,20 +766,30 @@ def query_branch_history(
     root = Path(session_dir).expanduser().resolve()
     if re.fullmatch(r"turn-[0-9]+", root.name):
         root = root.parent
-    if type(model_context) is not bool:
-        raise BranchHistoryError("model_context must be a boolean")
-    redactor = redactor if redactor is not None else Redactor()
-    projection = projection or PersistenceProjection(redactor)
     offset = _non_negative_offset(arguments.get("offset"))
     limit = _positive_limit(arguments.get("limit"))
     task_id = arguments.get("task_id")
     if task_id is not None and (not isinstance(task_id, str) or not task_id):
         raise BranchHistoryError("task_id must be a non-empty string")
 
-    model_projection, safe_projection = _model_context_history_pair(
-        root, action, task_id, offset, limit, arguments, redactor, projection
-    )
-    return (model_projection, safe_projection) if model_context else safe_projection
+    events = _events(root)
+    match action:
+        case HistoryAction.BRANCHES:
+            return _list_branches(events, offset, limit)
+        case HistoryAction.TOOLS:
+            return _list_tools(events, task_id, offset, limit)
+        case HistoryAction.TOOL:
+            return _read_tool(
+                events,
+                arguments.get("ref"),
+                root=root,
+                output_offset=_non_negative_offset(arguments.get("output_offset")),
+                output_limit=_artifact_limit(arguments.get("output_limit")),
+            )
+        case HistoryAction.TRANSCRIPT:
+            if task_id is None:
+                raise BranchHistoryError("branch_history action=transcript requires task_id")
+            return _latest_transcript(events, task_id, offset, limit)
 
 
 __all__ = [
