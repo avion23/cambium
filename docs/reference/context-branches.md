@@ -39,42 +39,29 @@ to `fresh + spread`, the context mode with no checkpoint precondition plus
 provider-lane spreading. A single read-only probe stays `fresh + inherit`. The
 first delegation of a fresh session therefore admits without a checkpoint. Do not blind-retry a rejected
 semantic batch; the rejection is structural, not transient. Two preconditions
-govern the other modes: `trunk` requires an exact compatible **unredacted**
-parent checkpoint, while `semantic` requires a persisted parent checkpoint with
-validated summary entries and no raw tail. Redaction is sticky because one
-email or credential-shaped string in the transcript marks every subsequent
-checkpoint redacted, but it only blocks exact byte-compatible reuse: semantic
-mode may import the already-redacted persisted summaries under a fresh provider
-head. For an explicit semantic request, that persisted summary checkpoint is
+govern the other modes: `trunk` requires an exact compatible parent checkpoint
+(persisted messages equal the bytes sent), while `semantic` requires a persisted
+parent checkpoint with validated summary entries and no raw tail. For an explicit semantic request, that persisted summary checkpoint is
 mandatory. The supervisor records the required mode and the worker validates the
 same checkpoint before its first provider call; a race, mutation, or invalid
-summary fails the child rather than degrading to fresh. It never receives
-unredacted checkpoint material or claims provider-cache identity or a cache hit.
+summary fails the child rather than degrading to fresh. It never claims
+provider-cache identity or a cache hit.
 The undeclared harness compatibility path may still fall back automatically. A
 fresh session's first delegation has no checkpoint at all yet.
 
-Fresh model context preserves original task, state, and tool text within the
-existing output limits. Credential masking belongs to durable records and
-operator/observer projections, not live model input. Private worker-supervisor
-IPC is transport, not an operator log. History retrieval preserves originals
-that are still available; it cannot reconstruct text already masked in stored
-checkpoints or artifacts, and no separate raw history is saved to bypass that
-boundary.
-
-Read windows still bound the text sent to the model. The current privacy
-recognizer reads each text source once into memory before selecting that window,
-so it can identify secrets crossing a cut; it does not save a separate raw copy.
+Model context, durable records and history retrieval all hold the original
+task, state and tool text within the existing output limits; nothing is masked.
+Sessions recorded before masking was removed still contain `***` where it was
+applied. Read windows bound the text sent to the model.
 
 | `context_mode` | Meaning |
 | --- | --- |
-| `trunk` | Complete compatible unredacted parent checkpoint prefix; requires `inherit` |
-| `semantic` | Mandatory persisted (possibly redacted) semantic summaries under a fresh provider head; no cache identity |
+| `trunk` | Complete compatible exact parent checkpoint prefix; requires `inherit` |
+| `semantic` | Mandatory persisted semantic summaries under a fresh provider head; no cache identity |
 | `fresh` | Task only; no parent checkpoint, summaries, or result envelope |
 
-Semantic summaries may carry bounded, validated `verbatim_evidence`. The
-normal persistence redactor applies to this field before reuse, so
-secret-shaped content is scrubbed; it never grants exact lineage or
-provider-cache identity.
+Semantic summaries may carry bounded, validated `verbatim_evidence`; it never
+grants exact lineage or provider-cache identity.
 
 ## Current context-fork descriptor shape
 
@@ -223,6 +210,6 @@ Future state ideas are research topics, not additional wire contracts.
 [Schema](../../src/cambium/schemas.py), [dispatch](../../src/cambium/tools.py),
 [repository query](../../src/cambium/code_index.py),
 [history query](../../src/cambium/branch_history.py),
-[history redaction contract](../../tests/scenarios/test_branch_history.py).
+[history retrieval check](../../tests/scenarios/test_branch_history.py).
 Broader navigation scenarios were removed from the
 [minimal test portfolio](../research/test-runtime.md).

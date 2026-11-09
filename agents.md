@@ -71,10 +71,11 @@ before releasing their integration workspace. Preserve unrelated local work.
 Provider admission belongs to routing/supervisor; call-time attempts belong to
 Diffundo; account windows and cache capabilities have their existing owners.
 Unknown quota or tariff stays unknown. Prompt tokens are not output throughput.
-Keep credentials out of source, prompts, tool output and durable logs. Check
-redaction at persistence and historical retrieval boundaries, not just display;
-terminal sanitization is not secret redaction. These are required boundaries,
-not a claim that every current path enforces them. Do not change credentials,
+Cambium does not mask content: events, checkpoints, tool output and history
+hold what the model and tools produced. Provider credentials stay out of the
+worker's argv and out of the repository; a worker receives only the provider
+keys its task is authorized for. Terminal sanitization strips control
+sequences for display and is unrelated to secrets. Do not change credentials,
 authentication or network exposure without explicit user approval.
 
 DSPy optimizes policy text offline. [Prompt replacement](docs/architecture/optimization.md)

@@ -108,7 +108,7 @@ def complete_child_policy(
     throughput. Parallel batches receive an eight-turn/300-second read-only
     budget or a twelve-turn/600-second writable budget when omitted. Explicit
     declarations always win; an explicit semantic child may reuse a persisted
-    summary-only checkpoint, including redacted summaries. Single-child calls
+    summary-only checkpoint. Single-child calls
     keep the supervisor's existing inherited execution defaults.
     """
     if not isinstance(spec, Mapping):

@@ -55,8 +55,7 @@ exact or semantic fork that cannot establish its required checkpoint is rejected
 not silently made lossy or fresh. A read-only `investigation` delegate defaults
 to `fresh` because it needs no parent checkpoint; independent read-only siblings
 default to `spread` so they can consume different provider capacity. Explicit
-semantic children may reuse a persisted summary-only checkpoint, including
-already-redacted summaries. The supervisor carries the resolved required mode to
+semantic children may reuse a persisted summary-only checkpoint. The supervisor carries the resolved required mode to
 the worker. The worker loads that mandatory context again immediately before its
 first provider call; a missing, mutated, or invalid checkpoint fails the child
 instead of emitting `context_fork_skipped` and continuing fresh. This strict
@@ -84,9 +83,8 @@ proof of where tokens were generated.
 
 For a single blocking child needing the exact current context, keeping the
 parent provider/model avoids a new semantic head and preserves prefix affinity.
-For independent work, `semantic` transfers accepted summary state, including
-already-redacted persisted summaries under a fresh provider head; `fresh`
-transfers only a self-contained task. Neither transfers a provider's KV cache.
+For independent work, `semantic` transfers accepted summary state under a fresh
+provider head; `fresh` transfers only a self-contained task. Neither transfers a provider's KV cache.
 
 ## One worker, several relationships
 

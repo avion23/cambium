@@ -83,7 +83,7 @@ Tool calls use the worktree as cwd (with shell/git permissions from
 ``init.permissions``); file-tool paths may be absolute anywhere on the system
 and relative paths resolve against cwd. They emit ``tool_event`` messages and persist
 ``checkpoint`` state under ``$CAMBIUM_SESSION_ID/.cambium/checkpoints/``.
-Every router call also emits one redacted ``usage_event`` (implementation
+Every router call also emits one ``usage_event`` (implementation
 plan step 3): provider/model/turn, token fields, estimated cost, latency,
 Retry-After, request-rate status, account-quota owner, stable prompt-prefix
 bytes, provider-reported cache-hit, and failure reason; fields the provider
@@ -267,9 +267,7 @@ _RESPONSE_CHUNK_WORST_CASE_BYTES = MAX_RESPONSE_CHUNK_BYTES - 3
 MAX_RESPONSE_CHUNKS = (
     MAX_RESPONSE_TOTAL_BYTES + _RESPONSE_CHUNK_WORST_CASE_BYTES - 1
 ) // _RESPONSE_CHUNK_WORST_CASE_BYTES
-# Redaction replaces matched text with a configurable replacement. Keep a
-# separate durable-output budget so safe redaction may expand an in-cap raw
-# response without reapplying the raw provider ingress cap.
+# Budget for durably published response bytes per generation.
 MAX_RESPONSE_DURABLE_TOTAL_BYTES = MAX_RESPONSE_TOTAL_BYTES * 4
 MAX_RESPONSE_DURABLE_CHUNKS = (
     MAX_RESPONSE_DURABLE_TOTAL_BYTES + _RESPONSE_CHUNK_WORST_CASE_BYTES - 1
@@ -2093,8 +2091,7 @@ def _split_response_chunks(
 ) -> tuple[str, ...]:
     """Split one finish response into UTF-8-safe, bounded wire chunks.
 
-    ``total_limit`` defaults to the provider ingress cap. Callers that process
-    redacted output may provide a larger explicit durable-output budget. No
+    ``total_limit`` defaults to the provider ingress cap. No
     chunk can exceed ``MAX_RESPONSE_CHUNK_BYTES`` when encoded as UTF-8. The
     returned chunks concatenate byte-for-byte to the original response.
     """
@@ -7378,7 +7375,7 @@ async def _bound_context_continuation(
     # Publish only after durable checkpoint creation. Prior summary bytes
     # are shared verbatim; the raw tail disappears from the active prompt.
     # Continue with the live raw trunk held in memory. The checkpoint object
-    # and its cache descriptor remain the validated, redacted persisted view.
+    # and its cache descriptor remain the validated persisted view.
     base_messages = tuple(copy.deepcopy(new_trunk))
     context_continuation = []
     current_epoch_checkpoint = checkpoint
@@ -7954,9 +7951,9 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 config, config.summary_trunk_ref, expect_task_id=False
             )
             # Semantic summaries are provider-neutral context.  The loader
-            # returns the persisted checkpoint projection, so a redacted
-            # checkpoint can safely contribute its already-redacted summary
-            # entries.  Exact cache-compatible forks remain rejected above.
+            # returns the persisted checkpoint, so a fitted (non-exact)
+            # checkpoint can still contribute its summary entries.  Exact
+            # cache-compatible forks remain rejected above.
             summaries = semantic_summary_messages(semantic_checkpoint.full_messages)
             semantic_prompt = _build_agent_prompt(
                 config.task,
@@ -8030,8 +8027,8 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
         model_identity=model_identity,
     )
     if turn_checkpoint_resumed and compaction_deferred:
-        # Turn checkpoints do not carry an exact cache descriptor or a redaction
-        # flag. Never relabel their persisted text as an unredacted exact fork.
+        # Turn checkpoints do not carry an exact cache descriptor. Never
+        # relabel their persisted text as an exact fork.
         inherited_redacted = True
     try:
         # ``max_turns`` is a hard provider-call limit unless zero requests
@@ -9485,7 +9482,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         )
                     if batch_checkpoint is not None:
                         # The checkpoint event records whether persistence
-                        # redacted the content; exact fork/cache paths keep
+                        # had to fit the content; exact fork/cache paths keep
                         # rejecting that flag independently.
                         if writer is not None and not batch_checkpoint_was_emitted:
                             await _emit_context_checkpoint(

@@ -150,7 +150,7 @@ Keeping them separate means a completed short task does not fail merely because
 an unnecessary summary provider is unavailable. Both a one-call finish and a
 blocking exact child can retain useful history without a single summary call.
 
-Each summary validation rejection emits a bounded, redacted `summary_contract_failure:`
+Each summary validation rejection emits a bounded `summary_contract_failure:`
 log before retry or deferral, without raw summary bodies or parser exception details.
 Reports count these separately from invalid actions and transport failures. Served
 but rejected responses retain successful usage accounting and budget charges.
@@ -339,22 +339,23 @@ context. Delegation defaults and provider placement belong to
 belong to [subagents](subagents.md). Exact values are in the
 [context-branch reference](../reference/context-branches.md).
 
-An exact fork requires compatible request identity and an unredacted checkpoint;
-that proves only semantic compatibility, not a provider cache hit. A redacted
-checkpoint is never an exact fork. Semantic reuse exports only validated summary
-entries from the persisted checkpoint, so already-redacted summaries may be
-reused under a fresh provider head. Semantic context is provider-neutral: it
-does not carry cache identity or claim a provider-cache hit, and it never sends
-unredacted checkpoint material. For an explicit semantic child, the resolved
+An exact fork requires compatible request identity and a checkpoint whose
+persisted messages equal the bytes sent to the provider; that proves only
+semantic compatibility, not a provider cache hit. A checkpoint in which an
+oversized message had to be fitted to the checkpoint caps is stored with
+`cache_key.redacted=true` (historical field name) and is never an exact fork.
+Semantic reuse exports only validated summary entries from the persisted
+checkpoint under a fresh provider head. Semantic context is provider-neutral:
+it does not carry cache identity or claim a provider-cache hit. For an explicit semantic child, the resolved
 required mode crosses the supervisor-worker boundary and the worker fails before
 its first provider call if that persisted checkpoint cannot be loaded exactly.
 Undeclared automatic compatibility may still report `context_fork_skipped` and
 continue fresh. Semantic/fresh forks do not transfer KV cache state.
 
-Semantic reuse can carry validated, redacted `verbatim_evidence`. Those items
+Semantic reuse can carry validated `verbatim_evidence`. Those items
 remain semantic payload and never make the fork exact or cache-compatible.
 
-A same-task epoch resume may continue from the checkpoint's already-redacted
+A same-task epoch resume may continue from a fitted (non-exact) checkpoint's
 messages. It does not restore that checkpoint's provider cache lineage and
 resets the prompt-accounting baseline; when supported, it starts a fresh cache
 identity. This is semantic continuation, not exact prefix reuse.

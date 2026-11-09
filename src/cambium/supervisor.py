@@ -13,15 +13,12 @@ successful worker must merge. There is no pre-merge gate.
 
 Every event is persisted to ``<session_dir>/.cambium/events.db`` through the
 canonical ``cambium.store.EventStore`` (readable via ``read_events``).
-Redaction is session-scoped: one ``cambium.redact.Redactor`` built from every
-worker-forwardable declared secret value redacts the complete event record
-before the store, the non-critical queue, and event observers.
+Event records are stored and observed as emitted; nothing is masked.
 
-Workers additionally emit one redacted ``usage_event`` per provider call
+Workers additionally emit one ``usage_event`` per provider call
 (implementation plan step 3); the supervisor validates the field allowlist
 (``_invalid_usage_event_fields``) and persists the record through the same
-EventStore path, so provider usage/quota evidence is durable without ever
-exposing credentials.
+EventStore path, so provider usage/quota evidence is durable.
 
 ``run_plan`` drives a multi-task plan and returns a ``PlanResult``;
 ``run_session`` is a one-task adapter that keeps the historical
@@ -36,7 +33,7 @@ session task tree — ``tasktree.build_tree`` over the accumulated tasks list,
 root = the single plan root. A duplicate, cyclic, multi-parent, over-depth,
 or over-width revision is durably rejected with a ``child_rejected`` event
 (reason + spawn nothing); a valid revision is durably recorded as
-``child_admitted`` through the existing EventStore path (redacted) and then
+``child_admitted`` through the existing EventStore path and then
 spawned as a new session task through the same ``supervise_task`` machinery,
 with context limited to its own spec plus the parent's strict-key envelope
 (the ``tasktree.upward_result`` key set). The child's upward envelope uses
@@ -195,8 +192,7 @@ DURABLE_EVENT_TIMEOUT_S = 5.0
 # session guard limits accepted chunk volume without constraining a single
 # answer below that cap. Every chunk is critical in the event store.
 MAX_RESPONSE_SESSION_BYTES = MAX_RESPONSE_TOTAL_BYTES * 16
-# Redaction can expand text, so the durable session guard uses the same
-# expansion allowance as the per-generation durable-output budget.
+# Session-wide guard on durably published response bytes.
 MAX_RESPONSE_DURABLE_SESSION_BYTES = MAX_RESPONSE_SESSION_BYTES * 4
 
 # Index status pairs that porcelain v1 reports for unmerged (conflicted) paths.
@@ -3532,7 +3528,7 @@ class _GenerationState:
     response_expected_count: int | None = None
     response_expected_bytes: int | None = None
     # Durable chunks are kept separately from the validated raw wire chunks.
-    # The raw buffer is redacted as one response when its final marker arrives;
+    # The raw buffer is published as one response when its final marker arrives;
     # only the resulting bounded chunks cross the event/observer boundary.
     response_durable_chunks: dict[int, tuple[str, bool]] = dataclass_field(default_factory=dict)
     response_durable_next_index: int = 0
@@ -3688,10 +3684,10 @@ class _Runtime:
 
     @property
     def last_envelope(self) -> dict[str, Any] | None:
-        """The terminal correlated worker envelope, redacted before retention.
+        """The terminal correlated worker envelope.
 
         Retained from ``_GenOutcome.envelope`` until after shutdown so the
-        session result can reuse its sanitized commits/files/diff/summary
+        session result can reuse its commits/files/diff/summary
         while the supervisor verdict stays authoritative.
         """
         return self._last_envelope
@@ -9054,9 +9050,8 @@ class _Runtime:
 
     async def _handle_generation_eof(self, state: _GenerationState) -> None:
         # A worker can crash or be cancelled after sending a valid prefix but
-        # before its final marker/result. Flush that prefix only after applying
-        # whole-response redaction; replay then exposes safe text with
-        # ``complete=False`` rather than leaking raw buffered content.
+        # before its final marker/result. Flush that prefix so replay exposes
+        # it with ``complete=False``.
         if getattr(state, "response_next_index", 0) > 0 and not getattr(
             state, "response_flushed", False
         ):
@@ -9247,11 +9242,8 @@ class _Runtime:
     ) -> bool:
         """Validate and buffer one contiguous finish-response chunk.
 
-        Raw chunks stay inside the supervisor until the final marker arrives.
-        Redacting the assembled response once is required because a registered
-        secret or a contextual credential can cross any individual chunk
-        boundary. Only the redacted, rechunked response is persisted or sent
-        to observers.
+        Chunks stay inside the supervisor until the final marker arrives; the
+        complete response is then persisted and sent to observers.
         """
         _ensure_response_state(state)
         if (
@@ -9329,12 +9321,10 @@ class _Runtime:
         return False
 
     async def _flush_response_chunks(self, state: _GenerationState) -> bool:
-        """Redact and durably publish the validated raw response prefix.
+        """Durably publish the validated response prefix.
 
-        The raw buffer is bounded by ``MAX_RESPONSE_TOTAL_BYTES`` before this
-        helper runs. A complete response is redacted as one string, then split
-        again so no durable or observer frame can contain a secret that was
-        divided across worker chunks. If a critical append fails, the helper
+        The buffer is bounded by ``MAX_RESPONSE_TOTAL_BYTES`` before this
+        helper runs. If a critical append fails, the helper
         stops before a terminal envelope can be accepted; any already durable
         chunks form a safe replay prefix.
         """
@@ -9483,7 +9473,7 @@ class _Runtime:
                         msg[field],
                     )
             # Failed/cancelled results can arrive with only a durable prefix;
-            # flush that prefix through the same whole-response redaction path.
+            # flush that prefix through the same publication path.
             # A succeeded result with a missing final marker is also flushed so
             # replay can recover a safe prefix before the result is rejected.
             if state.response_next_index > 0 and not state.response_flushed:

@@ -9,8 +9,6 @@ fail-closed: only the union of the canonical result boundaries
 fields) is emitted, so provider metadata, wire envelopes, stdout/stderr,
 scratchpads, and reasoning never cross a renderer.
 
-Event records are assumed already redacted by the session boundary
-(``supervisor._Runtime.emit`` redacts before the store and observers).
 This module adds no observability and no dependencies beyond the standard
 library.  JSON output is deterministic: stable key order, compact
 separators, no NaN, and UTF-8 without ASCII escaping.
