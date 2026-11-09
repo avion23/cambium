@@ -6682,8 +6682,7 @@ class _Runtime:
 
         One ``kind="system"`` row per revision, keyed by ``node_id`` = child
         task id; the parent task is recorded in ``meta`` (the schema's
-        ``parent_id`` column is a row id, not a task id). The proposal is
-        redacted through the session redactor before it enters the store. A
+        ``parent_id`` column is a row id, not a task id). A
         store failure raises — the boundary never silently succeeds.
         """
         if self._conversations is None:

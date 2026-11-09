@@ -11,7 +11,7 @@ Session dirs come from positional arguments and/or ``--repo <path>``, which
 globs ``.cambium/sessions/*`` under the repo (the ``session_root`` layout).
 A session with no ``usage_event`` is skipped in marker mode; a session dir
 with no event DB is skipped with a warning to stderr. Usage-event payloads
-are already redacted by the EventStore; this script adds nothing and prints
+are read as stored; this script adds nothing and prints
 only the aggregated fields above, never a raw payload.
 
 Exit status: 0 even when nothing usable was found (the report says so);

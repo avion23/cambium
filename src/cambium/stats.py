@@ -163,7 +163,7 @@ def _stats_from_accumulator(acc: _UsageAccumulator) -> UsageStats:
 def usage_stats_from_events(events: Sequence[Mapping[str, Any]]) -> UsageStats | None:
     """Aggregate the usage_event records of one session's event log.
 
-    ``events`` is the already-redacted record sequence produced by
+    ``events`` is the record sequence produced by
     ``cambium.supervisor.read_events``; input order is authoritative for the
     last model/provider selection. None when no usage_event record exists.
     """
@@ -207,7 +207,7 @@ class UsageBreakdown:
 def usage_breakdown_from_events(events: Sequence[Mapping[str, Any]]) -> UsageBreakdown | None:
     """Aggregate usage_event records grouped by task and by provider in one pass.
 
-    ``events`` is the already-redacted record sequence produced by
+    ``events`` is the record sequence produced by
     ``cambium.supervisor.read_events``; input order is authoritative for
     group ordering (first-appearance order). Each group's ``UsageStats``
     aggregates only the rows that share that task_id (record ``task_id``

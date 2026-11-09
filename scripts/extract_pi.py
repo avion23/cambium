@@ -141,7 +141,8 @@ KNOWN_TOKEN_RE = re.compile(
 LONG_ALNUM_RE = re.compile(r"\b[A-Za-z0-9]{60,}\b")
 LONG_TOKEN_RE = re.compile(r"\b[A-Za-z0-9_-]{40,}\b")
 CREDENTIAL_ASSIGNMENT_RE = re.compile(
-    r"(?i)(?<!\w)(?:api[_-]?key|access[_-]?token|refresh[_-]?token|"
+    r"(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_-])*(?:api[_-]?key|key|token|"
+    r"access[_-]?token|refresh[_-]?token|"
     r"id[_-]?token|auth(?:orization)?|bearer|password|passwd|pwd|secret(?:[_-]?key)?|"
     r"private[_-]?key|client[_-]?secret|cookie|session[_-]?id|credential|username|"
     r"email)\s*[:=]\s*(?!\[REDACTED[^\]]*\]|<redacted:base64>)"

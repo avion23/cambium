@@ -3381,8 +3381,6 @@ def _fit_checkpoint_message(message: dict[str, Any]) -> dict[str, Any]:
             decoded = None
         if isinstance(decoded, dict):
             action = decoded
-            if action.get("type") == "tool_call" or "calls" in action or "name" in action:
-                limit = min(limit, MAX_ACTION_CONTENT_BYTES)
     if len(content.encode("utf-8")) <= limit:
         return _context_message(message, "projected message")
     # Existing live observation caps append this marker outside their source

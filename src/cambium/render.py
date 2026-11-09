@@ -698,7 +698,7 @@ _EVENT_FORMATTERS: dict[str, _EventFormatter] = {
 
 
 def render_event_line(event: Mapping[str, Any], *, stream: Any = None) -> str:
-    """Render one redacted event record as one concise human-readable line.
+    """Render one event record as one concise human-readable line.
 
     The line keeps the ``{seq:>6} {kind:>16} {task}  {body}`` prefix shape,
     with ``seq`` and ``task`` omitted when absent. Envelope ``kind`` and
@@ -848,7 +848,7 @@ def render_tokens_per_s(events: Any) -> str:
 def render_active_workers(events: Any) -> str:
     """Render the count of concurrently-active worker processes.
 
-    ``events`` is a sequence of already-redacted event records (mappings with
+    ``events`` is a sequence of event records (mappings with
     at least ``kind`` and ``payload`` keys).  A running count starts at 0 and
     is clamped at 0 (never negative).  Each ``spawned`` event increments the
     count by one: it announces that a worker process was launched.  A
@@ -876,7 +876,7 @@ def render_active_workers(events: Any) -> str:
 def render_live_status_line(events: Any) -> str:
     """Render the tokens/s and active-worker counts as one live line.
 
-    ``events`` is a sequence of already-redacted event records (see
+    ``events`` is a sequence of event records (see
     ``render_tokens_per_s``).  The non-empty parts from
     ``render_tokens_per_s`` and ``render_active_workers`` are joined with
     ``" · "`` and prefixed with ``"live: "``.  Returns ``""`` when both parts
@@ -891,7 +891,7 @@ def render_live_status_line(events: Any) -> str:
 def render_status_bar(events: Any, *, session_label: str) -> str:
     """Render one live status bar line justified to the terminal width.
 
-    ``events`` is a sequence of already-redacted event records.  LEFT is
+    ``events`` is a sequence of event records.  LEFT is
     ``session=<label>``, ``render_elapsed(events)`` and the latest event
     ``task_id``; RIGHT is ``render_tokens_per_s(events)``, the aggregate
     ``in``/``out``/``cached`` token counts plus ``cost`` from the same

@@ -1233,7 +1233,7 @@ class Transcript:
     ) -> None:
         """Append one bounded durable response frame to normal timeline history.
 
-        Durable response chunks are already redacted and split by the
+        Durable response chunks are already split by the
         supervisor.  Keep their frame boundaries instead of joining them into
         the 16 KiB transient stream tail; the transcript deque still bounds
         total retained memory.
