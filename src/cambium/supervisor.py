@@ -1547,9 +1547,6 @@ class SliceResult:
     timeout_phase: str | None = None  # ready | wall | heartbeat | pong | stdin | terminal
 
 
-_TIMEOUT_PHASES = ("ready", "wall", "heartbeat", "pong", "stdin", "terminal")
-
-
 def _status_line_is_fence(line: str) -> bool:
     """Whether a porcelain status line only touches the supervisor's fence dir
     or an incidental cache/build artifact of the agent's tool use."""
@@ -3470,7 +3467,6 @@ class _GenOutcome:
     reuse_ready: bool = False
     # Dynamic admission: the child task ids admitted at this generation's
     # terminal envelope, in deterministic order (Cache-first step 2/§5.3).
-    admitted_children: tuple[str, ...] = ()
     # Proposals observed by this generation. They are not admitted while the
     # worker's success verdict is still provisional: _supervise admits them
     # only after the supervisor's integrity/merge verdict (or, for a suspended
@@ -7116,60 +7112,6 @@ class _Runtime:
                 )
             except (ConversationStoreError, RuntimeError) as exc:
                 raise ConversationAppendError("conversation store append failed") from exc
-
-    def replay_raw_record(self, task_id: str) -> dict[str, Any]:
-        """Return a read-only recovery bundle from rows and immutable checkpoints.
-
-        Conversation rows remain the append-only raw record.  The checkpoint
-        files are loaded separately as immutable replay anchors, so a caller can
-        verify both sources without changing the active prompt projection.
-        """
-        if self._conversations is None:
-            return {"node_id": task_id, "rows": [], "checkpoint_files": []}
-        rows = self._conversations.history(task_id)
-        checkpoint_refs: dict[str, Any] = {}
-        for row in rows:
-            meta = row.get("meta")
-            checkpoint_ref = meta.get("checkpoint_ref") if isinstance(meta, dict) else None
-            if not isinstance(checkpoint_ref, str) or not checkpoint_ref:
-                continue
-            checkpoint_refs.setdefault(checkpoint_ref, meta.get("epoch"))
-
-        checkpoint_dir = (
-            self._session_dir.resolve() / ".cambium" / "checkpoints" / _safe_task_id(task_id)
-        )
-        try:
-            checkpoint_paths = sorted(checkpoint_dir.iterdir(), key=lambda path: path.name)
-        except FileNotFoundError:
-            checkpoint_paths = []
-        for checkpoint_path in checkpoint_paths:
-            if checkpoint_path.is_symlink() or not checkpoint_path.is_file():
-                continue
-            checkpoint_ref = f"{_safe_task_id(task_id)}/{checkpoint_path.name}"
-            try:
-                _task_component, checkpoint_epoch, _pre, _persisted = (
-                    _validate_checkpoint_ref_shape(checkpoint_ref)
-                )
-            except ValueError:
-                continue
-            checkpoint_refs.setdefault(checkpoint_ref, checkpoint_epoch)
-
-        checkpoint_files: list[dict[str, Any]] = []
-        for checkpoint_ref, epoch in checkpoint_refs.items():
-            loaded = _load_epoch_checkpoint_messages(self._session_dir, task_id, checkpoint_ref)
-            checkpoint_files.append(
-                {
-                    "checkpoint_ref": checkpoint_ref,
-                    "epoch": epoch,
-                    "provider_messages": [dict(m) for m in loaded["provider_messages"]],
-                    "continuation_suffix": [dict(m) for m in loaded["continuation_suffix"]],
-                }
-            )
-        return {
-            "node_id": task_id,
-            "rows": rows,
-            "checkpoint_files": checkpoint_files,
-        }
 
     def _capture_child_result(
         self,

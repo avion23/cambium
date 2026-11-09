@@ -162,12 +162,6 @@ class CacheCapability:
             return 0
         return math.ceil(tokens / self.cache_granularity_tokens) * self.cache_granularity_tokens
 
-    def supports_prefix(self, tokens: int) -> bool:
-        """Return whether a prefix is large enough for provider caching."""
-        if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 0:
-            raise ValueError("cache token count must be a non-negative integer")
-        return tokens >= self.minimum_cacheable_tokens
-
     def cost(self, tokens: int, *, write: bool = False) -> float:
         """Return the tariff for *tokens* cache tokens."""
         rounded = self.cacheable_tokens(tokens)

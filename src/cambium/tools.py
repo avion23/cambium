@@ -32,7 +32,6 @@ from .schemas import TOOL_SCHEMAS, validate_tool_call
 from .tasktree import TaskKind
 from .terminal import sanitize_terminal_text
 
-MAX_READ_BYTES = 100 * 1024
 MAX_EDIT_BYTES = 2 * 1024 * 1024
 MAX_READ_LINES = 2_000
 MAX_OUTPUT_BYTES = 64 * 1024
@@ -1292,86 +1291,6 @@ async def _emit_read_batch_event(
         await emitted
 
 
-async def run_read_batch(
-    calls: Sequence[dict[str, Any]], ctx: ToolContext
-) -> tuple[ToolResult, ...]:
-    """Validate and execute a batch of reads in one ``read_batch`` call.
-
-    Validation covers the complete input before any file is opened. Relative
-    paths use the worker cwd and absolute paths are allowed. Eligible reads run
-    concurrently within a bounded limit, while results and completion events
-    retain input order.
-    """
-    batch = tuple(calls)
-    batch_size = len(batch)
-    if batch_size == 0:
-        return ()
-
-    schema = next(
-        (candidate for candidate in TOOL_SCHEMAS if candidate.get("name") == "read_batch"),
-        None,
-    )
-    if schema is None:
-        return _batch_failure_results(
-            batch_size, "read_batch batch rejected atomically: read_batch schema is unavailable"
-        )
-
-    offered_tools = ctx.init.get("tools") if isinstance(ctx.init, Mapping) else None
-    read_offered = (
-        isinstance(offered_tools, Sequence)
-        and not isinstance(offered_tools, str | bytes | bytearray)
-        and "read_batch" in offered_tools
-    )
-
-    preflight_errors: list[str] = list(_read_batch_limit_errors(batch_size))
-    if not read_offered:
-        preflight_errors.append("read_batch is not offered in init.tools")
-    for batch_index, call in enumerate(batch):
-        if not isinstance(call, dict):
-            preflight_errors.append(
-                f"batch_index {batch_index}: validation failed: tool call must be an object"
-            )
-            continue
-        arguments = _read_batch_arguments(call)
-        if not isinstance(arguments, dict):
-            preflight_errors.append(
-                f"batch_index {batch_index}: validation failed: arguments must be an object"
-            )
-            continue
-        raw_path = arguments.get("path")
-        schema_arguments: dict[str, Any] = {"paths": [raw_path]}
-        for key in ("offset", "limit"):
-            if key in arguments:
-                schema_arguments[key] = arguments[key]
-        errors = validate_tool_call(schema, schema_arguments)
-        preflight_errors.extend(f"batch_index {batch_index}: {error}" for error in errors)
-    if preflight_errors:
-        reason = "read_batch batch rejected atomically: " + "\n".join(preflight_errors)
-        return _batch_failure_results(batch_size, reason)
-
-    semaphore = asyncio.Semaphore(BATCH_READ_MAX_CONCURRENCY)
-
-    async def _bounded_read(args: dict[str, Any]) -> ToolResult:
-        async with semaphore:
-            return await _run_read_result(args, ctx)
-
-    tasks = [asyncio.create_task(_bounded_read(_read_batch_arguments(call))) for call in batch]
-    gathered = await asyncio.gather(*tasks, return_exceptions=True)
-    results: list[ToolResult] = []
-    for gathered_result in gathered:
-        if isinstance(gathered_result, asyncio.CancelledError):
-            raise gathered_result
-        if isinstance(gathered_result, Exception):
-            results.append(ToolResult(ok=False, error=f"read_batch failed: {gathered_result}"))
-        else:
-            results.append(cast(ToolResult, gathered_result))
-
-    ordered_results = tuple(results)
-    for batch_index, result in enumerate(ordered_results):
-        await _emit_read_batch_event(ctx, batch_index, batch_size, result)
-    return ordered_results
-
-
 async def run_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     """Validate and execute one named worker tool."""
     started_ns = time.monotonic_ns()
@@ -1434,7 +1353,6 @@ __all__ = [
     "BATCH_READ_MAX_CONCURRENCY",
     "LINT_FEEDBACK_MAX_BYTES",
     "MAX_OUTPUT_BYTES",
-    "MAX_READ_BYTES",
     "MAX_READ_LINES",
     "OWN_SESSION_READ_ERROR",
     "READ_BATCH_MAX_BYTES_PER_FILE",
@@ -1450,7 +1368,6 @@ __all__ = [
     "is_parallel_shell_call",
     "is_parallel_shell_check",
     "is_parallel_shell_command",
-    "run_read_batch",
     "run_shell_batch",
     "run_tool",
 ]

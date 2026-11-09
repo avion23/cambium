@@ -1029,28 +1029,6 @@ def root_result_from_wire(
     )
 
 
-def root_result_from_child(
-    child: Mapping[str, Any],
-    session_dir: Path | str,
-    *,
-    session_id: str,
-    started_at: float | None = None,
-    ended_at: float | None = None,
-    failure_reason: str | None = None,
-) -> Result:
-    """Finalize a root result from an already restricted child mapping."""
-    if not isinstance(child, Mapping):
-        raise TypeError("child result must be a mapping")
-    return _root_from_child(
-        child,
-        session_dir=session_dir,
-        session_id=session_id,
-        started_at=started_at,
-        ended_at=ended_at,
-        failure_reason=failure_reason,
-    )
-
-
 def result_to_dict(result: Result) -> dict[str, Any]:
     """Serialize only a canonical :class:`Result` to its exact root keys."""
     if not isinstance(result, Result):
@@ -1164,7 +1142,6 @@ __all__ = [
     "ROOT_RESULT_KEYS",
     "Result",
     "result_to_dict",
-    "root_result_from_child",
     "root_result_from_wire",
     "status_from_wire",
     "wire_to_child_result",

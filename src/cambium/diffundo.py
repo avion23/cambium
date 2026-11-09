@@ -949,11 +949,6 @@ class ProviderError(DiffundoError):
         return bool(_REAL_DEATH_TRANSPORT_RE.search(self.message))
 
 
-def is_real_death(error: BaseException | None) -> bool:
-    """Return the narrow endpoint-death verdict for a provider failure."""
-    return isinstance(error, ProviderError) and error.is_real_death
-
-
 class CostBudgetExceeded(DiffundoError):
     """The winning response exceeded the per-call ``budget_usd``."""
 

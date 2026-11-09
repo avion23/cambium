@@ -966,7 +966,7 @@ def _run_module_test(args: argparse.Namespace) -> int:
     try:
         module_conformance = importlib.import_module("cambium.module_conformance")
     except ModuleNotFoundError as exc:
-        if exc.name in {"pytest", "tree_sitter", "tree_sitter_python"}:
+        if exc.name == "pytest":
             missing = exc.name.replace("_", "-")
             print(
                 f"cambium module-test: {missing} is not installed; run `pip install cambium[test]`",

@@ -166,7 +166,6 @@ from cambium.ipc import (
 from cambium.jsonutil import reject_duplicate_keys, reject_json_constant
 from cambium.lint_diag import LintDiag
 from cambium.prompts import FINISH_ACTION_EXAMPLE, coding_prompt, validate_policy
-from cambium.prompts import SUMMARY_PROTOCOL_LINES as _SUMMARY_PROTOCOL_LINES
 from cambium.provider_config import AuthMode, load_providers
 from cambium.schemas import (
     FINISH_ACTION_SCHEMA,
@@ -206,8 +205,6 @@ from cambium.tools import (
     run_shell_batch,
     run_tool,
 )
-
-SUMMARY_PROTOCOL_LINES = _SUMMARY_PROTOCOL_LINES
 
 PROTO = 1
 HEARTBEAT_INTERVAL_S = 1.0

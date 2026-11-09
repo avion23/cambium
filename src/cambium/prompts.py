@@ -10,12 +10,6 @@ from pathlib import Path
 
 from .summary_trunk import (
     SUMMARY_FINDING_PRESERVATION_CONTRACT,
-    SUMMARY_LIST_FIELDS,
-    SUMMARY_MAX_ITEMS,
-    SUMMARY_MAX_VERBATIM_BYTES,
-    SUMMARY_MAX_VERBATIM_ITEM_BYTES,
-    SUMMARY_MAX_VERBATIM_ITEMS,
-    SUMMARY_VERBATIM_FIELD,
 )
 
 PROMPTS_VERSION = 30
@@ -77,25 +71,6 @@ _ACTION_PROTOCOL = (
     "commands. Unless asked, omit tool names, hashes, checkpoint/worktree details, routine paths, "
     "lint/dependency chatter and no-change boilerplate."
 )
-_SUMMARY_PROTOCOL = (
-    "When the final message is <cambium-summary-control>, return only a summary JSON "
-    "object, not an action. Summarize the raw messages after the last "
-    "<cambium-summary-entry> and before the control block. Earlier entries are immutable; "
-    "do not repeat or rewrite them.",
-    'Required: non-empty "objective" and "outcome" strings. Optional short-string lists: '
-    + ", ".join(field for field in SUMMARY_LIST_FIELDS if field != SUMMARY_VERBATIM_FIELD)
-    + ". No other fields except optional verbatim_evidence. The harness supplies identity, "
-    "sequence, and source metadata. Do not put summary tags inside values. Limit ordinary "
-    f"lists to {SUMMARY_MAX_ITEMS} items. verbatim_evidence is limited to "
-    f"{SUMMARY_MAX_VERBATIM_ITEMS} exact snippets, {SUMMARY_MAX_VERBATIM_ITEM_BYTES} UTF-8 bytes "
-    f"each and {SUMMARY_MAX_VERBATIM_BYTES} bytes total; each item must be copied byte-for-byte "
-    "from one new raw "
-    "message. Omit it when unsure and never invent or truncate an item.",
-)
-SUMMARY_PROTOCOL_LINES = (*_SUMMARY_PROTOCOL, SUMMARY_POLICY)
-SEMANTIC_SUMMARIZER = "\n".join(SUMMARY_PROTOCOL_LINES)
-
-
 def validate_policy(value: object) -> dict[str, str]:
     """Validate one complete text artifact at the configuration boundary."""
     if not isinstance(value, Mapping) or set(value) != {"coding", "summary"}:
@@ -172,8 +147,6 @@ __all__ = [
     "CODING_POLICY",
     "SUMMARY_POLICY",
     "PROMPTS_VERSION",
-    "SEMANTIC_SUMMARIZER",
-    "SUMMARY_PROTOCOL_LINES",
     "coding_prompt",
     "load_policy",
     "prompt_path",

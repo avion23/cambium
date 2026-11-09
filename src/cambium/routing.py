@@ -3,7 +3,7 @@
 Balances (model, provider) selection *before* the model filter partitions the
 provider pool. Tasks that declare ``model_candidates`` (instead of a pinned
 ``fanout_config.model``) are resolved at admission from a usage-debt ledger:
-``select_primary`` picks the provider serving a candidate model with the
+``select_lane`` picks the provider serving a candidate model with the
 lowest normalized utilization (tokens consumed / window allowance), so
 provider subscriptions deplete at similar rates while every task stays bound
 to its assigned provider (prompt-prefix caching preserved).
@@ -45,7 +45,7 @@ provider that cannot fit its context; unknown requirement keys raise
 ``ValueError`` so a task never silently downgrades) and then ranks the
 eligible providers with the pure lexicographic quality objective in
 ``cambium.selection``. Without ``requirements``,
-``select_primary``/``select_lane`` keep their exact pre-H2 behavior and use
+``select_lane`` keeps its exact pre-H2 behavior and uses
 normalized utilization for admission balancing, not provider quality.
 """
 
@@ -828,54 +828,6 @@ def _assignment_tier(providers: Sequence[Any], provider_name: str, pinned_tier: 
     raise ValueError(f"assigned provider {provider_name!r} not found among candidates")
 
 
-def select_primary(
-    providers: Sequence[Any],
-    candidates: Sequence[str],
-    debt: Mapping[str, ProviderDebt] | None = None,
-) -> tuple[str, str]:
-    """Max-min admission pick: the provider serving a candidate model with the
-    lowest normalized utilization (tokens consumed / window allowance) wins.
-
-    Only enabled providers whose ``model`` is one of ``candidates`` are
-    considered; the returned ``(provider_name, model)`` binds the task to the
-    chosen provider. Ties break by fewer requests, then config order. Raises
-    ``ValueError`` when no enabled provider serves a candidate model.
-    """
-    candidates = tuple(candidates)
-    if not candidates:
-        raise ValueError("model_candidates must be a non-empty list of model ids")
-    serving: list[tuple[int, Any]] = []
-    model_matches: list[Any] = []
-    for index, provider in enumerate(providers):
-        model = getattr(provider, "model", "")
-        if not (isinstance(model, str) and model in candidates):
-            continue
-        model_matches.append(provider)
-        if _provider_exclusion_reason(provider, debt) is not None:
-            continue
-        if not (_retry_at((debt or {}).get(provider.name)) or 0) > time.time():
-            serving.append((index, provider))
-    if not serving:
-        exclusions = [
-            f"{provider.name}: {reason}"
-            for provider in model_matches
-            if (reason := _provider_exclusion_reason(provider, debt)) is not None
-        ]
-        details = "; excluded " + ", ".join(exclusions) if exclusions else ""
-        raise ValueError(
-            f"model_candidates {list(candidates)!r} match no eligible configured provider{details}"
-        )
-
-    def rank(item: tuple[int, Any]) -> tuple[float, int, int]:
-        index, provider = item
-        current = debt.get(provider.name) if debt is not None else None
-        requests = current.requests if current is not None else 0
-        return (_normalized_utilization(provider, debt), requests, index)
-
-    _, winner = min(serving, key=rank)
-    return winner.name, winner.model
-
-
 @dataclass
 class LaneState:
     """Per-provider admission state with separate rate and concurrency.
@@ -1111,8 +1063,8 @@ def select_lane(
 ) -> tuple[str, str]:
     """Max-min admission pick over per-provider lanes (H1).
 
-    Like :func:`select_primary`, but a provider is skipped unless its lane has
-    both a request token and an in-flight slot. New-style lanes use
+    Pick the least-utilized provider serving a candidate model; a provider is
+    skipped unless its lane has both a request token and an in-flight slot. New-style lanes use
     ``requests_per_minute`` only for the request-token bucket and
     ``max_in_flight`` only for concurrent capacity. Legacy lanes retain the
     old rpm-derived cap. Remaining providers rank by (normalized utilization,
@@ -1427,7 +1379,6 @@ __all__ = [
     "provider_satisfies_request",
     "score_providers",
     "select_lane",
-    "select_primary",
     "resolve_assignment",
     "validate_requirements",
 ]
