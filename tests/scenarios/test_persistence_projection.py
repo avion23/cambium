@@ -217,9 +217,7 @@ def test_repeat_warning_roundtrips_as_control_without_exempting_prose(
     assert (persisted[3]["content"] != near_match["content"]) is derived_fragment
     assert ("***" in persisted[3]["content"]) is derived_fragment
 
-    detector = worker._ProgressDetector(
-        worker.MAX_NO_PROGRESS_ACTIONS, worker.DEFAULT_PROGRESS_WINDOW
-    )
+    detector = worker._ProgressDetector(worker.DEFAULT_PROGRESS_WINDOW)
     detector.restore(persisted[:1])
     assert detector._repeat_warning_sent
     detector.restore(

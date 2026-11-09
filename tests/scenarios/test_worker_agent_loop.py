@@ -251,8 +251,8 @@ def test_completed_read_windows_ignore_requested_limit_in_live_loop(tmp_path, am
     actions.append('{"type":"finish","summary":"done","objective_met":true}')
     router, writer = _ScriptedRouter(actions), _FakeWriter()
     result = asyncio.run(_drive_loop(_agent_config(worktree), worktree, router, writer))
-    assert result["status"] == "failed" and result["no_progress_actions"] == 2
-    assert sum(m.get("type") == "tool_event" for m in writer.messages()) == 3
+    assert result["status"] == "succeeded"
+    assert sum(m.get("type") == "tool_event" for m in writer.messages()) == 5
     assert any(m["content"] == worker.REPEATED_EVIDENCE_DIRECTIVE
                for prompt in router.prompts for m in prompt["messages"])
 

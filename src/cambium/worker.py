@@ -223,7 +223,6 @@ INIT_TIMEOUT_S = 30.0
 IDLE_TIMEOUT_S = 300.0
 # Consecutive non-novel actions (valid plans, tool calls, and
 # invalid/unparseable actions) before the agent loop fails fast.
-MAX_NO_PROGRESS_ACTIONS = 2
 # Invalid provider output is a separate bound from content-based stall
 # detection: changing malformed text must not reset this counter.
 MAX_CONSECUTIVE_INVALID_ACTIONS = 3
@@ -1417,19 +1416,11 @@ def _positive_int(
     return value
 
 
-def _progress_limits(values: Mapping[str, Any], source: str) -> tuple[int, int]:
-    """Parse the no-progress threshold and its recent-action window."""
-    max_no_progress_actions = _positive_int(
-        values.get("max_no_progress_actions"),
-        f"{source} max_no_progress_actions",
-        MAX_NO_PROGRESS_ACTIONS,
+def _progress_window(values: Mapping[str, Any], source: str) -> int:
+    """Parse the recent-action window used to recognize repeated evidence."""
+    return _positive_int(
+        values.get("progress_window"), f"{source} progress_window", DEFAULT_PROGRESS_WINDOW
     )
-    progress_window = _positive_int(
-        values.get("progress_window"),
-        f"{source} progress_window",
-        max(DEFAULT_PROGRESS_WINDOW, max_no_progress_actions + 1),
-    )
-    return max_no_progress_actions, progress_window
 
 
 def _strict_bool(value: Any, name: str) -> bool:
@@ -1577,7 +1568,6 @@ class AgentConfig:
     # Stall detection is based on repeated/empty assistant output rather than
     # whether a turn happened to invoke a tool.  The window is the number of
     # recent action signatures retained for novelty checks.
-    max_no_progress_actions: int = MAX_NO_PROGRESS_ACTIONS
     progress_window: int = 0
     prompt_policy: dict[str, str] | None = None
 
@@ -1597,15 +1587,9 @@ class AgentConfig:
         if threshold_high <= 0:
             raise ValueError("invalid rolling compaction threshold")
         object.__setattr__(self, "rolling_compact_threshold_high", threshold_high)
-        if (
-            isinstance(self.max_no_progress_actions, bool)
-            or not isinstance(self.max_no_progress_actions, int)
-            or self.max_no_progress_actions <= 0
-        ):
-            raise ValueError("invalid no-progress threshold")
         progress_window = self.progress_window
         if progress_window == 0:
-            progress_window = max(DEFAULT_PROGRESS_WINDOW, self.max_no_progress_actions + 1)
+            progress_window = DEFAULT_PROGRESS_WINDOW
         if (
             isinstance(progress_window, bool)
             or not isinstance(progress_window, int)
@@ -1666,7 +1650,7 @@ class AgentConfig:
             MAX_TRANSCRIPT_CHARS,
         )
         rolling_threshold_high = _rolling_compact_threshold(init, max_transcript_chars, "init")
-        max_no_progress_actions, progress_window = _progress_limits(init, "init")
+        progress_window = _progress_window(init, "init")
         budget_window = (
             _budget_window_descriptor(init["budget_window"], "init")
             if "budget_window" in init
@@ -1722,7 +1706,6 @@ class AgentConfig:
             ),
             context_fork=_validate_context_fork(init.get("context_fork")),
             summary_trunk_ref=_validate_summary_trunk_ref(init.get("summary_trunk_ref")),
-            max_no_progress_actions=max_no_progress_actions,
             progress_window=progress_window,
         )
 
@@ -1794,19 +1777,12 @@ def _merge_task_config(
     rolling_threshold_high = _rolling_compact_threshold(
         threshold_values, config.max_transcript_chars, "run_task"
     )
-    max_no_progress_actions = config.max_no_progress_actions
-    if "max_no_progress_actions" not in init:
-        max_no_progress_actions = _positive_int(
-            run.get("max_no_progress_actions"),
-            "run_task max_no_progress_actions",
-            MAX_NO_PROGRESS_ACTIONS,
-        )
     progress_window = config.progress_window
     if "progress_window" not in init:
         progress_window = _positive_int(
             run.get("progress_window"),
             "run_task progress_window",
-            max(DEFAULT_PROGRESS_WINDOW, max_no_progress_actions + 1),
+            DEFAULT_PROGRESS_WINDOW,
         )
     return AgentConfig(
         task_id=config.task_id,
@@ -1845,7 +1821,6 @@ def _merge_task_config(
         context_fork=config.context_fork,
         summary_trunk_ref=summary_trunk_ref,
         resume=resume,
-        max_no_progress_actions=max_no_progress_actions,
         progress_window=progress_window,
     )
 
@@ -1870,7 +1845,7 @@ def _config_from_run(run: dict[str, Any]) -> AgentConfig:
         MAX_TRANSCRIPT_CHARS,
     )
     rolling_threshold_high = _rolling_compact_threshold(run, max_transcript_chars, "run_task")
-    max_no_progress_actions, progress_window = _progress_limits(run, "run_task")
+    progress_window = _progress_window(run, "run_task")
     wall_deadlines = _wall_deadline_pair(run, "run_task")
     return AgentConfig(
         task_id=task_id,
@@ -1917,7 +1892,6 @@ def _config_from_run(run: dict[str, Any]) -> AgentConfig:
         context_fork=_validate_context_fork(run.get("context_fork")),
         summary_trunk_ref=_validate_summary_trunk_ref(run.get("summary_trunk_ref")),
         resume=_validate_resume(run.get("resume")),
-        max_no_progress_actions=max_no_progress_actions,
         progress_window=progress_window,
     )
 
@@ -4165,7 +4139,6 @@ class _ProgressDetector:
     """Detect repeated/empty output without treating tool use as progress."""
 
     __slots__ = (
-        "max_no_progress_actions",
         "progress_window",
         "_progress_history_limit",
         "_recent_signatures",
@@ -4179,10 +4152,9 @@ class _ProgressDetector:
         "no_progress_actions",
     )
 
-    def __init__(self, max_no_progress_actions: int, progress_window: int) -> None:
-        if max_no_progress_actions <= 0 or progress_window <= 0:
+    def __init__(self, progress_window: int) -> None:
+        if progress_window <= 0:
             raise ValueError("progress detector limits must be positive")
-        self.max_no_progress_actions = max_no_progress_actions
         self.progress_window = progress_window
         self._progress_history_limit = (
             MAX_TOOL_CALLS_PER_BATCH * READ_BATCH_MAX_FILES * progress_window
@@ -4563,8 +4535,8 @@ class _ProgressDetector:
         content: str | None = None,
         action: Mapping[str, Any] | None = None,
         tool_results: Sequence[tuple[Mapping[str, Any], bool, str]] | None = None,
-    ) -> bool:
-        """Record one assistant result and return whether the loop is stalled."""
+    ) -> None:
+        """Record one assistant result; repeats feed the repeated-evidence warning."""
         signature = _progress_signature(content, action)
         tool_calls: list[dict[str, Any]] = []
         if isinstance(action, Mapping) and action.get("type") == "tool_call":
@@ -4580,10 +4552,6 @@ class _ProgressDetector:
             novel = bool(signature) and signature not in self._recent_signatures
         self.no_progress_actions = 0 if novel else self.no_progress_actions + 1
         self._recent_signatures.append(signature)
-        return (
-            len(self._recent_signatures) >= self.progress_window
-            and self.no_progress_actions >= self.max_no_progress_actions
-        )
 
     def restore(self, messages: Sequence[Mapping[str, Any]]) -> None:
         """Replay the same ordered result transitions from a checkpoint transcript."""
@@ -7014,25 +6982,8 @@ def _observe_progress(
     content: str | None = None,
     action: Mapping[str, Any] | None = None,
     tool_results: Sequence[tuple[Mapping[str, Any], bool, str]] | None = None,
-) -> bool:
-    return progress_detector.observe(content, action, tool_results)
-
-
-def _no_progress_failure(
-    outcome: dict[str, Any],
-    no_progress_actions: int,
-    turn: int,
-    cumulative_usage: dict[str, int],
-    transcript: list[dict[str, Any]],
-) -> dict[str, Any]:
-    return _loop_result(
-        outcome,
-        "failed",
-        f"agent made no progress: {no_progress_actions} consecutive actions with no novel content",
-        turn,
-        cumulative_usage,
-        transcript,
-    )
+) -> None:
+    progress_detector.observe(content, action, tool_results)
 
 
 @dataclass(frozen=True)
@@ -7045,6 +6996,7 @@ class _CompactionPause:
 @dataclass(frozen=True)
 class _WallPause:
     turn: int
+
 
 
 async def _bound_context_continuation(
@@ -7940,7 +7892,6 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
     lint_diag = LintDiag()
     budget_usd = _fanout_budget_usd(config.fanout_config)
     progress_detector = _ProgressDetector(
-        config.max_no_progress_actions,
         config.progress_window,
     )
     no_progress_actions = 0
@@ -9057,7 +9008,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     finalization_grace_used=finalization_grace_used,
                 )
                 consecutive_invalid_actions += 1
-                stalled = _observe_progress(progress_detector, response_content)
+                _observe_progress(progress_detector, response_content)
                 no_progress_actions = progress_detector.no_progress_actions
                 outcome["no_progress_actions"] = no_progress_actions
                 if writer is not None:
@@ -9102,12 +9053,6 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         cumulative_usage,
                         transcript,
                     )
-                if stalled and not _finalization_due(
-                    turn, finalized, budget_new_tokens, soft_cap, config
-                ):
-                    return _no_progress_failure(
-                        outcome, no_progress_actions, turn, cumulative_usage, transcript
-                    )
                 if config.max_tokens > 0 and budget_new_tokens >= config.max_tokens:
                     paused = await suspended_budget_checkpoint("token_budget", turn)
                     if paused is not None:
@@ -9130,15 +9075,9 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
             # bounded loop and wall/token limits still own termination.
             tool_calls = action["calls"] if action["type"] == "tool_call" else []
             if action["type"] != "tool_call":
-                stalled = _observe_progress(progress_detector, action=action)
+                _observe_progress(progress_detector, action=action)
                 no_progress_actions = progress_detector.no_progress_actions
                 outcome["no_progress_actions"] = no_progress_actions
-                if stalled and not _finalization_due(
-                    turn, finalized, budget_new_tokens, soft_cap, config
-                ):
-                    return _no_progress_failure(
-                        outcome, no_progress_actions, turn, cumulative_usage, transcript
-                    )
             if action["type"] == "finish":
                 if base_messages is None:
                     transcript.append(action_message)
@@ -9301,7 +9240,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             base_messages, context_continuation, transcript
                         )
                     if any(not _is_evidence_read_call(call) for call in tool_calls):
-                        stalled = _observe_progress(
+                        _observe_progress(
                             progress_detector,
                             action=action,
                             tool_results=[
@@ -9315,16 +9254,6 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         )
                         no_progress_actions = progress_detector.no_progress_actions
                         outcome["no_progress_actions"] = no_progress_actions
-                        if stalled and not _finalization_due(
-                            turn, finalized, budget_new_tokens, soft_cap, config
-                        ):
-                            return _no_progress_failure(
-                                outcome,
-                                no_progress_actions,
-                                turn,
-                                cumulative_usage,
-                                transcript,
-                            )
                     (
                         base_messages,
                         context_continuation,
@@ -9623,17 +9552,13 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     transcript = _sync_context_transcript(
                         base_messages, context_continuation, transcript
                     )
-                tool_stall_pending = False
-                stalled = _observe_progress(
+                _observe_progress(
                     progress_detector,
                     action=action,
                     tool_results=progress_tool_results,
                 )
                 no_progress_actions = progress_detector.no_progress_actions
                 outcome["no_progress_actions"] = no_progress_actions
-                tool_stall_pending = stalled and not _finalization_due(
-                    turn, finalized, budget_new_tokens, soft_cap, config
-                )
                 base_messages, context_continuation, transcript = await _maybe_restore_turn_context(
                     turn_checkpoint_resumed=turn_checkpoint_resumed,
                     compaction_deferred=compaction_deferred,
@@ -9762,10 +9687,6 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         turn,
                         cumulative_usage,
                         transcript,
-                    )
-                if tool_stall_pending:
-                    return _no_progress_failure(
-                        outcome, no_progress_actions, turn, cumulative_usage, transcript
                     )
                 if config.context_reuse and successful_delegate is not None and not finalized:
                     batch_checkpoint: ContextCheckpoint | None = None
