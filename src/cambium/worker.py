@@ -10298,7 +10298,6 @@ def _finalize_worktree(
                 "status",
                 "--porcelain=v1",
                 "--untracked-files=all",
-                "--ignored=matching",
                 "-z",
             ],
             cwd=worktree,
@@ -10311,7 +10310,6 @@ def _finalize_worktree(
             return outcome
         changed: list[str] = []
         unstaged: list[str] = []
-        ignored: list[str] = []
         records = iter(status_proc.stdout.split("\0"))
         for record in records:
             if not record:
@@ -10326,15 +10324,12 @@ def _finalize_worktree(
             )
             # Commit consumes the entire index, including paths skipped below.
             # Fail without resetting the index or deleting the worker's data.
-            if excluded and record[0] not in {" ", "?", "!"}:
+            if excluded and record[0] not in {" ", "?"}:
                 outcome["failure_reason"] = (
                     "worktree contains a staged excluded artifact; refusing to publish"
                 )
                 return outcome
             if not path or excluded:
-                continue
-            if record[:2] == "!!":
-                ignored.append(path)
                 continue
             changed.append(path)
             # Already-staged deletions have no remaining path for git add.
@@ -10356,12 +10351,6 @@ def _finalize_worktree(
             outcome["failure_reason"] = (
                 f"worktree HEAD {head_sha} advanced beyond base_commit "
                 f"{resolved_base}; refusing to publish unverified changes"
-            )
-            return outcome
-        if ignored:
-            outcome["failure_reason"] = (
-                f"worktree contains ignored changes {ignored!r}; refusing to publish "
-                "unverified changes"
             )
             return outcome
         workspace_differs = bool(changed)

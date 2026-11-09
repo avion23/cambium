@@ -5632,7 +5632,6 @@ class _Runtime:
                     "status",
                     "--porcelain=v1",
                     "--untracked-files=all",
-                    "--ignored=matching",
                     check=False,
                 )
                 if status.returncode != 0:
@@ -10589,7 +10588,6 @@ class _Runtime:
             "status",
             "--porcelain=v1",
             "--untracked-files=all",
-            "--ignored=matching",
             check=False,
         )
         if status.returncode != 0:
@@ -10812,7 +10810,6 @@ class _Runtime:
                 "status",
                 "--porcelain=v1",
                 "--untracked-files=all",
-                "--ignored=matching",
                 check=False,
             )
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
