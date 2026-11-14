@@ -9962,6 +9962,10 @@ class _Runtime:
         invalid_fields = _invalid_tool_lifecycle_fields(msg)
         identity_note = _claimed_identity_mismatch(msg, state.task_id, state.generation)
         if invalid_fields or identity_note is not None:
+            # Sticky, like the sibling failure paths below: without the mark a
+            # raced terminal envelope from this generation could still be
+            # accepted as a valid result after the kill.
+            state.protocol_failure = "TOOL_LIFECYCLE_INVALID"
             await self.emit(
                 "protocol",
                 task_id=state.task_id,

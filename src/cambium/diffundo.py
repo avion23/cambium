@@ -1913,9 +1913,11 @@ def _codex_tools(tools: Any) -> list[dict[str, Any]]:
     if not isinstance(tools, list):
         return []
     converted: list[dict[str, Any]] = []
-    for tool in tools:
+    for index, tool in enumerate(tools):
         if not isinstance(tool, Mapping) or not isinstance(tool.get("name"), str):
-            continue
+            # A dropped definition would silently shrink the advertised action
+            # surface; corruption must fail the request instead.
+            raise ValueError(f"malformed tool definition at index {index}")
         item: dict[str, Any] = {"type": "function", "name": tool["name"]}
         for key in ("description", "parameters"):
             value = tool.get(key)
@@ -1923,6 +1925,31 @@ def _codex_tools(tools: Any) -> list[dict[str, Any]]:
                 item[key] = value
         converted.append(item)
     return converted
+
+
+def _chat_wire_tools(tools: list[Any]) -> list[dict[str, Any]]:
+    """Convert the canonical flat tool schema to chat-completions tools.
+
+    The chat counterpart of :func:`_codex_tools`: same fail-closed rule for
+    malformed definitions.
+    """
+    wire_tools: list[dict[str, Any]] = []
+    for index, tool in enumerate(tools):
+        if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
+            raise ValueError(f"malformed tool definition at index {index}")
+        wire_tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": tool["name"],
+                    "description": tool.get("description", ""),
+                    "parameters": tool.get(
+                        "parameters", {"type": "object", "properties": {}}
+                    ),
+                },
+            }
+        )
+    return wire_tools
 
 
 _CODEX_AGENT_TOOL_NAMES = frozenset(
@@ -2658,26 +2685,8 @@ class _ChatCompletionsTransport:
             ]
         if provider.supports_native_tools and isinstance(body.get("tools"), list):
             # Internal tool schemas carry {name, description, parameters}; the
-            # chat-completions wire format requires the function wrapper. The
-            # codex responses path has its own converter (_codex_tools); this
-            # is its chat counterpart.
-            wire_tools: list[dict[str, Any]] = []
-            for tool in body["tools"]:
-                if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
-                    continue
-                wire_tools.append(
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": tool["name"],
-                            "description": tool.get("description", ""),
-                            "parameters": tool.get(
-                                "parameters", {"type": "object", "properties": {}}
-                            ),
-                        },
-                    }
-                )
-            body["tools"] = wire_tools
+            # chat-completions wire format requires the function wrapper.
+            body["tools"] = _chat_wire_tools(cast(list[dict[str, Any]], body["tools"]))
         elif not provider.supports_native_tools:
             # The textual JSON action protocol is provider-neutral. Keep the
             # messages byte-identical while omitting native-only wire fields.

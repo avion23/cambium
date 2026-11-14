@@ -27,6 +27,7 @@ from typing import Any, cast
 
 import pytest
 
+from cambium import stats as _stats
 from cambium.auth import is_credential_like_name
 from cambium.jsonutil import reject_duplicate_keys, reject_json_constant
 from cambium.modules.base import (
@@ -557,8 +558,26 @@ def _regenerate_baseline(spec: ModuleSpec, timings: dict[str, float]) -> Path:
             )
         refreshed[nodeid] = round(float(duration), 6)
 
+    if not refreshed:
+        raise ModuleConformanceError(
+            f"{spec.name}: regeneration requires at least one measured test timing"
+        )
+
+    # Aggregates and runtime versions must come from the same measured run as
+    # by_nodeid; retaining the previous run's values would leave the baseline
+    # internally stale (BASE-1).
+    durations = sorted(refreshed.values())
     tests["count"] = len(refreshed)
     tests["by_nodeid"] = refreshed
+    tests["wall_seconds"] = {
+        "p50": round(_stats._percentile(durations, 0.5), 6),
+        "p90": round(_stats._percentile(durations, 0.9), 6),
+        "max": round(durations[-1], 6),
+    }
+    baseline["python"] = (
+        f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    )
+    baseline["pytest"] = pytest.__version__
     baseline["git_sha"] = _current_git_sha()
     baseline["date"] = (
         _dt.datetime.now(_dt.UTC).isoformat(timespec="seconds").replace("+00:00", "Z")

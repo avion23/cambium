@@ -3469,13 +3469,15 @@ def _native_tool_action(result: CallResult) -> dict[str, Any] | None:
         if not isinstance(function, dict):
             raise ValueError(f"provider native tool call {index} has no function object")
         name = function.get("name")
-        arguments = function.get("arguments", {})
+        if "arguments" not in function:
+            raise ValueError(f"provider native tool call {index} has no arguments object")
+        arguments = function["arguments"]
         if not isinstance(name, str) or not name:
             raise ValueError(f"provider native tool call {index} has no function name")
         if isinstance(arguments, str):
             try:
                 arguments = json.loads(arguments)
-            except json.JSONDecodeError as exc:
+            except (json.JSONDecodeError, RecursionError) as exc:
                 raise ValueError(
                     f"provider native tool call {index} arguments are invalid JSON"
                 ) from exc
