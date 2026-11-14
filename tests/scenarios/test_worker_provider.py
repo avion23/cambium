@@ -48,12 +48,21 @@ REQUEST_STARTED_AT: list[float] = []
 RESPONSES: list[dict[str, Any]] = []
 SUMMARY_REQUESTS: list[dict[str, Any]] = []
 RESPONSE_DELAY_S = 0.0
+# Deadline-anchored hold: when RESPONSE_HOLD_MODE is set, the in-flight
+# response is parked until the test publishes an absolute epoch target in
+# RESPONSE_HOLD_UNTIL. This decouples wall-window tests from real worker
+# startup time (TEST-FLAKE-1): the response lands at a fixed offset inside or
+# outside the admission/grace window instead of at request-start + fixed delay.
+RESPONSE_HOLD_MODE = False
+RESPONSE_HOLD_UNTIL: float | None = None
+RESPONSE_HOLD_SET = threading.Event()
+RESPONSE_SENT_AT: list[float] = []
 
 DEFAULT_USAGE = {"prompt_tokens": 17, "completion_tokens": 9, "total_tokens": 26}
 
 
 def _reset_server() -> None:
-    global RESPONSE_DELAY_S
+    global RESPONSE_DELAY_S, RESPONSE_HOLD_MODE, RESPONSE_HOLD_UNTIL
     with REQUEST_LOCK:
         REQUESTS.clear()
         REQUEST_AUTHORIZATION.clear()
@@ -61,7 +70,11 @@ def _reset_server() -> None:
         REQUEST_STARTED_AT.clear()
         RESPONSES.clear()
         SUMMARY_REQUESTS.clear()
+        RESPONSE_SENT_AT.clear()
         RESPONSE_DELAY_S = 0.0
+        RESPONSE_HOLD_MODE = False
+        RESPONSE_HOLD_UNTIL = None
+        RESPONSE_HOLD_SET.clear()
 
 
 def _enqueue(
@@ -116,8 +129,16 @@ class _FakeOpenAIHandler(BaseHTTPRequestHandler):
                 SUMMARY_REQUESTS.append(body)
                 response = summary_response
             delay = RESPONSE_DELAY_S
-        if delay > 0:
+            hold_mode = RESPONSE_HOLD_MODE
+        if hold_mode:
+            RESPONSE_HOLD_SET.wait(timeout=15.0)
+            with REQUEST_LOCK:
+                hold = RESPONSE_HOLD_UNTIL
+            if hold is not None:
+                time.sleep(max(0.0, hold - time.time()))
+        elif delay > 0:
             time.sleep(delay)
+        RESPONSE_SENT_AT.append(time.time())
         encoded = json.dumps(response).encode("utf-8")
         status = 500 if "error" in response else 200
         self.send_response(status)
@@ -189,7 +210,7 @@ def _provider_config(path: Path, base_url: str) -> Path:
                         "base_url": base_url,
                         "api_key_env": PROVIDER_KEY,
                         "api_key": PROVIDER_SECRET,
-                        "timeout_s": 2.0,
+                        "timeout_s": 8.0,
                         "max_retries": 0,
                         "rpm": 120,
                         "enabled": True,
@@ -278,6 +299,31 @@ def _assert_wall_rpc_deadlines(
     assert worker_config.wall_admission_deadline == admission
     assert worker_config.wall_hard_deadline == hard
     return float(admission), float(hard)
+
+
+def _hold_response_after_admission(
+    init_messages: list[dict[str, Any]], offset_s: float
+) -> None:
+    """Park the in-flight response until ``admission + offset_s`` (hold mode).
+
+    Called from the test thread while ``run_plan`` executes: waits for the
+    generation init message (it precedes the first provider request), then
+    publishes the hold target relative to the parsed admission deadline. With
+    ``0 < offset_s < grace`` the response lands inside the grace window; with
+    ``offset_s > grace`` it lands past the hard deadline.
+    """
+    global RESPONSE_HOLD_UNTIL
+    deadline = time.monotonic() + 15.0
+    while not init_messages and time.monotonic() < deadline:
+        time.sleep(0.005)
+    admission, _hard = _wall_deadlines(init_messages)
+    RESPONSE_HOLD_UNTIL = admission + offset_s
+    RESPONSE_HOLD_SET.set()
+
+
+def _wall_deadlines(init_messages: list[dict[str, Any]]) -> tuple[float, float]:
+    budget = init_messages[0]["budget"]
+    return float(budget["wall_admission_deadline"]), float(budget["wall_hard_deadline"])
 
 
 def test_wall_stop_grace_uses_approved_shared_constant() -> None:
@@ -702,7 +748,7 @@ def test_wall_grace_accepts_late_finish_or_checkpoints_accepted_write(
     grace_s = 1.6
     try:
         _set_wall_grace(monkeypatch, grace_s)
-        monkeypatch.setitem(globals(), "RESPONSE_DELAY_S", 1.2)
+        monkeypatch.setitem(globals(), "RESPONSE_HOLD_MODE", True)
         init_messages = _capture_generation_init(monkeypatch)
         config_path = _provider_config(tmp_path / "providers.json", server.base_url)
         _set_provider_env(monkeypatch, config_path)
@@ -711,7 +757,7 @@ def test_wall_grace_accepts_late_finish_or_checkpoints_accepted_write(
         base = _make_repo(repo)
         task = _task(session, repo, base, config_path)
         task["context_reuse"] = True
-        task["max_wall_s"] = 1.0
+        task["max_wall_s"] = 3.0
         task["max_restarts"] = 0
         if action == "finish":
             task["gate"] = "true"
@@ -727,11 +773,21 @@ def test_wall_grace_accepts_late_finish_or_checkpoints_accepted_write(
                     }
                 )
             )
+        # Anchor the response to mid-grace (admission + 0.8 with grace 1.6)
+        # instead of request-start + fixed delay, so real worker startup time
+        # cannot push it out of the window (TEST-FLAKE-1).
+        holder = threading.Thread(
+            target=_hold_response_after_admission, args=(init_messages, 0.8)
+        )
+        holder.start()
         result = asyncio.run(run_plan(session, {"tasks": [task]}, context_reuse=True))
+        holder.join(timeout=5.0)
 
         admission, hard = _assert_wall_rpc_deadlines(init_messages, grace_s)
         assert len(REQUEST_STARTED_AT) == 1
-        assert REQUEST_STARTED_AT[0] < admission < REQUEST_STARTED_AT[0] + 1.2 < hard
+        assert REQUEST_STARTED_AT[0] < admission
+        assert len(RESPONSE_SENT_AT) == 1
+        assert admission < RESPONSE_SENT_AT[0] < hard
         assert len(REQUESTS) == 1
         assert SUMMARY_REQUESTS == []
         if action == "finish":
@@ -774,7 +830,7 @@ def test_wall_hard_deadline_times_out_without_resumable_checkpoint(
     grace_s = 0.1
     try:
         _set_wall_grace(monkeypatch, grace_s)
-        monkeypatch.setitem(globals(), "RESPONSE_DELAY_S", 1.0)
+        monkeypatch.setitem(globals(), "RESPONSE_HOLD_MODE", True)
         init_messages = _capture_generation_init(monkeypatch)
         config_path = _provider_config(tmp_path / "providers.json", server.base_url)
         _set_provider_env(monkeypatch, config_path)
@@ -783,7 +839,7 @@ def test_wall_hard_deadline_times_out_without_resumable_checkpoint(
         base = _make_repo(repo)
         task = _task(session, repo, base, config_path)
         task["context_reuse"] = True
-        task["max_wall_s"] = 0.5
+        task["max_wall_s"] = 2.0
         task["max_restarts"] = 0
         _enqueue(
             json.dumps(
@@ -794,12 +850,23 @@ def test_wall_hard_deadline_times_out_without_resumable_checkpoint(
                 }
             )
         )
-
+        # Park the response past the hard deadline (admission + 0.4 with grace
+        # 0.1) so the timeout outcome no longer races worker startup.
+        holder = threading.Thread(
+            target=_hold_response_after_admission, args=(init_messages, 0.4)
+        )
+        holder.start()
         result = asyncio.run(run_plan(session, {"tasks": [task]}, context_reuse=True))
+        holder.join(timeout=5.0)
+        # run_plan returns at the hard timeout while the parked response is
+        # still in flight; wait for the server to record its (late) send.
+        send_deadline = time.monotonic() + 5.0
+        while not RESPONSE_SENT_AT and time.monotonic() < send_deadline:
+            time.sleep(0.005)
 
         admission, hard = _assert_wall_rpc_deadlines(init_messages, grace_s)
         assert len(REQUEST_STARTED_AT) == 1
-        assert REQUEST_STARTED_AT[0] < admission < hard < REQUEST_STARTED_AT[0] + 1.0
+        assert REQUEST_STARTED_AT[0] < admission < hard < RESPONSE_SENT_AT[0]
         assert result.results[0].status == "failed", result
         assert len(REQUESTS) == 1
         assert SUMMARY_REQUESTS == []
@@ -841,7 +908,10 @@ def test_wall_cancellation_wins_before_hard_deadline(
     grace_s = 0.8
     try:
         _set_wall_grace(monkeypatch, grace_s)
-        monkeypatch.setitem(globals(), "RESPONSE_DELAY_S", 2.0)
+        # The response must still be in flight at the hard deadline for every
+        # plausible worker startup time, so park it far past hard instead of
+        # using a fixed request-start delay (TEST-FLAKE-1).
+        monkeypatch.setitem(globals(), "RESPONSE_DELAY_S", 10.0)
         init_messages = _capture_generation_init(monkeypatch)
         config_path = _provider_config(tmp_path / "providers.json", server.base_url)
         _set_provider_env(monkeypatch, config_path)
@@ -850,7 +920,7 @@ def test_wall_cancellation_wins_before_hard_deadline(
         base = _make_repo(repo)
         task = _task(session, repo, base, config_path)
         task["context_reuse"] = True
-        task["max_wall_s"] = 0.5
+        task["max_wall_s"] = 4.0
         task["max_restarts"] = 0
         _enqueue(
             json.dumps(
@@ -864,9 +934,12 @@ def test_wall_cancellation_wins_before_hard_deadline(
 
         async def cancel_after_admission() -> None:
             run = asyncio.create_task(run_plan(session, {"tasks": [task]}, context_reuse=True))
-            started = await asyncio.to_thread(REQUEST_STARTED.wait, 2.0)
+            started = await asyncio.to_thread(REQUEST_STARTED.wait, 15.0)
             assert started, "loopback request was not admitted"
-            await asyncio.sleep(0.6)  # Past D=.5s, still before H=D+0.8s.
+            # Cancel at a fixed offset from the parsed admission deadline (not
+            # from request start): mid-window between D and H=D+0.8.
+            admission, _hard = _wall_deadlines(init_messages)
+            await asyncio.sleep(max(0.0, (admission + 0.4) - time.time()))
             cancel_at = time.time()
             cancellation_times.append(cancel_at)
             run.cancel()
@@ -880,6 +953,7 @@ def test_wall_cancellation_wins_before_hard_deadline(
         assert len(REQUEST_STARTED_AT) == 1
         assert REQUEST_STARTED_AT[0] < admission < cancellation_times[0] < hard
         assert len(REQUESTS) == 1
+        assert RESPONSE_SENT_AT == []
         assert SUMMARY_REQUESTS == []
         root_result = json.loads((session / ".cambium/result.json").read_text())
         assert root_result["status"] == "cancelled"
