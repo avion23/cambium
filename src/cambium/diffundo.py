@@ -84,43 +84,110 @@ adding that field is not an established fix for conversation rewrites. The
 consumer endpoint also differs from the standard Responses API: earlier probes
 rejected ``prompt_cache_options`` and ``prompt_cache_breakpoint``. Do not infer
 that all request-shape changes are cache-neutral from those older probes.
+
+The router state machine lives here. Its lower layers are separate modules
+imported in one direction only — ``diffundo_types`` (value types, prompt lint),
+``diffundo_errors`` (failure classification) and ``diffundo_wire`` (transports)
+— and their public names are re-exported from this module.
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextvars
 import copy
-import errno
 import hashlib
-import http.client
 import inspect
-import json
 import math
 import os
 import random
-import re
-import socket
-import ssl
 import threading
 import time
-import urllib.error
 import urllib.request
 import uuid
 import weakref
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
 from enum import Enum
-from typing import Any, cast
-from typing import Protocol as TypingProtocol
-from urllib.parse import urlparse, urlsplit
+from typing import Any, NoReturn, cast
 
-from . import __version__
-from .prompts import adapt_system_prompt_for_native_tools
-from .provider_config import CODEX_CHATGPT_PROFILE, AuthMode, Protocol, is_loopback_host
+from .diffundo_errors import (
+    AllProvidersFailed,
+    CallAdmissionDeadlineExceeded,
+    CostBudgetExceeded,
+    DiffundoError,
+    ProviderError,
+    SanitizedHTTPError,
+    account_quota_owner,
+    body_retry_after,
+    chat_stream_error,
+    classify_http,
+    codex_config_400,
+    codex_stream_error,
+    error_message_text,
+    parse_rate_limit_headers,
+    parse_retry_after,
+    redact_error_text,
+    sandbox_restriction_detected,
+    structured_error_outcome,
+    structured_http_outcome,
+)
+from .diffundo_types import (
+    CODEX_ORIGINATOR,
+    CODEX_USER_AGENT,
+    DEFAULT_RETRY_BASE_DELAY_S,
+    DEFAULT_RETRY_MAX_DELAY_S,
+    DEFAULT_SUMMARY_CALL_BUDGET_S,
+    MAX_PROVIDER_RESPONSE_BYTES,
+    REASONING_EFFORT_MULTIPLIERS,
+    USER_AGENT,
+    CallResult,
+    CredentialSource,
+    HealthState,
+    PromptStructureError,
+    ProviderConfig,
+    ProviderOutcome,
+    ProviderStatus,
+    ProviderTier,
+    RouterConfigSnapshot,
+    attempt_budget,
+    cached_tokens,
+    estimate_cost,
+    is_opencode_destination,
+    prompt_prefix_bytes,
+    prompt_prefix_estimate_tokens,
+    provider_cache_hit,
+    summary_reasoning_effort,
+    tool_call_arguments,
+    tool_call_name,
+    validate_prompt_structure,
+)
+from .diffundo_wire import (
+    PROVIDER_TRANSPORTS,
+    STREAM_ACTIVITY_TOUCH,
+    ChatCompletionsTransport,
+    CodexRawResponse,
+    CodexResponsesTransport,
+    NoRedirectHandler,
+    ProviderTransport,
+    RawResponse,
+    RouterTransportContext,
+    chat_stream_payload,
+    chat_stream_progress,
+    chat_wire_messages,
+    chat_wire_tools,
+    codex_request_body,
+    codex_stream_progress,
+    codex_tools,
+    codex_usage,
+    notify_observer,
+    notify_provider_error,
+    parse_codex_sse,
+    read_provider_response,
+    read_provider_sse,
+    touch_stream_activity,
+)
+from .provider_config import CODEX_CHATGPT_PROFILE, AuthMode, Protocol
 from .provider_scheduler import (
     BillingMode,
     CacheCapability,
@@ -132,1097 +199,93 @@ from .provider_scheduler import (
     QuotaWindowSpec,
     quota_snapshot_json,
 )
-from .schemas import NATIVE_CONTROL_TOOL_SCHEMAS, TOOL_SCHEMAS
 from .selection import Candidate, order_candidates
 
-_TIMESTAMP_PATTERN = (
-    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}"
-    r"(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?"
-)
-_EPOCH_PATTERN = r"(?<!\d)(?:\d{10}|\d{13}|\d{16}|\d{19})(?:\.\d+)?(?!\d)"
-_REQUEST_TRACE_ID_PATTERN = r"\b(?:request|trace)[ _-]?id\b"
-_UUID_PATTERN = (
-    r"(?<![0-9a-f])"
-    r"[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?"
-    r"[0-9a-f]{4}-?[0-9a-f]{12}"
-    r"(?![0-9a-f])"
-)
-_VOLATILE_TOKEN_RE = re.compile(
-    rf"(?P<timestamp>{_TIMESTAMP_PATTERN})"
-    rf"|(?P<epoch>{_EPOCH_PATTERN})"
-    rf"|(?P<request_trace_id>{_REQUEST_TRACE_ID_PATTERN})"
-    rf"|(?P<uuid>{_UUID_PATTERN})",
-    re.IGNORECASE,
-)
-_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
-_URL_CREDENTIALS_RE = re.compile(
-    r"(?P<scheme>\b[a-z][a-z0-9+.-]*://)[^/\s?#@]*@",
-    re.IGNORECASE,
-)
-_REDACTED = "[REDACTED]"
-MAX_PROVIDER_RESPONSE_BYTES = 4 * 1024 * 1024
-DEFAULT_SUMMARY_CALL_BUDGET_S = 120.0
-DEFAULT_RETRY_BASE_DELAY_S = 1.0
-DEFAULT_RETRY_MAX_DELAY_S = 20.0
-_REASONING_EFFORT_MULTIPLIERS: Mapping[str, float] = {
-    "medium": 1.5,
-    "high": 2.0,
-    "max": 2.0,
-    "xhigh": 3.0,
-}
-_STREAM_ACTIVITY_TOUCH: contextvars.ContextVar[Callable[[], None] | None] = (
-    contextvars.ContextVar("_cambium_stream_activity_touch", default=None)
-)
-
-
-def _touch_stream_activity() -> None:
-    """Signal that the active streaming transport received fresh data."""
-    callback = _STREAM_ACTIVITY_TOUCH.get()
-    if callback is not None:
-        callback()
-_CLOUDFLARE_1010_RE = re.compile(
-    r"(?=.*\b1010\b)(?=.*(?:cloudflare|cf[- ]error|"
-    r"error\s*(?:code\s*)?[:#-]?\s*1010|browser(?:['’]s)?\s+signature))",
-    re.IGNORECASE | re.DOTALL,
-)
-_WAF_403_RE = re.compile(
-    r"(?:cloudflare|cf[- ]?(?:ray|error)|web application firewall|\bwaf\b|"
-    r"akamai|imperva|sucuri|bot (?:detected|detection|protection)|"
-    r"automated (?:traffic|request)|browser(?:['’]s)? signature|"
-    r"browser integrity|captcha|security (?:challenge|rule)|"
-    r"\b(?:1006|1009|1010|1015|1020)\b)",
-    re.IGNORECASE,
-)
-_HTTP_403_AUTH_MARKERS = (
-    "invalid_api_key",
-    "invalid api key",
-    "invalid_api_token",
-    "invalid api token",
-    "invalid token",
-    "token expired",
-    "token has expired",
-    "expired token",
-    "credential revoked",
-    "credentials revoked",
-    "revoked credential",
-    "invalid credential",
-    "authentication failed",
-    "authentication error",
-    "auth failed",
-    "not authenticated",
-    "api key is invalid",
-    "api key not valid",
-)
-_ERROR_DISPLAY_MAX_CHARS = 500
-_HTTP_403_QUOTA_MARKERS = (
-    "insufficient_quota",
-    "insufficient quota",
-    "insufficient balance",
-    "no resource package",
-    "quota_exceeded",
-    "quota exceeded",
-    "exceeded your current quota",
-    "billing_hard_limit",
-    "billing hard limit",
-    "billing",
-    "payment_required",
-    "payment required",
-    "credit balance",
-    "out of credits",
-    "credits exhausted",
-    "spend limit",
-    "usage limit",
-    "usage limit reached",
-    "subscription limit",
-    "plan limit",
-    "weekly limit",
-    "5-hour limit",
-    "daily limit",
-)
-_QUOTA_TEXT_MARKERS = _HTTP_403_QUOTA_MARKERS
-_RATE_LIMIT_TEXT_MARKERS = (
-    "rate_limit",
-    "rate limit",
-    "too many requests",
-    "requests per minute",
-    "tokens per minute",
-)
-_HTTP_403_MODEL_MARKERS = (
-    "model_not_found",
-    "model not found",
-    "model_not_allowed",
-    "model not allowed",
-    "model_not_available",
-    "model not available",
-    "model_not_enabled",
-    "model not enabled",
-    "model_access_denied",
-    "model access denied",
-    "model_not_entitled",
-    "model not entitled",
-    "unsupported model",
-    "unknown model",
-    "not entitled",
-    "entitlement",
-    "does not have access to model",
-    "do not have access to model",
-    "no access to model",
-    "permission to use model",
-    "model is not permitted",
-    "model forbidden",
-)
-_HTTP_403_REFUSAL_MARKERS = (
-    "content_policy",
-    "content policy",
-    "content_policy_violation",
-    "content filter",
-    "content_filter",
-    "policy violation",
-    "blocked by policy",
-    "due to policy",
-    "safety violation",
-    "safety filter",
-    "blocked by safety",
-    "prompt violates",
-    "disallowed content",
-    "moderation",
-    "responsible ai",
-    "acceptable use",
-)
-_REAL_DEATH_TRANSPORT_RE = re.compile(
-    r"(?:connection\s+refused|name\s+or\s+service\s+not\s+known|"
-    r"temporary\s+failure\s+in\s+name\s+resolution|"
-    r"nodename\s+nor\s+servname|certificate\s+verify\s+failed|"
-    r"tls\s+(?:handshake|error)|ssl\s+(?:error|handshake))",
-    re.IGNORECASE,
-)
-USER_AGENT = f"cambium/{__version__}"
-# Codex-ChatGPT transport identity headers, matching the codex CLI wire shape:
-# the backend expects the CLI originator tag and a codex-shaped User-Agent.
-CODEX_ORIGINATOR = "codex_cli_rs"
-CODEX_USER_AGENT = "codex_cli_rs/1.0 (cambium; cambium)"
-
-
-class ProviderTier(Enum):
-    """Capability tier; the cascade's primary routing key (arch §9.2)."""
-
-    FAST = "fast"
-    BALANCED = "balanced"
-    STRONG = "strong"
-    REASONING = "reasoning"
-
-
-class HealthState(Enum):
-    """Per-provider circuit-breaker health (cascade-design §2.4)."""
-
-    UNKNOWN = "unknown"
-    HEALTHY = "healthy"
-    COOLDOWN = "cooldown"
-    OPEN = "open"
-    HALF_OPEN = "half_open"
-    DISABLED = "disabled"
-
-
-class ProviderStatus(Enum):
-    """Current selection-filter status of a provider (for observability)."""
-
-    UNKNOWN = "unknown"
-    AVAILABLE = "available"
-    RATE_LIMITED = "rate_limited"
-    COOLDOWN = "cooldown"
-    OPEN = "open"
-    HALF_OPEN = "half_open"
-    DISABLED = "disabled"
-
-
-class ProviderOutcome(Enum):
-    """Outcome classes that decide fall-through and health transitions (§1.2).
-
-    ``CONTENT_FLAGGED`` is a request-level, caller-recoverable policy signal;
-    unlike ``REFUSAL`` it is not a terminal semantic refusal and never changes
-    provider health. ``CONFIG_ERROR`` is the non-retryable configuration class:
-    an unsupported
-    model/parameter or a machine-readable model/parameter 400 quarantines the
-    provider exactly like ``AUTH_ERROR`` (disable, never retry), it just names
-    the cause (codex responses adapter). ``SANDBOX_RESTRICTED`` is an
-    environment-level, caller-recoverable signal and never changes provider
-    health. ``RATE_LIMITED`` waits for request capacity; ``QUOTA`` requires an
-    observed reset before retrying exhausted usage/billing.
-    """
-
-    TIMEOUT = "timeout"
-    ERROR = "error"
-    RATE_LIMITED = "rate_limited"
-    QUOTA = "quota"
-    REFUSAL = "refusal"
-    CONTENT_FLAGGED = "content_flagged"
-    SANDBOX_RESTRICTED = "sandbox_restricted"
-    AUTH_ERROR = "auth_error"
-    CONFIG_ERROR = "config_error"
-
-
-_STRUCTURED_CONTENT_FLAG_CODES = frozenset(
-    {
-        "invalid_prompt",
-        "invalid_prompt_error",
-        "prompt_flagged",
-        "prompt_blocked",
-        "blocked_prompt",
-        "content_policy_violation",
-        "content_filter_violation",
-    }
-)
-_STRUCTURED_POLICY_REFUSAL_CODES = frozenset(
-    {
-        "content_policy",
-        "content_policy_error",
-        "content_filter",
-        "content_filter_error",
-    }
-)
-_INVALID_PROMPT_POLICY_TYPES = frozenset(
-    {
-        "invalid_request_error",
-        "invalid_request",
-        "content_policy",
-        "content_policy_error",
-        "content_filter",
-        "content_filter_error",
-        "policy_error",
-        "policy_violation",
-        "prompt_policy_error",
-        "safety_error",
-    }
-)
-_INVALID_PROMPT_POLICY_MARKERS = frozenset(
-    {
-        "usage policy",
-        "usage policies",
-        "policy",
-        "policies",
-        "disallowed",
-        "safety",
-        "system",
-        "moderation",
-        "content filter",
-        "content filtering",
-        "content_filter",
-        "blocked",
-        "violation",
-    }
-)
-_STRUCTURED_POLICY_FLAG_CODES = frozenset({"content_policy_violation", "content_filter_violation"})
-_STRUCTURED_CODEX_OUTCOMES = {
-    "model_not_found": ProviderOutcome.CONFIG_ERROR,
-    "unsupported_model": ProviderOutcome.CONFIG_ERROR,
-    "invalid_parameter": ProviderOutcome.CONFIG_ERROR,
-    "unsupported_parameter": ProviderOutcome.CONFIG_ERROR,
-    "service_unavailable_error": ProviderOutcome.ERROR,
-    "server_is_overloaded": ProviderOutcome.ERROR,
-    "server_error": ProviderOutcome.ERROR,
-}
-_CODEX_CONFIG_CODES = frozenset(
-    {
-        "model_not_found",
-        "unsupported_model",
-        "invalid_parameter",
-        "unsupported_parameter",
-    }
-)
-_CODEX_CONFIG_FIELD_MARKERS = frozenset({"unsupported", "parameter", "not_found"})
-_STRUCTURED_HTTP_OUTCOMES = {
-    "invalid_api_key": ProviderOutcome.AUTH_ERROR,
-    "invalid_api_token": ProviderOutcome.AUTH_ERROR,
-    "invalid_token": ProviderOutcome.AUTH_ERROR,
-    "authentication_error": ProviderOutcome.AUTH_ERROR,
-    "unauthorized": ProviderOutcome.AUTH_ERROR,
-    "account_deactivated": ProviderOutcome.AUTH_ERROR,
-    "insufficient_quota": ProviderOutcome.QUOTA,
-    "insufficient_balance": ProviderOutcome.QUOTA,
-    "credit_balance_too_low": ProviderOutcome.QUOTA,
-    "billing_not_active": ProviderOutcome.QUOTA,
-    "quota_exceeded": ProviderOutcome.QUOTA,
-    "usage_limit_reached": ProviderOutcome.QUOTA,
-    "rate_limit": ProviderOutcome.RATE_LIMITED,
-    "rate_limit_error": ProviderOutcome.RATE_LIMITED,
-    "rate_limit_exceeded": ProviderOutcome.RATE_LIMITED,
-    "too_many_requests": ProviderOutcome.RATE_LIMITED,
-    "overloaded_error": ProviderOutcome.ERROR,
-    "1113": ProviderOutcome.QUOTA,
-    "1302": ProviderOutcome.RATE_LIMITED,
-    "1308": ProviderOutcome.QUOTA,
-    "billing_hard_limit": ProviderOutcome.QUOTA,
-    "payment_required": ProviderOutcome.QUOTA,
-    "model_not_found": ProviderOutcome.CONFIG_ERROR,
-    "model_not_allowed": ProviderOutcome.CONFIG_ERROR,
-    "model_not_available": ProviderOutcome.CONFIG_ERROR,
-    "model_not_enabled": ProviderOutcome.CONFIG_ERROR,
-    "model_access_denied": ProviderOutcome.CONFIG_ERROR,
-    "model_not_entitled": ProviderOutcome.CONFIG_ERROR,
-}
-
-_SANDBOX_RESTRICTION_RE = re.compile(
-    r"(?:\bsandbox(?:ed|ing)?\b|"
-    r"\bpermission(?:\s+(?:denied|blocked|restricted)|error)\b|"
-    r"\boperation\s+not\s+permitted\b|\b(?:eacces|eperm)\b|"
-    r"\berrno\s*(?:=|:)?\s*(?:1|13)\b|"
-    r"\b(?:tool|network|worktree)"
-    r"(?:\s+(?:access|connection|creation|execution|use))?"
-    r"(?:\s+is)?\s+(?:blocked|denied|restricted|disabled)\b|"
-    r"\b(?:exit(?:ed)?|status|return(?:ed)?|rc)"
-    r"(?:\s+(?:with\s+)?(?:code|status))?\s*(?:=|:)?\s*(?:126|127)\b|"
-    r"\bcode\s*(?:=|:)?\s*(?:126|127)\b|"
-    r"\b(?:126|127)\s+(?:exit|status|return(?:ed)?)\b)",
-    re.IGNORECASE,
-)
-_SANDBOX_RESTRICTION_TOKENS = frozenset(
-    {
-        "sandbox",
-        "sandboxed",
-        "sandboxing",
-        "sandbox_error",
-        "sandbox_denied",
-        "sandbox_restricted",
-        "sandbox_violation",
-        "permission_denied",
-        "permission_error",
-        "operation_not_permitted",
-        "eacces",
-        "eperm",
-        "tool_blocked",
-        "network_restricted",
-        "worktree_restricted",
-        "126",
-        "127",
-    }
-)
-
-
-def _error_body_objects(body: str | Mapping[str, Any]) -> tuple[Mapping[str, Any], ...] | None:
-    """Return the JSON error envelope and nested error object, if present."""
-    if isinstance(body, Mapping):
-        payload: Any = body
-    else:
-        try:
-            payload = json.loads(body)
-        except (json.JSONDecodeError, TypeError, ValueError):
-            return None
-    if not isinstance(payload, Mapping):
-        return None
-    nested = payload.get("error")
-    if isinstance(nested, Mapping):
-        return (payload, nested)
-    return (payload,)
-
-
-def _error_tokens(body: str | Mapping[str, Any]) -> tuple[str, ...] | None:
-    """Extract normalized type/code/status values without scanning messages."""
-    objects = _error_body_objects(body)
-    if objects is None:
-        return None
-    tokens: list[str] = []
-    for field_name in ("code", "type", "status"):
-        for item in objects:
-            value = item.get(field_name)
-            if isinstance(value, str):
-                token = _ERROR_TOKEN_RE.sub("_", value.casefold()).strip("_")
-            elif type(value) is int:
-                token = str(value)
-            else:
-                token = ""
-            if token:
-                tokens.append(token)
-    return tuple(tokens)
-
-
-def _error_message_text(body: str | Mapping[str, Any]) -> str:
-    """Return freeform error text for the legacy marker fallback."""
-    objects = _error_body_objects(body)
-    if objects is None:
-        return str(body)
-    messages = [
-        value
-        for item in objects
-        for key in ("message", "detail", "error")
-        if isinstance(value := item.get(key), str)
-    ]
-    if messages:
-        return " ".join(messages)
-    return json.dumps(body, default=str) if isinstance(body, Mapping) else str(body)
-
-
-def _sandbox_restriction_detected(
-    body: str | Mapping[str, Any], cause: BaseException | None = None
-) -> bool:
-    """Recognize environment/OS restrictions without treating them as outages."""
-    text = _error_message_text(body)
-    normalized_text = text.replace("_", " ").replace("-", " ")
-    if _SANDBOX_RESTRICTION_RE.search(text) or _SANDBOX_RESTRICTION_RE.search(normalized_text):
-        return True
-    tokens = _error_tokens(body)
-    if tokens is not None and _SANDBOX_RESTRICTION_TOKENS.intersection(tokens):
-        return True
-    seen: set[int] = set()
-    while cause is not None and id(cause) not in seen:
-        seen.add(id(cause))
-        if getattr(cause, "errno", None) in (errno.EACCES, errno.EPERM):
-            return True
-        if any(
-            type(getattr(cause, field_name, None)) is int
-            and getattr(cause, field_name) in (126, 127)
-            for field_name in ("returncode", "exit_code")
-        ):
-            return True
-        if _SANDBOX_RESTRICTION_RE.search(str(cause)):
-            return True
-        if isinstance(cause, urllib.error.URLError) and isinstance(cause.reason, BaseException):
-            cause = cause.reason
-        else:
-            cause = cause.__cause__
-    return False
-
-
-def _codex_prompt_flagged(error: str | Mapping[str, Any]) -> bool:
-    """Require the narrow policy evidence for a recoverable codex prompt flag."""
-    objects = _error_body_objects(error)
-    if objects is None:
-        return False
-    codes = {
-        _ERROR_TOKEN_RE.sub("_", value.casefold()).strip("_")
-        for item in objects
-        for value in (item.get("code"),)
-        if isinstance(value, str)
-    }
-    types = {
-        _ERROR_TOKEN_RE.sub("_", value.casefold()).strip("_")
-        for item in objects
-        for value in (item.get("type"),)
-        if isinstance(value, str)
-    }
-    types.discard("error")
-    if not types.issubset(_INVALID_PROMPT_POLICY_TYPES):
-        return False
-    if "invalid_prompt" not in codes and "invalid_request_error" not in types:
-        return False
-    message = _error_message_text(error).casefold()
-    return any(marker in message for marker in _INVALID_PROMPT_POLICY_MARKERS)
-
-
-def _structured_error_outcome(
-    body: str | Mapping[str, Any],
-    *,
-    policy_outcome: ProviderOutcome,
-    strict_prompt_flag: bool = False,
-) -> ProviderOutcome | None:
-    """Classify known structured fields before looking at freeform text."""
-    if _sandbox_restriction_detected(body):
-        return ProviderOutcome.SANDBOX_RESTRICTED
-    tokens = _error_tokens(body)
-    if tokens is None:
-        return None
-    objects = _error_body_objects(body)
-    prompt_flagged = objects is not None if not strict_prompt_flag else _codex_prompt_flagged(body)
-    if any(token in _CODEX_CONFIG_CODES for token in tokens):
-        return ProviderOutcome.CONFIG_ERROR
-    if strict_prompt_flag and prompt_flagged:
-        return ProviderOutcome.CONTENT_FLAGGED
-    for token in tokens:
-        if token in _STRUCTURED_CONTENT_FLAG_CODES:
-            if not strict_prompt_flag and prompt_flagged:
-                return ProviderOutcome.CONTENT_FLAGGED
-            if token == "invalid_prompt" and prompt_flagged:
-                return ProviderOutcome.CONTENT_FLAGGED
-            if token in _STRUCTURED_POLICY_FLAG_CODES:
-                return ProviderOutcome.CONTENT_FLAGGED
-            continue
-        outcome = _STRUCTURED_CODEX_OUTCOMES.get(token)
-        if outcome is not None:
-            return outcome
-        if token in _STRUCTURED_POLICY_REFUSAL_CODES:
-            return policy_outcome
-    return None
-
-
-def _structured_http_outcome(body: str | Mapping[str, Any]) -> ProviderOutcome | None:
-    """Map known HTTP error codes without searching serialized JSON text."""
-    if _sandbox_restriction_detected(body):
-        return ProviderOutcome.SANDBOX_RESTRICTED
-    tokens = _error_tokens(body)
-    if tokens is None:
-        return None
-    return next(
-        (
-            outcome
-            for token in tokens
-            if (outcome := _STRUCTURED_HTTP_OUTCOMES.get(token)) is not None
-        ),
-        None,
-    )
-
-
-def _keyword_codex_outcome(text: str) -> ProviderOutcome:
-    """Apply legacy markers only to unstructured/freeform error text."""
-    if _sandbox_restriction_detected(text):
-        return ProviderOutcome.SANDBOX_RESTRICTED
-    lowered = text.casefold()
-    if any(marker in lowered for marker in _RETRYABLE_CODEX_ERROR_MARKERS):
-        return ProviderOutcome.ERROR
-    if any(marker in lowered for marker in _CONFIG_CODEX_ERROR_MARKERS):
-        return ProviderOutcome.CONFIG_ERROR
-    if any(marker in lowered for marker in _REFUSAL_CODEX_ERROR_MARKERS):
-        return ProviderOutcome.REFUSAL
-    return ProviderOutcome.ERROR
-
-
-@dataclass(frozen=True, slots=True)
-class ProviderConfig:
-    """Static provider description. ``api_key_env`` is an env-var NAME, never a
-    key value; the value is resolved from the environment at call time (D7).
-
-    ``auth``/``protocol`` tag the provider mode: the legacy ``API_KEY`` +
-    ``CHAT_COMPLETIONS`` pair is unchanged; ``NONE`` chat providers send no
-    credential; a ``CODEX_CHATGPT`` provider is pinned to
-    ``CODEX_CHATGPT_PROFILE`` and carries empty ``base_url``/``api_key_env``
-    (the transport derives the endpoint from the profile).
-    ``reasoning_effort`` is a normal (non-secret) config field emitted as the
-    Responses-API ``reasoning: {effort}`` body field on ``codex_responses`` and
-    as top-level ``reasoning_effort`` on ``chat_completions``.
-    ``requests_per_minute`` and ``max_in_flight`` are independent admission
-    dimensions; ``rpm`` and ``max_concurrency`` remain accepted aliases for
-    older provider files. ``tokens_per_s`` is only a configured hint—measured
-    throughput comes from routing.ProviderDebt usage evidence.
-    ``throughput_hint_tps`` and ``interactive_wall_budget_s`` are optional
-    operator hints used by the interactive frontend when it chooses a turn
-    deadline; they never alter provider transport timeouts.
-    """
-
-    name: str
-    tier: ProviderTier
-    base_url: str
-    api_key_env: str
-    api_key: str | None = field(default=None, repr=False)
-    timeout_s: float = 30.0
-    max_retries: int = 2
-    # ``rpm`` is the legacy transport-rate spelling.  New routing code uses
-    # ``requests_per_minute`` so request rate cannot be mistaken for a
-    # concurrency limit.  ``__post_init__`` keeps the two values in sync for
-    # the transport while accepting either spelling from callers.
-    rpm: int = 60
-    requests_per_minute: int | None = None
-    enabled: bool = True
-    model: str = ""
-    priority: int = 0
-    cooldown_s: float = 60.0
-    price_per_1m_in: float = 0.0
-    price_per_1m_out: float = 0.0
-    # Optional per-provider admission-balancing window (solution C): token
-    # allowance for one balancing window; 0/absent falls back to the
-    # routing.DEFAULT_TOKEN_WINDOW_ALLOWANCE placeholder.
-    token_window_allowance: float = 0.0
-    auth: AuthMode = AuthMode.API_KEY
-    protocol: Protocol = Protocol.CHAT_COMPLETIONS
-    # Optional provider context-window capacity in tokens (H2 capability
-    # boundary): 0/absent means the provider declares no capacity, so a task
-    # that requires ``min_context_window`` is never assigned to it.
-    context_window: int = 0
-    # Optional reasoning effort (supported on codex_responses and
-    # chat_completions providers): absent -> the request body carries no
-    # reasoning field; codex_responses emits reasoning={effort}, while
-    # chat_completions emits top-level reasoning_effort.
-    reasoning_effort: str | None = None
-    # Optional per-provider User-Agent override (config `user_agent`); None
-    # means the shared USER_AGENT default.
-    user_agent: str | None = None
-    # ``max_concurrency`` is the historical spelling.  ``max_in_flight`` is
-    # the independent admission capacity; legacy configurations derive it
-    # conservatively from the old field (normally one slot).
-    max_concurrency: int = 1
-    max_in_flight: int | None = None
-    billing_mode: BillingMode = BillingMode.METERED
-    quota_windows: tuple[QuotaWindowSpec, ...] = ()
-    price_per_1m_cached_in: float = 0.0
-    cache_capability: CacheCapability = field(default_factory=CacheCapability)
-    pricing_known: bool = False
-    throughput_hint_tps: float = 0.0
-    # Optional configured throughput hint. Measured throughput is folded from
-    # usage events into routing.ProviderDebt and takes precedence over this
-    # hint during quality ordering.
-    tokens_per_s: float | None = None
-    interactive_wall_budget_s: float | None = None
-    # Native function-call wire support is an explicit provider capability;
-    # absent config/direct construction stays on the universal textual JSON
-    # action protocol.
-    supports_native_tools: bool = False
-    supports_python_tool: bool = True
-    allow_model_substitution: bool = False
-    # This marker lets routing distinguish an explicitly separated capacity
-    # declaration from an rpm-only legacy provider without changing the
-    # public dataclass shape or equality of existing provider values.
-    _independent_capacity_model: bool = field(default=False, init=False, repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        """Normalize legacy aliases without coupling rate to concurrency.
-
-        A provider file that only declares ``rpm`` remains valid.  Its
-        effective in-flight capacity is conservatively one (or the explicitly
-        supplied legacy ``max_concurrency``), while a provider that declares
-        either new capacity field opts into the independent lane model.
-        """
-        explicit_rate = self.requests_per_minute is not None
-        rate = self.rpm if self.requests_per_minute is None else self.requests_per_minute
-        if isinstance(rate, bool) or not isinstance(rate, int) or rate <= 0:
-            raise ValueError("requests_per_minute must be a positive integer")
-        object.__setattr__(self, "requests_per_minute", rate)
-        # The HTTP token bucket still reads ``rpm``.  Make its rate agree with
-        # the canonical field when a new-style config is used.
-        object.__setattr__(self, "rpm", rate)
-
-        explicit_in_flight = self.max_in_flight is not None
-        in_flight = self.max_in_flight
-        if in_flight is None:
-            legacy = self.max_concurrency
-            if isinstance(legacy, bool) or not isinstance(legacy, int) or legacy <= 0:
-                raise ValueError("max_in_flight must be a positive integer")
-            in_flight = max(1, legacy)
-        elif isinstance(in_flight, bool) or not isinstance(in_flight, int) or in_flight <= 0:
-            raise ValueError("max_in_flight must be a positive integer")
-        object.__setattr__(self, "max_in_flight", in_flight)
-        # Keep the old attribute useful to integrations that still inspect it.
-        object.__setattr__(self, "max_concurrency", in_flight)
-
-        configured_tps = self.tokens_per_s
-        if configured_tps is None:
-            configured_tps = self.throughput_hint_tps
-        elif (
-            isinstance(self.throughput_hint_tps, int | float)
-            and not isinstance(self.throughput_hint_tps, bool)
-            and self.throughput_hint_tps not in (0, configured_tps)
-        ):
-            raise ValueError("tokens_per_s and throughput_hint_tps disagree")
-        if (
-            isinstance(configured_tps, bool)
-            or not isinstance(configured_tps, int | float)
-            or not math.isfinite(float(configured_tps))
-            or configured_tps < 0
-        ):
-            raise ValueError("tokens_per_s must be a finite non-negative number")
-        object.__setattr__(self, "tokens_per_s", float(configured_tps))
-        object.__setattr__(self, "throughput_hint_tps", float(configured_tps))
-        object.__setattr__(
-            self,
-            "_independent_capacity_model",
-            explicit_rate or explicit_in_flight or self.max_concurrency != 1,
-        )
-
-    def with_reasoning_effort(self, reasoning_effort: str | None) -> ProviderConfig:
-        """Return a copy with ``reasoning_effort`` updated, preserving capacity metadata."""
-        if self.reasoning_effort == reasoning_effort:
-            return self
-        cloned = replace(self, reasoning_effort=reasoning_effort)
-        object.__setattr__(cloned, "_independent_capacity_model", self._independent_capacity_model)
-        return cloned
-
-
-def _attempt_budget(base: float, provider: ProviderConfig) -> float:
-    """Return the per-attempt budget for a provider's reasoning effort."""
-    effort = (provider.reasoning_effort or "").strip().casefold()
-    return base * _REASONING_EFFORT_MULTIPLIERS.get(effort, 1.0)
-
-
-@dataclass(frozen=True, slots=True)
-class CredentialSource:
-    """Injected bearer credential for a ``codex_chatgpt`` provider.
-
-    The adapter never reads a token itself: the caller injects the access
-    token (and the optional ChatGPT account id) at construction. ``account_id``
-    is sent as the ``ChatGPT-Account-Id`` header only when set. A
-    ``codex_chatgpt`` provider without an injected source fails closed with
-    ``ProviderOutcome.AUTH_ERROR``.
-    """
-
-    access_token: str
-    account_id: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class CallResult:
-    """A successful completion plus provenance.
-
-    ``tool_calls`` carries the raw OpenAI-shaped tool-call dicts when the
-    provider returned them; a text completion leaves it ``None``.
-    """
-
-    provider: str
-    model: str
-    tier: ProviderTier
-    content: str
-    latency_s: float
-    usage: dict[str, Any] | None = None
-    estimated_cost_usd: float = 0.0
-    tool_calls: tuple[dict[str, Any], ...] | None = None
-    retry_after_s: float | None = None
-    request_rate_status: str | None = None
-    account_quota_owner: str | None = None
-    prompt_prefix_bytes: int | None = None
-    prompt_prefix_tokens_estimate: int | None = None
-    provider_cache_hit: bool | None = None
-    quota_windows: tuple[dict[str, Any], ...] | None = None
-    fell_back_from: str | None = None
-    assistant_phase: str | None = None
-    assistant_messages: tuple[dict[str, str], ...] = ()
-
-
-class DiffundoError(Exception):
-    """Base class for Diffundo failures."""
-
-
-class CallAdmissionDeadlineExceeded(DiffundoError):
-    """No new provider request may start after the caller's admission deadline."""
-
-
-class AllProvidersFailed(DiffundoError):
-    """Every tier candidate failed (arch §9.2, cascade-design §5.1)."""
-
-    def __init__(
-        self,
-        providers_tried: Sequence[str],
-        last_error: BaseException | None,
-        reason: str | None = None,
-        excluded: Sequence[tuple[str, str]] = (),
-    ) -> None:
-        self.excluded = tuple(excluded)
-        exclusions = (
-            "; excluded candidates: "
-            + ", ".join(f"{name} ({detail})" for name, detail in self.excluded)
-            if self.excluded
-            else ""
-        )
-        message = reason or (
-            f"all providers failed: tried {list(providers_tried)}; "
-            f"last error: {last_error!r}"
-        )
-        super().__init__(message + exclusions)
-        self.providers_tried = tuple(providers_tried)
-        self.last_error = last_error
-        self.reason = reason
-
-
-class ProviderError(DiffundoError):
-    """One provider attempt failed; the outcome class drives fall-through."""
-
-    def __init__(
-        self,
-        provider: str,
-        outcome: ProviderOutcome,
-        message: str = "",
-        cause: BaseException | None = None,
-        *,
-        budget_exhausted: bool = False,
-        retry_after_s: float | None = None,
-        request_rate_status: str | None = None,
-        account_quota_owner: str | None = None,
-        probe_already_in_flight: bool = False,
-        http_status: int | None = None,
-    ) -> None:
-        if _sandbox_restriction_detected(message, cause):
-            outcome = ProviderOutcome.SANDBOX_RESTRICTED
-        super().__init__(f"provider {provider!r} {outcome.value}: {message}".rstrip())
-        self.provider = provider
-        self.outcome = outcome
-        self.message = message
-        self.cause = cause
-        self.budget_exhausted = budget_exhausted
-        self.retry_after_s = retry_after_s
-        self.request_rate_status = request_rate_status
-        self.account_quota_owner = account_quota_owner
-        if http_status is None:
-            match = re.search(r"\bHTTP\s+(\d{3})\b", message, re.IGNORECASE)
-            http_status = int(match.group(1)) if match is not None else None
-        self.http_status = http_status
-        # A stale candidate list can race with another HALF_OPEN probe. This
-        # rejection is admission control, not provider health evidence.
-        self.probe_already_in_flight = probe_already_in_flight
-
-    @property
-    def is_real_death(self) -> bool:
-        """Whether this run has terminal evidence that the endpoint is dead."""
-        status = self.http_status
-        cause: BaseException | None = self.cause
-        seen: set[int] = set()
-        while cause is not None and id(cause) not in seen:
-            seen.add(id(cause))
-            if status is None:
-                candidate_status = getattr(cause, "status", getattr(cause, "code", None))
-                if type(candidate_status) is int:
-                    status = candidate_status
-            if isinstance(cause, urllib.error.URLError):
-                reason = cause.reason
-                if isinstance(reason, BaseException):
-                    cause = reason
-                    continue
-            cause = cause.__cause__
-        if self.outcome in (ProviderOutcome.AUTH_ERROR, ProviderOutcome.CONFIG_ERROR):
-            return True
-        if self.outcome is ProviderOutcome.SANDBOX_RESTRICTED:
-            return False
-        if type(status) is int and 500 <= status <= 599:
-            return False
-        if type(status) is int and status in (404, 410):
-            return True
-        if self.outcome is not ProviderOutcome.ERROR:
-            return False
-        if "malformed response" in self.message.casefold():
-            return False
-        cause = self.cause
-        seen.clear()
-        while cause is not None and id(cause) not in seen:
-            seen.add(id(cause))
-            if isinstance(cause, ConnectionRefusedError | socket.gaierror | ssl.SSLError):
-                return True
-            if isinstance(cause, OSError) and getattr(cause, "errno", None) in {
-                errno.ECONNREFUSED,
-                errno.ENETUNREACH,
-                errno.EHOSTUNREACH,
-            }:
-                return True
-            if isinstance(cause, urllib.error.URLError):
-                reason = cause.reason
-                if isinstance(reason, BaseException):
-                    cause = reason
-                    continue
-            cause = cause.__cause__
-        return bool(_REAL_DEATH_TRANSPORT_RE.search(self.message))
-
-
-class CostBudgetExceeded(DiffundoError):
-    """The winning response exceeded the per-call ``budget_usd``."""
-
-    def __init__(self, provider: str, cost_usd: float, budget_usd: float) -> None:
-        super().__init__(
-            f"provider {provider!r} cost {cost_usd:.6f} USD exceeds budget {budget_usd} USD"
-        )
-        self.provider = provider
-        self.cost_usd = cost_usd
-        self.budget_usd = budget_usd
-
-
-class PromptStructureError(ValueError):
-    """A volatile token sits in the immutable prompt header."""
-
-
-# --------------------------------------------------------------------------- #
-# Prompt-structure lint (D8c)
-# --------------------------------------------------------------------------- #
-
-
-def _prompt_header(prompt: dict[str, Any]) -> Iterator[tuple[int, str]]:
-    """Yield string content in messages before the first user-role tail."""
-    messages = prompt.get("messages")
-    if isinstance(messages, list) and messages:
-        for index, message in enumerate(messages):
-            if not isinstance(message, dict):
-                continue
-            if message.get("role") == "user":
-                return
-            content = message.get("content")
-            if isinstance(content, str):
-                yield index, content
-        return
-    content = prompt.get("prompt")
-    if isinstance(content, str):
-        yield 0, content
-
-
-def validate_prompt_structure(prompt: dict[str, Any]) -> None:
-    """Raise when volatile tokens appear in the immutable prompt header (D8c).
-
-    Provider-side prefix caches are exact-prefix content-addressed; timestamps
-    and request or trace IDs at the top churn the prefix key. Static, byte-stable
-    content must sit at the top and dynamic user content at the bottom.
-    """
-    offending_indexes: list[int] = []
-    first_detail: tuple[int, str] | None = None
-    for message_index, content in _prompt_header(prompt):
-        match = _VOLATILE_TOKEN_RE.search(content)
-        if match is None:
-            continue
-        offending_indexes.append(message_index)
-        if first_detail is None:
-            line = len(_LINE_BREAK_RE.findall(content, 0, match.start())) + 1
-            if match.lastgroup == "timestamp":
-                token_description = "timestamp"
-            elif match.lastgroup == "epoch":
-                token_description = "epoch stamp"
-            elif match.lastgroup == "request_trace_id":
-                token_description = repr(match.group())
-            else:
-                token_description = "UUID"
-            first_detail = line, token_description
-    if first_detail is None:
-        return
-    line, token_description = first_detail
-    raise PromptStructureError(
-        f"message indexes {offending_indexes}; line {line}: volatile "
-        f"{token_description} token in the static prefix; "
-        "dynamic content belongs after the first user message (D8c)"
-    )
-
-
-def prompt_prefix_bytes(prompt: dict[str, Any]) -> int | None:
-    """Stable byte prefix length of the leading system message (plan step 3).
-
-    The byte length of the leading ``role: system`` message content, the
-    fixed prefix that provider exact-prefix caches address. Returns ``None``
-    when the prompt has no leading system message; a missing prefix is omitted
-    from usage events, never an error. The metric is evidence for routing
-    decisions, not evidence that a local response cache exists (D1).
-    """
-    messages = prompt.get("messages")
-    if isinstance(messages, list) and messages:
-        first = messages[0]
-        if isinstance(first, dict) and first.get("role") == "system":
-            content = first.get("content")
-            if isinstance(content, str):
-                return len(content.encode("utf-8"))
-    return None
-
-
-def prompt_prefix_estimate_tokens(prompt: dict[str, Any]) -> int | None:
-    """Estimated tokens in the leading system prefix using UTF-8 bytes / 4.
-
-    This standard heuristic is routing evidence, not tokenizer output.
-    """
-    prefix_bytes = prompt_prefix_bytes(prompt)
-    if prefix_bytes is None:
-        return None
-    return prefix_bytes // 4
-
-
-def _read_provider_response(response: Any, provider: str) -> bytes:
-    try:
-        body = response.read(MAX_PROVIDER_RESPONSE_BYTES + 1)
-    except http.client.IncompleteRead as exc:
-        raise ProviderError(
-            provider,
-            ProviderOutcome.ERROR,
-            "incomplete provider response",
-            exc,
-        ) from exc
-    if len(body) > MAX_PROVIDER_RESPONSE_BYTES:
-        raise ProviderError(
-            provider,
-            ProviderOutcome.ERROR,
-            f"response exceeds {MAX_PROVIDER_RESPONSE_BYTES} byte limit",
-        )
-    return body
-
-
-def _notify_observer(
-    callback: Callable[[Mapping[str, Any]], None] | None,
-    event: Mapping[str, Any],
-) -> None:
-    """Keep read-only progress observers outside provider call correctness."""
-    if callback is None:
-        return
-    try:
-        callback(event)
-    except Exception:
-        pass
-
-
-def _notify_provider_error(
-    callback: Callable[[ProviderError], None] | None,
-    error: ProviderError,
-) -> None:
-    """Keep provider-error observers outside provider call correctness."""
-    if callback is None:
-        return
-    try:
-        callback(error)
-    except Exception:
-        pass
-
-
-def _read_provider_sse(
-    response: Any,
-    provider: str,
-    on_event: Callable[[Mapping[str, Any]], None] | None = None,
-) -> tuple[bytes, tuple[dict[str, Any], ...]]:
-    """Read one bounded SSE body while exposing complete JSON events as they arrive."""
-    body = bytearray()
-    pending = bytearray()
-    events: list[dict[str, Any]] = []
-    saw_done = False
-    saw_invalid_event = False
-    saw_post_done_data = False
-    reader = getattr(response, "read1", None)
-    if not callable(reader):
-        reader = response.read
-
-    def observe(line: bytes) -> None:
-        nonlocal saw_done, saw_invalid_event, saw_post_done_data
-        if not line.startswith(b"data:"):
-            return
-        data = line[len(b"data:") :].strip()
-        if not data:
-            return
-        if data == b"[DONE]":
-            saw_done = True
-            return
-        if saw_done:
-            saw_post_done_data = True
-            return
-        try:
-            value = json.loads(data)
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            saw_invalid_event = True
-            return
-        if not isinstance(value, dict):
-            saw_invalid_event = True
-            return
-        events.append(value)
-        _notify_observer(on_event, value)
-
-    while True:
-        try:
-            chunk = cast(bytes, reader(min(16 * 1024, MAX_PROVIDER_RESPONSE_BYTES + 1 - len(body))))
-        except http.client.IncompleteRead as exc:
-            raise ProviderError(
-                provider,
-                ProviderOutcome.ERROR,
-                "incomplete provider response",
-                exc,
-            ) from exc
-        if not chunk:
-            break
-        _touch_stream_activity()
-        body.extend(chunk)
-        if len(body) > MAX_PROVIDER_RESPONSE_BYTES:
-            raise ProviderError(
-                provider,
-                ProviderOutcome.ERROR,
-                f"response exceeds {MAX_PROVIDER_RESPONSE_BYTES} byte limit",
-            )
-        pending.extend(chunk)
-        while b"\n" in pending:
-            index = pending.index(b"\n")
-            observe(bytes(pending[:index]).rstrip(b"\r"))
-            del pending[: index + 1]
-    if pending:
-        observe(bytes(pending).rstrip(b"\r"))
-    if saw_post_done_data:
-        raise ProviderError(
-            provider,
-            ProviderOutcome.ERROR,
-            "malformed response: chat SSE stream contains data after terminal [DONE] event",
-        )
-    if saw_invalid_event:
-        raise ProviderError(
-            provider,
-            ProviderOutcome.ERROR,
-            "malformed response: chat SSE stream contains invalid event data",
-        )
-    return bytes(body), tuple(events)
+__all__ = [
+    "AllProvidersFailed",
+    "AuthMode",
+    "BillingMode",
+    "CODEX_CHATGPT_PROFILE",
+    "CODEX_ORIGINATOR",
+    "CODEX_USER_AGENT",
+    "CacheCapability",
+    "CallAdmissionDeadlineExceeded",
+    "CallResult",
+    "ChatCompletionsTransport",
+    "CodexRawResponse",
+    "CodexResponsesTransport",
+    "CostBudgetExceeded",
+    "CredentialSource",
+    "DEFAULT_RETRY_BASE_DELAY_S",
+    "DEFAULT_RETRY_MAX_DELAY_S",
+    "DEFAULT_SUMMARY_CALL_BUDGET_S",
+    "Diffundo",
+    "DiffundoError",
+    "HealthState",
+    "MAX_PROVIDER_RESPONSE_BYTES",
+    "NoRedirectHandler",
+    "PROVIDER_TRANSPORTS",
+    "PromptStructureError",
+    "Protocol",
+    "ProviderConfig",
+    "ProviderCooldown",
+    "ProviderError",
+    "ProviderLease",
+    "ProviderOutcome",
+    "ProviderStatus",
+    "ProviderTier",
+    "ProviderTransport",
+    "QuotaLedger",
+    "QuotaLedgerBusyError",
+    "QuotaLedgerError",
+    "QuotaWindowSpec",
+    "REASONING_EFFORT_MULTIPLIERS",
+    "RawResponse",
+    "RouterConfigSnapshot",
+    "RouterTransportContext",
+    "STREAM_ACTIVITY_TOUCH",
+    "SanitizedHTTPError",
+    "USER_AGENT",
+    "account_quota_owner",
+    "attempt_budget",
+    "body_retry_after",
+    "cached_tokens",
+    "chat_stream_error",
+    "chat_stream_payload",
+    "chat_stream_progress",
+    "chat_wire_messages",
+    "chat_wire_tools",
+    "classify_http",
+    "codex_config_400",
+    "codex_request_body",
+    "codex_stream_error",
+    "codex_stream_progress",
+    "codex_tools",
+    "codex_usage",
+    "error_message_text",
+    "estimate_cost",
+    "is_opencode_destination",
+    "notify_observer",
+    "notify_provider_error",
+    "parse_codex_sse",
+    "parse_rate_limit_headers",
+    "parse_retry_after",
+    "prompt_prefix_bytes",
+    "prompt_prefix_estimate_tokens",
+    "provider_cache_hit",
+    "read_provider_response",
+    "read_provider_sse",
+    "redact_error_text",
+    "sandbox_restriction_detected",
+    "structured_error_outcome",
+    "structured_http_outcome",
+    "summary_reasoning_effort",
+    "tool_call_arguments",
+    "tool_call_name",
+    "touch_stream_activity",
+    "urllib",
+    "validate_prompt_structure",
+]
 
 
 # --------------------------------------------------------------------------- #
@@ -1349,2158 +412,121 @@ class _PauseTracker:
         return cast(_PauseState, self._state.get())
 
 
-# Providers without structural refusal fields pass refusal-like prose through as valid content.
-class _RawResponse:
-    """Parsed /chat/completions response before it becomes a CallResult."""
+class _RetryStep(Enum):
+    """What the retry loop does after one failed provider request."""
 
-    __slots__ = ("payload", "latency_s")
-
-    def __init__(self, payload: dict[str, Any], latency_s: float) -> None:
-        self.payload = payload
-        self.latency_s = latency_s
-
-    def to_result(
-        self,
-        provider: ProviderConfig,
-        prompt: dict[str, Any],
-        *,
-        retry_after_s: float | None = None,
-        account_quota_owner: str | None = None,
-    ) -> CallResult:
-        try:
-            choices = self.payload["choices"]
-            choice = choices[0]
-            if not isinstance(choice, Mapping):
-                raise TypeError("choice must be an object")
-            if choice.get("finish_reason") == "content_filter":
-                raise ProviderError(
-                    provider.name, ProviderOutcome.REFUSAL, "provider content filter refusal"
-                )
-            message = choice["message"]
-            if not isinstance(message, Mapping):
-                raise TypeError("message must be an object")
-            if message.get("refusal"):
-                raise ProviderError(
-                    provider.name, ProviderOutcome.REFUSAL, "model refusal marker in response"
-                )
-            content = message.get("content")
-            raw_tool_calls = message.get("tool_calls")
-            tool_calls: tuple[dict[str, Any], ...] | None = None
-            if isinstance(raw_tool_calls, list) and raw_tool_calls:
-                for tool_call in raw_tool_calls:
-                    if _tool_call_name(tool_call) is None:
-                        raise ProviderError(
-                            provider.name,
-                            ProviderOutcome.ERROR,
-                            "malformed response: tool call without a function name",
-                        )
-                    try:
-                        _tool_call_arguments(tool_call)
-                    except ValueError as exc:
-                        raise ProviderError(
-                            provider.name,
-                            ProviderOutcome.ERROR,
-                            f"malformed response: {exc}",
-                        ) from exc
-                tool_calls = tuple(raw_tool_calls)
-            if not isinstance(content, str):
-                if tool_calls is None:
-                    raise ProviderError(
-                        provider.name, ProviderOutcome.ERROR, "malformed response: content missing"
-                    )
-                content = ""
-            usage = self.payload.get("usage")
-            if not isinstance(usage, dict):
-                usage = None
-            else:
-                cached_tokens = _cached_tokens(usage)
-                usage = dict(usage)
-                usage.pop("cached_tokens", None)
-                if cached_tokens is not None:
-                    usage["cached_tokens"] = cached_tokens
-            model = self.payload.get("model") or provider.model
-            if not isinstance(model, str):
-                raise TypeError("model must be a string")
-            return CallResult(
-                provider=provider.name,
-                model=model,
-                tier=provider.tier,
-                content=content,
-                latency_s=self.latency_s,
-                usage=usage,
-                estimated_cost_usd=_estimate_cost(provider, usage),
-                tool_calls=tool_calls,
-                retry_after_s=retry_after_s,
-                account_quota_owner=account_quota_owner,
-                prompt_prefix_bytes=prompt_prefix_bytes(prompt),
-                prompt_prefix_tokens_estimate=prompt_prefix_estimate_tokens(prompt),
-                provider_cache_hit=_provider_cache_hit(usage),
-            )
-        except ProviderError:
-            raise
-        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
-            raise ProviderError(
-                provider.name,
-                ProviderOutcome.ERROR,
-                "malformed response: invalid response fields",
-            ) from exc
+    RETRY = "retry"
+    STOP = "stop"
 
 
-class _CodexRawResponse(_RawResponse):
-    """Parsed codex responses stream: the completed event plus the
-    delta-assembled output text (``response.output_text.delta`` events)."""
-
-    __slots__ = ("text",)
-
-    def __init__(self, payload: dict[str, Any], latency_s: float, text: str) -> None:
-        super().__init__(payload, latency_s)
-        self.text = text
-
-    def to_result(
-        self,
-        provider: ProviderConfig,
-        prompt: dict[str, Any],
-        *,
-        retry_after_s: float | None = None,
-        account_quota_owner: str | None = None,
-    ) -> CallResult:
-        try:
-            usage = _codex_usage(self.payload)
-            response = self.payload.get("response")
-            answer = _codex_answer(self.payload)
-            phase = answer.get("phase") if answer is not None else None
-            messages = tuple(
-                {
-                    "content": "".join(
-                        part.get("text", "")
-                        for part in item.get("content", [])
-                        if isinstance(part, dict) and part.get("type") == "output_text"
-                    ),
-                    **({"phase": item["phase"]} if "phase" in item else {}),
-                }
-                for item in (response.get("output", []) if isinstance(response, dict) else [])
-                if isinstance(item, dict) and item.get("type") == "message"
-            )
-            calls = tuple(
-                {
-                    "id": item.get("call_id", item.get("id")),
-                    "type": "function",
-                    "function": {
-                        "name": item.get("name"),
-                        "arguments": item.get("arguments"),
-                    },
-                }
-                for item in (response.get("output", []) if isinstance(response, dict) else [])
-                if isinstance(item, dict) and item.get("type") == "function_call"
-            )
-            for call in calls:
-                if _tool_call_name(call) is None:
-                    raise ValueError("function call has no name")
-                _tool_call_arguments(call)
-            model = provider.model
-            if isinstance(response, dict) and isinstance(response.get("model"), str):
-                model = response["model"]
-            return CallResult(
-                provider=provider.name,
-                model=model,
-                tier=provider.tier,
-                content=self.text,
-                assistant_phase=phase if phase in {"commentary", "final_answer"} else None,
-                assistant_messages=messages,
-                tool_calls=calls or None,
-                latency_s=self.latency_s,
-                usage=usage,
-                estimated_cost_usd=_estimate_cost(provider, usage),
-                retry_after_s=retry_after_s,
-                account_quota_owner=account_quota_owner,
-                prompt_prefix_bytes=prompt_prefix_bytes(prompt),
-                prompt_prefix_tokens_estimate=prompt_prefix_estimate_tokens(prompt),
-                provider_cache_hit=_provider_cache_hit(usage),
-            )
-        except ProviderError:
-            raise
-        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
-            raise ProviderError(
-                provider.name,
-                ProviderOutcome.ERROR,
-                "malformed response: invalid response fields",
-            ) from exc
+# Request-level outcomes never drive provider health; auth/config failures
+# disable the provider instead of cooling it down.
+_REQUEST_LEVEL_OUTCOMES = (
+    ProviderOutcome.CONTENT_FLAGGED,
+    ProviderOutcome.SANDBOX_RESTRICTED,
+    ProviderOutcome.REFUSAL,
+)
+_COOLDOWN_EXEMPT_OUTCOMES = (
+    *_REQUEST_LEVEL_OUTCOMES,
+    ProviderOutcome.AUTH_ERROR,
+    ProviderOutcome.CONFIG_ERROR,
+)
 
 
-def _provider_cache_hit(usage: dict[str, Any] | None) -> bool | None:
-    """Provider-reported cache-hit for one completion, or None when unknown.
+@dataclass(slots=True)
+class _AttemptState:
+    """Retry bookkeeping for one provider's attempt sequence."""
 
-    True when the normalized cached-token count is positive; False when the
-    provider reports a zero count; None when cache evidence is absent. This
-    records what the provider reports, the router always requests
-    ``cache=False`` and never serves from a local response cache (D1).
-    """
-    if not isinstance(usage, dict):
-        return None
-    cached_tokens = _cached_tokens(usage)
-    if cached_tokens is None:
-        return None
-    return cached_tokens > 0
-
-
-def _cached_tokens(usage: dict[str, Any] | None) -> int | None:
-    """Return the first valid cached-token count in provider-shape order."""
-    if not isinstance(usage, dict):
-        return None
-    for details_key in ("prompt_tokens_details", "input_tokens_details"):
-        details = usage.get(details_key)
-        if isinstance(details, dict):
-            cached_tokens = details.get("cached_tokens")
-            if (
-                isinstance(cached_tokens, int)
-                and not isinstance(cached_tokens, bool)
-                and cached_tokens >= 0
-            ):
-                return cached_tokens
-    for key in ("cache_read_input_tokens", "cached_tokens"):
-        cached_tokens = usage.get(key)
-        if (
-            isinstance(cached_tokens, int)
-            and not isinstance(cached_tokens, bool)
-            and cached_tokens >= 0
-        ):
-            return cached_tokens
-    return None
+    started_wall: float
+    warm_lease_active: bool
+    deadline: float | None
+    admission_deadline: float | None
+    on_status: Callable[[Mapping[str, Any]], None] | None
+    timeout_retries: int = 0
+    auth_refreshed: bool = False
+    prev_backoff_delay: float | None = None
+    last_exc: ProviderError | None = None
+    last_retry_after: float | None = None
+    last_quota_owner: str | None = None
+    attempt_no: int = 0
 
 
-_ACCOUNT_QUOTA_OWNER_KEYS = ("quota_owner", "account_quota_owner", "account_quota")
+@dataclass(slots=True)
+class _CascadeState:
+    """Bookkeeping for one ``Diffundo.call`` cascade over tier candidates."""
+
+    prompt: dict[str, Any]
+    tier: ProviderTier
+    requested_model: str | None
+    selection_model: str | None
+    request: Any | None
+    deadline: float
+    call_budget_s: float
+    allow_model_substitution: bool
+    admission_deadline: float | None
+    budget_usd: float | None
+    on_delta: Callable[[str, str], None] | None
+    on_status: Callable[[Mapping[str, Any]], None] | None
+    on_provider_error: Callable[[ProviderError], None] | None
+    tried: list[str] = field(default_factory=list)
+    last_error: BaseException | None = None
+    fallback_triggered: bool = False
+    fallback_origin: str | None = None
 
 
-def _account_quota_owner(body: str, api_key: str) -> str | None:
-    """Provider-reported account-quota owner from an error body, else None.
+class _StreamActivity:
+    """Monotonic timestamp of the last byte or delta seen on one request."""
 
-    Parses an OpenAI-compatible error payload for allowlisted quota-owner
-    fields at the top level, under ``error``, or under ``error.rate_limit``
-    (``quota_owner`` / ``account_quota_owner`` / ``account_quota``, plus
-    ``rate_limit.scope``). The extracted value is redacted like any other
-    provider text. Returns ``None`` when the provider does not report one; a
-    missing owner never breaks the call or the usage event (plan step 3).
-    """
-    try:
-        payload = json.loads(body)
-    except (json.JSONDecodeError, ValueError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    candidates: list[dict[str, Any]] = [payload]
-    error = payload.get("error")
-    if isinstance(error, dict):
-        candidates.append(error)
-        rate_limit = error.get("rate_limit")
-        if isinstance(rate_limit, dict):
-            candidates.append(rate_limit)
-    for candidate in candidates:
-        keys: tuple[str, ...] = _ACCOUNT_QUOTA_OWNER_KEYS
-        if candidate is not error and candidate is not payload:
-            keys = (*keys, "scope")
-        for key in keys:
-            value = candidate.get(key)
-            if isinstance(value, str) and value.strip():
-                owner = _redact_error_text(value.strip(), api_key)
-                return owner if owner != _REDACTED else None
-    return None
+    __slots__ = ("last",)
+
+    def __init__(self) -> None:
+        self.last = time.monotonic()
+
+    def touch(self) -> None:
+        self.last = time.monotonic()
 
 
-def _usage_token_count(value: Any, key: str) -> float:
-    if value is None:
-        return 0.0
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        raise ValueError(f"usage.{key} must be numeric")
-    if not math.isfinite(value) or value < 0:
-        raise ValueError(f"usage.{key} must be finite and non-negative")
-    return float(value)
-
-
-def _estimate_cost(provider: ProviderConfig, usage: dict[str, Any] | None) -> float:
-    if not usage:
-        return 0.0
-    prompt = 0.0
-    for key in ("prompt_tokens", "input_tokens"):
-        if key in usage and usage[key] is not None:
-            prompt = _usage_token_count(usage[key], key)
-            break
-    completion = 0.0
-    for key in ("completion_tokens", "output_tokens"):
-        if key in usage and usage[key] is not None:
-            completion = _usage_token_count(usage[key], key)
-            break
-    cached = 0.0
-    raw_cached: tuple[str, Any] | None = None
-    for key in ("cached_tokens", "cached_input_tokens"):
-        if key in usage and usage[key] is not None:
-            raw_cached = (key, usage[key])
-            break
-    if raw_cached is None:
-        details = usage.get("prompt_tokens_details")
-        if (
-            isinstance(details, Mapping)
-            and "cached_tokens" in details
-            and details["cached_tokens"] is not None
-        ):
-            raw_cached = ("prompt_tokens_details.cached_tokens", details["cached_tokens"])
-    if raw_cached is not None:
-        cached = min(_usage_token_count(raw_cached[1], raw_cached[0]), prompt)
-    if provider.price_per_1m_cached_in > 0 and cached > 0:
-        return (
-            (prompt - cached) / 1_000_000 * provider.price_per_1m_in
-            + cached / 1_000_000 * provider.price_per_1m_cached_in
-            + completion / 1_000_000 * provider.price_per_1m_out
-        )
+def _is_finite_real(value: Any) -> bool:
+    """Whether ``value`` is a finite int/float (bool excluded)."""
     return (
-        prompt / 1_000_000 * provider.price_per_1m_in
-        + completion / 1_000_000 * provider.price_per_1m_out
+        not isinstance(value, bool)
+        and isinstance(value, int | float)
+        and math.isfinite(float(value))
     )
 
 
-def _tool_call_name(tool_call: Any) -> str | None:
-    """Return the function name of an OpenAI-shaped tool call, else None."""
-    if not isinstance(tool_call, dict):
-        return None
-    function = tool_call.get("function")
-    if isinstance(function, dict) and type(function.get("name")) is str:
-        name = function["name"]
-    elif type(tool_call.get("name")) is str:
-        name = tool_call["name"]
-    else:
-        return None
-    return name if name.strip() else None
+def _estimated_prompt_tokens(prompt: Any) -> int:
+    """Quota reservation estimate: UTF-8 bytes / 4 plus response headroom."""
+    messages = prompt.get("messages", []) if isinstance(prompt, dict) else []
+    return max(
+        1,
+        sum(len(str(message.get("content", "")).encode("utf-8")) for message in messages) // 4
+        + 4096,
+    )
 
 
-def tool_call_arguments(tool_call: Any) -> dict[str, Any] | None:
-    """Return parsed tool-call arguments, or None when empty or missing.
-
-    Only genuinely empty/missing arguments map to ``{}`` at the DSPy boundary;
-    present-but-malformed arguments raise ``ValueError`` so the caller rejects
-    the tool call fail-closed instead of silently dropping them.
-    """
-    if not isinstance(tool_call, Mapping):
-        raise ValueError("tool call must be an object")
-    function = tool_call.get("function")
-    function = function if isinstance(function, Mapping) else {}
-    raw = function.get("arguments", tool_call.get("arguments", ""))
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
-        return None
-    if isinstance(raw, str):
-        try:
-            parsed = json.loads(raw)
-        except (json.JSONDecodeError, RecursionError) as exc:
-            raise ValueError(f"tool call arguments are not valid JSON: {raw[:80]!r}") from exc
-    elif isinstance(raw, Mapping):
-        parsed = dict(raw)
-    else:
-        raise ValueError(f"tool call arguments must be a JSON object, got {type(raw).__name__}")
-    if not isinstance(parsed, dict):
-        raise ValueError(f"tool call arguments must be a JSON object, got {type(parsed).__name__}")
-    return parsed
+def _quota_tokens_used(usage: Any, estimated_tokens: int) -> int:
+    """Tokens to reconcile: the reported total, its components, else the estimate."""
+    usage = usage if isinstance(usage, dict) else {}
+    total = usage.get("total_tokens")
+    if _is_finite_real(total) and total >= 0:
+        return int(total)
+    counts = (
+        usage.get("input_tokens", usage.get("prompt_tokens")),
+        usage.get("output_tokens", usage.get("completion_tokens")),
+    )
+    # A missing total is not missing usage when both components
+    # were reported. Cached input remains part of quota consumption.
+    if not all(_is_finite_real(value) and value >= 0 for value in counts):
+        return estimated_tokens
+    return sum(int(value) for value in counts)
 
 
-_tool_call_arguments = tool_call_arguments
-
-
-def _redact_error_text(message: str, api_key: str) -> str:
-    """Remove credentials while retaining safe provider diagnostics."""
-    redacted = message.replace(api_key, _REDACTED) if api_key else message
-    return _URL_CREDENTIALS_RE.sub(r"\g<scheme>" + _REDACTED + "@", redacted)
-
-
-_DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m|h|d)", re.IGNORECASE)
-_DURATION_FULL_RE = re.compile(r"^(?:\d+(?:\.\d+)?(?:ms|s|m|h|d))+$", re.IGNORECASE)
-_DURATION_UNITS_S: Mapping[str, float] = {
-    "ms": 0.001,
-    "s": 1.0,
-    "m": 60.0,
-    "h": 3600.0,
-    "d": 86400.0,
-}
-_NUMERIC_DELAY_RE = re.compile(r"^\d+(?:\.\d+)?$")
-
-
-def _header_values(headers: Any, name: str) -> list[str]:
-    """Read all string values for *name* case-insensitively."""
-    raw_values: Sequence[Any] | None
-    get_all = getattr(headers, "get_all", None)
-    if callable(get_all):
-        raw_values = cast(Sequence[Any] | None, get_all(name))
-    elif isinstance(headers, Mapping):
-        folded = name.casefold()
-        matched = [v for k, v in headers.items() if isinstance(k, str) and k.casefold() == folded]
-        raw_values = matched if matched else None
-    else:
-        raw_values = None
-    if not raw_values:
-        return []
-    return [value for value in raw_values if isinstance(value, str)]
-
-
-def _parse_http_date_delay(value: str) -> float | None:
-    comma_count = value.count(",")
-    if comma_count > 1 or (comma_count == 1 and not re.match(r"^[A-Za-z]+,\s", value)):
-        return None
-    try:
-        retry_at = parsedate_to_datetime(value)
-    except (IndexError, OverflowError, TypeError, ValueError):
-        return None
-    if retry_at.tzinfo is None:
-        retry_at = retry_at.replace(tzinfo=UTC)
-    delay = retry_at.timestamp() - time.time()
-    if not math.isfinite(delay):
-        return None
-    return max(0.0, delay)
-
-
-def _parse_iso_timestamp_delay(value: str) -> float | None:
-    if "T" not in value and "t" not in value and "-" not in value:
-        return None
-    normalized = value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
-    try:
-        parsed = datetime.fromisoformat(normalized)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    delay = parsed.timestamp() - time.time()
-    if not math.isfinite(delay):
-        return None
-    return max(0.0, delay)
-
-
-def _parse_duration_seconds(value: str) -> float | None:
-    stripped = value.strip()
-    if not stripped:
-        return None
-    if _NUMERIC_DELAY_RE.match(stripped):
-        return _finite_nonnegative_float(stripped)
-    if _DURATION_FULL_RE.match(stripped):
-        total = 0.0
-        for amount_str, unit in _DURATION_TOKEN_RE.findall(stripped):
-            amount = _finite_nonnegative_float(amount_str)
-            if amount is None:
-                return None
-            total += amount * _DURATION_UNITS_S[unit.lower()]
-        return total if math.isfinite(total) else None
+def _reset_at(retry_after_s: float | None) -> float | None:
+    """Wall-clock reset time for a positive server Retry-After, else None."""
+    if retry_after_s is not None and retry_after_s > 0:
+        return time.time() + retry_after_s
     return None
-
-
-def _epoch_to_delay(raw_epoch: float, *, allow_relative: bool) -> float | None:
-    if not math.isfinite(raw_epoch) or raw_epoch < 0:
-        return None
-    if raw_epoch >= 1e14:
-        return max(0.0, raw_epoch / 1_000_000.0 - time.time())
-    if raw_epoch >= 1e11:
-        return max(0.0, raw_epoch / 1_000.0 - time.time())
-    if allow_relative and raw_epoch < 1e9:
-        return raw_epoch
-    return max(0.0, raw_epoch - time.time())
-
-
-def _parse_reset_value(candidate: Any, *, allow_relative: bool = False) -> float | None:
-    if isinstance(candidate, bool):
-        return None
-    if isinstance(candidate, int | float):
-        parsed = _finite_nonnegative_float(candidate)
-        if parsed is None:
-            return None
-        if not allow_relative and parsed == 0:
-            return None
-        return _epoch_to_delay(parsed, allow_relative=allow_relative)
-    if not isinstance(candidate, str):
-        return None
-    stripped = candidate.strip()
-    if not stripped:
-        return None
-    if _NUMERIC_DELAY_RE.match(stripped):
-        parsed = _finite_nonnegative_float(stripped)
-        if parsed is None or (not allow_relative and parsed == 0):
-            return None
-        return _epoch_to_delay(parsed, allow_relative=allow_relative)
-    if allow_relative:
-        duration = _parse_duration_seconds(stripped)
-        if duration is not None:
-            return duration
-    iso_delay = _parse_iso_timestamp_delay(stripped)
-    if iso_delay is not None:
-        return iso_delay
-    return _parse_http_date_delay(stripped)
-
-
-def _header_single(headers: Any, name: str) -> str | None:
-    values = _header_values(headers, name)
-    if len(values) != 1:
-        return None
-    stripped = values[0].strip()
-    return stripped or None
-
-
-def _header_zero_remaining(headers: Any, name: str) -> bool:
-    raw = _header_single(headers, name)
-    if raw is None:
-        return False
-    parsed = _finite_nonnegative_float(raw)
-    return parsed is not None and parsed == 0.0
-
-
-def _header_full_used(headers: Any, name: str) -> bool:
-    raw = _header_single(headers, name)
-    if raw is None:
-        return False
-    parsed = _finite_nonnegative_float(raw)
-    return parsed is not None and parsed >= 100.0
-
-
-def _parse_rate_limit_headers(headers: Any) -> float | None:
-    """Extract reset delay from provider rate-limit headers when Retry-After is absent."""
-    # 1. Codex headers (primary/secondary windows).
-    codex_exhausted: list[float] = []
-    codex_any: list[float] = []
-    for scope in ("primary", "secondary"):
-        raw_after = _header_single(headers, f"x-codex-{scope}-reset-after-seconds")
-        delay = _parse_duration_seconds(raw_after) if raw_after is not None else None
-        if delay is None:
-            raw_at = _header_single(headers, f"x-codex-{scope}-reset-at")
-            if raw_at is not None:
-                delay = _parse_reset_value(raw_at, allow_relative=False)
-        if delay is not None:
-            codex_any.append(delay)
-            if _header_full_used(headers, f"x-codex-{scope}-used-percent"):
-                codex_exhausted.append(delay)
-    if codex_exhausted:
-        return max(codex_exhausted)
-    if codex_any:
-        return max(codex_any)
-
-    # 2. Anthropic ratelimit headers.
-    anthropic_pairs = (
-        ("anthropic-ratelimit-requests-reset", "anthropic-ratelimit-requests-remaining"),
-        ("anthropic-ratelimit-tokens-reset", "anthropic-ratelimit-tokens-remaining"),
-        ("anthropic-ratelimit-input-tokens-reset", "anthropic-ratelimit-input-tokens-remaining"),
-        ("anthropic-ratelimit-output-tokens-reset", "anthropic-ratelimit-output-tokens-remaining"),
-        ("anthropic-ratelimit-unified-reset", None),
-    )
-    exhausted: list[float] = []
-    fallback: list[float] = []
-    for reset_hdr, remaining_hdr in anthropic_pairs:
-        raw = _header_single(headers, reset_hdr)
-        if raw is None:
-            continue
-        delay = _parse_reset_value(raw, allow_relative=True)
-        if delay is None:
-            continue
-        fallback.append(delay)
-        if remaining_hdr is not None and _header_zero_remaining(headers, remaining_hdr):
-            exhausted.append(delay)
-    if exhausted:
-        return max(exhausted)
-    if fallback:
-        return max(fallback)
-
-    # 3. Standard / OpenAI / OpenRouter x-ratelimit-reset-* headers.
-    standard_pairs = (
-        ("x-ratelimit-reset-requests", "x-ratelimit-remaining-requests"),
-        ("x-ratelimit-reset-tokens", "x-ratelimit-remaining-tokens"),
-        ("x-ratelimit-reset", "x-ratelimit-remaining"),
-        ("ratelimit-reset", "ratelimit-remaining"),
-    )
-    for reset_hdr, remaining_hdr in standard_pairs:
-        raw = _header_single(headers, reset_hdr)
-        if raw is None:
-            continue
-        delay = _parse_reset_value(raw, allow_relative=True)
-        if delay is None:
-            continue
-        fallback.append(delay)
-        if _header_zero_remaining(headers, remaining_hdr):
-            exhausted.append(delay)
-    if exhausted:
-        return max(exhausted)
-    if fallback:
-        return max(fallback)
-    return None
-
-
-def _parse_retry_after(headers: Any) -> float | None:
-    """Parse Retry-After (int/float seconds or HTTP-date) or rate-limit reset headers."""
-    values = _header_values(headers, "Retry-After")
-    if values:
-        if len(values) != 1:
-            return None
-        value = values[0].strip()
-        if not value:
-            return None
-        if _NUMERIC_DELAY_RE.match(value):
-            return _finite_nonnegative_float(value)
-        return _parse_http_date_delay(value)
-    return _parse_rate_limit_headers(headers)
-
-
-_BODY_RETRY_AFTER_RELATIVE_KEYS = (
-    "retry_after",
-    "retry_after_s",
-    "reset_after",
-    "reset_after_s",
-    "resets_in_seconds",
-    "reset_in_seconds",
-    "retryAfter",
-    "retryAfterSeconds",
-    "resetAfterSeconds",
-)
-_BODY_RETRY_AFTER_AT_KEYS = (
-    "reset_at",
-    "resets_at",
-    "resetAt",
-    "resetsAt",
-    "reset_time",
-    "resetTime",
-)
-
-
-def _body_retry_after(message: str | Mapping[str, Any]) -> float | None:
-    """Read a bounded reset delay from a provider's structured error body."""
-    if isinstance(message, Mapping):
-        payload: Any = message
-    else:
-        try:
-            payload = json.loads(message)
-        except (json.JSONDecodeError, ValueError, TypeError):
-            return None
-
-    pending: list[Any] = [payload]
-    while pending:
-        value = pending.pop()
-        if isinstance(value, Mapping):
-            for key in _BODY_RETRY_AFTER_RELATIVE_KEYS:
-                candidate = value.get(key)
-                if isinstance(candidate, bool):
-                    continue
-                if isinstance(candidate, int | float):
-                    delay = _finite_nonnegative_float(candidate)
-                    if delay is not None:
-                        return delay
-                elif isinstance(candidate, str) and candidate.strip():
-                    delay = _parse_duration_seconds(candidate)
-                    if delay is not None:
-                        return delay
-            for key in _BODY_RETRY_AFTER_AT_KEYS:
-                candidate = value.get(key)
-                if candidate is None:
-                    continue
-                delay = _parse_reset_value(candidate, allow_relative=False)
-                if delay is not None:
-                    return delay
-            pending.extend(value.values())
-        elif isinstance(value, list):
-            pending.extend(value)
-    return None
-
-
-def _finite_nonnegative_float(value: Any) -> float | None:
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if not math.isfinite(parsed) or parsed < 0:
-        return None
-    return parsed
-
-
-class _SanitizedHTTPError(Exception):
-    """HTTP failure cause without a request URL or response body."""
-
-    def __init__(self, status: int, reason: str) -> None:
-        super().__init__(f"HTTP Error {status}: {reason}")
-        self.status = status
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Fail-closed: a provider completion endpoint must never redirect.
-
-    urllib would otherwise replay the original request headers — including the
-    Authorization Bearer — against the redirect target, bypassing the
-    loopback/https transport guard. ``redirect_request`` raises an ``HTTPError``
-    carrying the 3xx status so the caller classifies it as a ``ProviderError``
-    and no follow-up request is ever made.
-    """
-
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> urllib.request.Request:
-        raise urllib.error.HTTPError(
-            req.full_url,
-            code,
-            "provider completion endpoints must not redirect",
-            headers,
-            fp,
-        )
-
-
-# --------------------------------------------------------------------------- #
-# Codex-ChatGPT responses adapter (protocol CODEX_RESPONSES)
-# --------------------------------------------------------------------------- #
-
-# In-stream error-event classification (probed live against
-# https://chatgpt.com/backend-api/codex/responses): service outages are
-# retryable (existing cooldown machinery); model/parameter problems are
-# permanent config errors (disable the provider, never retry); a narrowly
-# evidenced invalid_prompt policy flag is caller-recoverable, while ordinary
-# content refusals fall through like any other refusal.
-_RETRYABLE_CODEX_ERROR_MARKERS = (
-    "service_unavailable",
-    "server_is_overloaded",
-    "overloaded",
-    "unavailable",
-    "rate_limit",
-    "429",
-)
-_CONFIG_CODEX_ERROR_MARKERS = (
-    "model_not_found",
-    "model not found",
-    "not found",
-    "unsupported_model",
-    "unsupported model",
-    "unknown model",
-    "unsupported_parameter",
-    "unsupported parameter",
-    "invalid_parameter",
-    "invalid parameter",
-)
-_CODEX_CONFIG_TEXT_MARKERS = (
-    "model_not_found",
-    "model not found",
-    "not found",
-    "model does not exist",
-    "unsupported model",
-    "unknown model",
-    "unsupported parameter",
-    "invalid parameter",
-)
-_REFUSAL_CODEX_ERROR_MARKERS = ("content_policy", "refus")
-_ERROR_TOKEN_RE = re.compile(r"[^a-z0-9]+")
-
-
-def _codex_input_item(message: Mapping[str, Any]) -> dict[str, Any]:
-    """One chat message -> one Responses-API input item (input_text parts).
-
-    The system role maps to ``developer``; string content becomes an
-    ``input_text`` part; list content (already OpenAI-shaped parts) passes
-    through unchanged.
-    """
-    role = message.get("role", "user")
-    if role == "system":
-        role = "developer"
-    content = message.get("content")
-    if isinstance(content, str):
-        part_type = "output_text" if role == "assistant" else "input_text"
-        parts = [{"type": part_type, "text": content}]
-    elif isinstance(content, list):
-        # Normalize chat-shaped parts: the responses endpoint requires
-        # ``input_text`` on user/developer turns and ``output_text`` on
-        # assistant turns (live-verified: the backend rejects input_text on
-        # assistant items). Non-dict parts are dropped so a malformed item
-        # can never poison the request.
-        part_type = "output_text" if role == "assistant" else "input_text"
-        parts = []
-        for part in content:
-            if not isinstance(part, Mapping):
-                continue
-            if part.get("type") in ("text", "output_text", "input_text"):
-                parts.append({"type": part_type, "text": part.get("text", "")})
-            else:
-                parts.append(dict(part))
-    else:
-        parts = []
-    item = {"role": role, "content": parts}
-    if role == "assistant" and message.get("phase") in {"commentary", "final_answer"}:
-        item["phase"] = message["phase"]
-    return item
-
-
-def _is_summary_control_prompt(messages: Any) -> bool:
-    if not isinstance(messages, list) or not messages:
-        return False
-    final = messages[-1]
-    return (
-        isinstance(final, Mapping)
-        and final.get("role") == "user"
-        and isinstance(final.get("content"), str)
-        and final["content"].startswith("<cambium-summary-control>\n")
-    )
-
-
-def _should_replay_native_tools(prompt: Mapping[str, Any]) -> bool:
-    tools = prompt.get("tools")
-    return (isinstance(tools, list) and bool(tools)) or _is_summary_control_prompt(
-        prompt.get("messages")
-    )
-
-
-def _parse_canonical_tool_call_message(message: Mapping[str, Any]) -> list[dict[str, Any]] | None:
-    if message.get("role") != "assistant" or message.get("tool_calls"):
-        return None
-    content = message.get("content")
-    if not isinstance(content, str) or not content.startswith("{"):
-        return None
-    try:
-        parsed = json.loads(content)
-    except (json.JSONDecodeError, RecursionError):
-        return None
-    if (
-        not isinstance(parsed, dict)
-        or parsed.get("type") != "tool_call"
-        or not isinstance(parsed.get("calls"), list)
-        or not parsed["calls"]
-    ):
-        return None
-    calls: list[dict[str, Any]] = []
-    for entry in parsed["calls"]:
-        if (
-            not isinstance(entry, dict)
-            or not isinstance(entry.get("name"), str)
-            or not entry["name"]
-            or not isinstance(entry.get("arguments"), dict)
-        ):
-            return None
-        calls.append(entry)
-    return calls
-
-
-def _paired_tool_observations(
-    messages: Sequence[Any], start_index: int, calls: Sequence[Mapping[str, Any]]
-) -> list[str] | None:
-    if start_index + len(calls) > len(messages):
-        return None
-    observations: list[str] = []
-    for offset, call in enumerate(calls):
-        obs = messages[start_index + offset]
-        if not isinstance(obs, Mapping) or obs.get("role") != "user":
-            return None
-        obs_content = obs.get("content")
-        if not isinstance(obs_content, str):
-            return None
-        expected_prefix = f"tool {call['name']} ok="
-        if not (obs_content.startswith(expected_prefix) or obs_content.startswith("not executed:")):
-            return None
-        observations.append(obs_content)
-    return observations
-
-
-def _unwrap_canonical_finish_content(message: Mapping[str, Any]) -> str | None:
-    if message.get("role") != "assistant":
-        return None
-    content = message.get("content")
-    if not isinstance(content, str) or not content.startswith("{"):
-        return None
-    try:
-        parsed = json.loads(content)
-    except (json.JSONDecodeError, RecursionError):
-        return None
-    if (
-        isinstance(parsed, dict)
-        and parsed.get("type") == "finish"
-        and isinstance(parsed.get("summary"), str)
-        and parsed["summary"].strip()
-    ):
-        return parsed["summary"]
-    return None
-
-
-def _chat_wire_messages(messages: list[Any], *, replay_native_tools: bool) -> list[Any]:
-    result: list[Any] = []
-    index = 0
-    total = len(messages)
-    while index < total:
-        message = messages[index]
-        if not isinstance(message, Mapping):
-            result.append(message)
-            index += 1
-            continue
-        if replay_native_tools:
-            calls = _parse_canonical_tool_call_message(message)
-            if calls is not None:
-                observations = _paired_tool_observations(messages, index + 1, calls)
-                if observations is not None:
-                    wire_calls = []
-                    tool_messages = []
-                    for call_idx, (call, obs_text) in enumerate(
-                        zip(calls, observations, strict=True)
-                    ):
-                        call_id = f"call_{index}_{call_idx}"
-                        wire_calls.append(
-                            {
-                                "id": call_id,
-                                "type": "function",
-                                "function": {
-                                    "name": call["name"],
-                                    "arguments": json.dumps(
-                                        call["arguments"],
-                                        separators=(",", ":"),
-                                        sort_keys=True,
-                                    ),
-                                },
-                            }
-                        )
-                        tool_messages.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": call_id,
-                                "content": obs_text,
-                            }
-                        )
-                    result.append({"role": "assistant", "content": "", "tool_calls": wire_calls})
-                    result.extend(tool_messages)
-                    index += 1 + len(calls)
-                    continue
-            finish_text = _unwrap_canonical_finish_content(message)
-            if finish_text is not None:
-                cleaned = {key: value for key, value in message.items() if key != "phase"}
-                cleaned["content"] = finish_text
-                result.append(cleaned)
-                index += 1
-                continue
-        result.append({key: value for key, value in message.items() if key != "phase"})
-        index += 1
-    return result
-
-
-def _codex_wire_input_items(
-    messages: list[Any], *, replay_native_tools: bool
-) -> list[dict[str, Any]]:
-    items: list[dict[str, Any]] = []
-    index = 0
-    total = len(messages)
-    while index < total:
-        message = messages[index]
-        if not isinstance(message, Mapping):
-            index += 1
-            continue
-        if replay_native_tools:
-            calls = _parse_canonical_tool_call_message(message)
-            if calls is not None:
-                observations = _paired_tool_observations(messages, index + 1, calls)
-                if observations is not None:
-                    for call_idx, call in enumerate(calls):
-                        items.append(
-                            {
-                                "type": "function_call",
-                                "call_id": f"call_{index}_{call_idx}",
-                                "name": call["name"],
-                                "arguments": json.dumps(
-                                    call["arguments"],
-                                    separators=(",", ":"),
-                                    sort_keys=True,
-                                ),
-                            }
-                        )
-                    for call_idx, obs_text in enumerate(observations):
-                        items.append(
-                            {
-                                "type": "function_call_output",
-                                "call_id": f"call_{index}_{call_idx}",
-                                "output": obs_text,
-                            }
-                        )
-                    index += 1 + len(calls)
-                    continue
-            finish_text = _unwrap_canonical_finish_content(message)
-            if finish_text is not None:
-                items.append(_codex_input_item({**message, "content": finish_text}))
-                index += 1
-                continue
-        items.append(_codex_input_item(message))
-        index += 1
-    return items
-
-
-def _strip_embedded_tool_schema(prompt: Mapping[str, Any]) -> dict[str, Any]:
-    """Remove the textual schema and JSON fallback prose from a native-tool request copy.
-
-    Worker prompts retain the schema and textual fallback for text-only
-    providers. Native providers receive the same schemas through the top-level
-    function tools, so sending the serialized copy or JSON fallback instructions
-    in the system message would duplicate schemas and teach JSON-text tool calls.
-    The input prompt stays unchanged because one router call can retry it on a
-    text-only fallback provider. Tool-less CAST summary requests may also carry
-    the worker's embedded schema. Other tool-less requests retain that schema
-    for textual action replay.
-    """
-    tools = prompt.get("tools")
-    messages = prompt.get("messages")
-    if not isinstance(messages, list) or not messages:
-        return dict(prompt)
-    first = messages[0]
-    if not isinstance(first, Mapping) or first.get("role") not in {"system", "developer"}:
-        return dict(prompt)
-    content = first.get("content")
-    if not isinstance(content, str):
-        return dict(prompt)
-    if isinstance(tools, list):
-        schemas = [json.dumps(tools, sort_keys=True)]
-    elif "tools" not in prompt:
-        if not _is_summary_control_prompt(messages):
-            return dict(prompt)
-        # CAST summaries omit top-level tools but inherit the worker system
-        # head. Match only the worker's current permission-filtered schemas.
-        worker_schemas = copy.deepcopy(TOOL_SCHEMAS)
-        git_tool = next((tool for tool in worker_schemas if tool.get("name") == "git_op"), None)
-        if git_tool is None:
-            return dict(prompt)
-        try:
-            op_enum = git_tool["parameters"]["properties"]["op"]["enum"]
-        except (KeyError, TypeError):
-            return dict(prompt)
-        if not isinstance(op_enum, list):
-            return dict(prompt)
-        # Mirrors worker.INSPECTION_GIT_OPS; a schema drift merely stops matching.
-        git_tool["parameters"]["properties"]["op"]["enum"] = [
-            operation for operation in op_enum if operation in {"status", "diff", "log"}
-        ]
-        schema_variants = (
-            worker_schemas,
-            [tool for tool in worker_schemas if tool.get("name") != "run_shell"],
-        )
-        schemas = [json.dumps(schema, sort_keys=True) for schema in schema_variants]
-    else:
-        return dict(prompt)
-    updated = content
-    for schema in schemas:
-        suffix = f"\n{schema}"
-        if updated.endswith(suffix):
-            updated = updated[: -len(suffix)]
-            break
-        if updated == schema:
-            updated = ""
-            break
-    if (isinstance(tools, list) and tools) or updated != content:
-        updated = adapt_system_prompt_for_native_tools(updated)
-    if updated == content:
-        return dict(prompt)
-    first_copy = dict(first)
-    first_copy["content"] = updated
-    copied_messages = list(messages)
-    copied_messages[0] = first_copy
-    return {**prompt, "messages": copied_messages}
-
-
-def _codex_tools(tools: Any) -> list[dict[str, Any]]:
-    """Convert Cambium's canonical flat tool schema to Responses function tools."""
-    if not isinstance(tools, list):
-        return []
-    converted: list[dict[str, Any]] = []
-    for index, tool in enumerate(tools):
-        if not isinstance(tool, Mapping) or not isinstance(tool.get("name"), str):
-            # A dropped definition would silently shrink the advertised action
-            # surface; corruption must fail the request instead.
-            raise ValueError(f"malformed tool definition at index {index}")
-        item: dict[str, Any] = {"type": "function", "name": tool["name"]}
-        for key in ("description", "parameters"):
-            value = tool.get(key)
-            if value is not None:
-                item[key] = value
-        converted.append(item)
-    return converted
-
-
-def _chat_wire_tools(tools: list[Any]) -> list[dict[str, Any]]:
-    """Convert the canonical flat tool schema to chat-completions tools.
-
-    The chat counterpart of :func:`_codex_tools`: same fail-closed rule for
-    malformed definitions.
-    """
-    wire_tools: list[dict[str, Any]] = []
-    for index, tool in enumerate(tools):
-        if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
-            raise ValueError(f"malformed tool definition at index {index}")
-        wire_tools.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": tool["name"],
-                    "description": tool.get("description", ""),
-                    "parameters": tool.get(
-                        "parameters", {"type": "object", "properties": {}}
-                    ),
-                },
-            }
-        )
-    return wire_tools
-
-
-_CODEX_AGENT_TOOL_NAMES = frozenset(
-    schema["name"] for schema in TOOL_SCHEMAS if schema["name"] != "run_shell"
-)
-
-
-def _codex_agent_tools(tools: list[dict[str, Any]]) -> bool:
-    """Return whether ``tools`` is Cambium's worker action surface.
-
-    ``run_shell`` is the only permission-dependent schema. The remaining
-    canonical tools are always exposed together by the worker, so exact name
-    matching keeps native control actions scoped to Cambium agent turns rather
-    than every generic Codex request that happens to define a function.
-    """
-    names = frozenset(tool.get("name") for tool in tools)
-    return names in {_CODEX_AGENT_TOOL_NAMES, _CODEX_AGENT_TOOL_NAMES | {"run_shell"}}
-
-
-def _codex_request_body(
-    provider: ProviderConfig, prompt: dict[str, Any], *, model: str | None = None
-) -> dict[str, Any]:
-    """Convert a chat-completions prompt to the codex Responses-API request body.
-
-    The endpoint requires the Responses shape — ``input`` as a list of
-    ``{role, content: [{type: "input_text", text}]}`` items, ``store: false``,
-    ``stream: true`` — and rejects chat extras (``max_output_tokens``, bare
-    string input). Only the documented fields are emitted: prompt extras
-    (``max_tokens`` etc.) never leak into the body.
-
-    The body serializes deterministically: fixed insertion order, no per-call
-    timestamps or request ids, and a byte-stable leading ``developer`` item
-    for the system prompt, so the request head cannot churn the provider's
-    exact-prefix cache key (D8c). The caller must also preserve already-sent
-    conversation items between context folds; a stable head alone is not proof
-    of growing-prefix cache continuity (see module docstring).
-    """
-    if provider.supports_native_tools:
-        prompt = _strip_embedded_tool_schema(prompt)
-    body: dict[str, Any] = {
-        "model": model or provider.model,
-        "input": [],
-        "store": False,
-        "stream": True,
-    }
-    messages = prompt.get("messages")
-    if isinstance(messages, list):
-        replay_native = provider.supports_native_tools and _should_replay_native_tools(prompt)
-        body["input"] = _codex_wire_input_items(messages, replay_native_tools=replay_native)
-    if provider.supports_native_tools:
-        tools = _codex_tools(prompt.get("tools"))
-        if tools:
-            body["tools"] = tools
-            if _codex_agent_tools(tools):
-                controls = [
-                    {**tool, "strict": True}
-                    for tool in _codex_tools(list(NATIVE_CONTROL_TOOL_SCHEMAS))
-                ]
-                body["tools"] = [*tools, *controls]
-                body["tool_choice"] = prompt.get("tool_choice", "required")
-            elif prompt.get("tool_choice") is not None:
-                body["tool_choice"] = prompt["tool_choice"]
-    if provider.reasoning_effort:
-        body["reasoning"] = {"effort": provider.reasoning_effort}
-    return body
-
-
-def _codex_usage(completed: dict[str, Any]) -> dict[str, Any] | None:
-    """Normalize Responses-API usage to the chat-shape usage used downstream.
-
-    The ``response.completed`` payload reports ``input_tokens``/``output_tokens``
-    with ``input_tokens_details``/``output_tokens_details``; the cost estimate
-    and cache-hit extraction read the chat shape (``prompt_tokens``/
-    ``completion_tokens``, ``prompt_tokens_details.cached_tokens``), so the
-    normalized dict carries both plus top-level ``cached_tokens``.
-    """
-    response = completed.get("response")
-    usage = response.get("usage") if isinstance(response, dict) else completed.get("usage")
-    if not isinstance(usage, dict):
-        return None
-    cached_tokens = _cached_tokens(usage)
-    normalized: dict[str, Any] = {
-        "prompt_tokens": usage.get("input_tokens"),
-        "completion_tokens": usage.get("output_tokens"),
-    }
-    input_details = usage.get("input_tokens_details")
-    if isinstance(input_details, dict):
-        normalized["prompt_tokens_details"] = dict(input_details)
-        if cached_tokens is not None:
-            normalized["prompt_tokens_details"]["cached_tokens"] = cached_tokens
-        normalized["input_tokens_details"] = dict(input_details)
-    output_details = usage.get("output_tokens_details")
-    if isinstance(output_details, dict):
-        normalized["output_tokens_details"] = dict(output_details)
-    if usage.get("total_tokens") is not None:
-        normalized["total_tokens"] = usage["total_tokens"]
-    if cached_tokens is not None:
-        normalized["cached_tokens"] = cached_tokens
-    return normalized
-
-
-def _codex_stream_error(
-    provider: ProviderConfig, error: Mapping[str, Any], access_token: str
-) -> ProviderError:
-    """Classify one in-stream codex error object into a ProviderError."""
-    raw_text = json.dumps(error, default=str)
-    redacted_text = _redact_error_text(raw_text, access_token)
-    retry_after_s = _body_retry_after(error)
-    account_quota_owner = _account_quota_owner(raw_text, access_token)
-    if _sandbox_restriction_detected(error):
-        outcome: ProviderOutcome | None = ProviderOutcome.SANDBOX_RESTRICTED
-    elif _codex_config_400(error):
-        outcome = ProviderOutcome.CONFIG_ERROR
-    else:
-        outcome = _structured_http_outcome(error)
-        if outcome is None:
-            outcome = _structured_error_outcome(
-                error,
-                policy_outcome=ProviderOutcome.REFUSAL,
-                strict_prompt_flag=True,
-            )
-    if outcome is None:
-        lowered = _error_message_text(error).casefold()
-        if any(marker in lowered for marker in _QUOTA_TEXT_MARKERS):
-            outcome = ProviderOutcome.QUOTA
-        elif any(marker in lowered for marker in _RATE_LIMIT_TEXT_MARKERS):
-            outcome = ProviderOutcome.RATE_LIMITED
-        else:
-            outcome = _keyword_codex_outcome(_error_message_text(error))
-    return ProviderError(
-        provider.name,
-        outcome,
-        f"codex stream error: {redacted_text[:300]}",
-        retry_after_s=retry_after_s,
-        account_quota_owner=account_quota_owner,
-    )
-
-
-def _codex_answer(payload: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Select the answer item, not a concatenation of commentary and answer."""
-    response = payload.get("response", {})
-    output = response.get("output", []) if isinstance(response, dict) else []
-    messages = [item for item in output if isinstance(item, dict) and item.get("type") == "message"]
-    final = [item for item in messages if item.get("phase") == "final_answer"]
-    return (final or messages)[-1] if messages else None
-
-
-def _parse_codex_sse(
-    provider: ProviderConfig, stream: str, access_token: str
-) -> tuple[dict[str, Any], str, ProviderError | None]:
-    """Parse a codex SSE stream into (completed event, assembled text, error).
-
-    Text is assembled from ``response.output_text.delta`` events; the final
-    ``response.completed`` event carries the full response incl. usage. An
-    in-stream ``error`` or ``response.failed`` event short-circuits with a
-    classified ``ProviderError``; a stream that ends without completion is
-    malformed.
-    """
-    text_parts: dict[str, list[str]] = {}
-    output_items: dict[str, dict[str, Any]] = {}
-    completed: dict[str, Any] | None = None
-    stream_error: ProviderError | None = None
-    for line in stream.splitlines():
-        if not line.startswith("data:"):
-            continue
-        data = line[len("data:") :].strip()
-        if not data or data == "[DONE]":
-            continue
-        try:
-            event = json.loads(data)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(event, dict):
-            continue
-        event_type = event.get("type")
-        if event_type == "response.output_text.delta":
-            delta = event.get("delta")
-            if isinstance(delta, str):
-                key = str(event.get("item_id", event.get("output_index", 0)))
-                text_parts.setdefault(key, []).append(delta)
-        elif event_type in {"response.output_item.added", "response.output_item.done"}:
-            item = event.get("item")
-            if isinstance(item, dict) and item.get("type") in {"message", "function_call"}:
-                key = str(item.get("id", event.get("output_index", 0)))
-                output_items[key] = item
-        elif event_type == "response.function_call_arguments.done":
-            key = str(event.get("item_id", event.get("output_index", 0)))
-            if key in output_items:
-                output_items[key] = {**output_items[key], "arguments": event.get("arguments")}
-        elif event_type == "response.completed":
-            completed = event
-        elif event_type == "error":
-            error = event.get("error")
-            if isinstance(error, dict):
-                stream_error = stream_error or _codex_stream_error(provider, error, access_token)
-        elif event_type == "response.failed":
-            response = event.get("response")
-            if isinstance(response, dict):
-                error = response.get("error")
-                if isinstance(error, dict):
-                    stream_error = stream_error or _codex_stream_error(
-                        provider, error, access_token
-                    )
-    # A response can contain several assistant messages. Joining across item
-    # boundaries turns separate commentary/actions into malformed JSON.
-    text = "".join(next(reversed(text_parts.values()), []))
-    if stream_error is not None:
-        return {}, text, stream_error
-    if completed is None:
-        return (
-            {},
-            text,
-            ProviderError(
-                provider.name,
-                ProviderOutcome.ERROR,
-                "malformed codex stream: no response.completed event",
-            ),
-        )
-    response = completed.get("response")
-    if isinstance(response, dict) and not response.get("output") and output_items:
-        response["output"] = [
-            item
-            if item.get("content") or item.get("type") == "function_call"
-            else {
-                **item,
-                "content": [
-                    {
-                        "type": "output_text",
-                        "text": "".join(text_parts.get(key, [])),
-                    }
-                ],
-            }
-            for key, item in output_items.items()
-        ]
-    answer = _codex_answer(completed)
-    if answer is not None:
-        text = "".join(
-            part.get("text", "")
-            for part in answer.get("content", [])
-            if isinstance(part, dict) and part.get("type") == "output_text"
-        )
-    return completed, text, None
-
-
-def _codex_stream_progress(
-    event: Mapping[str, Any], on_delta: Callable[[str, str], None] | None
-) -> None:
-    if on_delta is None:
-        return
-    event_type = str(event.get("type", "")).casefold().replace("-", "_")
-    delta = event.get("delta")
-    if not isinstance(delta, str) or not delta:
-        return
-    if "reason" in event_type or "think" in event_type:
-        on_delta("thinking", delta)
-    elif ("text" in event_type or "arguments" in event_type) and "delta" in event_type:
-        on_delta("streaming", delta)
-
-
-def _chat_stream_progress(
-    event: Mapping[str, Any], on_delta: Callable[[str, str], None] | None
-) -> None:
-    if on_delta is None:
-        return
-    choices = event.get("choices")
-    if not isinstance(choices, list):
-        return
-    for choice in choices:
-        if not isinstance(choice, Mapping):
-            continue
-        delta = choice.get("delta")
-        if not isinstance(delta, Mapping):
-            continue
-        reasoning = delta.get("reasoning_content", delta.get("reasoning"))
-        if isinstance(reasoning, str) and reasoning:
-            on_delta("thinking", reasoning)
-        content = delta.get("content")
-        if isinstance(content, str) and content:
-            on_delta("streaming", content)
-        tool_calls = delta.get("tool_calls")
-        if isinstance(tool_calls, list):
-            for call in tool_calls:
-                if not isinstance(call, Mapping):
-                    continue
-                function = call.get("function")
-                if isinstance(function, Mapping):
-                    arguments = function.get("arguments")
-                    if isinstance(arguments, str) and arguments:
-                        on_delta("streaming", arguments)
-
-
-def _chat_stream_error(
-    provider: ProviderConfig, error: Mapping[str, Any], *, api_key: str = ""
-) -> ProviderError:
-    raw_text = json.dumps(error, default=str)
-    retry_after_s = _body_retry_after(error)
-    account_quota_owner = _account_quota_owner(raw_text, api_key)
-    outcome = _structured_http_outcome(error)
-    if outcome is None:
-        outcome = _structured_error_outcome(
-            error,
-            policy_outcome=ProviderOutcome.REFUSAL,
-            strict_prompt_flag=True,
-        )
-    if outcome is None:
-        lowered = _error_message_text(error).casefold()
-        if any(marker in lowered for marker in _QUOTA_TEXT_MARKERS):
-            outcome = ProviderOutcome.QUOTA
-        elif any(marker in lowered for marker in _RATE_LIMIT_TEXT_MARKERS):
-            outcome = ProviderOutcome.RATE_LIMITED
-    display = _redact_error_text(_error_message_text(error), api_key)[:300]
-    return ProviderError(
-        provider.name,
-        outcome or ProviderOutcome.ERROR,
-        f"chat stream error: {display or 'unknown provider error'}",
-        retry_after_s=retry_after_s,
-        account_quota_owner=account_quota_owner,
-    )
-
-
-def _chat_stream_payload(
-    provider: ProviderConfig, events: Sequence[Mapping[str, Any]], *, api_key: str = ""
-) -> dict[str, Any]:
-    """Assemble one explicitly completed chat choice into the response shape."""
-    content: list[str] = []
-    tool_calls: dict[int, dict[str, Any]] = {}
-    usage: dict[str, Any] | None = None
-    model: str | None = None
-    finish_reason: str | None = None
-    refusal: str | None = None
-    saw_choice = False
-    choice_index: int | None = None
-
-    for event in events:
-        error = event.get("error")
-        if isinstance(error, Mapping):
-            raise _chat_stream_error(provider, error, api_key=api_key)
-        if isinstance(event.get("model"), str):
-            model = cast(str, event["model"])
-        if isinstance(event.get("usage"), dict):
-            usage = dict(cast(dict[str, Any], event["usage"]))
-        if "choices" not in event:
-            continue
-        choices = event["choices"]
-        if not isinstance(choices, list):
-            raise ProviderError(
-                provider.name,
-                ProviderOutcome.ERROR,
-                "malformed response: chat stream has invalid choices",
-            )
-        if any(not isinstance(choice, Mapping) for choice in choices):
-            raise ProviderError(
-                provider.name,
-                ProviderOutcome.ERROR,
-                "malformed response: chat stream contains an invalid completion choice",
-            )
-        event_choices = [choice for choice in choices if isinstance(choice, Mapping)]
-        if len(event_choices) > 1:
-            raise ProviderError(
-                provider.name,
-                ProviderOutcome.ERROR,
-                "malformed response: chat stream contains multiple completion choices",
-            )
-        for choice in event_choices:
-            saw_choice = True
-            if "index" not in choice:
-                current_choice_index = 0
-            else:
-                raw_choice_index = choice["index"]
-                if type(raw_choice_index) is not int or raw_choice_index < 0:
-                    raise ProviderError(
-                        provider.name,
-                        ProviderOutcome.ERROR,
-                        "malformed response: chat stream has an invalid choice index",
-                    )
-                current_choice_index = raw_choice_index
-            if choice_index is None:
-                choice_index = current_choice_index
-            elif current_choice_index != choice_index:
-                raise ProviderError(
-                    provider.name,
-                    ProviderOutcome.ERROR,
-                    ("malformed response: chat stream contains multiple completion choice indexes"),
-                )
-            raw_finish_reason = choice.get("finish_reason")
-            has_delta = "delta" in choice
-            delta = choice.get("delta")
-            if has_delta and not isinstance(delta, Mapping):
-                raise ProviderError(
-                    provider.name,
-                    ProviderOutcome.ERROR,
-                    "malformed response: chat stream has an invalid choice delta",
-                )
-            if finish_reason is not None:
-                if raw_finish_reason is not None or (has_delta and delta):
-                    raise ProviderError(
-                        provider.name,
-                        ProviderOutcome.ERROR,
-                        (
-                            "malformed response: chat stream contains data after terminal "
-                            "finish_reason"
-                        ),
-                    )
-                continue
-            if raw_finish_reason is not None:
-                if not isinstance(raw_finish_reason, str) or not raw_finish_reason.strip():
-                    raise ProviderError(
-                        provider.name,
-                        ProviderOutcome.ERROR,
-                        "malformed response: chat stream has an invalid finish_reason",
-                    )
-                finish_reason = raw_finish_reason
-            if not has_delta:
-                continue
-            piece = delta.get("content")
-            if "content" in delta and piece is not None and not isinstance(piece, str):
-                raise ProviderError(
-                    provider.name,
-                    ProviderOutcome.ERROR,
-                    "malformed response: chat stream has invalid content delta",
-                )
-            if isinstance(piece, str):
-                content.append(piece)
-            refusal_piece = delta.get("refusal")
-            if (
-                "refusal" in delta
-                and refusal_piece is not None
-                and not isinstance(refusal_piece, str)
-            ):
-                raise ProviderError(
-                    provider.name,
-                    ProviderOutcome.ERROR,
-                    "malformed response: chat stream has invalid refusal delta",
-                )
-            if isinstance(refusal_piece, str) and refusal_piece:
-                refusal = (refusal or "") + refusal_piece
-            if "tool_calls" not in delta or delta["tool_calls"] is None:
-                continue
-            raw_calls = delta["tool_calls"]
-            if not isinstance(raw_calls, list):
-                raise ProviderError(
-                    provider.name,
-                    ProviderOutcome.ERROR,
-                    "malformed response: chat stream has invalid tool_calls",
-                )
-            seen_call_indexes: set[int] = set()
-            for position, raw_call in enumerate(raw_calls):
-                if not isinstance(raw_call, Mapping):
-                    raise ProviderError(
-                        provider.name,
-                        ProviderOutcome.ERROR,
-                        "malformed response: chat stream has an invalid tool call",
-                    )
-                if "index" not in raw_call:
-                    index = position
-                else:
-                    raw_index = raw_call["index"]
-                    if type(raw_index) is not int or raw_index < 0:
-                        raise ProviderError(
-                            provider.name,
-                            ProviderOutcome.ERROR,
-                            "malformed response: chat stream has an invalid tool call index",
-                        )
-                    index = raw_index
-                if index in seen_call_indexes:
-                    raise ProviderError(
-                        provider.name,
-                        ProviderOutcome.ERROR,
-                        "malformed response: chat stream has duplicate tool call indexes",
-                    )
-                seen_call_indexes.add(index)
-                call = tool_calls.setdefault(
-                    index,
-                    {
-                        "id": raw_call.get("id"),
-                        "type": raw_call.get("type", "function"),
-                        "function": {"name": "", "arguments": ""},
-                    },
-                )
-                if raw_call.get("id"):
-                    call["id"] = raw_call["id"]
-                if "function" not in raw_call:
-                    continue
-                function = raw_call["function"]
-                if function is None:
-                    continue
-                if not isinstance(function, Mapping):
-                    raise ProviderError(
-                        provider.name,
-                        ProviderOutcome.ERROR,
-                        "malformed response: chat stream has an invalid tool call function",
-                    )
-                name = function.get("name")
-                if "name" in function and name is not None and not isinstance(name, str):
-                    raise ProviderError(
-                        provider.name,
-                        ProviderOutcome.ERROR,
-                        "malformed response: chat stream has an invalid tool call name",
-                    )
-                if isinstance(name, str) and name:
-                    current = str(call["function"].get("name", ""))
-                    call["function"]["name"] = (
-                        name if not current or name.startswith(current) else current + name
-                    )
-                arguments = function.get("arguments")
-                if (
-                    "arguments" in function
-                    and arguments is not None
-                    and not isinstance(arguments, str)
-                ):
-                    raise ProviderError(
-                        provider.name,
-                        ProviderOutcome.ERROR,
-                        "malformed response: chat stream has invalid tool call arguments",
-                    )
-                if isinstance(arguments, str):
-                    call["function"]["arguments"] += arguments
-
-    if not saw_choice:
-        raise ProviderError(
-            provider.name,
-            ProviderOutcome.ERROR,
-            "malformed response: chat stream has no completion choices",
-        )
-    if finish_reason is None:
-        raise ProviderError(
-            provider.name,
-            ProviderOutcome.ERROR,
-            "malformed response: chat stream has no terminal finish_reason",
-        )
-    if finish_reason in {"tool_calls", "function_call"} and not tool_calls:
-        raise ProviderError(
-            provider.name,
-            ProviderOutcome.ERROR,
-            "malformed response: chat stream tool-call finish_reason has no tool calls",
-        )
-    message: dict[str, Any] = {
-        "role": "assistant",
-        "content": "".join(content) if content else (None if tool_calls else ""),
-    }
-    if refusal:
-        message["refusal"] = refusal
-    if tool_calls:
-        message["tool_calls"] = [tool_calls[index] for index in sorted(tool_calls)]
-    payload: dict[str, Any] = {
-        "model": model or provider.model,
-        "choices": [
-            {
-                "index": 0,
-                "message": message,
-                "finish_reason": finish_reason,
-            }
-        ],
-    }
-    if usage is not None:
-        payload["usage"] = usage
-    return payload
-
-
-def _codex_config_400(message: str | Mapping[str, Any]) -> bool:
-    """True when a codex error body names a model/parameter problem.
-
-    Configuration indicators in structured ``code``, ``model``, or ``param``
-    fields take precedence over policy-flag evidence. Freeform text retains
-    only the established model/parameter phrases.
-    """
-    tokens = _error_tokens(message)
-    if tokens is None:
-        return False
-    if any(token in _CODEX_CONFIG_CODES for token in tokens):
-        return True
-    objects = _error_body_objects(message)
-    if objects is not None and any(
-        isinstance(value, str) and bool(value.strip())
-        for item in objects
-        for value in (item.get("param"),)
-    ):
-        return True
-    if objects is not None and any(
-        isinstance(value, str)
-        and any(
-            marker in _ERROR_TOKEN_RE.sub("_", value.casefold()).strip("_")
-            for marker in _CODEX_CONFIG_FIELD_MARKERS
-        )
-        for item in objects
-        for field_name in ("code", "model", "param")
-        for value in (item.get(field_name),)
-    ):
-        return True
-    lowered = _error_message_text(message).casefold()
-    return any(marker in lowered for marker in _CODEX_CONFIG_TEXT_MARKERS)
-
-
-def _classify_http_403(
-    provider: ProviderConfig,
-    message: str,
-    *,
-    cause: BaseException | None,
-    retry_after_s: float | None,
-    account_quota_owner: str | None,
-    structured_http: ProviderOutcome | None,
-    content_flagged: bool,
-) -> ProviderError:
-    """Classify the provider-specific meanings carried by HTTP 403."""
-    display = message[:_ERROR_DISPLAY_MAX_CHARS]
-    if retry_after_s is None:
-        retry_after_s = _body_retry_after(message)
-    if _WAF_403_RE.search(message) or _CLOUDFLARE_1010_RE.search(message):
-        # A WAF/browser block says nothing about the provider credential. Keep
-        # it retryable with bounded backoff.
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.ERROR,
-            f"HTTP 403 WAF/network block: {display}",
-            cause,
-            retry_after_s=retry_after_s,
-            http_status=403,
-        )
-    lowered = _error_message_text(message).casefold()
-    if structured_http is ProviderOutcome.RATE_LIMITED:
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.RATE_LIMITED,
-            f"HTTP 403 request rate limit: {display}",
-            cause,
-            retry_after_s=retry_after_s,
-            http_status=403,
-        )
-    if structured_http is ProviderOutcome.QUOTA or any(
-        marker in lowered for marker in _HTTP_403_QUOTA_MARKERS
-    ):
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.QUOTA,
-            f"HTTP 403 quota/billing: {display}",
-            cause,
-            retry_after_s=retry_after_s,
-            account_quota_owner=account_quota_owner,
-            http_status=403,
-        )
-    if any(marker in lowered for marker in _RATE_LIMIT_TEXT_MARKERS):
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.RATE_LIMITED,
-            f"HTTP 403 request rate limit: {display}",
-            cause,
-            retry_after_s=retry_after_s,
-            http_status=403,
-        )
-    if structured_http is ProviderOutcome.CONFIG_ERROR or any(
-        marker in lowered for marker in _HTTP_403_MODEL_MARKERS
-    ):
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.CONFIG_ERROR,
-            f"HTTP 403 model entitlement: {display}",
-            cause,
-            http_status=403,
-        )
-    if content_flagged:
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.CONTENT_FLAGGED,
-            f"HTTP 403 policy/content flag: {display}",
-            cause,
-            http_status=403,
-        )
-    if structured_http is ProviderOutcome.AUTH_ERROR:
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.AUTH_ERROR,
-            f"HTTP 403 credential rejected: {display}",
-            cause,
-            http_status=403,
-        )
-    if any(marker in lowered for marker in _HTTP_403_REFUSAL_MARKERS):
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.REFUSAL,
-            f"HTTP 403 policy/content refusal: {display}",
-            cause,
-            http_status=403,
-        )
-    if any(marker in lowered for marker in _HTTP_403_AUTH_MARKERS):
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.AUTH_ERROR,
-            f"HTTP 403 credential rejected: {display}",
-            cause,
-            http_status=403,
-        )
-    # An unlabelled 403 remains fail-closed as an auth failure. Known
-    # provider/WAF, entitlement, quota, and policy shapes above avoid
-    # damaging provider health for their respective non-auth causes.
-    return ProviderError(
-        provider.name,
-        ProviderOutcome.AUTH_ERROR,
-        f"HTTP 403: {display}",
-        cause,
-        http_status=403,
-    )
-
-
-# --------------------------------------------------------------------------- #
-# Provider transports
-# --------------------------------------------------------------------------- #
-
-
-class _ProviderTransport(TypingProtocol):
-    """Synchronous protocol transport used by the router's I/O boundary."""
-
-    def post_sync(
-        self,
-        router: Diffundo,
-        provider: ProviderConfig,
-        prompt: dict[str, Any],
-        timeout_s: float,
-        on_delta: Callable[[str, str], None] | None = None,
-    ) -> _RawResponse: ...
-
-    def classify_error(self, status: int, message: str) -> ProviderOutcome | None: ...
-
-
-def is_opencode_destination(base_url: str) -> bool:
-    hostname = urlsplit(base_url).hostname
-    return hostname is not None and "opencode" in hostname.casefold()
-
-
-_is_opencode_destination = is_opencode_destination
-
-
-class _ChatCompletionsTransport:
-    """OpenAI-compatible chat-completions transport."""
-
-    def classify_error(self, status: int, message: str) -> ProviderOutcome | None:
-        return None
-
-    @staticmethod
-    def _build_body(
-        provider: ProviderConfig, prompt: dict[str, Any], *, model: str | None = None
-    ) -> dict[str, Any]:
-        wire_prompt = (
-            _strip_embedded_tool_schema(prompt) if provider.supports_native_tools else prompt
-        )
-        body: dict[str, Any] = {
-            **wire_prompt,
-            "model": model or provider.model,
-            "stream": True,
-            "stream_options": {"include_usage": True},
-        }
-        if isinstance(body.get("messages"), list):
-            replay_native = provider.supports_native_tools and _should_replay_native_tools(prompt)
-            body["messages"] = _chat_wire_messages(
-                body["messages"], replay_native_tools=replay_native
-            )
-        if provider.supports_native_tools and isinstance(body.get("tools"), list):
-            # Internal tool schemas carry {name, description, parameters}; the
-            # chat-completions wire format requires the function wrapper.
-            raw_tools = cast(list[dict[str, Any]], body["tools"])
-            if _codex_agent_tools(raw_tools):
-                raw_tools = [*raw_tools, *NATIVE_CONTROL_TOOL_SCHEMAS]
-            body["tools"] = _chat_wire_tools(raw_tools)
-        elif not provider.supports_native_tools:
-            # The textual JSON action protocol is provider-neutral. Keep the
-            # messages byte-identical while omitting native-only wire fields.
-            body.pop("tools", None)
-            body.pop("tool_choice", None)
-        if provider.reasoning_effort:
-            effort = provider.reasoning_effort.strip()
-            if effort:
-                body["reasoning_effort"] = effort
-        return body
-
-    def post_sync(
-        self,
-        router: Diffundo,
-        provider: ProviderConfig,
-        prompt: dict[str, Any],
-        timeout_s: float,
-        on_delta: Callable[[str, str], None] | None = None,
-    ) -> _RawResponse:
-        # Defensive transport guard: a ProviderConfig constructed without going
-        # through the config loader must still never send the Authorization
-        # header over plaintext http to a non-loopback host (security audit).
-        parsed = urlparse(provider.base_url)
-        scheme = parsed.scheme.lower()
-        if scheme not in ("http", "https"):
-            raise ProviderError(
-                provider.name,
-                ProviderOutcome.AUTH_ERROR,
-                "provider URL scheme must be http or https",
-            )
-        if scheme == "http" and not is_loopback_host(parsed.hostname or ""):
-            raise ProviderError(
-                provider.name,
-                ProviderOutcome.AUTH_ERROR,
-                "http transport is allowed only for loopback hosts; remote providers require https",
-            )
-        api_key = (
-            provider.api_key
-            if provider.api_key is not None
-            else os.environ.get(provider.api_key_env, "")
-        )
-        if provider.auth is not AuthMode.NONE and not api_key:
-            raise ProviderError(
-                provider.name,
-                ProviderOutcome.AUTH_ERROR,
-                f"env var {provider.api_key_env!r} not set",
-            )
-        url = f"{provider.base_url.rstrip('/')}/chat/completions"
-        body = self._build_body(provider, prompt)
-        data = json.dumps(body).encode("utf-8")
-        headers = {
-            "Content-Type": "application/json",
-            "User-Agent": provider.user_agent or USER_AGENT,
-        }
-        if _is_opencode_destination(provider.base_url):
-            headers["x-opencode-session"] = router._opencode_session_id
-        if provider.auth is not AuthMode.NONE:
-            headers["Authorization"] = f"Bearer {api_key}"
-        request = urllib.request.Request(url, data=data, method="POST", headers=headers)
-        # Fail-closed transport: never follow a provider redirect (urllib would
-        # replay the Authorization header against the redirect target), and
-        # never route loopback http through a proxy (HTTP_PROXY would capture
-        # the Authorization Bearer). https remote providers keep normal proxy
-        # behavior.
-        handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
-        if scheme == "http":
-            handlers.append(urllib.request.ProxyHandler({}))
-        opener = urllib.request.build_opener(*handlers)
-        start = time.monotonic()
-        http_error: ProviderError | None = None
-        http_cause: _SanitizedHTTPError | None = None
-        payload: Any = None
-        try:
-            with opener.open(request, timeout=timeout_s) as response:
-                content_type = str(response.headers.get("Content-Type", "")).casefold()
-                if "text/event-stream" in content_type:
-                    _body, events = _read_provider_sse(
-                        response,
-                        provider.name,
-                        lambda event: _chat_stream_progress(event, on_delta),
-                    )
-                    payload = _chat_stream_payload(provider, events, api_key=api_key)
-                else:
-                    response_body = _read_provider_response(response, provider.name)
-                    payload = json.loads(response_body.decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            status = exc.code
-            try:
-                error_body = _read_provider_response(exc, provider.name).decode(
-                    "utf-8", errors="replace"
-                )
-            except ProviderError as read_error:
-                if not isinstance(read_error.cause, http.client.IncompleteRead):
-                    raise
-                # A truncated error body cannot provide reliable provider
-                # details; preserve the HTTP status classification instead.
-                error_body = ""
-            except Exception as read_error:
-                read_cause = _SanitizedHTTPError(
-                    status,
-                    _redact_error_text(
-                        f"{type(read_error).__name__}: {read_error}", api_key
-                    ),
-                )
-                raise ProviderError(
-                    provider.name,
-                    ProviderOutcome.ERROR,
-                    f"HTTP {status} error response body read failed",
-                    read_cause,
-                ) from read_cause
-            redacted_body = _redact_error_text(error_body, api_key)
-            http_cause = _SanitizedHTTPError(status, _redact_error_text(str(exc.reason), api_key))
-            http_error = router._classify_http(
-                provider,
-                status,
-                redacted_body,
-                cause=http_cause,
-                retry_after_s=(
-                    _parse_retry_after(exc.headers) if status in (403, 429, 503, 529) else None
-                ),
-                account_quota_owner=_account_quota_owner(error_body, api_key),
-            )
-        except urllib.error.URLError as exc:
-            reason = exc.reason
-            if isinstance(reason, TimeoutError):
-                outcome = ProviderOutcome.TIMEOUT
-            else:
-                outcome = ProviderOutcome.ERROR
-            raise ProviderError(provider.name, outcome, f"transport error: {reason}", exc) from exc
-        except TimeoutError as exc:
-            raise ProviderError(
-                provider.name,
-                ProviderOutcome.TIMEOUT,
-                f"timeout after {timeout_s}s",
-                exc,
-            ) from exc
-        except (OSError, ValueError) as exc:
-            raise ProviderError(
-                provider.name, ProviderOutcome.ERROR, f"request failed: {exc}", exc
-            ) from exc
-        if http_error is not None:
-            assert http_cause is not None
-            raise http_error from http_cause
-        if not isinstance(payload, dict):
-            raise ProviderError(
-                provider.name, ProviderOutcome.ERROR, "malformed response: not a JSON object"
-            )
-        return _RawResponse(payload, time.monotonic() - start)
-
-
-class _CodexResponsesTransport:
-    """Codex-ChatGPT Responses-API transport, including SSE decoding."""
-
-    def classify_error(self, status: int, message: str) -> ProviderOutcome | None:
-        if status == 400 and _codex_config_400(message):
-            return ProviderOutcome.CONFIG_ERROR
-        return None
-
-    def post_sync(
-        self,
-        router: Diffundo,
-        provider: ProviderConfig,
-        prompt: dict[str, Any],
-        timeout_s: float,
-        on_delta: Callable[[str, str], None] | None = None,
-    ) -> _RawResponse:
-        """Codex-ChatGPT ``/backend-api/codex/responses`` transport (SSE).
-
-        The endpoint is pinned to ``CODEX_CHATGPT_PROFILE`` (constructor-
-        injectable for tests only; providers.json can never set it). The bearer
-        token and optional account id come from the injected
-        ``CredentialSource`` only — without one a codex provider fails closed
-        with ``AUTH_ERROR``. The same fail-closed transport guards apply as on
-        the chat path: no redirects, no plaintext http off loopback, no proxy
-        on loopback.
-        """
-        profile = router._codex_profile
-        origin = str(profile.get("api_origin") or "").rstrip("/")
-        path = str(profile.get("api_path") or "")
-        parsed = urlparse(origin)
-        scheme = parsed.scheme.lower()
-        if scheme not in ("https", "http"):
-            raise ProviderError(
-                provider.name,
-                ProviderOutcome.AUTH_ERROR,
-                "codex responses endpoint origin must be an absolute http(s) URL",
-            )
-        if scheme == "http" and not is_loopback_host(parsed.hostname or ""):
-            raise ProviderError(
-                provider.name,
-                ProviderOutcome.AUTH_ERROR,
-                "http transport is allowed only for loopback hosts; remote providers require https",
-            )
-        credential = router._credential_source
-        if credential is None:
-            raise ProviderError(
-                provider.name,
-                ProviderOutcome.AUTH_ERROR,
-                "provider requires auth 'codex_chatgpt' but no credential source is injected",
-            )
-        if not credential.access_token:
-            raise ProviderError(
-                provider.name,
-                ProviderOutcome.AUTH_ERROR,
-                "injected credential source carries an empty access token",
-            )
-        access_token = credential.access_token
-        url = f"{origin}{path}"
-        body = _codex_request_body(provider, prompt)
-        data = json.dumps(body).encode("utf-8")
-        headers: dict[str, str] = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {access_token}",
-            "User-Agent": CODEX_USER_AGENT,
-            "originator": CODEX_ORIGINATOR,
-            "session-id": router._codex_session_id,
-        }
-        if credential.account_id:
-            headers["ChatGPT-Account-Id"] = credential.account_id
-        request = urllib.request.Request(url, data=data, method="POST", headers=headers)
-        # Fail-closed transport, same rationale as the chat path.
-        handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
-        if scheme == "http":
-            handlers.append(urllib.request.ProxyHandler({}))
-        opener = urllib.request.build_opener(*handlers)
-        start = time.monotonic()
-        http_error: ProviderError | None = None
-        http_cause: _SanitizedHTTPError | None = None
-        stream = ""
-        try:
-            with opener.open(request, timeout=timeout_s) as response:
-                body, _events = _read_provider_sse(
-                    response,
-                    provider.name,
-                    lambda event: _codex_stream_progress(event, on_delta),
-                )
-                stream = body.decode("utf-8")
-        except urllib.error.HTTPError as exc:
-            status = exc.code
-            try:
-                error_body = _read_provider_response(exc, provider.name).decode(
-                    "utf-8", errors="replace"
-                )
-            except ProviderError as read_error:
-                if not isinstance(read_error.cause, http.client.IncompleteRead):
-                    raise
-                # A truncated error body cannot provide reliable provider
-                # details; preserve the HTTP status classification instead.
-                error_body = ""
-            except Exception as read_error:
-                read_cause = _SanitizedHTTPError(
-                    status,
-                    _redact_error_text(
-                        f"{type(read_error).__name__}: {read_error}", access_token
-                    ),
-                )
-                raise ProviderError(
-                    provider.name,
-                    ProviderOutcome.ERROR,
-                    f"HTTP {status} error response body read failed",
-                    read_cause,
-                ) from read_cause
-            redacted_body = _redact_error_text(error_body, access_token)
-            http_cause = _SanitizedHTTPError(
-                status, _redact_error_text(str(exc.reason), access_token)
-            )
-            http_error = router._classify_http(
-                provider,
-                status,
-                redacted_body,
-                cause=http_cause,
-                retry_after_s=(
-                    _parse_retry_after(exc.headers) if status in (403, 429, 503, 529) else None
-                ),
-                account_quota_owner=_account_quota_owner(error_body, access_token),
-            )
-        except urllib.error.URLError as exc:
-            reason = exc.reason
-            if isinstance(reason, TimeoutError):
-                outcome = ProviderOutcome.TIMEOUT
-            else:
-                outcome = ProviderOutcome.ERROR
-            raise ProviderError(provider.name, outcome, f"transport error: {reason}", exc) from exc
-        except TimeoutError as exc:
-            raise ProviderError(
-                provider.name,
-                ProviderOutcome.TIMEOUT,
-                f"timeout after {timeout_s}s",
-                exc,
-            ) from exc
-        except (OSError, ValueError) as exc:
-            raise ProviderError(
-                provider.name, ProviderOutcome.ERROR, f"request failed: {exc}", exc
-            ) from exc
-        if http_error is not None:
-            assert http_cause is not None
-            raise http_error from http_cause
-        payload, text, stream_error = _parse_codex_sse(provider, stream, access_token)
-        if stream_error is not None:
-            raise stream_error
-        return _CodexRawResponse(payload, time.monotonic() - start, text)
-
-
-_PROVIDER_TRANSPORTS: Mapping[Protocol, _ProviderTransport] = {
-    Protocol.CHAT_COMPLETIONS: _ChatCompletionsTransport(),
-    Protocol.CODEX_RESPONSES: _CodexResponsesTransport(),
-}
 
 
 # --------------------------------------------------------------------------- #
@@ -3555,7 +581,7 @@ class Diffundo:
         # Per-router transport table (defaults to the shared registry) so
         # callers can observe or substitute one protocol's transport without
         # touching global state.
-        self._transports: Mapping[Protocol, _ProviderTransport] = _PROVIDER_TRANSPORTS
+        self._transports: Mapping[Protocol, ProviderTransport] = PROVIDER_TRANSPORTS
         # Keep task requirements immutable on the router. Validation happens
         # at the routing boundary so malformed requirements fail before any
         # provider transport is attempted.
@@ -3647,6 +673,8 @@ class Diffundo:
         # the pure config-priority order. Stored as an immutable item tuple so
         # no attribute is a mutable mapping (D1).
         self._debt: tuple[tuple[str, Any], ...] | None = tuple(debt.items()) if debt else None
+        # Set only on the isolated clone that serves ``summary_call``.
+        self._summary_parent: Diffundo | None = None
 
     # -- public API --------------------------------------------------------- #
 
@@ -3684,30 +712,10 @@ class Diffundo:
         probe-admission races are excluded and observer errors never affect routing.
         """
         validate_prompt_structure(prompt)
-        if admission_deadline is not None and (
-            isinstance(admission_deadline, bool)
-            or not isinstance(admission_deadline, int | float)
-            or not math.isfinite(float(admission_deadline))
-        ):
+        if admission_deadline is not None and not _is_finite_real(admission_deadline):
             raise ValueError("admission_deadline must be a finite monotonic timestamp")
         self._ensure_admission(admission_deadline)
-        effective_call_budget_s = self._call_budget_s if call_budget_s is None else call_budget_s
-        if (
-            isinstance(effective_call_budget_s, bool)
-            or not isinstance(effective_call_budget_s, int | float)
-            or not math.isfinite(float(effective_call_budget_s))
-            or effective_call_budget_s <= 0
-        ):
-            raise ValueError("call_budget_s must be a finite positive number")
-        if max_call_budget_s is not None:
-            if (
-                isinstance(max_call_budget_s, bool)
-                or not isinstance(max_call_budget_s, int | float)
-                or not math.isfinite(float(max_call_budget_s))
-                or max_call_budget_s <= 0
-            ):
-                raise ValueError("max_call_budget_s must be a finite positive number")
-            effective_call_budget_s = min(float(effective_call_budget_s), float(max_call_budget_s))
+        effective_call_budget_s = self._effective_call_budget(call_budget_s, max_call_budget_s)
         routing_model = None if self._fallback_origin is not None else model
         request = self._routing_request(
             prompt,
@@ -3715,213 +723,287 @@ class Diffundo:
             allow_model_substitution=allow_model_substitution,
             requirements=requirements,
         )
-        selection_tier = self._active_tier or tier
-        deadline = time.monotonic() + float(effective_call_budget_s)
-        tried: list[str] = []
-        last_error: BaseException | None = None
-        selection_model = None if self._fallback_origin is not None else model
+        cascade = _CascadeState(
+            prompt=prompt,
+            tier=self._active_tier or tier,
+            requested_model=model,
+            selection_model=routing_model,
+            request=request,
+            deadline=time.monotonic() + effective_call_budget_s,
+            call_budget_s=effective_call_budget_s,
+            allow_model_substitution=allow_model_substitution,
+            admission_deadline=admission_deadline,
+            budget_usd=budget_usd,
+            on_delta=on_delta,
+            on_status=on_status,
+            on_provider_error=on_provider_error,
+        )
         if self._pinned_provider is not None and self._fallback_origin is None:
             self._pinned_model_override = (
-                selection_model if isinstance(selection_model, str) and selection_model else None
+                routing_model if isinstance(routing_model, str) and routing_model else None
             )
-        fallback_triggered = False
-        fallback_origin: str | None = None
         while True:
             (
                 candidates,
-                selection_model,
-                request,
+                cascade.selection_model,
+                cascade.request,
                 terminal_origin,
             ) = await self._await_candidates_with_fallback(
-                selection_tier,
-                selection_model,
-                deadline,
+                cascade.tier,
+                cascade.selection_model,
+                cascade.deadline,
                 allow_model_substitution=allow_model_substitution,
-                request=request,
+                request=cascade.request,
                 admission_deadline=admission_deadline,
             )
             self._ensure_admission(admission_deadline)
-            fallback_origin = terminal_origin or fallback_origin
-            fallback_triggered = fallback_triggered or terminal_origin is not None
+            cascade.fallback_origin = terminal_origin or cascade.fallback_origin
+            cascade.fallback_triggered = cascade.fallback_triggered or terminal_origin is not None
             if not candidates:
-                raise self._all_providers_failed(
-                    tried, last_error, tier=selection_tier, model=selection_model
-                )
-            probe_rejected = False
-            pending = list(candidates)
-            while pending:
-                self._ensure_admission(admission_deadline)
-                provider = pending.pop(0)
-                effective_model = self._effective_model(provider, selection_model)
-                effective_provider = (
-                    replace(provider, model=effective_model)
-                    if effective_model != provider.model
-                    else provider
-                )
-                try:
-                    self._prepare_transport_cache_identity(effective_provider)
-                    attempt_deadline = min(
-                        deadline,
-                        time.monotonic()
-                        + _attempt_budget(float(effective_call_budget_s), effective_provider),
-                    )
-                    result = await self._attempt(
-                        effective_provider,
-                        prompt,
-                        deadline=attempt_deadline,
-                        admission_deadline=admission_deadline,
-                        on_delta=on_delta,
-                        on_status=on_status,
-                    )
-                    if effective_model != provider.model:
-                        result = replace(result, model=effective_model)
-                except CallAdmissionDeadlineExceeded:
-                    raise
-                except ProviderError as exc:
-                    if admission_deadline is not None and time.monotonic() >= admission_deadline:
-                        _notify_observer(
-                            on_status,
-                            {
-                                "kind": "provider_failed",
-                                "provider": provider.name,
-                                "model": effective_model,
-                                "outcome": exc.outcome.value,
-                                "retry_after_s": exc.retry_after_s,
-                            },
-                        )
-                        _notify_provider_error(on_provider_error, exc)
-                        raise CallAdmissionDeadlineExceeded(
-                            "provider admission deadline exceeded"
-                        ) from exc
-                    _notify_observer(
-                        on_status,
-                        {
-                            "kind": "provider_failed",
-                            "provider": provider.name,
-                            "model": effective_model,
-                            "outcome": exc.outcome.value,
-                            "retry_after_s": exc.retry_after_s,
-                        },
-                    )
-                    if exc.probe_already_in_flight:
-                        probe_rejected = True
-                        continue
-                    _notify_provider_error(on_provider_error, exc)
-                    lease = self._provider_lease
-                    lease_matches_provider = (
-                        lease is not None
-                        and lease.provider == provider.name
-                        and (
-                            lease.model == provider.model
-                            or provider.name == self._pinned_provider
-                        )
-                    )
-                    incumbent_timeout = exc.outcome is ProviderOutcome.TIMEOUT and (
-                        provider.name == self._pinned_provider or lease_matches_provider
-                    )
-                    repeated_overload = (
-                        self._runtime(provider.name).health is HealthState.OPEN
-                        and exc.outcome in (ProviderOutcome.ERROR, ProviderOutcome.RATE_LIMITED)
-                    )
-                    hard_lease_failover = (
-                        exc.is_real_death
-                        or exc.outcome is ProviderOutcome.QUOTA
-                        or incumbent_timeout
-                        or repeated_overload
-                    )
-                    if exc.is_real_death:
-                        # Once terminal death moves this semantic branch away
-                        # from a provider, do not bounce back to it merely
-                        # because its local cooldown later expires. A fresh
-                        # router remains the recovery boundary for
-                        # reconsidering that lane.
-                        self._terminal_death_providers = self._terminal_death_providers | {
-                            provider.name
-                        }
-                    if not self._strict_pin and lease_matches_provider and hard_lease_failover:
-                        # A soft lease keeps a healthy incumbent sticky through
-                        # transient retries, but hard quota/auth/config/death
-                        # or persistent timeout releases the branch to fail over.
-                        self._provider_lease = None
-                    tried.append(provider.name)
-                    last_error = exc
-                    pinned_fallback = (not self._strict_pin) and (
-                        (
-                            (provider.name == self._pinned_provider or lease_matches_provider)
-                            and hard_lease_failover
-                        )
-                        or (
-                            (exc.is_real_death or exc.outcome is ProviderOutcome.QUOTA)
-                            and model is not None
-                            and allow_model_substitution
-                        )
-                    )
-                    if pinned_fallback:
-                        fallback_origin = provider.name
-                        existing = {item.name for item in pending}
-                        if existing:
-                            fallback_triggered = True
-                        fallback_candidates = self._real_death_fallback_candidates(
-                            selection_tier,
-                            request=request,
-                            excluded={*tried, *existing},
-                        )
-                        if fallback_candidates:
-                            pending.extend(fallback_candidates)
-                            fallback_triggered = True
-                    if (
-                        exc.budget_exhausted
-                        and self._remaining(deadline) <= 0
-                        and not fallback_triggered
-                    ):
-                        raise self._all_providers_failed(
-                            tried, last_error, tier=selection_tier, model=selection_model
-                        ) from exc
-                    continue
-                _notify_observer(
-                    on_status,
-                    {
-                        "kind": "provider_succeeded",
-                        "provider": result.provider,
-                        "model": result.model,
-                        "provider_cache_hit": result.provider_cache_hit,
-                    },
-                )
-                if budget_usd is not None and result.estimated_cost_usd > budget_usd:
-                    raise CostBudgetExceeded(result.provider, result.estimated_cost_usd, budget_usd)
-                self._primary_provider = provider.name
-                if fallback_triggered:
-                    self._fallback_origin = fallback_origin
-                    self._active_tier = provider.tier
-                if self._fallback_origin is not None:
-                    result = replace(result, fell_back_from=self._fallback_origin)
+                raise self._cascade_failed(cascade)
+            result, probe_rejected = await self._run_candidates(cascade, candidates)
+            if result is not None:
                 return result
-            if probe_rejected:
+            if not probe_rejected:
+                raise self._cascade_failed(cascade)
+
+    def _effective_call_budget(
+        self, call_budget_s: float | None, max_call_budget_s: float | None
+    ) -> float:
+        """Validate the per-call budget and apply the caller's outer cap."""
+        budget = self._call_budget_s if call_budget_s is None else call_budget_s
+        if not _is_finite_real(budget) or budget <= 0:
+            raise ValueError("call_budget_s must be a finite positive number")
+        if max_call_budget_s is None:
+            return float(budget)
+        if not _is_finite_real(max_call_budget_s) or max_call_budget_s <= 0:
+            raise ValueError("max_call_budget_s must be a finite positive number")
+        return min(float(budget), float(max_call_budget_s))
+
+    def _cascade_failed(self, cascade: _CascadeState) -> AllProvidersFailed:
+        return self._all_providers_failed(
+            cascade.tried,
+            cascade.last_error,
+            tier=cascade.tier,
+            model=cascade.selection_model,
+        )
+
+    async def _run_candidates(
+        self, cascade: _CascadeState, candidates: Sequence[ProviderConfig]
+    ) -> tuple[CallResult | None, bool]:
+        """Try candidates in order; returns (result, probe_rejected).
+
+        ``probe_rejected`` reports that a candidate was skipped only because
+        another HALF_OPEN probe held it, so the caller should reselect.
+        """
+        probe_rejected = False
+        pending = list(candidates)
+        while pending:
+            self._ensure_admission(cascade.admission_deadline)
+            provider = pending.pop(0)
+            effective_model = self._effective_model(provider, cascade.selection_model)
+            try:
+                result = await self._attempt_candidate(cascade, provider, effective_model)
+            except ProviderError as exc:
+                if self._candidate_failed(cascade, provider, effective_model, exc, pending):
+                    probe_rejected = True
                 continue
-            raise self._all_providers_failed(
-                tried, last_error, tier=selection_tier, model=selection_model
+            return self._candidate_succeeded(cascade, provider, result), probe_rejected
+        return None, probe_rejected
+
+    async def _attempt_candidate(
+        self, cascade: _CascadeState, provider: ProviderConfig, effective_model: str
+    ) -> CallResult:
+        effective_provider = (
+            replace(provider, model=effective_model)
+            if effective_model != provider.model
+            else provider
+        )
+        self._prepare_transport_cache_identity(effective_provider)
+        attempt_deadline = min(
+            cascade.deadline,
+            time.monotonic() + attempt_budget(cascade.call_budget_s, effective_provider),
+        )
+        result = await self._attempt(
+            effective_provider,
+            cascade.prompt,
+            deadline=attempt_deadline,
+            admission_deadline=cascade.admission_deadline,
+            on_delta=cascade.on_delta,
+            on_status=cascade.on_status,
+        )
+        if effective_model != provider.model:
+            result = replace(result, model=effective_model)
+        return result
+
+    def _candidate_failed(
+        self,
+        cascade: _CascadeState,
+        provider: ProviderConfig,
+        effective_model: str,
+        exc: ProviderError,
+        pending: list[ProviderConfig],
+    ) -> bool:
+        """Fold one failed candidate into the cascade.
+
+        Returns True when the failure was only a probe-admission race (not a
+        real attempt). May extend ``pending`` with fallback candidates.
+        """
+        admission_expired = (
+            cascade.admission_deadline is not None
+            and time.monotonic() >= cascade.admission_deadline
+        )
+        notify_observer(
+            cascade.on_status,
+            {
+                "kind": "provider_failed",
+                "provider": provider.name,
+                "model": effective_model,
+                "outcome": exc.outcome.value,
+                "retry_after_s": exc.retry_after_s,
+            },
+        )
+        if admission_expired:
+            notify_provider_error(cascade.on_provider_error, exc)
+            raise CallAdmissionDeadlineExceeded("provider admission deadline exceeded") from exc
+        if exc.probe_already_in_flight:
+            return True
+        notify_provider_error(cascade.on_provider_error, exc)
+        lease_matches_provider, hard_lease_failover = self._failover_evidence(provider, exc)
+        if exc.is_real_death:
+            # Once terminal death moves this semantic branch away
+            # from a provider, do not bounce back to it merely
+            # because its local cooldown later expires. A fresh
+            # router remains the recovery boundary for
+            # reconsidering that lane.
+            self._terminal_death_providers = self._terminal_death_providers | {provider.name}
+        if not self._strict_pin and lease_matches_provider and hard_lease_failover:
+            # A soft lease keeps a healthy incumbent sticky through
+            # transient retries, but hard quota/auth/config/death
+            # or persistent timeout releases the branch to fail over.
+            self._provider_lease = None
+        cascade.tried.append(provider.name)
+        cascade.last_error = exc
+        pinned_fallback = (not self._strict_pin) and (
+            (
+                (provider.name == self._pinned_provider or lease_matches_provider)
+                and hard_lease_failover
             )
+            or (
+                (exc.is_real_death or exc.outcome is ProviderOutcome.QUOTA)
+                and cascade.requested_model is not None
+                and cascade.allow_model_substitution
+            )
+        )
+        if pinned_fallback:
+            self._extend_pinned_fallback(cascade, provider, pending)
+        if (
+            exc.budget_exhausted
+            and self._remaining(cascade.deadline) <= 0
+            and not cascade.fallback_triggered
+        ):
+            raise self._cascade_failed(cascade) from exc
+        return False
+
+    def _failover_evidence(
+        self, provider: ProviderConfig, exc: ProviderError
+    ) -> tuple[bool, bool]:
+        """Return (lease matches provider, failure is hard enough to release it)."""
+        lease = self._provider_lease
+        lease_matches_provider = (
+            lease is not None
+            and lease.provider == provider.name
+            and (lease.model == provider.model or provider.name == self._pinned_provider)
+        )
+        incumbent_timeout = exc.outcome is ProviderOutcome.TIMEOUT and (
+            provider.name == self._pinned_provider or lease_matches_provider
+        )
+        breaker_open = self._runtime(provider.name).health is HealthState.OPEN
+        repeated_overload = breaker_open and exc.outcome in (
+            ProviderOutcome.ERROR,
+            ProviderOutcome.RATE_LIMITED,
+        )
+        hard_lease_failover = (
+            exc.is_real_death
+            or exc.outcome is ProviderOutcome.QUOTA
+            or incumbent_timeout
+            or repeated_overload
+        )
+        return lease_matches_provider, hard_lease_failover
+
+    def _extend_pinned_fallback(
+        self,
+        cascade: _CascadeState,
+        provider: ProviderConfig,
+        pending: list[ProviderConfig],
+    ) -> None:
+        """Queue substitutes after a hard failure on the pinned/leased lane."""
+        cascade.fallback_origin = provider.name
+        existing = {item.name for item in pending}
+        if existing:
+            cascade.fallback_triggered = True
+        fallback_candidates = self._real_death_fallback_candidates(
+            cascade.tier,
+            request=cascade.request,
+            excluded={*cascade.tried, *existing},
+        )
+        if fallback_candidates:
+            pending.extend(fallback_candidates)
+            cascade.fallback_triggered = True
+
+    def _candidate_succeeded(
+        self, cascade: _CascadeState, provider: ProviderConfig, result: CallResult
+    ) -> CallResult:
+        """Enforce the cost budget and move the primary association to the server."""
+        notify_observer(
+            cascade.on_status,
+            {
+                "kind": "provider_succeeded",
+                "provider": result.provider,
+                "model": result.model,
+                "provider_cache_hit": result.provider_cache_hit,
+            },
+        )
+        budget_usd = cascade.budget_usd
+        if budget_usd is not None and result.estimated_cost_usd > budget_usd:
+            raise CostBudgetExceeded(result.provider, result.estimated_cost_usd, budget_usd)
+        self._primary_provider = provider.name
+        if cascade.fallback_triggered:
+            self._fallback_origin = cascade.fallback_origin
+            self._active_tier = provider.tier
+        if self._fallback_origin is not None:
+            result = replace(result, fell_back_from=self._fallback_origin)
+        return result
 
     def _summary_router(self) -> Diffundo:
         """Build a provider-neutral router without sharing mutable routing state."""
         summary = copy.copy(self)
-        summary._runtimes = tuple(self._summary_runtime(runtime) for runtime in self._runtimes)
-        summary._pauses = tuple(_PauseTracker() for _ in ProviderTier)
+        summary._init_as_summary_clone(
+            self, tuple(self._summary_runtime(runtime) for runtime in self._runtimes)
+        )
+        return summary
+
+    def _init_as_summary_clone(
+        self, parent: Diffundo, runtimes: tuple[_ProviderRuntime, ...]
+    ) -> None:
+        """Reset this shallow copy of ``parent`` into an isolated summary router."""
+        self._runtimes = runtimes
+        self._pauses = tuple(_PauseTracker() for _ in ProviderTier)
         # A semantic summary may fall back to any eligible sibling without
-        # acquiring or releasing the coding branch's lease. Prefer the coding
-        # branch's warm provider/session identity first so the summary prefix
-        # hits its prompt cache; if it falls back to another provider/model,
+        # acquiring or releasing the coding branch's lease. The copied
+        # session ids and cache-identity owner are kept so the summary prefers
+        # the coding branch's warm provider/session identity and its prefix
+        # hits the prompt cache; if it falls back to another provider/model,
         # ``_prepare_transport_cache_identity`` mints a fresh identity on this
         # copy without mutating the parent router.
-        summary._provider_lease = None
-        summary._pinned_provider = None
-        summary._strict_pin = False
-        summary._pinned_model_override = None
-        summary._fallback_origin = None
-        summary._active_tier = None
-        summary._terminal_death_providers = frozenset()
-        summary._summary_parent = self
-        return summary
+        self._provider_lease = None
+        self._pinned_provider = None
+        self._strict_pin = False
+        self._pinned_model_override = None
+        self._fallback_origin = None
+        self._active_tier = None
+        self._terminal_death_providers = frozenset()
+        self._summary_parent = parent
 
     async def summary_call(
         self,
@@ -3968,7 +1050,7 @@ class Diffundo:
             on_provider_error=on_provider_error,
         )
 
-    def _merge_summary_retry_after(
+    def merge_summary_retry_after(
         self,
         provider: ProviderConfig,
         retry_after_s: float,
@@ -3995,10 +1077,28 @@ class Diffundo:
             now + retry_after_s,
         )
 
+    _merge_summary_retry_after = merge_summary_retry_after
+
+    def adopt_refreshed_credential(self, credential: CredentialSource) -> None:
+        """Accept a credential refreshed by this router's summary clone."""
+        self._credential_source = credential
+
     @staticmethod
     def _summary_runtime(source: _ProviderRuntime) -> _ProviderRuntime:
-        """Copy provider admission state for one isolated summary router."""
-        target = _ProviderRuntime(source.provider, source.outcomes.maxlen or 1)
+        """Copy provider admission state for one isolated summary router.
+
+        A chat-completions summary runs at capped reasoning effort: the copy
+        carries its own ``ProviderConfig``, so the parent's configured effort
+        is untouched. A codex summary keeps the provider unchanged and lowers
+        effort in-band (see ``codex_request_body``), because changing the
+        top-level reasoning field would miss the coding session's cached prefix.
+        """
+        provider = source.provider
+        if provider.protocol is Protocol.CHAT_COMPLETIONS:
+            provider = provider.with_reasoning_effort(
+                summary_reasoning_effort(provider.reasoning_effort)
+            )
+        target = _ProviderRuntime(provider, source.outcomes.maxlen or 1)
         target.health = source.health
         target.cooldown_until = source.cooldown_until
         target.open_until = source.open_until
@@ -4054,7 +1154,7 @@ class Diffundo:
 
     def _effective_model(self, provider: ProviderConfig, requested_model: str | None) -> str:
         """Resolve the wire/result model for an attempt, honoring pinned overrides."""
-        summary_parent = getattr(self, "_summary_parent", None)
+        summary_parent = self._summary_parent
         if (
             isinstance(requested_model, str)
             and requested_model
@@ -4066,7 +1166,7 @@ class Diffundo:
                 )
                 or (
                     summary_parent is not None
-                    and summary_parent._pinned_provider == provider.name
+                    and summary_parent.pinned_provider == provider.name
                 )
             )
         ):
@@ -4087,13 +1187,13 @@ class Diffundo:
             return self._provider_lease.model
         if self._pinned_provider == name and self._pinned_model_override:
             return self._pinned_model_override
-        summary_parent = getattr(self, "_summary_parent", None)
+        summary_parent = self._summary_parent
         if (
             summary_parent is not None
-            and summary_parent._pinned_provider == name
-            and summary_parent._pinned_model_override
+            and summary_parent.pinned_provider == name
+            and summary_parent.pinned_model_override
         ):
-            return summary_parent._pinned_model_override
+            return summary_parent.pinned_model_override
         return self._runtime(name).provider.model
 
     def supports_native_tools(self, name: str) -> bool:
@@ -4140,6 +1240,53 @@ class Diffundo:
     # -- candidate selection ------------------------------------------------- #
 
     @property
+    def pinned_provider(self) -> str | None:
+        """Provider this router's task is pinned to, if any."""
+        return self._pinned_provider
+
+    @property
+    def pinned_model_override(self) -> str | None:
+        """Model the pinned provider serves in place of its configured one."""
+        return self._pinned_model_override
+
+    @property
+    def opencode_session_id(self) -> str:
+        """Per-conversation ``x-opencode-session`` header value."""
+        return self._opencode_session_id
+
+    @property
+    def codex_session_id(self) -> str:
+        """Codex ``session-id`` header value of the active lane."""
+        return self._codex_session_id
+
+    @property
+    def codex_profile(self) -> Mapping[str, object]:
+        """Pinned codex endpoint profile."""
+        return self._codex_profile
+
+    @property
+    def credential_source(self) -> CredentialSource | None:
+        """Injected codex bearer credential, if any."""
+        return self._credential_source
+
+    @property
+    def is_summary_router(self) -> bool:
+        """Whether this is the isolated clone that serves ``summary_call``."""
+        return self._summary_parent is not None
+
+    def router_config_snapshot(self) -> RouterConfigSnapshot:
+        """Static configuration needed to reconstruct an equivalent router."""
+        return RouterConfigSnapshot(
+            providers=self._providers,
+            call_budget_s=self._call_budget_s,
+            pause_timeout_s=self._pause_timeout_s,
+            breaker_window_size=self._breaker_window,
+            breaker_failure_threshold=self._breaker_threshold,
+            open_backoff_base=self._open_backoff_base,
+            retry_base_delay_s=self._retry_base_delay_s,
+        )
+
+    @property
     def provider_lease(self) -> ProviderLease | None:
         """Current strict semantic-branch lease, if the first call has succeeded."""
 
@@ -4168,7 +1315,7 @@ class Diffundo:
             return ""
         if configured.auth is AuthMode.CODEX_CHATGPT:
             return self._codex_session_id
-        if _is_opencode_destination(configured.base_url):
+        if is_opencode_destination(configured.base_url):
             return self._opencode_session_id
         return ""
 
@@ -4178,7 +1325,7 @@ class Diffundo:
 
         if provider.auth is AuthMode.CODEX_CHATGPT:
             return str(uuid.uuid4())
-        if _is_opencode_destination(provider.base_url):
+        if is_opencode_destination(provider.base_url):
             return f"cambium-{uuid.uuid4().hex}"
         return ""
 
@@ -4191,7 +1338,7 @@ class Diffundo:
         identity = self._new_transport_cache_identity(provider)
         if provider.auth is AuthMode.CODEX_CHATGPT:
             self._codex_session_id = identity
-        elif _is_opencode_destination(provider.base_url):
+        elif is_opencode_destination(provider.base_url):
             self._opencode_session_id = identity
         self._cache_identity_owner = owner
 
@@ -4215,7 +1362,7 @@ class Diffundo:
         identity = self._new_transport_cache_identity(configured)
         if configured.auth is AuthMode.CODEX_CHATGPT:
             self._codex_session_id = identity
-        elif _is_opencode_destination(configured.base_url):
+        elif is_opencode_destination(configured.base_url):
             self._opencode_session_id = identity
         self._cache_identity_owner = (lease.provider, lease.model)
         self._provider_lease = replace(lease, cache_identity=identity)
@@ -4271,7 +1418,7 @@ class Diffundo:
         if cache_identity:
             if configured.auth is AuthMode.CODEX_CHATGPT:
                 self._codex_session_id = cache_identity
-            elif _is_opencode_destination(configured.base_url):
+            elif is_opencode_destination(configured.base_url):
                 self._opencode_session_id = cache_identity
             else:
                 raise ValueError("provider does not support a cache identity")
@@ -4280,7 +1427,7 @@ class Diffundo:
             self._prepare_transport_cache_identity(configured)
             if configured.auth is AuthMode.CODEX_CHATGPT:
                 cache_identity = self._codex_session_id
-            elif _is_opencode_destination(configured.base_url):
+            elif is_opencode_destination(configured.base_url):
                 cache_identity = self._opencode_session_id
         if self._pinned_provider is None:
             # A caller that binds after an unassigned first call still makes
@@ -4479,23 +1626,15 @@ class Diffundo:
         provider-global opt-in is true. If no provider declares the pinned
         model, the pin is a configuration error and no candidate is returned.
         """
+        from .routing import provider_exclusion_reason, provider_satisfies_request
+
         now = time.monotonic()
         wall_now = time.time()
         shared_cooldowns = self._shared_cooldowns()
         eligible: list[ProviderConfig] = []
         model_declared = model is None
-        provider_satisfies_request = None
-        from .routing import provider_exclusion_reason
-
         routing_debt = dict(self._debt) if self._debt is not None else None
-        summary_parent = getattr(self, "_summary_parent", None)
-        override_provider = self._pinned_provider or (
-            summary_parent._pinned_provider if summary_parent is not None else None
-        )
-        if request is not None:
-            from .routing import provider_satisfies_request as satisfies_request
-
-            provider_satisfies_request = satisfies_request
+        override_provider = self._override_provider()
         for runtime in self._runtimes:
             provider = runtime.provider
             if provider.tier is not tier:
@@ -4520,28 +1659,12 @@ class Diffundo:
                 and (request.lease is None or request.lease.provider == provider.name)
             ):
                 effective_request = replace(request, model="", lease=None)
-            if (
-                effective_request is not None
-                and provider_satisfies_request is not None
-                and not provider_satisfies_request(provider, effective_request)
+            if effective_request is not None and not provider_satisfies_request(
+                provider, effective_request
             ):
                 continue
-            if runtime.health is HealthState.DISABLED:
-                self._release_auth_quarantine(runtime)
-                if runtime.health is HealthState.DISABLED:
-                    continue
-            if runtime.health is HealthState.OPEN:
-                if runtime.open_until > now:
-                    continue
-                runtime.health = HealthState.HALF_OPEN
-            if runtime.health is HealthState.COOLDOWN and runtime.cooldown_until > now:
-                continue
-            probing = runtime.health in (HealthState.HALF_OPEN, HealthState.COOLDOWN)
-            if probing and runtime.probe_in_flight:
-                continue
-            if not runtime.bucket.has_token():
-                continue
-            eligible.append(provider)
+            if self._admit_runtime_health(runtime, now):
+                eligible.append(provider)
         live = [
             provider for provider in eligible if provider.name not in self._terminal_death_providers
         ]
@@ -4549,6 +1672,44 @@ class Diffundo:
             eligible = live
         if model is None:
             return self._order_candidates(eligible)
+        return self._order_pinned_model(eligible, model, override_provider, model_declared)
+
+    def _override_provider(self) -> str | None:
+        """Provider whose lane serves a pinned model regardless of its declared one."""
+        summary_parent = self._summary_parent
+        return self._pinned_provider or (
+            summary_parent.pinned_provider if summary_parent is not None else None
+        )
+
+    def _admit_runtime_health(self, runtime: _ProviderRuntime, now: float) -> bool:
+        """Whether health, probe guard and bucket admit a dispatch right now.
+
+        Selection is where an elapsed OPEN interval becomes HALF_OPEN and where
+        a changed credential releases an auth quarantine.
+        """
+        if runtime.health is HealthState.DISABLED:
+            self._release_auth_quarantine(runtime)
+            if runtime.health is HealthState.DISABLED:
+                return False
+        if runtime.health is HealthState.OPEN:
+            if runtime.open_until > now:
+                return False
+            runtime.health = HealthState.HALF_OPEN
+        if runtime.health is HealthState.COOLDOWN and runtime.cooldown_until > now:
+            return False
+        probing = runtime.health in (HealthState.HALF_OPEN, HealthState.COOLDOWN)
+        if probing and runtime.probe_in_flight:
+            return False
+        return runtime.bucket.has_token()
+
+    def _order_pinned_model(
+        self,
+        eligible: list[ProviderConfig],
+        model: str,
+        override_provider: str | None,
+        model_declared: bool,
+    ) -> list[ProviderConfig]:
+        """Order strict matches for a pinned model ahead of sibling fallbacks."""
         # A terminally-dead lane must never anchor a pinned model partition:
         # a 404-dead strict match would keep winning selection (and burning
         # the call) even though its death is already proven. Drop dead lanes
@@ -4693,7 +1854,6 @@ class Diffundo:
         now = time.monotonic()
         wall_now = time.time()
         shared_cooldowns = self._shared_cooldowns()
-        lease = self._provider_lease
         earliest: float | None = None
         for runtime in self._runtimes:
             provider = runtime.provider
@@ -4701,52 +1861,73 @@ class Diffundo:
                 continue
             if provider.name in self._terminal_death_providers:
                 continue
-            if lease is not None:
-                if provider.name != lease.provider or (
-                    provider.model != lease.model and provider.name != self._pinned_provider
-                ):
-                    continue
-            elif self._fallback_origin is not None and provider.name == self._fallback_origin:
+            if not self._recovery_lane_matches(provider, model, allow_model_substitution):
                 continue
-            elif self._pinned_provider is not None and (
-                self._strict_pin or self._pinned_provider_is_waiting()
-            ):
-                if provider.name != self._pinned_provider:
-                    continue
-            if isinstance(model, str) and model:
-                matches_exact = provider.model == model or (
-                    self._pinned_provider is not None and provider.name == self._pinned_provider
-                )
-                matches_sub = (
-                    not self._strict_pin
-                    and allow_model_substitution
-                    and provider.allow_model_substitution
-                )
-                if not matches_exact and not matches_sub:
-                    continue
             if runtime.health is HealthState.DISABLED:
                 self._release_auth_quarantine(runtime)
                 if runtime.health is HealthState.DISABLED:
                     continue
-            wait_s = 0.0
-            if runtime.health is HealthState.OPEN and runtime.open_until > now:
-                wait_s = max(wait_s, runtime.open_until - now)
-            if runtime.health is HealthState.COOLDOWN and runtime.cooldown_until > now:
-                wait_s = max(wait_s, runtime.cooldown_until - now)
-            persisted_until = self._persisted_retry_until(provider.name)
-            if persisted_until is not None and persisted_until > wall_now:
-                wait_s = max(wait_s, persisted_until - wall_now)
-            shared_entry = shared_cooldowns.get(provider.name)
-            if shared_entry is not None and shared_entry.cooldown_until > wall_now:
-                wait_s = max(wait_s, shared_entry.cooldown_until - wall_now)
-            if not runtime.bucket.has_token():
-                wait_s = max(wait_s, runtime.bucket.seconds_until_token())
-            if runtime.health in (HealthState.HALF_OPEN, HealthState.COOLDOWN) and (
-                runtime.probe_in_flight
-            ):
-                wait_s = max(wait_s, 0.05) if wait_s == 0.0 else min(wait_s, 0.05)
+            wait_s = self._runtime_recovery_wait(runtime, now, wall_now, shared_cooldowns)
             earliest = wait_s if earliest is None else min(earliest, wait_s)
         return earliest
+
+    def _recovery_lane_matches(
+        self, provider: ProviderConfig, model: str | None, allow_model_substitution: bool
+    ) -> bool:
+        """Whether ``provider`` could serve this call once it recovers."""
+        lease = self._provider_lease
+        if lease is not None:
+            if provider.name != lease.provider or (
+                provider.model != lease.model and provider.name != self._pinned_provider
+            ):
+                return False
+        elif self._fallback_origin is not None and provider.name == self._fallback_origin:
+            return False
+        elif self._pinned_provider is not None and (
+            self._strict_pin or self._pinned_provider_is_waiting()
+        ):
+            if provider.name != self._pinned_provider:
+                return False
+        if isinstance(model, str) and model:
+            matches_exact = provider.model == model or (
+                self._pinned_provider is not None and provider.name == self._pinned_provider
+            )
+            matches_sub = (
+                not self._strict_pin
+                and allow_model_substitution
+                and provider.allow_model_substitution
+            )
+            if not matches_exact and not matches_sub:
+                return False
+        return True
+
+    def _runtime_recovery_wait(
+        self,
+        runtime: _ProviderRuntime,
+        now: float,
+        wall_now: float,
+        shared_cooldowns: Mapping[str, ProviderCooldown],
+    ) -> float:
+        """Seconds until every gate on one provider (breaker, cooldowns, bucket) clears."""
+        name = runtime.provider.name
+        wait_s = 0.0
+        if runtime.health is HealthState.OPEN and runtime.open_until > now:
+            wait_s = max(wait_s, runtime.open_until - now)
+        if runtime.health is HealthState.COOLDOWN and runtime.cooldown_until > now:
+            wait_s = max(wait_s, runtime.cooldown_until - now)
+        persisted_until = self._persisted_retry_until(name)
+        if persisted_until is not None and persisted_until > wall_now:
+            wait_s = max(wait_s, persisted_until - wall_now)
+        shared_entry = shared_cooldowns.get(name)
+        if shared_entry is not None and shared_entry.cooldown_until > wall_now:
+            wait_s = max(wait_s, shared_entry.cooldown_until - wall_now)
+        if not runtime.bucket.has_token():
+            wait_s = max(wait_s, runtime.bucket.seconds_until_token())
+        if runtime.health in (HealthState.HALF_OPEN, HealthState.COOLDOWN) and (
+            runtime.probe_in_flight
+        ):
+            wait_s = max(wait_s, 0.05) if wait_s == 0.0 else min(wait_s, 0.05)
+        return wait_s
 
     def _wake_tier_waiters(self, tier: ProviderTier) -> None:
         """Notify any paused dispatch in *tier* that provider state changed."""
@@ -4938,7 +2119,7 @@ class Diffundo:
             raise
 
     @staticmethod
-    def _quota_timeout(
+    def _budget_timeout(
         provider: ProviderConfig, cause: BaseException | None = None
     ) -> ProviderError:
         return ProviderError(
@@ -4960,76 +2141,20 @@ class Diffundo:
         on_status: Callable[[Mapping[str, Any]], None] | None = None,
     ) -> CallResult:
         self._ensure_admission(admission_deadline)
-        policy = provider
         ledger = self._quota_ledger
-        reservation = None
-        estimated_tokens = 0
-        if ledger is not None and policy.quota_windows:
-            messages = prompt.get("messages", []) if isinstance(prompt, dict) else []
-            estimated_tokens = max(
-                1,
-                sum(len(str(message.get("content", "")).encode("utf-8")) for message in messages)
-                // 4
-                + 4096,
+        if ledger is None or not provider.quota_windows:
+            return await self._quota_wrapped_attempt(
+                provider,
+                prompt,
+                deadline=deadline,
+                admission_deadline=admission_deadline,
+                on_delta=on_delta,
+                on_status=on_status,
             )
-            reserve_cancel = threading.Event()
-            reserve_task = asyncio.create_task(
-                asyncio.to_thread(
-                    ledger.reserve,
-                    policy.name,
-                    policy.quota_windows,
-                    estimated_tokens,
-                    deadline=deadline,
-                    cancel_event=reserve_cancel,
-                )
-            )
-            try:
-                # ``to_thread`` cannot interrupt an SQLite statement already
-                # executing. Shield the transaction, but let cancellation wake
-                # its bounded busy-retry loop so cleanup is not needlessly held
-                # for the ledger's independent two-second window.
-                reservation = await asyncio.shield(reserve_task)
-            except asyncio.CancelledError:
-                reserve_cancel.set()
-                try:
-                    reservation = await asyncio.shield(reserve_task)
-                except BaseException:
-                    reservation = None
-                if reservation is not None:
-                    await self._reconcile_quota(
-                        ledger, reservation, policy.quota_windows, 0, actual_requests=0
-                    )
-                raise
-            except QuotaLedgerBusyError as exc:
-                exhausted = deadline is not None and self._remaining(deadline) <= 0
-                raise ProviderError(
-                    policy.name,
-                    ProviderOutcome.TIMEOUT if exhausted else ProviderOutcome.ERROR,
-                    "quota ledger reservation deadline exceeded"
-                    if exhausted
-                    else "quota ledger reservation is busy",
-                    exc,
-                    budget_exhausted=exhausted,
-                ) from exc
-            if reservation is None:
-                raise ProviderError(
-                    policy.name,
-                    ProviderOutcome.QUOTA,
-                    "configured subscription quota window is exhausted",
-                )
-            if deadline is not None and self._remaining(deadline) <= 0:
-                await self._reconcile_quota(
-                    ledger, reservation, policy.quota_windows, 0, actual_requests=0
-                )
-                raise self._quota_timeout(policy)
-            try:
-                self._ensure_admission(admission_deadline)
-            except CallAdmissionDeadlineExceeded:
-                await self._reconcile_quota(
-                    ledger, reservation, policy.quota_windows, 0, actual_requests=0
-                )
-                reservation = None
-                raise
+        estimated_tokens = _estimated_prompt_tokens(prompt)
+        reservation = await self._reserve_quota(
+            ledger, provider, estimated_tokens, deadline, admission_deadline
+        )
         try:
             result = await self._quota_wrapped_attempt(
                 provider,
@@ -5040,61 +2165,113 @@ class Diffundo:
                 on_status=on_status,
             )
         except BaseException:
-            if reservation is not None and ledger is not None:
+            await self._reconcile_quota(
+                ledger, reservation, provider.quota_windows, 0, actual_requests=0
+            )
+            raise
+        return await self._settle_quota(
+            ledger, reservation, provider, result, estimated_tokens, deadline
+        )
+
+    async def _reserve_quota(
+        self,
+        ledger: QuotaLedger,
+        provider: ProviderConfig,
+        estimated_tokens: int,
+        deadline: float | None,
+        admission_deadline: float | None,
+    ) -> Any:
+        """Reserve subscription quota for one attempt, or raise why it cannot start."""
+        reserve_cancel = threading.Event()
+        reserve_task = asyncio.create_task(
+            asyncio.to_thread(
+                ledger.reserve,
+                provider.name,
+                provider.quota_windows,
+                estimated_tokens,
+                deadline=deadline,
+                cancel_event=reserve_cancel,
+            )
+        )
+        try:
+            # ``to_thread`` cannot interrupt an SQLite statement already
+            # executing. Shield the transaction, but let cancellation wake
+            # its bounded busy-retry loop so cleanup is not needlessly held
+            # for the ledger's independent two-second window.
+            reservation = await asyncio.shield(reserve_task)
+        except asyncio.CancelledError:
+            reserve_cancel.set()
+            try:
+                reservation = await asyncio.shield(reserve_task)
+            except BaseException:
+                reservation = None
+            if reservation is not None:
                 await self._reconcile_quota(
-                    ledger, reservation, policy.quota_windows, 0, actual_requests=0
+                    ledger, reservation, provider.quota_windows, 0, actual_requests=0
                 )
             raise
-        if reservation is not None and ledger is not None:
-            usage = result.usage if isinstance(result.usage, dict) else {}
-            total = usage.get("total_tokens")
-            if (
-                isinstance(total, bool)
-                or not isinstance(total, int | float)
-                or not math.isfinite(total)
-                or total < 0
-            ):
-                counts = (
-                    usage.get("input_tokens", usage.get("prompt_tokens")),
-                    usage.get("output_tokens", usage.get("completion_tokens")),
-                )
-                # A missing total is not missing usage when both components
-                # were reported. Cached input remains part of quota consumption.
-                total = 0
-                for value in counts:
-                    if (
-                        isinstance(value, bool)
-                        or not isinstance(value, int | float)
-                        or not math.isfinite(value)
-                        or value < 0
-                    ):
-                        total = estimated_tokens
-                        break
-                    total += int(value)
+        except QuotaLedgerBusyError as exc:
+            exhausted = deadline is not None and self._remaining(deadline) <= 0
+            raise ProviderError(
+                provider.name,
+                ProviderOutcome.TIMEOUT if exhausted else ProviderOutcome.ERROR,
+                "quota ledger reservation deadline exceeded"
+                if exhausted
+                else "quota ledger reservation is busy",
+                exc,
+                budget_exhausted=exhausted,
+            ) from exc
+        if reservation is None:
+            raise ProviderError(
+                provider.name,
+                ProviderOutcome.QUOTA,
+                "configured subscription quota window is exhausted",
+            )
+        if deadline is not None and self._remaining(deadline) <= 0:
             await self._reconcile_quota(
-                ledger,
-                reservation,
-                policy.quota_windows,
-                int(total),
+                ledger, reservation, provider.quota_windows, 0, actual_requests=0
             )
-            # Reconciliation is correctness-critical and may finish after the
-            # logical budget, but a late cleanup cannot turn an expired call
-            # into success. Snapshot projection is observability-only.
-            if deadline is not None and self._remaining(deadline) <= 0:
-                raise self._quota_timeout(policy)
-            try:
-                snapshots = await asyncio.to_thread(
-                    ledger.snapshots, policy.name, deadline=deadline
-                )
-            except QuotaLedgerBusyError:
-                snapshots = ()
-            if deadline is not None and self._remaining(deadline) <= 0:
-                raise self._quota_timeout(policy)
-            result = replace(
-                result,
-                quota_windows=tuple(quota_snapshot_json(snapshot) for snapshot in snapshots),
+            raise self._budget_timeout(provider)
+        try:
+            self._ensure_admission(admission_deadline)
+        except CallAdmissionDeadlineExceeded:
+            await self._reconcile_quota(
+                ledger, reservation, provider.quota_windows, 0, actual_requests=0
             )
-        return result
+            raise
+        return reservation
+
+    async def _settle_quota(
+        self,
+        ledger: QuotaLedger,
+        reservation: Any,
+        provider: ProviderConfig,
+        result: CallResult,
+        estimated_tokens: int,
+        deadline: float | None,
+    ) -> CallResult:
+        """Reconcile a served attempt's reservation and attach quota snapshots."""
+        await self._reconcile_quota(
+            ledger,
+            reservation,
+            provider.quota_windows,
+            _quota_tokens_used(result.usage, estimated_tokens),
+        )
+        # Reconciliation is correctness-critical and may finish after the
+        # logical budget, but a late cleanup cannot turn an expired call
+        # into success. Snapshot projection is observability-only.
+        if deadline is not None and self._remaining(deadline) <= 0:
+            raise self._budget_timeout(provider)
+        try:
+            snapshots = await asyncio.to_thread(ledger.snapshots, provider.name, deadline=deadline)
+        except QuotaLedgerBusyError:
+            snapshots = ()
+        if deadline is not None and self._remaining(deadline) <= 0:
+            raise self._budget_timeout(provider)
+        return replace(
+            result,
+            quota_windows=tuple(quota_snapshot_json(snapshot) for snapshot in snapshots),
+        )
 
     async def _record_shared_cooldown(
         self,
@@ -5153,9 +2330,8 @@ class Diffundo:
         ):
             return False
         self._credential_source = refreshed
-        summary_parent = getattr(self, "_summary_parent", None)
-        if isinstance(summary_parent, Diffundo):
-            summary_parent._credential_source = refreshed
+        if self._summary_parent is not None:
+            self._summary_parent.adopt_refreshed_credential(refreshed)
         runtime = self._runtime(provider_name)
         self._release_auth_quarantine(runtime)
         return True
@@ -5178,7 +2354,60 @@ class Diffundo:
         in-flight stream or backoff sleep.
         """
         runtime = self._runtime(provider.name)
-        owns_probe = False
+        owns_probe = await self._admit_provider_attempt(runtime, provider, admission_deadline)
+        state = _AttemptState(
+            started_wall=time.time(),
+            warm_lease_active=(
+                self._provider_lease is not None
+                and self._provider_lease.provider == provider.name
+            ),
+            deadline=deadline,
+            admission_deadline=admission_deadline,
+            on_status=on_status,
+        )
+        try:
+            while True:
+                self._ensure_admission(admission_deadline)
+                remaining = self._remaining(deadline)
+                if remaining is not None and remaining <= 0:
+                    await self._raise_budget_exhausted(provider, runtime, state)
+                try:
+                    result = await self._post_attempt(provider, prompt, state, remaining, on_delta)
+                except ProviderError as exc:
+                    step = await self._attempt_failed(provider, runtime, state, exc)
+                    if step is _RetryStep.STOP:
+                        break
+                    continue
+                async with runtime.lock.get():
+                    request_rate_status = self._record_success(provider)
+                await self._clear_shared_cooldown(provider.name, as_of=state.started_wall)
+                return replace(result, request_rate_status=request_rate_status)
+            await self._raise_attempt_failure(provider, runtime, state)
+        except asyncio.CancelledError:
+            last_exc = state.last_exc
+            if last_exc is not None and last_exc.outcome in (
+                ProviderOutcome.RATE_LIMITED,
+                ProviderOutcome.QUOTA,
+            ):
+                self._record_failure(
+                    provider,
+                    retry_after_s=state.last_retry_after,
+                    outcome=last_exc.outcome,
+                    fallback_delay_s=state.prev_backoff_delay,
+                )
+            raise
+        finally:
+            if owns_probe:
+                runtime.probe_in_flight = False
+                self._wake_tier_waiters(provider.tier)
+
+    async def _admit_provider_attempt(
+        self,
+        runtime: _ProviderRuntime,
+        provider: ProviderConfig,
+        admission_deadline: float | None,
+    ) -> bool:
+        """Take the probe guard and one bucket token; returns whether this call probes."""
         async with runtime.lock.get():
             self._ensure_admission(admission_deadline)
             probing = runtime.health in (HealthState.HALF_OPEN, HealthState.COOLDOWN)
@@ -5198,339 +2427,292 @@ class Diffundo:
                 )
             if probing:
                 runtime.probe_in_flight = True
-                owns_probe = True
+            return probing
 
-        attempt_started_wall = time.time()
-        warm_lease_active = (
-            self._provider_lease is not None and self._provider_lease.provider == provider.name
-        )
-        timeout_retries = 0
-        auth_refreshed = False
-        prev_backoff_delay: float | None = None
-        last_exc: ProviderError | None = None
-        last_retry_after: float | None = None
-        last_quota_owner: str | None = None
-        attempt_no = 0
-        try:
-            while True:
-                self._ensure_admission(admission_deadline)
-                remaining = self._remaining(deadline)
-                if remaining is not None and remaining <= 0:
-                    if last_exc is not None:
-                        if last_exc.outcome in (
-                            ProviderOutcome.CONTENT_FLAGGED,
-                            ProviderOutcome.SANDBOX_RESTRICTED,
-                            ProviderOutcome.REFUSAL,
-                            ProviderOutcome.AUTH_ERROR,
-                            ProviderOutcome.CONFIG_ERROR,
-                        ):
-                            request_rate_status = self.status(provider.name).value
-                        else:
-                            async with runtime.lock.get():
-                                request_rate_status = self._record_failure(
-                                    provider,
-                                    retry_after_s=last_retry_after,
-                                    outcome=last_exc.outcome,
-                                    fallback_delay_s=prev_backoff_delay,
-                                )
-                        raise ProviderError(
-                            provider.name,
-                            last_exc.outcome,
-                            "call budget exhausted",
-                            last_exc.cause,
-                            budget_exhausted=True,
-                            retry_after_s=self._failure_retry_after(provider, last_retry_after)
-                            if last_exc.outcome
-                            in (ProviderOutcome.RATE_LIMITED, ProviderOutcome.QUOTA)
-                            else last_retry_after,
-                            request_rate_status=request_rate_status,
-                            account_quota_owner=last_quota_owner,
-                            http_status=last_exc.http_status,
-                        ) from last_exc
-                    raise ProviderError(
-                        provider.name,
-                        ProviderOutcome.TIMEOUT,
-                        "call budget exhausted",
-                        budget_exhausted=True,
-                    )
-                timeout_s = _attempt_budget(provider.timeout_s, provider)
-                if getattr(self, "_summary_parent", None) is not None:
-                    timeout_s = max(timeout_s, 120.0)
-                if remaining is not None:
-                    timeout_s = min(timeout_s, remaining)
-                try:
-                    _notify_observer(
-                        on_status,
-                        {
-                            "kind": "provider_attempt",
-                            "provider": provider.name,
-                            "model": provider.model,
-                        },
-                    )
-                    raw = await self._post_with_deadline(
-                        provider,
-                        prompt,
-                        timeout_s=timeout_s,
-                        deadline=deadline,
-                        idle_timeout_s=timeout_s,
-                        on_delta=on_delta,
-                    )
-                    result = raw.to_result(
-                        provider,
-                        prompt,
-                        retry_after_s=last_retry_after,
-                        account_quota_owner=last_quota_owner,
-                    )
-                except ProviderError as exc:
-                    last_exc = exc
-                    if (
-                        admission_deadline is not None
-                        and time.monotonic() >= admission_deadline
-                    ):
-                        break
-                    if exc.retry_after_s is not None:
-                        last_retry_after = exc.retry_after_s
-                    if exc.account_quota_owner is not None:
-                        last_quota_owner = exc.account_quota_owner
-
-                    # Attempt one bounded OAuth token refresh on mid-session 401
-                    # before disabling/quarantining Codex.
-                    if (
-                        exc.outcome is ProviderOutcome.AUTH_ERROR
-                        and exc.http_status == 401
-                        and provider.auth is AuthMode.CODEX_CHATGPT
-                        and self._credential_refresh is not None
-                        and not auth_refreshed
-                    ):
-                        auth_refreshed = True
-                        if await self._refresh_codex_credential(provider.name):
-                            continue
-
-                    if exc.outcome in (
-                        ProviderOutcome.CONTENT_FLAGGED,
-                        ProviderOutcome.SANDBOX_RESTRICTED,
-                        ProviderOutcome.REFUSAL,
-                    ):
-                        break
-                    if exc.outcome in (
-                        ProviderOutcome.AUTH_ERROR,
-                        ProviderOutcome.CONFIG_ERROR,
-                    ):
-                        async with runtime.lock.get():
-                            self._record_disable(
-                                provider,
-                                auth_quarantine=exc.outcome is ProviderOutcome.AUTH_ERROR,
-                            )
-                        break
-
-                    # Exhausted quota/billing must never sleep inline in the
-                    # retry loop: publish reset to SQLite WAL and exit so soft
-                    # leases fail over immediately or strict pins report reset.
-                    if exc.outcome is ProviderOutcome.QUOTA:
-                        shared_delay = max(
-                            provider.cooldown_s,
-                            exc.retry_after_s if exc.retry_after_s is not None else 0.0,
-                        )
-                        reset_at = (
-                            time.time() + exc.retry_after_s
-                            if exc.retry_after_s is not None and exc.retry_after_s > 0
-                            else None
-                        )
-                        await self._record_shared_cooldown(
-                            provider.name,
-                            delay_s=shared_delay,
-                            reason=exc.outcome.value,
-                            reset_at=reset_at,
-                        )
-                        break
-
-                    # Preserve a warm KV-cache lease across a single transient
-                    # timeout via 1 bounded retry when budget allows; cold calls
-                    # or a second timeout fail through immediately.
-                    if exc.outcome is ProviderOutcome.TIMEOUT:
-                        if warm_lease_active and not exc.budget_exhausted and timeout_retries < 1:
-                            timeout_retries += 1
-                            delay = self._retry_delay(0, prev_delay=prev_backoff_delay)
-                            prev_backoff_delay = delay
-                            if (
-                                admission_deadline is not None
-                                and (admission_deadline - time.monotonic()) <= delay
-                            ):
-                                async with runtime.lock.get():
-                                    self._record_failure(
-                                        provider,
-                                        retry_after_s=last_retry_after,
-                                        outcome=exc.outcome,
-                                        fallback_delay_s=prev_backoff_delay,
-                                    )
-                                raise CallAdmissionDeadlineExceeded(
-                                    "provider admission deadline exceeded"
-                                ) from exc
-                            remaining = self._remaining(deadline)
-                            if remaining is not None and remaining <= delay:
-                                exc.budget_exhausted = True
-                                break
-                            _notify_observer(
-                                on_status,
-                                {
-                                    "kind": "provider_backoff",
-                                    "provider": provider.name,
-                                    "model": provider.model,
-                                    "outcome": exc.outcome.value,
-                                    "retry_after_s": delay,
-                                },
-                            )
-                            await asyncio.sleep(delay)
-                            self._ensure_admission(admission_deadline)
-                            continue
-                        break
-
-                    # Compute transient backoff delay for RATE_LIMITED / 5xx /
-                    # overload / disconnect, decoupled from provider.cooldown_s.
-                    if exc.retry_after_s is not None:
-                        delay = self._jittered_retry_after(exc.retry_after_s)
-                    else:
-                        delay = self._retry_delay(attempt_no, prev_delay=prev_backoff_delay)
-                        prev_backoff_delay = delay
-
-                    # Publish transient 429 / 503 / 529 backoff to SQLite WAL
-                    # immediately so concurrent workers coordinate instead of
-                    # stampeding while this worker backs off.
-                    if exc.outcome is ProviderOutcome.RATE_LIMITED or exc.http_status in (
-                        503,
-                        529,
-                    ):
-                        if exc.retry_after_s is not None and exc.retry_after_s > 0:
-                            shared_delay = exc.retry_after_s
-                            reset_at = time.time() + exc.retry_after_s
-                        elif provider.cooldown_s > 0:
-                            shared_delay = min(provider.cooldown_s, delay)
-                            reset_at = None
-                        else:
-                            shared_delay = 0.0
-                            reset_at = None
-                        if shared_delay > 0:
-                            await self._record_shared_cooldown(
-                                provider.name,
-                                delay_s=shared_delay,
-                                reason=exc.outcome.value,
-                                reset_at=reset_at,
-                            )
-
-                    if attempt_no >= provider.max_retries:
-                        break
-                    # Never sleep past admission_deadline or call deadline.
-                    if (
-                        admission_deadline is not None
-                        and (admission_deadline - time.monotonic()) <= delay
-                    ):
-                        async with runtime.lock.get():
-                            self._record_failure(
-                                provider,
-                                retry_after_s=last_retry_after,
-                                outcome=exc.outcome,
-                                fallback_delay_s=prev_backoff_delay,
-                            )
-                        raise CallAdmissionDeadlineExceeded(
-                            "provider admission deadline exceeded"
-                        ) from exc
-                    remaining = self._remaining(deadline)
-                    if remaining is not None and remaining <= delay:
-                        exc.budget_exhausted = True
-                        break
-                    _notify_observer(
-                        on_status,
-                        {
-                            "kind": "provider_backoff",
-                            "provider": provider.name,
-                            "model": provider.model,
-                            "outcome": exc.outcome.value,
-                            "retry_after_s": delay,
-                        },
-                    )
-                    await asyncio.sleep(delay)
-                    self._ensure_admission(admission_deadline)
-                    attempt_no += 1
-                    continue
-
-                async with runtime.lock.get():
-                    request_rate_status = self._record_success(provider)
-                await self._clear_shared_cooldown(provider.name, as_of=attempt_started_wall)
-                return replace(result, request_rate_status=request_rate_status)
-
-            assert last_exc is not None
-            if last_exc.outcome in (
-                ProviderOutcome.CONTENT_FLAGGED,
-                ProviderOutcome.SANDBOX_RESTRICTED,
-                ProviderOutcome.REFUSAL,
-                ProviderOutcome.AUTH_ERROR,
-                ProviderOutcome.CONFIG_ERROR,
-            ):
-                request_rate_status = self.status(provider.name).value
-                raise ProviderError(
-                    provider.name,
-                    last_exc.outcome,
-                    last_exc.message,
-                    last_exc.cause,
-                    budget_exhausted=last_exc.budget_exhausted,
-                    retry_after_s=last_exc.retry_after_s,
-                    request_rate_status=request_rate_status,
-                    account_quota_owner=last_exc.account_quota_owner,
-                    http_status=last_exc.http_status,
-                ) from last_exc
+    async def _raise_budget_exhausted(
+        self, provider: ProviderConfig, runtime: _ProviderRuntime, state: _AttemptState
+    ) -> NoReturn:
+        """Surface the last failure (or a bare timeout) once the call budget is spent."""
+        last_exc = state.last_exc
+        if last_exc is None:
+            raise ProviderError(
+                provider.name,
+                ProviderOutcome.TIMEOUT,
+                "call budget exhausted",
+                budget_exhausted=True,
+            )
+        if last_exc.outcome in _COOLDOWN_EXEMPT_OUTCOMES:
+            request_rate_status = self.status(provider.name).value
+        else:
             async with runtime.lock.get():
                 request_rate_status = self._record_failure(
                     provider,
-                    retry_after_s=last_exc.retry_after_s,
+                    retry_after_s=state.last_retry_after,
                     outcome=last_exc.outcome,
-                    fallback_delay_s=prev_backoff_delay,
+                    fallback_delay_s=state.prev_backoff_delay,
                 )
-            if last_exc.outcome in (
-                ProviderOutcome.RATE_LIMITED,
-                ProviderOutcome.QUOTA,
-            ) or last_exc.http_status in (503, 529):
-                effective_cd = self._failure_retry_after(provider, last_exc.retry_after_s)
-                if effective_cd > 0:
-                    reset_at = (
-                        time.time() + last_exc.retry_after_s
-                        if last_exc.retry_after_s is not None and last_exc.retry_after_s > 0
-                        else None
-                    )
-                    await self._record_shared_cooldown(
-                        provider.name,
-                        delay_s=effective_cd,
-                        reason=last_exc.outcome.value,
-                        reset_at=reset_at,
-                    )
+        raise ProviderError(
+            provider.name,
+            last_exc.outcome,
+            "call budget exhausted",
+            last_exc.cause,
+            budget_exhausted=True,
+            retry_after_s=self._failure_retry_after(provider, state.last_retry_after)
+            if last_exc.outcome in (ProviderOutcome.RATE_LIMITED, ProviderOutcome.QUOTA)
+            else state.last_retry_after,
+            request_rate_status=request_rate_status,
+            account_quota_owner=state.last_quota_owner,
+            http_status=last_exc.http_status,
+        ) from last_exc
+
+    async def _post_attempt(
+        self,
+        provider: ProviderConfig,
+        prompt: dict[str, Any],
+        state: _AttemptState,
+        remaining: float | None,
+        on_delta: Callable[[str, str], None] | None,
+    ) -> CallResult:
+        """Send one wire request under the reasoning-adjusted timeout."""
+        timeout_s = attempt_budget(provider.timeout_s, provider)
+        if self._summary_parent is not None:
+            timeout_s = max(timeout_s, 120.0)
+        if remaining is not None:
+            timeout_s = min(timeout_s, remaining)
+        notify_observer(
+            state.on_status,
+            {
+                "kind": "provider_attempt",
+                "provider": provider.name,
+                "model": provider.model,
+            },
+        )
+        raw = await self._post_with_deadline(
+            provider,
+            prompt,
+            timeout_s=timeout_s,
+            deadline=state.deadline,
+            idle_timeout_s=timeout_s,
+            on_delta=on_delta,
+        )
+        return raw.to_result(
+            provider,
+            prompt,
+            retry_after_s=state.last_retry_after,
+            account_quota_owner=state.last_quota_owner,
+        )
+
+    async def _attempt_failed(
+        self,
+        provider: ProviderConfig,
+        runtime: _ProviderRuntime,
+        state: _AttemptState,
+        exc: ProviderError,
+    ) -> _RetryStep:
+        """Decide whether one failed request is retried on the same provider."""
+        state.last_exc = exc
+        admission_deadline = state.admission_deadline
+        if admission_deadline is not None and time.monotonic() >= admission_deadline:
+            return _RetryStep.STOP
+        if exc.retry_after_s is not None:
+            state.last_retry_after = exc.retry_after_s
+        if exc.account_quota_owner is not None:
+            state.last_quota_owner = exc.account_quota_owner
+
+        # Attempt one bounded OAuth token refresh on mid-session 401
+        # before disabling/quarantining Codex.
+        if (
+            exc.outcome is ProviderOutcome.AUTH_ERROR
+            and exc.http_status == 401
+            and provider.auth is AuthMode.CODEX_CHATGPT
+            and self._credential_refresh is not None
+            and not state.auth_refreshed
+        ):
+            state.auth_refreshed = True
+            if await self._refresh_codex_credential(provider.name):
+                return _RetryStep.RETRY
+
+        if exc.outcome in _REQUEST_LEVEL_OUTCOMES:
+            return _RetryStep.STOP
+        if exc.outcome in (ProviderOutcome.AUTH_ERROR, ProviderOutcome.CONFIG_ERROR):
+            async with runtime.lock.get():
+                self._record_disable(
+                    provider,
+                    auth_quarantine=exc.outcome is ProviderOutcome.AUTH_ERROR,
+                )
+            return _RetryStep.STOP
+        if exc.outcome is ProviderOutcome.QUOTA:
+            # Exhausted quota/billing must never sleep inline in the
+            # retry loop: publish reset to SQLite WAL and exit so soft
+            # leases fail over immediately or strict pins report reset.
+            await self._record_shared_cooldown(
+                provider.name,
+                delay_s=max(
+                    provider.cooldown_s,
+                    exc.retry_after_s if exc.retry_after_s is not None else 0.0,
+                ),
+                reason=exc.outcome.value,
+                reset_at=_reset_at(exc.retry_after_s),
+            )
+            return _RetryStep.STOP
+        if exc.outcome is ProviderOutcome.TIMEOUT:
+            return await self._timeout_failed(provider, runtime, state, exc)
+        return await self._transient_failed(provider, runtime, state, exc)
+
+    async def _timeout_failed(
+        self,
+        provider: ProviderConfig,
+        runtime: _ProviderRuntime,
+        state: _AttemptState,
+        exc: ProviderError,
+    ) -> _RetryStep:
+        """Preserve a warm KV-cache lease across a single transient timeout.
+
+        One bounded retry when budget allows; cold calls or a second timeout
+        fail through immediately.
+        """
+        if not state.warm_lease_active or exc.budget_exhausted or state.timeout_retries >= 1:
+            return _RetryStep.STOP
+        state.timeout_retries += 1
+        delay = self._retry_delay(0, prev_delay=state.prev_backoff_delay)
+        state.prev_backoff_delay = delay
+        return await self._backoff(provider, runtime, state, exc, delay)
+
+    async def _transient_failed(
+        self,
+        provider: ProviderConfig,
+        runtime: _ProviderRuntime,
+        state: _AttemptState,
+        exc: ProviderError,
+    ) -> _RetryStep:
+        """Back off after RATE_LIMITED / 5xx / overload / disconnect.
+
+        The delay is decoupled from ``provider.cooldown_s``.
+        """
+        if exc.retry_after_s is not None:
+            delay = self._jittered_retry_after(exc.retry_after_s)
+        else:
+            delay = self._retry_delay(state.attempt_no, prev_delay=state.prev_backoff_delay)
+            state.prev_backoff_delay = delay
+        if exc.outcome is ProviderOutcome.RATE_LIMITED or exc.http_status in (503, 529):
+            await self._publish_transient_backoff(provider, exc, delay)
+        if state.attempt_no >= provider.max_retries:
+            return _RetryStep.STOP
+        step = await self._backoff(provider, runtime, state, exc, delay)
+        if step is _RetryStep.RETRY:
+            state.attempt_no += 1
+        return step
+
+    async def _publish_transient_backoff(
+        self, provider: ProviderConfig, exc: ProviderError, delay: float
+    ) -> None:
+        """Publish transient 429 / 503 / 529 backoff to the shared SQLite WAL.
+
+        Published immediately so concurrent workers coordinate instead of
+        stampeding while this worker backs off.
+        """
+        if exc.retry_after_s is not None and exc.retry_after_s > 0:
+            shared_delay = exc.retry_after_s
+        elif provider.cooldown_s > 0:
+            shared_delay = min(provider.cooldown_s, delay)
+        else:
+            shared_delay = 0.0
+        if shared_delay > 0:
+            await self._record_shared_cooldown(
+                provider.name,
+                delay_s=shared_delay,
+                reason=exc.outcome.value,
+                reset_at=_reset_at(exc.retry_after_s),
+            )
+
+    async def _backoff(
+        self,
+        provider: ProviderConfig,
+        runtime: _ProviderRuntime,
+        state: _AttemptState,
+        exc: ProviderError,
+        delay: float,
+    ) -> _RetryStep:
+        """Sleep one retry delay, never past the admission or call deadline."""
+        admission_deadline = state.admission_deadline
+        if admission_deadline is not None and (admission_deadline - time.monotonic()) <= delay:
+            async with runtime.lock.get():
+                self._record_failure(
+                    provider,
+                    retry_after_s=state.last_retry_after,
+                    outcome=exc.outcome,
+                    fallback_delay_s=state.prev_backoff_delay,
+                )
+            raise CallAdmissionDeadlineExceeded("provider admission deadline exceeded") from exc
+        remaining = self._remaining(state.deadline)
+        if remaining is not None and remaining <= delay:
+            exc.budget_exhausted = True
+            return _RetryStep.STOP
+        notify_observer(
+            state.on_status,
+            {
+                "kind": "provider_backoff",
+                "provider": provider.name,
+                "model": provider.model,
+                "outcome": exc.outcome.value,
+                "retry_after_s": delay,
+            },
+        )
+        await asyncio.sleep(delay)
+        self._ensure_admission(admission_deadline)
+        return _RetryStep.RETRY
+
+    async def _raise_attempt_failure(
+        self, provider: ProviderConfig, runtime: _ProviderRuntime, state: _AttemptState
+    ) -> NoReturn:
+        """Record the terminal failure of one attempt sequence and re-raise it."""
+        last_exc = state.last_exc
+        assert last_exc is not None
+        if last_exc.outcome in _COOLDOWN_EXEMPT_OUTCOMES:
+            request_rate_status = self.status(provider.name).value
             raise ProviderError(
                 provider.name,
                 last_exc.outcome,
                 last_exc.message,
                 last_exc.cause,
                 budget_exhausted=last_exc.budget_exhausted,
-                retry_after_s=self._failure_retry_after(provider, last_exc.retry_after_s)
-                if last_exc.outcome in (ProviderOutcome.RATE_LIMITED, ProviderOutcome.QUOTA)
-                else last_exc.retry_after_s,
+                retry_after_s=last_exc.retry_after_s,
                 request_rate_status=request_rate_status,
                 account_quota_owner=last_exc.account_quota_owner,
                 http_status=last_exc.http_status,
             ) from last_exc
-        except asyncio.CancelledError:
-            if last_exc is not None and last_exc.outcome in (
-                ProviderOutcome.RATE_LIMITED,
-                ProviderOutcome.QUOTA,
-            ):
-                self._record_failure(
-                    provider,
-                    retry_after_s=last_retry_after,
-                    outcome=last_exc.outcome,
-                    fallback_delay_s=prev_backoff_delay,
+        async with runtime.lock.get():
+            request_rate_status = self._record_failure(
+                provider,
+                retry_after_s=last_exc.retry_after_s,
+                outcome=last_exc.outcome,
+                fallback_delay_s=state.prev_backoff_delay,
+            )
+        if last_exc.outcome in (
+            ProviderOutcome.RATE_LIMITED,
+            ProviderOutcome.QUOTA,
+        ) or last_exc.http_status in (503, 529):
+            effective_cd = self._failure_retry_after(provider, last_exc.retry_after_s)
+            if effective_cd > 0:
+                await self._record_shared_cooldown(
+                    provider.name,
+                    delay_s=effective_cd,
+                    reason=last_exc.outcome.value,
+                    reset_at=_reset_at(last_exc.retry_after_s),
                 )
-            raise
-        finally:
-            if owns_probe:
-                runtime.probe_in_flight = False
-                self._wake_tier_waiters(provider.tier)
+        raise ProviderError(
+            provider.name,
+            last_exc.outcome,
+            last_exc.message,
+            last_exc.cause,
+            budget_exhausted=last_exc.budget_exhausted,
+            retry_after_s=self._failure_retry_after(provider, last_exc.retry_after_s)
+            if last_exc.outcome in (ProviderOutcome.RATE_LIMITED, ProviderOutcome.QUOTA)
+            else last_exc.retry_after_s,
+            request_rate_status=request_rate_status,
+            account_quota_owner=last_exc.account_quota_owner,
+            http_status=last_exc.http_status,
+        ) from last_exc
 
     def _retry_delay(self, attempt_no: int, *, prev_delay: float | None = None) -> float:
         # Decorrelated jitter decoupled from provider.cooldown_s: starts at
@@ -5581,7 +2763,7 @@ class Diffundo:
         *,
         timeout_s: float,
         on_delta: Callable[[str, str], None] | None = None,
-    ) -> _RawResponse:
+    ) -> RawResponse:
         if on_delta is None:
             return await asyncio.to_thread(self._post_sync, provider, prompt, timeout_s)
         return await asyncio.to_thread(self._post_sync, provider, prompt, timeout_s, on_delta)
@@ -5611,7 +2793,7 @@ class Diffundo:
         deadline: float | None,
         idle_timeout_s: float | None = None,
         on_delta: Callable[[str, str], None] | None = None,
-    ) -> _RawResponse:
+    ) -> RawResponse:
         """Run one threaded HTTP operation under idle and hard wall deadlines.
 
         ``idle_timeout_s`` bounds silence (connect, first-byte reasoning, or a
@@ -5623,51 +2805,21 @@ class Diffundo:
         if deadline is not None:
             remaining = self._remaining(deadline)
             if remaining is None or remaining <= 0:
-                raise ProviderError(
-                    provider.name,
-                    ProviderOutcome.TIMEOUT,
-                    "call budget exhausted",
-                    budget_exhausted=True,
-                )
-        last_activity = [time.monotonic()]
-
-        def _mark_activity() -> None:
-            last_activity[0] = time.monotonic()
-
-        wrapped_on_delta: Callable[[str, str], None] | None
-        if on_delta is None:
-            wrapped_on_delta = None
-        else:
-
-            def wrapped_on_delta(phase: str, fragment: str) -> None:
-                _mark_activity()
-                on_delta(phase, fragment)
-
-        token = _STREAM_ACTIVITY_TOUCH.set(_mark_activity)
-        try:
-            post_task = asyncio.create_task(
-                self._post(provider, prompt, timeout_s=timeout_s, on_delta=wrapped_on_delta)
-            )
-        finally:
-            _STREAM_ACTIVITY_TOUCH.reset(token)
-
+                raise self._budget_timeout(provider)
+        activity = _StreamActivity()
+        post_task = self._start_post_task(provider, prompt, timeout_s, on_delta, activity)
         while True:
             now = time.monotonic()
             wait_until = deadline
             if idle_timeout_s is not None:
-                idle_deadline = last_activity[0] + idle_timeout_s
+                idle_deadline = activity.last + idle_timeout_s
                 wait_until = idle_deadline if wait_until is None else min(wait_until, idle_deadline)
             assert wait_until is not None
             wait_s = wait_until - now
             if wait_s <= 0:
                 post_task.add_done_callback(self._consume_post_task)
                 if deadline is not None and now >= deadline:
-                    raise ProviderError(
-                        provider.name,
-                        ProviderOutcome.TIMEOUT,
-                        "call budget exhausted",
-                        budget_exhausted=True,
-                    )
+                    raise self._budget_timeout(provider)
                 raise ProviderError(
                     provider.name,
                     ProviderOutcome.TIMEOUT,
@@ -5689,14 +2841,8 @@ class Diffundo:
                 now = time.monotonic()
                 if deadline is not None and now >= deadline:
                     post_task.add_done_callback(self._consume_post_task)
-                    raise ProviderError(
-                        provider.name,
-                        ProviderOutcome.TIMEOUT,
-                        "call budget exhausted",
-                        exc,
-                        budget_exhausted=True,
-                    ) from exc
-                if idle_timeout_s is not None and now >= last_activity[0] + idle_timeout_s:
+                    raise self._budget_timeout(provider, exc) from exc
+                if idle_timeout_s is not None and now >= activity.last + idle_timeout_s:
                     post_task.add_done_callback(self._consume_post_task)
                     raise ProviderError(
                         provider.name,
@@ -5706,13 +2852,34 @@ class Diffundo:
                     ) from exc
         remaining = self._remaining(deadline)
         if remaining is not None and remaining <= 0:
-            raise ProviderError(
-                provider.name,
-                ProviderOutcome.TIMEOUT,
-                "call budget exhausted",
-                budget_exhausted=True,
-            )
+            raise self._budget_timeout(provider)
         return result
+
+    def _start_post_task(
+        self,
+        provider: ProviderConfig,
+        prompt: dict[str, Any],
+        timeout_s: float,
+        on_delta: Callable[[str, str], None] | None,
+        activity: _StreamActivity,
+    ) -> asyncio.Task[RawResponse]:
+        """Start the threaded post with stream activity wired to ``activity``."""
+        wrapped_on_delta: Callable[[str, str], None] | None
+        if on_delta is None:
+            wrapped_on_delta = None
+        else:
+
+            def wrapped_on_delta(phase: str, fragment: str) -> None:
+                activity.touch()
+                on_delta(phase, fragment)
+
+        token = STREAM_ACTIVITY_TOUCH.set(activity.touch)
+        try:
+            return asyncio.create_task(
+                self._post(provider, prompt, timeout_s=timeout_s, on_delta=wrapped_on_delta)
+            )
+        finally:
+            STREAM_ACTIVITY_TOUCH.reset(token)
 
     def _post_sync(
         self,
@@ -5720,13 +2887,13 @@ class Diffundo:
         prompt: dict[str, Any],
         timeout_s: float,
         on_delta: Callable[[str, str], None] | None = None,
-    ) -> _RawResponse:
+    ) -> RawResponse:
         transport = self._transports[provider.protocol]
         if on_delta is None:
             return transport.post_sync(self, provider, prompt, timeout_s)
         return transport.post_sync(self, provider, prompt, timeout_s, on_delta)
 
-    def _classify_http(
+    def classify_http(
         self,
         provider: ProviderConfig,
         status: int,
@@ -5736,182 +2903,18 @@ class Diffundo:
         retry_after_s: float | None = None,
         account_quota_owner: str | None = None,
     ) -> ProviderError:
-        display = message[:_ERROR_DISPLAY_MAX_CHARS]
-        transport_outcome = self._transports[provider.protocol].classify_error(status, message)
-        structured = _structured_error_outcome(
+        """Classify an HTTP error response using this router's protocol transport."""
+        return classify_http(
+            provider,
+            status,
             message,
-            policy_outcome=ProviderOutcome.CONTENT_FLAGGED,
-            strict_prompt_flag=True,
+            transport_outcome=self._transports[provider.protocol].classify_error(status, message),
+            cause=cause,
+            retry_after_s=retry_after_s,
+            account_quota_owner=account_quota_owner,
         )
-        structured_http = _structured_http_outcome(message)
-        content_flagged = structured is ProviderOutcome.CONTENT_FLAGGED
-        if structured is ProviderOutcome.SANDBOX_RESTRICTED:
-            return ProviderError(
-                provider.name,
-                ProviderOutcome.SANDBOX_RESTRICTED,
-                f"HTTP {status} sandbox restriction: {display}",
-                cause,
-                http_status=status,
-            )
-        if status in (301, 302, 303, 307, 308):
-            # Reached only via _NoRedirectHandler: a completion endpoint that
-            # redirects is a contract violation that could replay the
-            # Authorization header elsewhere; disable the provider fail-closed.
-            return ProviderError(
-                provider.name,
-                ProviderOutcome.AUTH_ERROR,
-                f"HTTP {status} redirect: provider completion endpoints must not redirect",
-                cause,
-                http_status=status,
-            )
-        if status in (401, 429) and content_flagged:
-            return ProviderError(
-                provider.name,
-                ProviderOutcome.CONTENT_FLAGGED,
-                f"HTTP {status} policy/content flag: {display}",
-                cause,
-                http_status=status,
-            )
-        if status == 402:
-            if retry_after_s is None:
-                retry_after_s = _body_retry_after(message)
-            return ProviderError(
-                provider.name,
-                ProviderOutcome.QUOTA,
-                f"HTTP 402 quota/billing: {display}",
-                cause,
-                retry_after_s=retry_after_s,
-                account_quota_owner=account_quota_owner,
-                http_status=402,
-            )
-        if status in (404, 410):
-            return ProviderError(
-                provider.name,
-                ProviderOutcome.CONFIG_ERROR,
-                f"HTTP {status}: {display}",
-                cause,
-                http_status=status,
-            )
-        if status in (413, 422):
-            if content_flagged:
-                return ProviderError(
-                    provider.name,
-                    ProviderOutcome.CONTENT_FLAGGED,
-                    f"HTTP {status} prompt/content flag: {display}",
-                    cause,
-                    http_status=status,
-                )
-            return ProviderError(
-                provider.name,
-                ProviderOutcome.REFUSAL,
-                f"HTTP {status}: {display}",
-                cause,
-                http_status=status,
-            )
-        if status == 429:
-            if retry_after_s is None:
-                retry_after_s = _body_retry_after(message)
-            outcome = structured_http
-            if outcome is None:
-                lowered = _error_message_text(message).casefold()
-                if any(marker in lowered for marker in _QUOTA_TEXT_MARKERS):
-                    outcome = ProviderOutcome.QUOTA
-                else:
-                    outcome = ProviderOutcome.RATE_LIMITED
-            return ProviderError(
-                provider.name,
-                outcome,
-                f"HTTP 429: {display}",
-                cause,
-                retry_after_s=retry_after_s,
-                account_quota_owner=account_quota_owner,
-                http_status=429,
-            )
-        if status == 403:
-            return _classify_http_403(
-                provider,
-                message,
-                cause=cause,
-                retry_after_s=retry_after_s,
-                account_quota_owner=account_quota_owner,
-                structured_http=structured_http,
-                content_flagged=content_flagged,
-            )
-        if status == 401:
-            return ProviderError(
-                provider.name,
-                ProviderOutcome.AUTH_ERROR,
-                f"HTTP {status}: {display}",
-                cause,
-                http_status=401,
-            )
-        if status == 400:
-            if transport_outcome is not None:
-                return ProviderError(
-                    provider.name,
-                    transport_outcome,
-                    f"HTTP 400: {display}",
-                    cause,
-                    http_status=400,
-                )
-            if structured_http is ProviderOutcome.QUOTA:
-                if retry_after_s is None:
-                    retry_after_s = _body_retry_after(message)
-                return ProviderError(
-                    provider.name,
-                    ProviderOutcome.QUOTA,
-                    f"HTTP 400 quota/billing: {display}",
-                    cause,
-                    retry_after_s=retry_after_s,
-                    account_quota_owner=account_quota_owner,
-                    http_status=400,
-                )
-            if content_flagged:
-                return ProviderError(
-                    provider.name,
-                    ProviderOutcome.CONTENT_FLAGGED,
-                    f"HTTP 400 prompt/content flag: {display}",
-                    cause,
-                    http_status=400,
-                )
-            # Deterministic HTTP 400s are permanent request-level rejections
-            # (verified live: zai 1214 'messages illegal' was retried then
-            # cooled down). A generic 400 used to fall to the retryable ERROR
-            # class; classify it as REFUSAL so it is never retried and never
-            # drives a health transition.
-            return ProviderError(
-                provider.name,
-                ProviderOutcome.REFUSAL,
-                f"HTTP 400: {display}",
-                cause,
-                http_status=400,
-            )
-        if content_flagged:
-            return ProviderError(
-                provider.name,
-                ProviderOutcome.CONTENT_FLAGGED,
-                f"HTTP {status} prompt/content flag: {display}",
-                cause,
-                http_status=status,
-            )
-        if status in (503, 529):
-            if retry_after_s is None:
-                retry_after_s = _body_retry_after(message)
-            return ProviderError(
-                provider.name,
-                ProviderOutcome.ERROR,
-                f"HTTP {status}: {display}",
-                cause,
-                retry_after_s=retry_after_s,
-                http_status=status,
-            )
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.ERROR,
-            f"HTTP {status}: {display}",
-            cause,
-            http_status=status,
-        )
+
+    _classify_http = classify_http
 
     # -- health bookkeeping -------------------------------------------------- #
 
@@ -5987,9 +2990,8 @@ class Diffundo:
             runtime.health = HealthState.OPEN
             runtime.open_until = now + cooldown_s * self._open_backoff_base
         if has_retry_after:
-            summary_parent = getattr(self, "_summary_parent", None)
-            if isinstance(summary_parent, Diffundo):
-                summary_parent._merge_summary_retry_after(
+            if self._summary_parent is not None:
+                self._summary_parent.merge_summary_retry_after(
                     provider,
                     float(retry_after_s),
                     runtime,
@@ -6041,3 +3043,46 @@ class Diffundo:
             if runtime.provider.name == name:
                 return runtime
         raise KeyError(f"unknown provider: {name!r}")
+
+
+# Underscore names predate the layer split; scripts and tests still import them.
+_ChatCompletionsTransport = ChatCompletionsTransport
+_CodexResponsesTransport = CodexResponsesTransport
+_CodexRawResponse = CodexRawResponse
+_RawResponse = RawResponse
+_ProviderTransport = ProviderTransport
+_PROVIDER_TRANSPORTS = PROVIDER_TRANSPORTS
+_STREAM_ACTIVITY_TOUCH = STREAM_ACTIVITY_TOUCH
+_SanitizedHTTPError = SanitizedHTTPError
+_NoRedirectHandler = NoRedirectHandler
+_attempt_budget = attempt_budget
+_body_retry_after = body_retry_after
+_cached_tokens = cached_tokens
+_chat_stream_error = chat_stream_error
+_chat_stream_payload = chat_stream_payload
+_chat_stream_progress = chat_stream_progress
+_chat_wire_messages = chat_wire_messages
+_chat_wire_tools = chat_wire_tools
+_codex_config_400 = codex_config_400
+_codex_request_body = codex_request_body
+_codex_stream_error = codex_stream_error
+_codex_stream_progress = codex_stream_progress
+_codex_tools = codex_tools
+_codex_usage = codex_usage
+_estimate_cost = estimate_cost
+_is_opencode_destination = is_opencode_destination
+_notify_observer = notify_observer
+_notify_provider_error = notify_provider_error
+_parse_codex_sse = parse_codex_sse
+_parse_rate_limit_headers = parse_rate_limit_headers
+_parse_retry_after = parse_retry_after
+_provider_cache_hit = provider_cache_hit
+_read_provider_response = read_provider_response
+_read_provider_sse = read_provider_sse
+_redact_error_text = redact_error_text
+_sandbox_restriction_detected = sandbox_restriction_detected
+_structured_error_outcome = structured_error_outcome
+_structured_http_outcome = structured_http_outcome
+_tool_call_arguments = tool_call_arguments
+_tool_call_name = tool_call_name
+_touch_stream_activity = touch_stream_activity

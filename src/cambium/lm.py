@@ -625,9 +625,9 @@ class _CambiumLMMixin(_DspyLMType):
         """Return a JSON reconstruction plan for a real Diffundo, else None."""
         if not isinstance(diffundo, Diffundo):
             return None
-        providers = getattr(diffundo, "_providers", ())
+        snapshot = diffundo.router_config_snapshot()
         serialized_providers = []
-        for provider in providers:
+        for provider in snapshot.providers:
             base_url = provider.base_url
             if type(base_url) is not str:
                 raise TypeError(
@@ -668,12 +668,12 @@ class _CambiumLMMixin(_DspyLMType):
         return json.dumps(
             {
                 "providers": serialized_providers,
-                "call_budget_s": diffundo._call_budget_s,
-                "pause_timeout_s": diffundo._pause_timeout_s,
-                "breaker_window_size": diffundo._breaker_window,
-                "breaker_failure_threshold": diffundo._breaker_threshold,
-                "open_backoff_base": diffundo._open_backoff_base,
-                "retry_base_delay_s": diffundo._retry_base_delay_s,
+                "call_budget_s": snapshot.call_budget_s,
+                "pause_timeout_s": snapshot.pause_timeout_s,
+                "breaker_window_size": snapshot.breaker_window_size,
+                "breaker_failure_threshold": snapshot.breaker_failure_threshold,
+                "open_backoff_base": snapshot.open_backoff_base,
+                "retry_base_delay_s": snapshot.retry_base_delay_s,
             },
             sort_keys=True,
         )

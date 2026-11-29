@@ -72,4 +72,3 @@ select = ["E", "F", "I", "UP", "B", "C90"]
 max-complexity = 15
 
 [tool.ruff.lint.per-file-ignores]
-"src/cambium/diffundo.py" = ["C901"]
