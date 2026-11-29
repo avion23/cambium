@@ -627,7 +627,7 @@ def test_content_flagged_summary_retry_preserves_raw_context(
     assert summary_prompts[0] == summary_prompts[1]
     assert marker in json.dumps(summary_prompts[0])
     agent_prompts = [prompt for prompt in router.prompts if not _is_summary_prompt(prompt)]
-    assert f"objective: inspect {marker}" in json.dumps(agent_prompts[0])
+    assert f"Task: inspect {marker}" in json.dumps(agent_prompts[0])
     assert marker in json.dumps(agent_prompts[1])
     checkpoints = list((tmp_path / "checkpoints").rglob("*.json"))
     assert checkpoints

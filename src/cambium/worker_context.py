@@ -16,7 +16,7 @@ import stat
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -52,7 +52,12 @@ from cambium.situation import (
     SECTION_ORDER,
     SITUATION_PROJECTION_VERSION,
     SituationFrameLimits,
+    SituationSnapshot,
+    extract_epoch_snapshot,
+    render_delta_situation_frame,
+    render_epoch_situation_frame,
     render_situation_frame,
+    snapshot_from_state,
 )
 from cambium.summary_trunk import (
     InvalidVerbatimEvidence,
@@ -509,6 +514,85 @@ def append_resume_situation_events(
         )
 
 
+@dataclass(frozen=True, slots=True)
+class WorkerSituationState(BranchState):
+    """Immutable BranchState carrying prior-epoch context for worker delta frames."""
+
+    prior_epoch_snapshot: SituationSnapshot | None = None
+    emit_git_in_delta: bool = False
+
+
+def _prior_worker_epoch_snapshot(
+    *,
+    config: AgentConfig,
+    repository: Path | None,
+    worktree: Path,
+    branch: str | None,
+    events: Sequence[Mapping[str, Any]],
+    epoch_count: int,
+    base_messages: tuple[dict[str, Any], ...] | None,
+    context_continuation: Sequence[Mapping[str, Any]],
+) -> tuple[SituationSnapshot | None, bool]:
+    """Return ``(prior_snapshot, emit_git_in_delta)`` for this worker turn."""
+    if base_messages is not None:
+        return (
+            extract_epoch_snapshot(
+                context_continuation,
+                branch_id=config.task_id,
+                context_epoch=epoch_count,
+            ),
+            False,
+        )
+    last_usage_index = next(
+        (
+            index
+            for index in range(len(events) - 1, -1, -1)
+            if events[index].get("kind") == "usage_event"
+            and events[index].get("task_id") == config.task_id
+        ),
+        None,
+    )
+    if last_usage_index is None:
+        return None, False
+    prior_state = inspect_state(events[:last_usage_index])
+    prior_anchors = list(prior_state.anchors)
+    if config.base_commit:
+        prior_anchors.append(f"commit:{config.base_commit}")
+    prior_state = replace(
+        prior_state,
+        authority=replace(
+            prior_state.authority,
+            repo=str(repository) if repository is not None else prior_state.authority.repo,
+            worktree=str(worktree),
+            branch=branch or prior_state.authority.branch,
+            authorized_providers=config.authorized_providers,
+        ),
+        context=replace(prior_state.context, epoch=epoch_count),
+        artifacts=replace(
+            prior_state.artifacts,
+            base_head=config.base_commit or prior_state.artifacts.base_head,
+            accepted_integration_head=(
+                config.base_commit or prior_state.artifacts.accepted_integration_head
+            ),
+        ),
+        anchors=tuple(dict.fromkeys(prior_anchors)),
+    )
+    return snapshot_from_state(prior_state), True
+
+
+def _as_worker_situation_state(
+    state: BranchState,
+    *,
+    prior_epoch_snapshot: SituationSnapshot | None,
+    emit_git_in_delta: bool = False,
+) -> WorkerSituationState:
+    return WorkerSituationState(
+        **{field.name: getattr(state, field.name) for field in fields(BranchState)},
+        prior_epoch_snapshot=prior_epoch_snapshot,
+        emit_git_in_delta=emit_git_in_delta,
+    )
+
+
 def worker_situation_state(
     *,
     config: AgentConfig,
@@ -598,7 +682,7 @@ def worker_situation_state(
         model=model,
         provider_lease=provider_lease,
     )
-    return replace(
+    projected = replace(
         state,
         identity=replace(
             state.identity,
@@ -615,9 +699,35 @@ def worker_situation_state(
         resources=resources,
         anchors=tuple(anchors),
     )
+    prior_snapshot, emit_git_in_delta = _prior_worker_epoch_snapshot(
+        config=config,
+        repository=repository,
+        worktree=worktree,
+        branch=branch,
+        events=events,
+        epoch_count=epoch_count,
+        base_messages=base_messages,
+        context_continuation=context_continuation,
+    )
+    return _as_worker_situation_state(
+        projected,
+        prior_epoch_snapshot=prior_snapshot,
+        emit_git_in_delta=emit_git_in_delta,
+    )
 
 
 def situation_message(state: BranchState) -> dict[str, str]:
+    if isinstance(state, WorkerSituationState):
+        if state.prior_epoch_snapshot is None:
+            content = render_epoch_situation_frame(state, SITUATION_FRAME_LIMITS)
+        else:
+            content = render_delta_situation_frame(
+                state,
+                state.prior_epoch_snapshot,
+                SITUATION_FRAME_LIMITS,
+                include_git_state=state.emit_git_in_delta,
+            )
+        return {"role": "user", "content": content}
     return {"role": "user", "content": render_situation_frame(state, SITUATION_FRAME_LIMITS)}
 
 
