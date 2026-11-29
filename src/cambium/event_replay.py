@@ -87,17 +87,23 @@ def _interactive_event_turn(event: Mapping[str, Any], fallback_turn: int) -> int
     return event_turn if type(event_turn) is int and event_turn >= 0 else fallback_turn
 
 
+def _validated_positions(
+    entries: Iterable[tuple[str, int]], key_label: str, sequence_label: str
+) -> dict[str, int]:
+    positions: dict[str, int] = {}
+    for key, sequence in entries:
+        if not isinstance(key, str) or not key:
+            raise ValueError(f"event cursor {key_label} must be a non-empty string")
+        if type(sequence) is not int or sequence < 0:
+            raise ValueError(f"event cursor {sequence_label} must be a non-negative integer")
+        positions[key] = sequence
+    return positions
+
+
 def _cursor_positions(cursor: EventCursor) -> dict[str, int]:
     if type(cursor.watermark) is not int or cursor.watermark < 0:
         raise ValueError("event cursor watermark must be a non-negative integer")
-    positions: dict[str, int] = {}
-    for key, sequence in cursor.positions:
-        if not isinstance(key, str) or not key:
-            raise ValueError("event cursor store key must be a non-empty string")
-        if type(sequence) is not int or sequence < 0:
-            raise ValueError("event cursor position must be a non-negative integer")
-        positions[key] = sequence
-    return positions
+    return _validated_positions(cursor.positions, "store key", "position")
 
 
 def _cursor_position_limits(
@@ -107,14 +113,7 @@ def _cursor_position_limits(
     if limits is None:
         return None
     entries = limits.items() if isinstance(limits, Mapping) else limits
-    validated: dict[str, int] = {}
-    for key, sequence in entries:
-        if not isinstance(key, str) or not key:
-            raise ValueError("event cursor limit store key must be a non-empty string")
-        if type(sequence) is not int or sequence < 0:
-            raise ValueError("event cursor limit must be a non-negative integer")
-        validated[key] = sequence
-    return validated
+    return _validated_positions(entries, "limit store key", "limit")
 
 
 def _interactive_store_key(turn: int) -> str:
@@ -136,6 +135,14 @@ def _event_sort_key(item: _EventRecord) -> tuple[int, int, bool, float, int]:
         item[2] if item[2] is not None else 0.0,
         item[3],
     )
+
+
+def _numbered_records(records: list[_EventRecord], sequence_base: int = 0) -> list[dict[str, Any]]:
+    records.sort(key=_event_sort_key)
+    return [
+        {**event, "seq": sequence_base + sequence}
+        for sequence, (_, _, _, _, event) in enumerate(records, 1)
+    ]
 
 
 def _read_page_or_empty(
@@ -386,12 +393,7 @@ def _read_interactive_events_with_cursor(
         records=records,
     )
 
-    records.sort(key=_event_sort_key)
-    merged: list[dict[str, Any]] = []
-    for offset, (_turn, _local_seq, _timestamp, _source, event) in enumerate(records, 1):
-        normalized = dict(event)
-        normalized["seq"] = cursor.watermark + offset
-        merged.append(normalized)
+    merged = _numbered_records(records, cursor.watermark)
     next_cursor = EventCursor(
         watermark=cursor.watermark + len(merged),
         positions=tuple(sorted(next_positions.items())),
@@ -540,14 +542,10 @@ def _read_interactive_events(session_dir: Path, after_seq: int) -> list[dict[str
     else:
         records = _read_interactive_turn_stores_after(turn_stores, after_seq)
 
-    records.sort(key=_event_sort_key)
-    merged: list[dict[str, Any]] = []
     sequence_base = 0 if root_events else max(after_seq, 0)
-    for sequence, (_turn, _local_seq, _timestamp, _source, event) in enumerate(records, 1):
-        normalized = dict(event)
-        normalized["seq"] = sequence_base + sequence
-        merged.append(normalized)
-    return [event for event in merged if event["seq"] > after_seq]
+    return [
+        event for event in _numbered_records(records, sequence_base) if event["seq"] > after_seq
+    ]
 
 
 def read_events(session_dir: Path | str, after_seq: int | EventCursor = 0) -> list[dict[str, Any]]:
@@ -745,10 +743,4 @@ def read_status_events(session_dir: Path | str) -> list[dict[str, Any]]:
             (logical_turn, event["seq"], _interactive_event_timestamp(event), 1, event)
         )
 
-    records.sort(key=_event_sort_key)
-    merged: list[dict[str, Any]] = []
-    for sequence, (_turn, _local_seq, _timestamp, _source, event) in enumerate(records, 1):
-        normalized = dict(event)
-        normalized["seq"] = sequence
-        merged.append(normalized)
-    return merged
+    return _numbered_records(records)

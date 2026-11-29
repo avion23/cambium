@@ -252,34 +252,24 @@ def _count(value: Any) -> int:
     return 0 if number is None else int(number)
 
 
+def _first_count(usage: Mapping[str, Any], *keys: str) -> int:
+    return next((_count(usage.get(key)) for key in keys if key in usage), 0)
+
+
 def _usage_counts(payload: Mapping[str, Any]) -> tuple[int, int, int, int]:
     usage = payload.get("usage")
     if not isinstance(usage, Mapping):
         return 0, 0, 0, 0
 
-    input_tokens = 0
-    for key in ("input_tokens", "prompt_tokens"):
-        if key in usage:
-            input_tokens = _count(usage.get(key))
-            break
-
-    output_tokens = 0
-    for key in ("output_tokens", "completion_tokens"):
-        if key in usage:
-            output_tokens = _count(usage.get(key))
-            break
-
-    cached_tokens = 0
+    input_tokens = _first_count(usage, "input_tokens", "prompt_tokens")
+    output_tokens = _first_count(usage, "output_tokens", "completion_tokens")
     for details_key in ("input_tokens_details", "prompt_tokens_details"):
         details = usage.get(details_key)
         if isinstance(details, Mapping) and "cached_tokens" in details:
             cached_tokens = _count(details.get("cached_tokens"))
             break
     else:
-        for key in ("cache_read_input_tokens", "cached_tokens"):
-            if key in usage:
-                cached_tokens = _count(usage.get(key))
-                break
+        cached_tokens = _first_count(usage, "cache_read_input_tokens", "cached_tokens")
 
     total_tokens = (
         _count(usage.get("total_tokens"))
@@ -668,10 +658,9 @@ class ObservabilityState:
         self, child_id: str, payload: Mapping[str, Any], timestamp: tuple[str, float]
     ) -> None:
         start = self._child_run_at.pop(child_id, None)
+        ready = self._child_ready_at.pop(child_id, None)
         if start is None:
-            start = self._child_ready_at.pop(child_id, None)
-        else:
-            self._child_ready_at.pop(child_id, None)
+            start = ready
         elapsed = _interval_seconds(start, timestamp)
         if elapsed is not None:
             self._child_runtime_s += elapsed
@@ -1059,12 +1048,13 @@ class ObservabilityState:
         cache_key = payload.get("cache_key")
         if not isinstance(cache_key, Mapping):
             return
-        prefix_bytes = cache_key.get("prefix_bytes")
-        if type(prefix_bytes) is int and prefix_bytes >= 0:
-            agent.active_context_bytes = max(agent.active_context_bytes, prefix_bytes)
-        message_count = cache_key.get("message_count")
-        if type(message_count) is int and message_count >= 0:
-            agent.active_context_messages = max(agent.active_context_messages, message_count)
+        for key, attr in (
+            ("prefix_bytes", "active_context_bytes"),
+            ("message_count", "active_context_messages"),
+        ):
+            value = cache_key.get(key)
+            if type(value) is int and value >= 0:
+                setattr(agent, attr, max(getattr(agent, attr), value))
 
     def _apply_task_event(
         self,
@@ -1324,7 +1314,6 @@ class ObservabilityState:
         active_context_messages = (
             context_agent.active_context_messages if context_agent is not None else 0
         )
-        approximate = True
         if checkpoint_metrics is not None:
             (
                 stable_head_bytes,
@@ -1356,7 +1345,7 @@ class ObservabilityState:
             raw_tail_bytes=raw_tail_bytes,
             estimated_trunk_tokens=round(summary_trunk_bytes / 4),
             estimated_raw_tail_tokens=round(raw_tail_bytes / 4),
-            approximate=approximate,
+            approximate=True,
         )
 
         calls = sum(agent.calls for agent in self._agents.values())

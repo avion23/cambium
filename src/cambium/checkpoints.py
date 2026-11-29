@@ -1013,10 +1013,9 @@ def _validate_epoch_write_scalars(
     cumulative_usage: Mapping[str, int],
     wall_deadline: float,
 ) -> None:
-    if not _is_positive_int(turn):
-        raise ContextForkError("checkpoint turn must be positive")
-    if not _is_positive_int(epoch):
-        raise ContextForkError("checkpoint epoch must be positive")
+    for name, value in (("turn", turn), ("epoch", epoch)):
+        if not _is_positive_int(value):
+            raise ContextForkError(f"checkpoint {name} must be positive")
     for name, value in (
         ("budget_new_tokens", budget_new_tokens),
         ("previous_prompt_tokens", previous_prompt_tokens),
@@ -1087,12 +1086,16 @@ def _apply_checkpoint_redaction(
     placeholder_ref: str,
 ) -> tuple[dict[str, Any], CacheKeyDescriptor]:
     payload = asdict(replace(checkpoint, checkpoint_ref=placeholder_ref))
-    payload["provider_messages"] = fit_checkpoint_messages(checkpoint.provider_messages)
-    payload["continuation_suffix"] = fit_checkpoint_messages(checkpoint.continuation_suffix)
-    if payload == asdict(replace(checkpoint, checkpoint_ref=placeholder_ref)):
+    redacted_provider = fit_checkpoint_messages(checkpoint.provider_messages)
+    redacted_suffix = fit_checkpoint_messages(checkpoint.continuation_suffix)
+    unchanged = (
+        redacted_provider == payload["provider_messages"]
+        and redacted_suffix == payload["continuation_suffix"]
+    )
+    payload["provider_messages"] = redacted_provider
+    payload["continuation_suffix"] = redacted_suffix
+    if unchanged:
         return payload, checkpoint.cache_key
-    redacted_provider = payload["provider_messages"]
-    redacted_suffix = payload["continuation_suffix"]
     redacted_key = payload["cache_key"]
     redacted_key.update(
         {
@@ -1277,13 +1280,10 @@ def _validate_epoch_header(
         raise ContextForkError("checkpoint generation invalid")
     if expected_generation is not None and generation != expected_generation:
         raise ContextForkError("checkpoint generation mismatch")
-    epoch = joined.get("epoch")
-    if not _is_positive_int(epoch):
-        raise ContextForkError("checkpoint epoch invalid")
-    turn = joined.get("turn")
-    if not _is_positive_int(turn):
-        raise ContextForkError("checkpoint turn invalid")
-    return joined, schema, generation, epoch, turn
+    for key in ("epoch", "turn"):
+        if not _is_positive_int(joined.get(key)):
+            raise ContextForkError(f"checkpoint {key} invalid")
+    return joined, schema, generation, joined["epoch"], joined["turn"]
 
 
 def _validate_epoch_messages(
@@ -1367,20 +1367,7 @@ def _validate_epoch_cache_key_fields(
     ):
         raise ContextForkError("checkpoint cache_identity is required for this provider")
     return CacheKeyDescriptor(
-        provider=provider,
-        model=cache_key["model"],
-        cache_identity=cache_identity,
-        protocol=cache_key["protocol"],
-        reasoning_effort=reasoning,
-        system_sha256=cache_key["system_sha256"],
-        tools_sha256=cache_key["tools_sha256"],
-        prefix_sha256=cache_key["prefix_sha256"],
-        suffix_sha256=cache_key["suffix_sha256"],
-        full_sha256=cache_key["full_sha256"],
-        prefix_bytes=cache_key["prefix_bytes"],
-        message_count=cache_key["message_count"],
-        redacted=cache_key["redacted"],
-        provider_boundary=boundary,
+        **{**cache_key, "cache_identity": cache_identity, "provider_boundary": boundary}
     )
 
 

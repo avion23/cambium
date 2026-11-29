@@ -243,20 +243,16 @@ class ConversationStore:
             raise ValueError("covers_from must not be greater than covers_to")
         self._validate_tokens(tokens_before, name="tokens_before", allow_none=False)
         self._validate_tokens(tokens_after, name="tokens_after", allow_none=False)
-        if state_version is not None:
-            self._validate_row_id(state_version, "state_version")
-        if folded_from is not None:
-            self._validate_row_id(folded_from, "folded_from")
         meta: dict[str, Any] = {
             "covers_from": covers_from,
             "covers_to": covers_to,
             "tokens_before": tokens_before,
             "tokens_after": tokens_after,
         }
-        if state_version is not None:
-            meta["state_version"] = state_version
-        if folded_from is not None:
-            meta["folded_from"] = folded_from
+        for field, value in (("state_version", state_version), ("folded_from", folded_from)):
+            if value is not None:
+                self._validate_row_id(value, field)
+                meta[field] = value
         return self.append(
             node_id,
             _SUMMARY_ROLE,
@@ -757,18 +753,14 @@ class ConversationStore:
 
     @classmethod
     def _summary_range(cls, meta: Any) -> tuple[int, int] | None:
-        if meta is None:
-            return None
         decoded = cls._decode_meta(meta)
         if decoded is None:
             return None
         covers_from = decoded.get("covers_from")
         covers_to = decoded.get("covers_to")
-        if (
-            isinstance(covers_from, int)
-            and not isinstance(covers_from, bool)
-            and isinstance(covers_to, int)
-            and not isinstance(covers_to, bool)
+        if all(
+            isinstance(value, int) and not isinstance(value, bool)
+            for value in (covers_from, covers_to)
         ):
             return covers_from, covers_to
         return None
@@ -812,20 +804,16 @@ class ConversationStore:
 
     @classmethod
     def _row_to_dict(cls, row: tuple[Any, ...]) -> dict[str, Any]:
-        row_id, node_id, parent_id, turn, role, content, ts, seq, tokens, kind, meta = row
-        return {
-            "id": int(row_id),
-            "node_id": node_id,
-            "parent_id": None if parent_id is None else int(parent_id),
-            "turn": int(turn),
-            "role": role,
-            "content": content,
-            "ts": ts,
-            "seq": int(seq),
-            "tokens": None if tokens is None else int(tokens),
-            "kind": kind,
-            "meta": cls._decode_meta(meta),
-        }
+        fields = (
+            "id", "node_id", "parent_id", "turn", "role", "content", "ts", "seq",
+            "tokens", "kind", "meta",
+        )
+        values = dict(zip(fields, row, strict=True))
+        for field in ("id", "parent_id", "turn", "seq", "tokens"):
+            if field not in ("parent_id", "tokens") or values[field] is not None:
+                values[field] = int(values[field])
+        values["meta"] = cls._decode_meta(values["meta"])
+        return values
 
     @staticmethod
     def _decode_meta(meta: Any) -> dict[str, Any] | None:
