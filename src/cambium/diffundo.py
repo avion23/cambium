@@ -1609,7 +1609,7 @@ def _tool_call_name(tool_call: Any) -> str | None:
     return name if name.strip() else None
 
 
-def _tool_call_arguments(tool_call: Any) -> dict[str, Any] | None:
+def tool_call_arguments(tool_call: Any) -> dict[str, Any] | None:
     """Return parsed tool-call arguments, or None when empty or missing.
 
     Only genuinely empty/missing arguments map to ``{}`` at the DSPy boundary;
@@ -1635,6 +1635,9 @@ def _tool_call_arguments(tool_call: Any) -> dict[str, Any] | None:
     if not isinstance(parsed, dict):
         raise ValueError(f"tool call arguments must be a JSON object, got {type(parsed).__name__}")
     return parsed
+
+
+_tool_call_arguments = tool_call_arguments
 
 
 def _redact_error_text(message: str, api_key: str) -> str:
@@ -1981,7 +1984,9 @@ def _codex_agent_tools(tools: list[dict[str, Any]]) -> bool:
     return names in {_CODEX_AGENT_TOOL_NAMES, _CODEX_AGENT_TOOL_NAMES | {"run_shell"}}
 
 
-def _codex_request_body(provider: ProviderConfig, prompt: dict[str, Any]) -> dict[str, Any]:
+def _codex_request_body(
+    provider: ProviderConfig, prompt: dict[str, Any], *, model: str | None = None
+) -> dict[str, Any]:
     """Convert a chat-completions prompt to the codex Responses-API request body.
 
     The endpoint requires the Responses shape — ``input`` as a list of
@@ -2000,7 +2005,7 @@ def _codex_request_body(provider: ProviderConfig, prompt: dict[str, Any]) -> dic
     if provider.supports_native_tools:
         prompt = _strip_embedded_tool_schema(prompt)
     body: dict[str, Any] = {
-        "model": provider.model,
+        "model": model or provider.model,
         "input": [],
         "store": False,
         "stream": True,
@@ -2623,9 +2628,12 @@ class _ProviderTransport(TypingProtocol):
     def classify_error(self, status: int, message: str) -> ProviderOutcome | None: ...
 
 
-def _is_opencode_destination(base_url: str) -> bool:
+def is_opencode_destination(base_url: str) -> bool:
     hostname = urlsplit(base_url).hostname
     return hostname is not None and "opencode" in hostname.casefold()
+
+
+_is_opencode_destination = is_opencode_destination
 
 
 class _ChatCompletionsTransport:
@@ -2633,6 +2641,37 @@ class _ChatCompletionsTransport:
 
     def classify_error(self, status: int, message: str) -> ProviderOutcome | None:
         return None
+
+    @staticmethod
+    def _build_body(
+        provider: ProviderConfig, prompt: dict[str, Any], *, model: str | None = None
+    ) -> dict[str, Any]:
+        wire_prompt = (
+            _strip_embedded_tool_schema(prompt) if provider.supports_native_tools else prompt
+        )
+        body: dict[str, Any] = {
+            **wire_prompt,
+            "model": model or provider.model,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if isinstance(body.get("messages"), list):
+            body["messages"] = [
+                {key: value for key, value in message.items() if key != "phase"}
+                if isinstance(message, dict)
+                else message
+                for message in body["messages"]
+            ]
+        if provider.supports_native_tools and isinstance(body.get("tools"), list):
+            # Internal tool schemas carry {name, description, parameters}; the
+            # chat-completions wire format requires the function wrapper.
+            body["tools"] = _chat_wire_tools(cast(list[dict[str, Any]], body["tools"]))
+        elif not provider.supports_native_tools:
+            # The textual JSON action protocol is provider-neutral. Keep the
+            # messages byte-identical while omitting native-only wire fields.
+            body.pop("tools", None)
+            body.pop("tool_choice", None)
+        return body
 
     def post_sync(
         self,
@@ -2671,31 +2710,7 @@ class _ChatCompletionsTransport:
                 f"env var {provider.api_key_env!r} not set",
             )
         url = f"{provider.base_url.rstrip('/')}/chat/completions"
-        wire_prompt = (
-            _strip_embedded_tool_schema(prompt) if provider.supports_native_tools else prompt
-        )
-        body = {
-            **wire_prompt,
-            "model": provider.model,
-            "stream": True,
-            "stream_options": {"include_usage": True},
-        }
-        if isinstance(body.get("messages"), list):
-            body["messages"] = [
-                {key: value for key, value in message.items() if key != "phase"}
-                if isinstance(message, dict)
-                else message
-                for message in body["messages"]
-            ]
-        if provider.supports_native_tools and isinstance(body.get("tools"), list):
-            # Internal tool schemas carry {name, description, parameters}; the
-            # chat-completions wire format requires the function wrapper.
-            body["tools"] = _chat_wire_tools(cast(list[dict[str, Any]], body["tools"]))
-        elif not provider.supports_native_tools:
-            # The textual JSON action protocol is provider-neutral. Keep the
-            # messages byte-identical while omitting native-only wire fields.
-            body.pop("tools", None)
-            body.pop("tool_choice", None)
+        body = self._build_body(provider, prompt)
         data = json.dumps(body).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
@@ -3031,6 +3046,7 @@ class Diffundo:
                 raise ValueError(f"primary provider {primary_provider!r} is not configured")
             self._primary_provider = primary_provider
         self._pinned_provider = self._primary_provider
+        self._pinned_model_override: str | None = None
         self._fallback_origin: str | None = None
         self._active_tier: ProviderTier | None = None
         # Endpoint-death evidence is stronger than ordinary cooldown state for
@@ -3153,6 +3169,10 @@ class Diffundo:
         tried: list[str] = []
         last_error: BaseException | None = None
         selection_model = None if self._fallback_origin is not None else model
+        if self._pinned_provider is not None and self._fallback_origin is None:
+            self._pinned_model_override = (
+                selection_model if isinstance(selection_model, str) and selection_model else None
+            )
         fallback_triggered = False
         fallback_origin: str | None = None
         while True:
@@ -3181,21 +3201,29 @@ class Diffundo:
             while pending:
                 self._ensure_admission(admission_deadline)
                 provider = pending.pop(0)
+                effective_model = self._effective_model(provider, selection_model)
+                effective_provider = (
+                    replace(provider, model=effective_model)
+                    if effective_model != provider.model
+                    else provider
+                )
                 try:
-                    self._prepare_transport_cache_identity(provider)
+                    self._prepare_transport_cache_identity(effective_provider)
                     attempt_deadline = min(
                         deadline,
                         time.monotonic()
-                        + _attempt_budget(float(effective_call_budget_s), provider),
+                        + _attempt_budget(float(effective_call_budget_s), effective_provider),
                     )
                     result = await self._attempt(
-                        provider,
+                        effective_provider,
                         prompt,
                         deadline=attempt_deadline,
                         admission_deadline=admission_deadline,
                         on_delta=on_delta,
                         on_status=on_status,
                     )
+                    if effective_model != provider.model:
+                        result = replace(result, model=effective_model)
                 except CallAdmissionDeadlineExceeded:
                     raise
                 except ProviderError as exc:
@@ -3205,7 +3233,7 @@ class Diffundo:
                             {
                                 "kind": "provider_failed",
                                 "provider": provider.name,
-                                "model": provider.model,
+                                "model": effective_model,
                                 "outcome": exc.outcome.value,
                                 "retry_after_s": exc.retry_after_s,
                             },
@@ -3219,7 +3247,7 @@ class Diffundo:
                         {
                             "kind": "provider_failed",
                             "provider": provider.name,
-                            "model": provider.model,
+                            "model": effective_model,
                             "outcome": exc.outcome.value,
                             "retry_after_s": exc.retry_after_s,
                         },
@@ -3232,7 +3260,10 @@ class Diffundo:
                     lease_matches_provider = (
                         lease is not None
                         and lease.provider == provider.name
-                        and lease.model == provider.model
+                        and (
+                            lease.model == provider.model
+                            or provider.name == self._pinned_provider
+                        )
                     )
                     incumbent_timeout = exc.outcome is ProviderOutcome.TIMEOUT and (
                         provider.name == self._pinned_provider or lease_matches_provider
@@ -3314,6 +3345,7 @@ class Diffundo:
         # the accounting boundary below.
         summary._provider_lease = None
         summary._pinned_provider = None
+        summary._pinned_model_override = None
         summary._primary_provider = None
         # Summary prompts are provider-neutral semantic work, not an exact
         # continuation. Do not let a shallow copy accidentally reuse the
@@ -3448,6 +3480,29 @@ class Diffundo:
         """Current circuit-breaker health state for a provider."""
         return self._runtime(name).health
 
+    def _effective_model(self, provider: ProviderConfig, requested_model: str | None) -> str:
+        """Resolve the wire/result model for an attempt, honoring pinned overrides."""
+        summary_parent = getattr(self, "_summary_parent", None)
+        if (
+            isinstance(requested_model, str)
+            and requested_model
+            and (
+                provider.name == self._pinned_provider
+                or (
+                    self._provider_lease is not None
+                    and self._provider_lease.provider == provider.name
+                )
+                or (
+                    summary_parent is not None
+                    and summary_parent._pinned_provider == provider.name
+                )
+            )
+        ):
+            return requested_model
+        if self._provider_lease is not None and self._provider_lease.provider == provider.name:
+            return self._provider_lease.model
+        return provider.model
+
     def declared_model(self, name: str) -> str:
         """The model id the named provider is configured to serve.
 
@@ -3456,6 +3511,17 @@ class Diffundo:
         — not the caller's pinned model — is what sibling fallback must
         satisfy when providers in one tier declare different models.
         """
+        if self._provider_lease is not None and self._provider_lease.provider == name:
+            return self._provider_lease.model
+        if self._pinned_provider == name and self._pinned_model_override:
+            return self._pinned_model_override
+        summary_parent = getattr(self, "_summary_parent", None)
+        if (
+            summary_parent is not None
+            and summary_parent._pinned_provider == name
+            and summary_parent._pinned_model_override
+        ):
+            return summary_parent._pinned_model_override
         return self._runtime(name).provider.model
 
     def status(self, name: str) -> ProviderStatus:
@@ -3505,7 +3571,12 @@ class Diffundo:
         if owner is None:
             return ""
         configured = next(
-            (item for item in self._providers if item.name == owner[0] and item.model == owner[1]),
+            (
+                item
+                for item in self._providers
+                if item.name == owner[0]
+                and (item.model == owner[1] or item.name == self._pinned_provider)
+            ),
             None,
         )
         if configured is None:
@@ -3549,7 +3620,8 @@ class Diffundo:
             (
                 item
                 for item in self._providers
-                if item.name == lease.provider and item.model == lease.model
+                if item.name == lease.provider
+                and (item.model == lease.model or item.name == self._pinned_provider)
             ),
             None,
         )
@@ -3600,7 +3672,9 @@ class Diffundo:
             (
                 item
                 for item in self._providers
-                if item.name == provider and item.model == model and item.enabled
+                if item.name == provider
+                and item.enabled
+                and (item.model == model or item.name == self._pinned_provider)
             ),
             None,
         )
@@ -3627,6 +3701,8 @@ class Diffundo:
             # A caller that binds after an unassigned first call still makes
             # this incumbent the origin for terminal-death fallback.
             self._pinned_provider = provider
+        if provider == self._pinned_provider:
+            self._pinned_model_override = model
         self._provider_lease = (
             lease
             if lease is not None
@@ -3645,6 +3721,7 @@ class Diffundo:
         self._cache_identity_owner = None
         self._primary_provider = None
         self._pinned_provider = None
+        self._pinned_model_override = None
         self._fallback_origin = None
         self._active_tier = None
         self._terminal_death_providers = frozenset()
@@ -3696,7 +3773,8 @@ class Diffundo:
             candidates = [
                 provider
                 for provider in candidates
-                if provider.name == lease.provider and provider.model == lease.model
+                if provider.name == lease.provider
+                and (provider.model == lease.model or provider.name == self._pinned_provider)
             ]
         elif self._fallback_origin is not None:
             candidates = [
@@ -3713,7 +3791,12 @@ class Diffundo:
                 candidates = []
         requested_model = model
         if isinstance(requested_model, str) and requested_model:
-            exact = [provider for provider in candidates if provider.model == requested_model]
+            exact = [
+                provider
+                for provider in candidates
+                if provider.model == requested_model
+                or (self._pinned_provider is not None and provider.name == self._pinned_provider)
+            ]
             substitutes = [
                 provider
                 for provider in candidates
@@ -3788,6 +3871,10 @@ class Diffundo:
         from .routing import _provider_exclusion_reason
 
         routing_debt = dict(self._debt) if self._debt is not None else None
+        summary_parent = getattr(self, "_summary_parent", None)
+        override_provider = self._pinned_provider or (
+            summary_parent._pinned_provider if summary_parent is not None else None
+        )
         if request is not None:
             from .routing import provider_satisfies_request as satisfies_request
 
@@ -3800,12 +3887,23 @@ class Diffundo:
                 continue
             if self._persisted_retry_blocked(provider.name):
                 continue
-            if model is not None and provider.model == model:
+            if model is not None and (
+                provider.model == model
+                or (override_provider is not None and provider.name == override_provider)
+            ):
                 model_declared = True
+            effective_request = request
             if (
                 request is not None
+                and override_provider is not None
+                and provider.name == override_provider
+                and (request.lease is None or request.lease.provider == provider.name)
+            ):
+                effective_request = replace(request, model="", lease=None)
+            if (
+                effective_request is not None
                 and provider_satisfies_request is not None
-                and not provider_satisfies_request(provider, request)
+                and not provider_satisfies_request(provider, effective_request)
             ):
                 continue
             if runtime.health is HealthState.DISABLED:
@@ -3839,8 +3937,17 @@ class Diffundo:
         strict_live = [
             provider for provider in eligible if provider.name not in self._terminal_death_providers
         ]
-        strict = [provider for provider in strict_live if provider.model == model]
-        fallback = [provider for provider in eligible if provider.model != model]
+        strict = [
+            provider
+            for provider in strict_live
+            if provider.model == model
+            or (override_provider is not None and provider.name == override_provider)
+        ]
+        fallback = [
+            provider
+            for provider in eligible
+            if provider.model != model and provider.name != override_provider
+        ]
         if strict:
             return self._order_candidates(strict) + self._order_candidates(fallback)
         if model_declared:

@@ -17,6 +17,7 @@ import sys
 import tempfile
 from collections.abc import Mapping
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import Enum
 from hashlib import sha256
@@ -91,9 +92,14 @@ __all__ = [
     "build_plan",
     "default_session_root",
     "preflight",
+    "provider_config_path",
+    "provider_credential_ready",
+    "resolve_provider",
     "resolve_repo",
     "run_oneshot",
 ]
+
+_LAST_SESSION_DIR: ContextVar[Path | None] = ContextVar("_LAST_SESSION_DIR", default=None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,7 +294,7 @@ def preflight(
         )
 
 
-def _provider_config_path(config: OneShotConfig, repo: Path) -> Path:
+def provider_config_path(config: OneShotConfig, repo: Path) -> Path:
     """Return a trusted provider path without consulting the target repository."""
     if config.provider_config_path is not None:
         path = Path(config.provider_config_path).expanduser()
@@ -302,6 +308,9 @@ def _provider_config_path(config: OneShotConfig, repo: Path) -> Path:
     if not path.is_absolute():
         path = Path.cwd() / path
     return path.resolve()
+
+
+_provider_config_path = provider_config_path
 
 
 def _interactive_history_dirs(session_dir: str | Path | None) -> tuple[Path, ...]:
@@ -576,7 +585,7 @@ def _oauth_doc_present(provider_name: str) -> bool:
     return record is not None and not record.disabled
 
 
-def _provider_credential_ready(provider: Any, auth_store: AuthStore) -> bool:
+def provider_credential_ready(provider: Any, auth_store: AuthStore) -> bool:
     """One credential-availability boundary over the separate stores.
 
     API-key providers are ready when their inline key is non-empty or the
@@ -599,6 +608,9 @@ def _provider_credential_ready(provider: Any, auth_store: AuthStore) -> bool:
     if has_provider is None:
         return False
     return bool(has_provider(provider.name))
+
+
+_provider_credential_ready = provider_credential_ready
 
 
 def _authorized_provider_names(providers: list[Any], auth_store: AuthStore) -> list[Any]:
@@ -638,7 +650,7 @@ def _report_provider_quarantine(providers: list[Any]) -> None:
         raise ValueError(f"all providers quarantined to {quarantine_path}; fix or remove entries")
 
 
-def _resolve_provider(
+def resolve_provider(
     config: OneShotConfig,
     repo: Path,
     auth_store: AuthStore | None = None,
@@ -831,9 +843,9 @@ def _resolve_provider(
     codex_authorized = [p for p in authorized if _is_codex_oauth_provider(p)]
 
     effective_model = config.model if config.model is not None else selected.model
-    if not isinstance(effective_model, str) or not effective_model:
+    if not isinstance(effective_model, str) or not effective_model.strip():
         raise ValueError(f"provider {selected.name!r} has no configured model")
-    if selected.model != effective_model:
+    if config.provider is None and selected.model != effective_model:
         raise ValueError(
             f"model {effective_model!r} is not configured for provider {selected.name!r}"
         )
@@ -881,6 +893,9 @@ def _resolve_provider(
     # Interactive budgeting should account for the ready fallback pool too;
     # the selected provider remains the pinned primary in ``assigned_provider``.
     return _apply_interactive_wall_budget(resolved, authorized), environment
+
+
+_resolve_provider = resolve_provider
 
 
 def allocate_session_dir(repo: str | Path) -> Path:
@@ -1068,10 +1083,11 @@ async def run_oneshot(config: OneShotConfig, on_event: EventSink | None = None) 
     elif config.session_mode is SessionMode.RESUME:
         raise ValueError("one-shot resume requires an explicit existing session directory")
 
-    resolved, provider_environment = _resolve_provider(config, repo)
+    resolved, provider_environment = resolve_provider(config, repo)
     session_dir = (
         explicit_session_dir if explicit_session_dir is not None else allocate_session_dir(repo)
     )
+    _LAST_SESSION_DIR.set(session_dir)
     preflight(resolved, repo, session_dir)
     plan = build_plan(resolved, repo, session_dir)
     oneshot_branch = _oneshot_branch_for_cleanup(resolved, plan, session_dir)

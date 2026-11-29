@@ -83,7 +83,6 @@ max-complexity = 15
 "src/cambium/oneshot.py" = ["C901"]
 "src/cambium/provider_config.py" = ["C901"]
 "src/cambium/render.py" = ["C901"]
-"src/cambium/repl.py" = ["C901"]
 "src/cambium/routing.py" = ["C901"]
 "src/cambium/schemas.py" = ["C901"]
 "src/cambium/store.py" = ["C901"]

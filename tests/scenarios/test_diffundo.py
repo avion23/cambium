@@ -22,12 +22,13 @@ from cambium.diffundo import (
     ProviderError,
     ProviderOutcome,
     ProviderTier,
+    _codex_request_body,
     _CodexRawResponse,
     _estimate_cost,
     _parse_codex_sse,
     _parse_retry_after,
     _structured_error_outcome,
-    _tool_call_arguments,
+    tool_call_arguments,
 )
 from cambium.lm import _CambiumLMMixin
 from cambium.provider_config import Protocol
@@ -474,7 +475,7 @@ def test_estimate_cost_uses_cached_input_price_and_fallbacks() -> None:
 
 def test_tool_call_arguments_deep_recursion_and_lm_missing_arguments_fail_closed() -> None:
     with pytest.raises(ValueError, match="not valid JSON"):
-        _tool_call_arguments({"function": {"name": "read_batch", "arguments": "[" * 100_000}})
+        tool_call_arguments({"function": {"name": "read_batch", "arguments": "[" * 100_000}})
 
     with pytest.raises(ValueError, match="no arguments object"):
         _CambiumLMMixin._tool_call_part(
@@ -513,3 +514,100 @@ def test_classify_http_401_retry_after_and_structured_policy_codes() -> None:
         )
     finally:
         server.close()
+
+
+def test_pinned_provider_honors_explicit_model_override_and_lease() -> None:
+    server = FakeServer(
+        [
+            (200, _ok_payload("turn 1"), 0.0),
+            (200, _ok_payload("turn 2", model="glm-5.3-flash"), 0.0),
+        ]
+    )
+    providers = (_config("zai", server, "ZAI_KEY", model="glm-4.7"),)
+    router = Diffundo(providers, primary_provider="zai", pause_timeout_s=0.01)
+    try:
+        res1 = asyncio.run(router.call(ProviderTier.FAST, PROMPT, model="glm-5.3-flash"))
+        assert server.calls[0]["model"] == "glm-5.3-flash"
+        assert res1.provider == "zai"
+        assert res1.model == "glm-5.3-flash"
+        assert router.declared_model("zai") == "glm-5.3-flash"
+
+        router.bind_provider("zai", res1.model, root_task_id="t1")
+        assert router.provider_lease is not None
+        assert router.provider_lease.model == "glm-5.3-flash"
+
+        res2 = asyncio.run(router.call(ProviderTier.FAST, PROMPT, model="glm-5.3-flash"))
+        assert server.calls[1]["model"] == "glm-5.3-flash"
+        assert res2.model == "glm-5.3-flash"
+    finally:
+        server.close()
+
+    # Codex Responses wire body + transport honor explicit model override when pinned.
+    codex_provider = ProviderConfig(
+        name="codex",
+        tier=ProviderTier.FAST,
+        base_url="https://example.invalid",
+        api_key_env="CODEX_KEY",
+        protocol=Protocol.CODEX_RESPONSES,
+        model="gpt-5-codex",
+    )
+    assert _codex_request_body(codex_provider, PROMPT, model="gpt-5.3-codex")["model"] == (
+        "gpt-5.3-codex"
+    )
+    codex_router = Diffundo((codex_provider,), primary_provider="codex", pause_timeout_s=0.01)
+    seen_codex_bodies: list[dict[str, Any]] = []
+    raw_codex_transport = codex_router._transports[Protocol.CODEX_RESPONSES]
+
+    class _RecordingCodexTransport:
+        classify_error = staticmethod(raw_codex_transport.classify_error)
+
+        @staticmethod
+        def post_sync(
+            _owner: Diffundo,
+            prov: ProviderConfig,
+            prompt: dict[str, Any],
+            _timeout_s: float,
+            _on_delta: Any = None,
+        ) -> _CodexRawResponse:
+            body = _codex_request_body(prov, prompt)
+            seen_codex_bodies.append(body)
+            return _CodexRawResponse(
+                {
+                    "response": {
+                        "model": body["model"],
+                        "output": [
+                            {
+                                "type": "message",
+                                "phase": "final_answer",
+                                "content": [{"type": "output_text", "text": "ok"}],
+                            }
+                        ],
+                        "usage": {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7},
+                    }
+                },
+                0.05,
+                "ok",
+            )
+
+    codex_router._transports = {
+        **codex_router._transports,
+        Protocol.CODEX_RESPONSES: cast(Any, _RecordingCodexTransport),
+    }
+    codex_res = asyncio.run(
+        codex_router.call(ProviderTier.FAST, PROMPT, model="gpt-5.3-codex")
+    )
+    assert seen_codex_bodies[0]["model"] == "gpt-5.3-codex"
+    assert codex_res.model == "gpt-5.3-codex"
+
+    # Without a pinned provider and allow_model_substitution=False, strict matching still fails.
+    unpinned_server = FakeServer([(200, _ok_payload("unused"), 0.0)])
+    unpinned = Diffundo(
+        (_config("zai", unpinned_server, "ZAI_KEY", model="glm-4.7"),),
+        pause_timeout_s=0.01,
+    )
+    try:
+        with pytest.raises(AllProvidersFailed):
+            asyncio.run(unpinned.call(ProviderTier.FAST, PROMPT, model="glm-5.3-flash"))
+        assert unpinned_server.calls == []
+    finally:
+        unpinned_server.close()

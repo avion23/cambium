@@ -261,7 +261,7 @@ def _build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(
         dest="command",
         metavar=(
-            "{auth,supervisor,doctor,version,run,repl,tui,monitor,"
+            "{auth,supervisor,doctor,version,run,tui,monitor,"
             "quota,optimize,session,inspect-state,inspect-run,eval,compare}"
         ),
         required=True,
@@ -358,13 +358,6 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Run one Cambium oneshot turn against a repository.",
     )
     _add_run_arguments(run)
-
-    repl = commands.add_parser(
-        "repl",
-        help="start an interactive prompt session",
-        description="Start an interactive Cambium prompt session.",
-    )
-    _add_routing_budget_arguments(repl)
 
     tui = commands.add_parser(
         "tui",
@@ -598,7 +591,20 @@ def _build_parser() -> argparse.ArgumentParser:
         "--provider",
         type=_agent_provider_argument,
         metavar="PROVIDER[:MODEL]",
-        help="provider id",
+        help="provider id, optionally with a model (NAME:MODEL)",
+    )
+    eval_cmd.add_argument(
+        "--model",
+        type=_agent_model_argument,
+        metavar="[PROVIDER/]MODEL",
+        help="model name, optionally with a provider (PROVIDER/MODEL)",
+    )
+    eval_cmd.add_argument(
+        "--concurrency",
+        type=_positive_int,
+        default=1,
+        metavar="N",
+        help="maximum concurrent rollouts (default: 1)",
     )
     eval_cmd.add_argument(
         "--repeats",
@@ -713,11 +719,11 @@ def _run_doctor(args: argparse.Namespace) -> int:
 
 
 def _run_auth_set(args: argparse.Namespace) -> int:
-    from .oneshot import OneShotConfig, _provider_config_path
+    from .oneshot import OneShotConfig, provider_config_path
     from .provider_config import ProviderSelectionError, load_providers, select_provider
 
     try:
-        providers = load_providers(_provider_config_path(OneShotConfig(), Path.cwd()))
+        providers = load_providers(provider_config_path(OneShotConfig(), Path.cwd()))
         select_provider(providers, name=args.provider)
         key = read_stdin_key() if args.stdin else getpass.getpass("API key: ")
         AuthStore().set_provider(args.provider, key)
@@ -991,59 +997,80 @@ async def _run_oneshot(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"cambium run: {exc}", file=sys.stderr)
         return 2
+    last_session_var = getattr(oneshot, "_LAST_SESSION_DIR", None)
+    token = last_session_var.set(None) if last_session_var is not None else None
     try:
-        result = await oneshot.run_oneshot(config)
-    except KeyboardInterrupt:
-        return 130
-    except SessionAlreadyRunningError as exc:
-        # The session admission lock is held by another live supervisor.
-        # Report one sanitized diagnostic (no traceback) and return the
-        # documented temporary-failure exit code so callers can retry.
-        print(f"cambium run: {exc}", file=sys.stderr)
-        return ExitCode.TEMPORARY_FAILURE
-    except (AuthError, OSError, ValueError) as exc:
-        print(f"cambium run: {exc}", file=sys.stderr)
-        return ExitCode.FAILURE
-    if args.json:
-        print(render.render_json_result(result))
-    else:
-        print(render.render_text_result(result))
+        try:
+            result = await oneshot.run_oneshot(config)
+        except KeyboardInterrupt:
+            return 130
+        except SessionAlreadyRunningError as exc:
+            # The session admission lock is held by another live supervisor.
+            # Report one sanitized diagnostic (no traceback) and return the
+            # documented temporary-failure exit code so callers can retry.
+            print(f"cambium run: {exc}", file=sys.stderr)
+            return ExitCode.TEMPORARY_FAILURE
+        except (AuthError, OSError, ValueError) as exc:
+            print(f"cambium run: {exc}", file=sys.stderr)
+            return ExitCode.FAILURE
+        exit_code = getattr(result, "exit_code", 1)
+        resolved_exit = exit_code if type(exit_code) is int else 1
+        entries = list(getattr(result, "results", ()) or ())
         summaries = [
             entry.summary
-            for entry in getattr(result, "results", ())
+            for entry in entries
             if getattr(entry, "summary", None)
         ]
-        if summaries:
-            from .render_markdown import render_markdown_if_tty
+        if args.json:
+            import json
 
-            print(render_markdown_if_tty("\n\n".join(summaries), sys.stdout))
-    exit_code = getattr(result, "exit_code", 1)
-    return exit_code if type(exit_code) is int else 1
+            from . import eval_harness
+            from .benchmark import json_finite
 
+            resolved_session = (
+                Path(args.session_dir).expanduser().resolve()
+                if args.session_dir is not None
+                else (last_session_var.get() if last_session_var is not None else None)
+            )
+            metrics = (
+                eval_harness.inspect_session(resolved_session)
+                if resolved_session is not None
+                else None
+            )
+            primary = entries[0] if entries else None
+            status = getattr(primary, "status", None)
+            if not isinstance(status, str) or not status:
+                if isinstance(metrics, dict) and metrics.get("status") not in (None, "empty"):
+                    status = metrics["status"]
+                else:
+                    status = "succeeded" if resolved_exit == 0 else "failed"
+            accepted_commit = next(
+                (
+                    entry.merge_sha
+                    for entry in entries
+                    if getattr(entry, "merge_sha", None)
+                ),
+                None,
+            )
+            payload = {
+                "exit_code": resolved_exit,
+                "status": status,
+                "session_dir": str(resolved_session) if resolved_session is not None else None,
+                "accepted_commit": accepted_commit,
+                "summary": "\n\n".join(summaries) if summaries else None,
+                "metrics": metrics,
+            }
+            print(json.dumps(json_finite(payload), indent=2, allow_nan=False))
+        else:
+            print(render.render_text_result(result))
+            if summaries:
+                from .render_markdown import render_markdown_if_tty
 
-async def _run_repl(args: argparse.Namespace) -> int:
-    repl = _import_or_fail("cambium.repl", "repl")
-    if repl is None:
-        return 1
-    from . import oneshot
-
-    try:
-        provider, model = _split_provider_model(_task_provider_argument(args.provider), args.model)
-    except ValueError as exc:
-        print(f"cambium repl: {exc}", file=sys.stderr)
-        return 2
-    config = oneshot.OneShotConfig(
-        repo=args.repo,
-        session_root=args.session_dir,
-        provider=provider,
-        model=model,
-        # ``None`` lets the REPL resolve the interactive deadline from the
-        # selected provider's hint and the branch's measured output rate.
-        max_wall_s=args.max_wall_s,
-        max_tokens=cast(int, _budget_or_default(args.max_tokens, oneshot.DEFAULT_MAX_TOKENS)),
-        max_turns=cast(int, _budget_or_default(args.max_turns, oneshot.DEFAULT_MAX_TURNS)),
-    )
-    return await repl.run_repl(config)
+                print(render_markdown_if_tty("\n\n".join(summaries), sys.stdout))
+        return resolved_exit
+    finally:
+        if last_session_var is not None and token is not None:
+            last_session_var.reset(token)
 
 
 async def _run_tui(args: argparse.Namespace) -> int:
@@ -1259,6 +1286,12 @@ def _run_eval(args: argparse.Namespace) -> int:
     from . import eval_harness
 
     try:
+        provider, model = _split_provider_model(
+            getattr(args, "provider", None),
+            getattr(args, "model", None),
+        )
+        args.provider = provider
+        args.model = model
         return eval_harness.run_eval(args)
     except (OSError, ValueError) as exc:
         print(f"cambium eval: {exc}", file=sys.stderr)
@@ -1292,8 +1325,6 @@ async def async_main(argv: list[str] | None = None) -> int:
     match args.command:
         case "run":
             return await _run_oneshot(args)
-        case "repl":
-            return await _run_repl(args)
         case "tui":
             return await _run_tui(args)
         case "monitor":

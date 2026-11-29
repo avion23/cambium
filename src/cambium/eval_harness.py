@@ -8,6 +8,7 @@ import random
 import subprocess
 import time
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import median
@@ -575,6 +576,93 @@ def _format_eval_summary(summary: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _build_eval_trial(repeat_idx: int, row: Mapping[str, Any]) -> dict[str, Any]:
+    metrics = inspect_session(Path(row["session_dir"]))
+    return {
+        "repeat": repeat_idx,
+        "passed": bool(row["passed"]),
+        "score": float(row["score"]),
+        "wall_s": metrics["wall_s"] or float(row["elapsed_s"]),
+        "calls": metrics["calls_total"] or int(row["calls"]),
+        "effective_tokens_d": metrics["effective_tokens_d"],
+        "cache_hit_rate": metrics["cache_hit_rate"],
+        "folds_succeeded": metrics["folds_succeeded"],
+        "invalid_actions": metrics["invalid_actions"],
+        "session_dir": row["session_dir"],
+        "metrics": metrics,
+    }
+
+
+def _execute_eval_jobs(
+    selected: Sequence[dict[str, Any]],
+    *,
+    repeats: int,
+    concurrency: int,
+    policy: dict[str, str],
+    run_dir: Path,
+    budget: ExperimentBudget,
+    provider: str | None,
+    model: str | None,
+    max_turns: int,
+    max_wall_s: float,
+    max_workers: int,
+) -> tuple[dict[str, dict[str, Any]], bool]:
+    trial_grid: dict[tuple[int, int], dict[str, Any]] = {}
+    budget_exhausted = False
+
+    def run_one(case: dict[str, Any], repeat_idx: int) -> dict[str, Any]:
+        row = run_case(
+            case,
+            policy,
+            output=run_dir,
+            budget=budget,
+            provider=provider,
+            model=model,
+            max_turns=max_turns,
+            max_wall_s=max_wall_s,
+            max_workers=max_workers,
+        )
+        return _build_eval_trial(repeat_idx, row)
+
+    if concurrency <= 1:
+        for case_idx, case in enumerate(selected):
+            for repeat_idx in range(1, repeats + 1):
+                try:
+                    trial_grid[(case_idx, repeat_idx)] = run_one(case, repeat_idx)
+                except ExperimentBudgetExceeded:
+                    budget_exhausted = True
+                    break
+            if budget_exhausted:
+                break
+    else:
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            futures = [
+                (
+                    case_idx,
+                    repeat_idx,
+                    pool.submit(run_one, case, repeat_idx),
+                )
+                for case_idx, case in enumerate(selected)
+                for repeat_idx in range(1, repeats + 1)
+            ]
+            for case_idx, repeat_idx, future in futures:
+                try:
+                    trial_grid[(case_idx, repeat_idx)] = future.result()
+                except ExperimentBudgetExceeded:
+                    budget_exhausted = True
+
+    case_summaries: dict[str, dict[str, Any]] = {}
+    for case_idx, case in enumerate(selected):
+        trials = [
+            trial_grid[(case_idx, repeat_idx)]
+            for repeat_idx in range(1, repeats + 1)
+            if (case_idx, repeat_idx) in trial_grid
+        ]
+        if trials:
+            case_summaries[case["id"]] = _aggregate_case_trials(case, trials)
+    return case_summaries, budget_exhausted
+
+
 def run_eval(args: Any) -> int:
     """Run selected benchmark cases through Cambium and write summary.json."""
     suite_path = Path(getattr(args, "suite", None) or DEFAULT_EVAL_SUITE)
@@ -585,7 +673,11 @@ def run_eval(args: Any) -> int:
         getattr(args, "category", ()) or (),
     )
     repeats = int(getattr(args, "repeats", 1) or 1)
+    concurrency = int(getattr(args, "concurrency", 1) or 1)
+    if concurrency < 1:
+        raise ValueError("--concurrency must be positive")
     provider = getattr(args, "provider", None)
+    model = getattr(args, "model", None)
     output_root = Path(getattr(args, "output", None) or Path(".cambium/evals"))
     tag = getattr(args, "tag", None) or time.strftime("eval-%Y%m%d-%H%M%S")
     run_dir = output_root / tag
@@ -596,7 +688,9 @@ def run_eval(args: Any) -> int:
             "output_dir": str(run_dir),
             "tag": tag,
             "repeats": repeats,
+            "concurrency": concurrency,
             "provider": provider,
+            "model": model,
             "cases": [
                 {
                     "id": c["id"],
@@ -622,45 +716,19 @@ def run_eval(args: Any) -> int:
     max_wall_s = float(getattr(args, "max_wall_s", 300.0))
     max_workers = int(getattr(args, "max_workers", 3))
 
-    case_summaries: dict[str, dict[str, Any]] = {}
-    budget_exhausted = False
-    for case in selected:
-        trials: list[dict[str, Any]] = []
-        for repeat_idx in range(1, repeats + 1):
-            try:
-                row = run_case(
-                    case,
-                    policy,
-                    output=run_dir,
-                    budget=budget,
-                    provider=provider,
-                    max_turns=max_turns,
-                    max_wall_s=max_wall_s,
-                    max_workers=max_workers,
-                )
-            except ExperimentBudgetExceeded:
-                budget_exhausted = True
-                break
-            metrics = inspect_session(Path(row["session_dir"]))
-            trials.append(
-                {
-                    "repeat": repeat_idx,
-                    "passed": bool(row["passed"]),
-                    "score": float(row["score"]),
-                    "wall_s": metrics["wall_s"] or float(row["elapsed_s"]),
-                    "calls": metrics["calls_total"] or int(row["calls"]),
-                    "effective_tokens_d": metrics["effective_tokens_d"],
-                    "cache_hit_rate": metrics["cache_hit_rate"],
-                    "folds_succeeded": metrics["folds_succeeded"],
-                    "invalid_actions": metrics["invalid_actions"],
-                    "session_dir": row["session_dir"],
-                    "metrics": metrics,
-                }
-            )
-        if trials:
-            case_summaries[case["id"]] = _aggregate_case_trials(case, trials)
-        if budget_exhausted:
-            break
+    case_summaries, budget_exhausted = _execute_eval_jobs(
+        selected,
+        repeats=repeats,
+        concurrency=concurrency,
+        policy=policy,
+        run_dir=run_dir,
+        budget=budget,
+        provider=provider,
+        model=model,
+        max_turns=max_turns,
+        max_wall_s=max_wall_s,
+        max_workers=max_workers,
+    )
 
     all_trials = [t for c in case_summaries.values() for t in c["trials"]]
     total_trials = len(all_trials)
@@ -669,7 +737,9 @@ def run_eval(args: Any) -> int:
         "tag": tag,
         "suite": str(suite_path),
         "provider": provider,
+        "model": model,
         "repeats": repeats,
+        "concurrency": concurrency,
         "git_sha": git_sha,
         "git_dirty": git_dirty,
         "budget_exhausted": budget_exhausted,

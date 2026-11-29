@@ -13,12 +13,13 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from .oneshot import OneShotConfig, _resolve_provider, build_plan
+from .oneshot import OneShotConfig, build_plan, resolve_provider
 from .prompts import validate_policy
 from .supervisor import run_plan
 from .worker import MAX_CONSECUTIVE_INVALID_ACTIONS
@@ -37,22 +38,29 @@ class ExperimentBudget:
     tokens: int = 0
     cost_usd: float = 0.0
     rows: list[dict[str, Any]] = field(default_factory=list)
+    _lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
 
     def __deepcopy__(self, memo: dict) -> ExperimentBudget:
         # Candidate copies share the experiment's resource owner.
         return self
 
     def check(self) -> None:
-        if (
-            self.calls >= self.max_calls
-            or self.tokens >= self.max_tokens
-            or self.cost_usd >= self.max_usd
-        ):
-            raise ExperimentBudgetExceeded("experiment call, token, or cash budget exhausted")
+        with self._lock:
+            if (
+                self.calls >= self.max_calls
+                or self.tokens >= self.max_tokens
+                or self.cost_usd >= self.max_usd
+            ):
+                raise ExperimentBudgetExceeded("experiment call, token, or cash budget exhausted")
 
-    def record(self, usage: dict, cost: float = 0.0) -> None:
-        self.calls += 1
-        self.tokens += int(
+    def remaining_tokens(self) -> int:
+        with self._lock:
+            return max(1, self.max_tokens - self.tokens)
+
+    def record(self, usage: dict, cost: float = 0.0) -> tuple[int, float]:
+        delta_tokens = int(
             usage.get("total_tokens", 0)
             or (
                 (usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0)
@@ -60,8 +68,16 @@ class ExperimentBudget:
             )
         )
         parsed_cost = float(cost)
-        if math.isfinite(parsed_cost) and parsed_cost > 0:
-            self.cost_usd += parsed_cost
+        delta_cost = parsed_cost if math.isfinite(parsed_cost) and parsed_cost > 0 else 0.0
+        with self._lock:
+            self.calls += 1
+            self.tokens += delta_tokens
+            self.cost_usd += delta_cost
+        return delta_tokens, delta_cost
+
+    def append_row(self, row: dict[str, Any]) -> None:
+        with self._lock:
+            self.rows.append(row)
 
 
 def json_finite(value: Any) -> Any:
@@ -245,6 +261,7 @@ def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact che
     output: Path,
     budget: ExperimentBudget,
     provider: str | None = None,
+    model: str | None = None,
     max_turns: int = 12,
     max_wall_s: float = 300,
     max_workers: int = 3,
@@ -262,7 +279,9 @@ def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact che
     turn_heads: list[str] = []
     user_summaries: list[str] = []
     started = time.monotonic()
-    before = (budget.calls, budget.tokens, budget.cost_usd)
+    rollout_calls = 0
+    rollout_tokens = 0
+    rollout_cost = 0.0
     effective_threshold_high = (
         rolling_compact_threshold_high
         if rolling_compact_threshold_high is not None
@@ -274,10 +293,11 @@ def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact che
         repo=repo,
         session_root=root / "session",
         provider=provider,
+        model=model,
         max_turns=max_turns,
         max_wall_s=max_wall_s,
         max_restarts=0,
-        max_tokens=max(1, budget.max_tokens - budget.tokens),
+        max_tokens=budget.remaining_tokens(),
         prompt_policy=policy,
         rolling_compact_threshold_high=effective_threshold_high,
         cast_policy=effective_cast_policy,
@@ -287,7 +307,7 @@ def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact che
         owner = asyncio.current_task()
 
         def observe(event: dict) -> None:
-            nonlocal abort_reason
+            nonlocal abort_reason, rollout_calls, rollout_tokens, rollout_cost
             events.append(event)
             if abort_reason is None and _breaker_strike(event):
                 # The worker has already decided the rollout failed. Cancel the
@@ -300,14 +320,19 @@ def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact che
             if event.get("kind") != "usage_event":
                 return
             data = event.get("payload", {})
-            budget.record(data.get("usage") or {}, data.get("estimated_cost_usd", 0.0) or 0.0)
+            delta_tokens, delta_cost = budget.record(
+                data.get("usage") or {}, data.get("estimated_cost_usd", 0.0) or 0.0
+            )
+            rollout_calls += 1
+            rollout_tokens += delta_tokens
+            rollout_cost += delta_cost
             try:
                 budget.check()
             except ExperimentBudgetExceeded:
                 if owner is not None:
                     owner.cancel()
 
-        resolved, environment = _resolve_provider(config, repo)
+        resolved, environment = resolve_provider(config, repo)
         resolved = _case_provider_pool(resolved, case)
         if case.get("followups"):
             from .interactive import InteractiveSession
@@ -448,7 +473,7 @@ def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact che
             for sub in expected_summary_substrings
         )
     passed = exit_code == 0 and checked and scope_ok and trace_ok
-    calls, tokens = budget.calls - before[0], budget.tokens - before[1]
+    calls, tokens = rollout_calls, rollout_tokens
     user_summary_chars = sum(len(text.strip()) for text in user_summaries)
     user_summary_lines = sum(
         len(text.strip().splitlines()) for text in user_summaries if text.strip()
@@ -490,7 +515,7 @@ def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact che
         "elapsed_s": round(elapsed, 3),
         "calls": calls,
         "tokens": tokens,
-        "cost_usd": budget.cost_usd - before[2],
+        "cost_usd": rollout_cost,
         "head": accepted,
         "base": base,
         "changed": changed,
@@ -549,6 +574,6 @@ def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact che
             f"{diagnostic}\n{json.dumps(json_finite(failures), allow_nan=False)[-3000:]}"
         ),
     }
-    budget.rows.append(row)
+    budget.append_row(row)
     write_json_report(root / "report.json", row)
     return row

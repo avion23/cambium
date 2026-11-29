@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from cambium import cli, oneshot
+from cambium.store import EventStore
 
 
 def _run_with_stub(monkeypatch: Any, arguments: list[str]) -> oneshot.OneShotConfig:
@@ -115,3 +120,116 @@ def test_interactive_explicit_budgets_win(tmp_path: Any) -> None:
         interactive_wall_budget_s=1_234.0,
     )
     assert _interactive_budget(both, tmp_path) == 999.0
+
+
+def test_cli_run_json_emits_structured_payload_and_repl_is_removed(
+    monkeypatch: Any, tmp_path: Path, capsys: Any
+) -> None:
+    session_dir = tmp_path / "sess"
+    store = EventStore(session_dir / ".cambium" / "events.db")
+    try:
+        store.append(
+            {
+                "kind": "usage_event",
+                "task_id": "oneshot",
+                "monotonic_ms": 1000,
+                "payload": {
+                    "turn": 1,
+                    "provider": "zai",
+                    "model": "glm-5.3-flash",
+                    "usage": {"input_tokens": 100, "output_tokens": 50, "cached_tokens": 20},
+                },
+            }
+        )
+        store.append(
+            {
+                "kind": "result",
+                "task_id": "oneshot",
+                "monotonic_ms": 2000,
+                "payload": {"status": "succeeded"},
+            }
+        )
+    finally:
+        store.close()
+
+    async def fake_run(config: oneshot.OneShotConfig) -> SimpleNamespace:
+        return SimpleNamespace(
+            exit_code=0,
+            results=(
+                SimpleNamespace(
+                    status="succeeded",
+                    merge_sha="abc1234",
+                    summary="all checks passed",
+                ),
+            ),
+        )
+
+    monkeypatch.setattr(oneshot, "run_oneshot", fake_run)
+    monkeypatch.setattr(
+        cli,
+        "_import_or_fail",
+        lambda name, cmd: oneshot
+        if name == "cambium.oneshot"
+        else SimpleNamespace(render_text_result=lambda r: "HUMAN CHATTER"),
+    )
+    assert cli.main(["run", "do work", "--session-dir", str(session_dir), "--json"]) == 0
+    out = capsys.readouterr().out
+    assert "HUMAN CHATTER" not in out
+    payload = json.loads(out)
+    assert payload["exit_code"] == 0
+    assert payload["status"] == "succeeded"
+    assert payload["session_dir"] == str(session_dir.resolve())
+    assert payload["accepted_commit"] == "abc1234"
+    assert payload["summary"] == "all checks passed"
+    assert payload["metrics"]["calls_total"] == 1
+    assert payload["metrics"]["models"] == ["glm-5.3-flash"]
+
+    with pytest.raises(SystemExit):
+        cli._build_parser().parse_args(["repl"])
+
+
+def test_resolve_provider_allows_explicit_model_override(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    providers_file = tmp_path / "providers.json"
+    providers_file.write_text(
+        json.dumps(
+            {
+                "providers": [
+                    {
+                        "name": "zai",
+                        "tier": "fast",
+                        "auth": "none",
+                        "base_url": "http://127.0.0.1:9999/v1",
+                        "model": "glm-4.7",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    resolved, _ = oneshot.resolve_provider(
+        oneshot.OneShotConfig(
+            prompt="hello",
+            repo=repo,
+            provider="zai",
+            model="glm-5.3-flash",
+            provider_config_path=providers_file,
+        ),
+        repo,
+    )
+    assert resolved.provider == "zai"
+    assert resolved.model == "glm-5.3-flash"
+    assert resolved.fanout_config["model"] == "glm-5.3-flash"
+
+    with pytest.raises(ValueError, match="no configured model"):
+        oneshot.resolve_provider(
+            oneshot.OneShotConfig(
+                prompt="hello",
+                repo=repo,
+                provider="zai",
+                model="",
+                provider_config_path=providers_file,
+            ),
+            repo,
+        )

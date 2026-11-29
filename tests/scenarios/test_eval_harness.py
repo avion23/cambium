@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
-from cambium import cli
+from cambium import cli, eval_harness
 from cambium.benchmark import load_cases, write_json_report
 from cambium.eval_harness import (
     DEFAULT_EVAL_SUITE,
@@ -482,11 +484,11 @@ def test_compare_runs_session_vs_session(tmp_path: Path) -> None:
     assert compare_runs(s_fail, s1)["verdict"] == "BETTER (quality gain)"
 
 
-def test_eval_suite_loads_and_has_valid_eight_cases() -> None:
+def test_eval_suite_loads_and_has_valid_sixteen_cases() -> None:
     cases = load_cases(DEFAULT_EVAL_SUITE)
-    assert len(cases) == 8
+    assert len(cases) == 16
     ids = [c["id"] for c in cases]
-    assert len(set(ids)) == 8
+    assert len(set(ids)) == 16
     assert set(ids) == {
         "bugfix-pricing",
         "refactor-invoice",
@@ -496,6 +498,14 @@ def test_eval_suite_loads_and_has_valid_eight_cases() -> None:
         "cast-spec-fold",
         "interactive-spec-flip",
         "debug-three-bugs",
+        "concurrency-lock-fix",
+        "protocol-framing",
+        "state-machine-orders",
+        "multi-hop-nav",
+        "streaming-stats",
+        "error-hardening",
+        "schema-validator",
+        "delegate-three-modules",
     }
     for case in cases:
         assert case["split"] in {"train", "val", "test"}
@@ -511,6 +521,7 @@ def test_eval_suite_loads_and_has_valid_eight_cases() -> None:
         "scheduler.py",
     ]
     assert by_id["delegate-two-parsers"]["required_children"] == 2
+    assert by_id["delegate-three-modules"]["required_children"] == 2
     assert by_id["cast-spec-fold"]["rolling_compact_threshold_high"] == 6000
     assert by_id["cast-spec-fold"]["required_summary_calls"] == 1
     assert by_id["interactive-spec-flip"]["compact_after_turns"] == [1]
@@ -547,10 +558,28 @@ def test_cli_inspect_run_eval_dry_run_and_compare(tmp_path: Path, capsys: Any) -
     assert parsed["effective_tokens_d10"] == 1050
 
     assert cli.main(
-        ["eval", "--dry-run", "--case", "bugfix-pricing", "--repeats", "3", "--tag", "smoke"]
+        [
+            "eval",
+            "--dry-run",
+            "--case",
+            "bugfix-pricing",
+            "--repeats",
+            "3",
+            "--concurrency",
+            "2",
+            "--provider",
+            "zai",
+            "--model",
+            "glm-5.3-flash",
+            "--tag",
+            "smoke",
+        ]
     ) == 0
     dry = json.loads(capsys.readouterr().out)
     assert dry["repeats"] == 3
+    assert dry["concurrency"] == 2
+    assert dry["provider"] == "zai"
+    assert dry["model"] == "glm-5.3-flash"
     assert dry["tag"] == "smoke"
     assert [c["id"] for c in dry["cases"]] == ["bugfix-pricing"]
 
@@ -558,3 +587,73 @@ def test_cli_inspect_run_eval_dry_run_and_compare(tmp_path: Path, capsys: Any) -
     cmp_out = json.loads(capsys.readouterr().out)
     assert cmp_out["mode"] == "session"
     assert cmp_out["verdict"] == "INCONCLUSIVE (single-run noise)"
+
+
+def test_run_eval_parallel_concurrency_preserves_order_and_forwards_model(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    seen_models: list[str | None] = []
+    call_counter = 0
+
+    def fake_run_case(
+        case: dict[str, Any],
+        policy: dict[str, str],
+        *,
+        output: Path,
+        budget: Any,
+        provider: str | None = None,
+        model: str | None = None,
+        max_turns: int = 12,
+        max_wall_s: float = 300,
+        max_workers: int = 3,
+    ) -> dict[str, Any]:
+        nonlocal call_counter
+        del policy, budget, provider, max_turns, max_wall_s, max_workers
+        seen_models.append(model)
+        # First case finishes slower than second case to exercise out-of-order completion.
+        if case["id"] == "bugfix-pricing":
+            time.sleep(0.05)
+        call_counter += 1
+        sess = output / f"sess-{case['id']}-{call_counter}"
+        _write_events(
+            sess / ".cambium" / "events.db",
+            [
+                {"kind": "task_assigned", "task_id": "r", "monotonic_ms": 1000, "payload": {}},
+                {
+                    "kind": "result",
+                    "task_id": "r",
+                    "monotonic_ms": 1500,
+                    "payload": {"status": "succeeded"},
+                },
+            ],
+        )
+        return {
+            "passed": True,
+            "score": 1.0,
+            "elapsed_s": 0.5,
+            "calls": 1,
+            "session_dir": str(sess),
+        }
+
+    monkeypatch.setattr(eval_harness, "run_case", fake_run_case)
+    monkeypatch.setattr(eval_harness, "load_policy", lambda: {"coding": "x"})
+    args = SimpleNamespace(
+        suite=DEFAULT_EVAL_SUITE,
+        case=["bugfix-pricing", "refactor-invoice"],
+        category=[],
+        repeats=2,
+        concurrency=2,
+        provider="zai",
+        model="glm-5.3-flash",
+        output=tmp_path,
+        tag="par-test",
+        dry_run=False,
+    )
+    assert eval_harness.run_eval(args) == 0
+    summary = json.loads((tmp_path / "par-test" / "summary.json").read_text(encoding="utf-8"))
+    assert list(summary["cases"].keys()) == ["bugfix-pricing", "refactor-invoice"]
+    for cid in ("bugfix-pricing", "refactor-invoice"):
+        assert [t["repeat"] for t in summary["cases"][cid]["trials"]] == [1, 2]
+    assert seen_models == ["glm-5.3-flash"] * 4
+    assert summary["model"] == "glm-5.3-flash"
+    assert summary["concurrency"] == 2

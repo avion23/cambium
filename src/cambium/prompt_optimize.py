@@ -268,10 +268,10 @@ def _wrap_tracking_diffundo(delegate: Any, ledger: _CostLedger) -> Any:
 def _reflection_lm(args: Any, budget: ExperimentBudget) -> Any:
     from .diffundo import CredentialSource, Diffundo, ProviderTier
     from .lm import CambiumLM
-    from .oneshot import OneShotConfig, _resolve_provider
+    from .oneshot import OneShotConfig, resolve_provider
     from .provider_config import AuthMode, load_providers, select_provider
 
-    resolved, environment = _resolve_provider(
+    resolved, environment = resolve_provider(
         OneShotConfig(provider=args.reflection_provider or args.provider),
         Path.cwd(),
     )
