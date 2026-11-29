@@ -1319,7 +1319,8 @@ def test_default_pause_timeout_waits_out_shared_transient_429_cooldown(
 
     monkeypatch.setenv("TEST_ZAI_KEY", "sk-test-zai")
     ledger = QuotaLedger(tmp_path / "provider-quota.db")
-    with FakeServer([{"status": 200, "body": _ok_payload("ok")}]) as server:
+    server = FakeServer([{"status": 200, "body": _ok_payload("ok")}])
+    try:
         prov = _config("zai-shared", server, "TEST_ZAI_KEY")
         # Simulate Worker 1 recording a 0.65s shared SQLite cooldown (> old 0.5s cliff).
         ledger.record_cooldown(
@@ -1329,3 +1330,5 @@ def test_default_pause_timeout_waits_out_shared_transient_429_cooldown(
         result = asyncio.run(sibling.call(ProviderTier.FAST, PROMPT, call_budget_s=5.0))
         assert result.text == "ok"
         assert len(server.requests) == 1
+    finally:
+        server.close()
