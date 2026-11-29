@@ -645,23 +645,23 @@ def _build_parser() -> argparse.ArgumentParser:
     eval_cmd.add_argument(
         "--max-calls",
         type=_positive_int,
-        default=200,
+        default=None,
         metavar="N",
-        help="total experiment provider calls",
+        help="total experiment provider calls (default: auto-scaled by trial count)",
     )
     eval_cmd.add_argument(
         "--max-tokens",
         type=_positive_int,
-        default=1_000_000,
+        default=None,
         metavar="N",
-        help="total experiment tokens",
+        help="total experiment tokens (default: auto-scaled by trial count)",
     )
     eval_cmd.add_argument(
         "--budget-usd",
         type=_positive_float,
-        default=5.0,
+        default=None,
         metavar="F",
-        help="total experiment USD budget",
+        help="total experiment USD budget (default: auto-scaled by trial count)",
     )
     eval_cmd.add_argument(
         "--dry-run",

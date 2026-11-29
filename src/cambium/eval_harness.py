@@ -29,6 +29,12 @@ from .stats import row_cached as stats_row_cached
 from .store import read_events_file
 
 DEFAULT_EVAL_SUITE = Path(__file__).with_name("benchmarks") / "eval_suite.jsonl"
+DEFAULT_EVAL_CALLS_PER_TRIAL = 40
+DEFAULT_EVAL_MIN_CALLS = 200
+DEFAULT_EVAL_TOKENS_PER_TRIAL = 500_000
+DEFAULT_EVAL_MIN_TOKENS = 2_000_000
+DEFAULT_EVAL_USD_PER_TRIAL = 1.0
+DEFAULT_EVAL_MIN_USD = 5.0
 SINGLE_RUN_WARNING = "SINGLE_RUN (n=1; driver noise floor ±35-46%)"
 LOW_N_VERDICT = "INCONCLUSIVE (low n; run with --repeats 3 to clear ±35-46% noise floor)"
 _READ_REPEAT_TOOLS = frozenset({"read_batch", "repo_query", "branch_history"})
@@ -664,6 +670,35 @@ def _execute_eval_jobs(
     return case_summaries, budget_exhausted
 
 
+def resolve_eval_budget(
+    *,
+    num_cases: int,
+    repeats: int,
+    max_calls: int | None = None,
+    max_tokens: int | None = None,
+    budget_usd: float | None = None,
+) -> ExperimentBudget:
+    """Resolve explicit or trial-scaled experiment budget limits for an eval run."""
+    total_trials = max(1, num_cases * repeats)
+    return ExperimentBudget(
+        max_calls=(
+            int(max_calls)
+            if max_calls is not None
+            else max(DEFAULT_EVAL_MIN_CALLS, total_trials * DEFAULT_EVAL_CALLS_PER_TRIAL)
+        ),
+        max_tokens=(
+            int(max_tokens)
+            if max_tokens is not None
+            else max(DEFAULT_EVAL_MIN_TOKENS, total_trials * DEFAULT_EVAL_TOKENS_PER_TRIAL)
+        ),
+        max_usd=(
+            float(budget_usd)
+            if budget_usd is not None
+            else max(DEFAULT_EVAL_MIN_USD, total_trials * DEFAULT_EVAL_USD_PER_TRIAL)
+        ),
+    )
+
+
 def run_eval(args: Any) -> int:
     """Run selected benchmark cases through Cambium and write summary.json."""
     suite_path = Path(getattr(args, "suite", None) or DEFAULT_EVAL_SUITE)
@@ -682,6 +717,13 @@ def run_eval(args: Any) -> int:
     output_root = Path(getattr(args, "output", None) or Path(".cambium/evals"))
     tag = getattr(args, "tag", None) or time.strftime("eval-%Y%m%d-%H%M%S")
     run_dir = output_root / tag
+    budget = resolve_eval_budget(
+        num_cases=len(selected),
+        repeats=repeats,
+        max_calls=getattr(args, "max_calls", None),
+        max_tokens=getattr(args, "max_tokens", None),
+        budget_usd=getattr(args, "budget_usd", None),
+    )
 
     if getattr(args, "dry_run", False):
         payload = {
@@ -692,6 +734,11 @@ def run_eval(args: Any) -> int:
             "concurrency": concurrency,
             "provider": provider,
             "model": model,
+            "budget": {
+                "max_calls": budget.max_calls,
+                "max_tokens": budget.max_tokens,
+                "budget_usd": budget.max_usd,
+            },
             "cases": [
                 {
                     "id": c["id"],
@@ -708,11 +755,6 @@ def run_eval(args: Any) -> int:
     run_dir.mkdir(parents=True, exist_ok=True)
     git_sha, git_dirty = _git_status()
     policy = load_policy()
-    budget = ExperimentBudget(
-        max_calls=int(getattr(args, "max_calls", 200)),
-        max_tokens=int(getattr(args, "max_tokens", 1_000_000)),
-        max_usd=float(getattr(args, "budget_usd", 5.0)),
-    )
     max_turns = int(getattr(args, "max_turns", 20))
     max_wall_s = float(getattr(args, "max_wall_s", 300.0))
     max_workers = int(getattr(args, "max_workers", 3))
@@ -1173,5 +1215,6 @@ __all__ = [
     "format_comparison",
     "format_session_report",
     "inspect_session",
+    "resolve_eval_budget",
     "run_eval",
 ]

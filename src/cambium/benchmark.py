@@ -231,27 +231,61 @@ def _breaker_strike(event: dict) -> bool:
     )
 
 
-def _case_provider_pool(resolved: Any, case: dict) -> Any:
-    """Restrict one benchmark case to its declared credential-ready providers."""
-    if not case.get("providers"):
-        return resolved
+def _restrict_case_providers(
+    resolved: Any,
+    environment: dict[str, str],
+    case: dict[str, Any],
+    *,
+    strict_pin: bool = False,
+) -> tuple[Any, dict[str, str]]:
+    """Restrict one benchmark rollout to its declared pool or explicit provider pin.
+
+    When a benchmark case declares ``providers``, keep only those credential-ready
+    providers.  Otherwise, when the caller explicitly pinned a provider/model
+    (``strict_pin=True``), narrow ``authorized_providers``, ``provider_env_keys``,
+    ``model_candidates``, and ``environment`` to ``resolved.assigned_provider``
+    so timeouts or rate limits never silently fall back to another provider and
+    contaminate eval measurements.
+    """
+    case_providers = case.get("providers")
+    if case_providers:
+        allowed_names = set(case_providers)
+    elif strict_pin and resolved.assigned_provider:
+        allowed_names = {resolved.assigned_provider}
+    else:
+        return resolved, environment
+
     from .provider_config import load_providers
 
-    names = set(case["providers"])
     available = [
         provider
         for provider in load_providers(resolved.provider_config_path)
-        if provider.name in names and provider.name in resolved.authorized_providers
+        if provider.name in allowed_names and provider.name in resolved.authorized_providers
     ]
-    if {provider.name for provider in available} != names:
+    if case_providers and {provider.name for provider in available} != allowed_names:
         raise ValueError("benchmark provider pool is not credential-ready")
-    if resolved.assigned_provider and resolved.assigned_provider not in names:
+    if resolved.assigned_provider and resolved.assigned_provider not in allowed_names:
         raise ValueError("benchmark primary provider is outside its provider pool")
-    return replace(
+    if not available:
+        raise ValueError("pinned benchmark provider is not credential-ready")
+
+    allowed_env_keys = tuple(
+        provider.api_key_env
+        for provider in available
+        if provider.api_key_env and provider.api_key_env in resolved.provider_env_keys
+    )
+    allowed_env_set = set(allowed_env_keys)
+    narrowed_env = {k: v for k, v in environment.items() if k in allowed_env_set}
+    models = {provider.model for provider in available if provider.model}
+    if resolved.model and len(available) == 1:
+        models = {resolved.model}
+    narrowed = replace(
         resolved,
         authorized_providers=tuple(provider.name for provider in available),
-        model_candidates=tuple(sorted({provider.model for provider in available})),
+        provider_env_keys=allowed_env_keys,
+        model_candidates=tuple(sorted(models)),
     )
+    return narrowed, narrowed_env
 
 
 def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact checking
@@ -333,7 +367,12 @@ def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact che
                     owner.cancel()
 
         resolved, environment = resolve_provider(config, repo)
-        resolved = _case_provider_pool(resolved, case)
+        resolved, environment = _restrict_case_providers(
+            resolved,
+            environment,
+            case,
+            strict_pin=provider is not None or model is not None,
+        )
         if case.get("followups"):
             from .interactive import InteractiveSession
 

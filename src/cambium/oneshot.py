@@ -836,6 +836,12 @@ def resolve_provider(
         for candidate in _authorized_provider_names(providers, store)
         if provider_exclusion_reason(candidate, routing_debt) is None
     ]
+    if config.authorized_providers:
+        authorized = [
+            candidate
+            for candidate in authorized
+            if candidate.name in config.authorized_providers
+        ]
     if not any(candidate.name == selected.name for candidate in authorized):
         raise ValueError(
             f"selected provider {selected.name!r} is not authorized: credential is unavailable"

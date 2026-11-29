@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import math
+import subprocess
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from cambium import cli, eval_harness
+from cambium import benchmark, cli, eval_harness, oneshot
 from cambium.benchmark import load_cases, write_json_report
 from cambium.eval_harness import (
     DEFAULT_EVAL_SUITE,
@@ -19,6 +21,7 @@ from cambium.eval_harness import (
     format_comparison,
     format_session_report,
     inspect_session,
+    resolve_eval_budget,
 )
 from cambium.store import EventStore
 
@@ -657,3 +660,146 @@ def test_run_eval_parallel_concurrency_preserves_order_and_forwards_model(
     assert seen_models == ["glm-5.3-flash"] * 4
     assert summary["model"] == "glm-5.3-flash"
     assert summary["concurrency"] == 2
+
+
+def test_eval_suite_verifier_scripts_compile_and_fail_on_initial_fixtures(tmp_path: Path) -> None:
+    cases = load_cases(DEFAULT_EVAL_SUITE)
+    assert len(cases) == 16
+    for case in cases:
+        cid = case["id"]
+        check = case["check"]
+        if len(check) >= 3 and check[0] == "{python}" and check[1] == "-c":
+            compile(check[2], f"eval_suite:{cid}", "exec")
+        elif len(check) == 2 and check[0] == "{python}" and check[1].endswith(".py"):
+            assert check[1] in case["files"], f"{cid}: missing verifier file {check[1]}"
+            compile(case["files"][check[1]], f"eval_suite:{cid}/{check[1]}", "exec")
+
+        case_dir = tmp_path / cid
+        case_dir.mkdir()
+        for rel, content in case["files"].items():
+            target = case_dir / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+
+        cmd = [sys.executable if part == "{python}" else part for part in check]
+        proc = subprocess.run(cmd, cwd=case_dir, capture_output=True, text=True, timeout=15)
+        assert "SyntaxError" not in proc.stderr, f"{cid} verifier SyntaxError:\n{proc.stderr}"
+        if case.get("read_only"):
+            assert proc.returncode == 0, f"{cid} read-only check failed:\n{proc.stderr}"
+        else:
+            assert proc.returncode != 0, f"{cid} check unexpectedly passed on initial fixture"
+
+
+def test_resolve_eval_budget_scales_with_trials_and_honors_overrides(capsys: Any) -> None:
+    single = resolve_eval_budget(num_cases=1, repeats=1)
+    assert (single.max_calls, single.max_tokens, single.max_usd) == (200, 2_000_000, 5.0)
+
+    full = resolve_eval_budget(num_cases=16, repeats=3)
+    assert (full.max_calls, full.max_tokens, full.max_usd) == (1_920, 24_000_000, 48.0)
+
+    explicit = resolve_eval_budget(
+        num_cases=16, repeats=3, max_calls=500, max_tokens=5_000_000, budget_usd=12.5
+    )
+    assert (explicit.max_calls, explicit.max_tokens, explicit.max_usd) == (500, 5_000_000, 12.5)
+
+    assert cli.main(["eval", "--dry-run", "--repeats", "3"]) == 0
+    dry_full = json.loads(capsys.readouterr().out)
+    assert dry_full["budget"] == {
+        "max_calls": 1_920,
+        "max_tokens": 24_000_000,
+        "budget_usd": 48.0,
+    }
+
+    assert (
+        cli.main(
+            [
+                "eval",
+                "--dry-run",
+                "--repeats",
+                "3",
+                "--max-calls",
+                "777",
+                "--max-tokens",
+                "888888",
+                "--budget-usd",
+                "9.5",
+            ]
+        )
+        == 0
+    )
+    dry_override = json.loads(capsys.readouterr().out)
+    assert dry_override["budget"] == {
+        "max_calls": 777,
+        "max_tokens": 888_888,
+        "budget_usd": 9.5,
+    }
+
+
+def test_eval_pinned_provider_disables_cross_provider_fallback(tmp_path: Path) -> None:
+    from cambium.auth import derived_env_name
+
+    primary_env = derived_env_name("primary")
+    secondary_env = derived_env_name("secondary")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    providers_path = tmp_path / "providers.json"
+    providers_path.write_text(
+        json.dumps(
+            {
+                "providers": [
+                    {
+                        "name": "primary",
+                        "base_url": "http://127.0.0.1:1/v1",
+                        "model": "m-primary",
+                        "tier": "strong",
+                        "api_key_env": primary_env,
+                        "api_key": "k-primary",
+                    },
+                    {
+                        "name": "secondary",
+                        "base_url": "http://127.0.0.1:2/v1",
+                        "model": "m-secondary",
+                        "tier": "fast",
+                        "api_key_env": secondary_env,
+                        "api_key": "k-secondary",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    config = oneshot.OneShotConfig(
+        prompt="task",
+        repo=repo,
+        provider="primary",
+        model="m-override",
+        provider_config_path=providers_path,
+        routing_state_path=tmp_path / "routing.json",
+    )
+    resolved, env = oneshot.resolve_provider(config, repo)
+    # Normal oneshot keeps sibling fallback pool intact.
+    assert set(resolved.authorized_providers) == {"primary", "secondary"}
+    assert set(env) == {primary_env, secondary_env}
+
+    # Strict eval pin restricts authorized_providers, env keys, and env to the pinned provider.
+    narrowed, narrowed_env = benchmark._restrict_case_providers(
+        resolved, env, {"id": "case-1"}, strict_pin=True
+    )
+    assert narrowed.authorized_providers == ("primary",)
+    assert narrowed.provider_env_keys == (primary_env,)
+    assert narrowed.model_candidates == ("m-override",)
+    assert narrowed_env == {primary_env: "k-primary"}
+
+    # Re-resolving narrowed config (as InteractiveSession.run_turn does) keeps the pin.
+    re_resolved, re_env = oneshot.resolve_provider(narrowed, repo)
+    assert re_resolved.authorized_providers == ("primary",)
+    assert re_resolved.provider_env_keys == (primary_env,)
+    assert re_env == {primary_env: "k-primary"}
+
+    # Explicit case provider pool still wins when declared on a multi-provider case.
+    pooled, pooled_env = benchmark._restrict_case_providers(
+        resolved, env, {"id": "case-2", "providers": ["primary", "secondary"]}, strict_pin=True
+    )
+    assert set(pooled.authorized_providers) == {"primary", "secondary"}
+    assert set(pooled_env) == {primary_env, secondary_env}
+
