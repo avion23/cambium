@@ -702,9 +702,15 @@ def _occupied_new_paths(repo: Path, added: Sequence[str], removed: frozenset[str
     return list(dict.fromkeys(occupied))
 
 
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
+
+
 def _only_removed(repo: Path, directory: Path, removed: frozenset[str]) -> bool:
     """Whether every file under ``directory`` is a tracked path the resync removes."""
-    for root, _dirs, files in os.walk(directory):
+    for root, dirs, files in os.walk(directory, onerror=_raise_walk_error):
+        if any((Path(root) / d).is_symlink() for d in dirs):
+            return False
         for name in files:
             if (Path(root) / name).relative_to(repo).as_posix() not in removed:
                 return False

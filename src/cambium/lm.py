@@ -247,7 +247,7 @@ def _load_dspy() -> Any:
         os.environ.setdefault("DSPY_CACHEDIR", cache_dir)
         try:
             try:
-                import dspy  # type: ignore[import-untyped]
+                import dspy
             except ImportError as exc:
                 raise RuntimeError("CambiumLM requires the optional 'dspy' extra") from exc
         finally:
@@ -277,10 +277,30 @@ class CambiumLM(_DspyLMType):
         return object.__new__(_implementation_class())
 
 
+class _DisabledCallbacks(list[Any]):
+    def _reject(self, *_args: Any, **_kwargs: Any) -> Any:
+        raise TypeError("CambiumLM callbacks are disabled")
+
+    append = extend = insert = __setitem__ = __iadd__ = _reject
+
+
+_EMPTY_CALLBACKS = _DisabledCallbacks()
+
+
 class _CambiumLMMixin(_DspyLMType):
     """DSPy LM implementation whose only provider edge is Diffundo.call."""
 
     forward_contract = "typed_lm"
+
+    @property
+    def callbacks(self) -> list[Any]:
+        return _EMPTY_CALLBACKS
+
+    @callbacks.setter
+    def callbacks(self, value: Any) -> None:
+        if isinstance(value, list | tuple) and len(value) == 0:
+            return
+        raise TypeError("CambiumLM callbacks are disabled")
 
     def __init__(self, /, *args: Any, **kwargs: Any) -> None:
         _require_exact_str_keys(kwargs)

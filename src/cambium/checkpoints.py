@@ -31,7 +31,7 @@ from cambium.diffundo import (
 from cambium.fencing import FENCE_FILE, GENERATION_LOCK_FILE
 from cambium.ipc import MAX_LINE_BYTES
 from cambium.jsonutil import reject_duplicate_keys, reject_json_constant
-from cambium.provider_config import AuthMode
+from cambium.provider_config import AuthMode, Protocol, normalize_protocol_reasoning_effort
 from cambium.schemas import TOOL_SCHEMAS
 
 MAX_ENVELOPE_ITEMS = 16
@@ -795,6 +795,13 @@ def fork_cache_compatible(
     if child_protocol is not None and child_protocol != cache_key.get("protocol"):
         return False, "child provider protocol differs from the epoch"
     child_reasoning = fanout.get("reasoning_effort")
+    if isinstance(child_reasoning, str) and isinstance(cache_key.get("protocol"), str):
+        try:
+            proto = Protocol(cache_key["protocol"])
+        except ValueError:
+            proto = None
+        if proto is not None:
+            child_reasoning = normalize_protocol_reasoning_effort(proto, child_reasoning)
     if child_reasoning is not None and child_reasoning != cache_key.get("reasoning_effort"):
         return False, "child reasoning effort differs from the epoch"
     return True, None

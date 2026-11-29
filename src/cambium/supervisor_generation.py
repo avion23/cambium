@@ -354,7 +354,7 @@ async def _kill_pooled(io: GenerationIO, proc: asyncio.subprocess.Process) -> No
     await io.kill_worker(proc)
     try:
         await asyncio.wait_for(proc.wait(), WORKER_EXIT_WAIT_S)
-    except (TimeoutError, asyncio.CancelledError):
+    except TimeoutError:
         pass
 
 
@@ -2044,17 +2044,20 @@ async def _drive_generation_loop(host: GenerationHost, state: GenerationState) -
 
 
 async def _cleanup_generation(host: GenerationHost, state: GenerationState) -> None:
+    cancelled: asyncio.CancelledError | None = None
     if not state.keep_alive:
         try:
             await asyncio.wait_for(state.proc.wait(), WORKER_EXIT_WAIT_S)
-        except BaseException:
+        except BaseException as exc:
+            if isinstance(exc, asyncio.CancelledError):
+                cancelled = exc
             try:
                 await host.io.kill_worker(state.proc)
-            except BaseException:
+            except Exception:
                 pass
             try:
                 await asyncio.wait_for(state.proc.wait(), WORKER_EXIT_WAIT_S)
-            except BaseException:
+            except Exception:
                 pass
     stdout_task = cast(asyncio.Task[None], state.stdout_task)
     stderr_task = cast(asyncio.Task[None], state.stderr_task)
@@ -2063,8 +2066,10 @@ async def _cleanup_generation(host: GenerationHost, state: GenerationState) -> N
             rt.cancel()
     try:
         await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
-    except BaseException:
+    except Exception:
         pass
+    if cancelled is not None:
+        raise cancelled
 
 
 async def _finalize_generation(host: GenerationHost, state: GenerationState) -> GenerationOutcome:

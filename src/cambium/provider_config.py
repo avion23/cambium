@@ -922,6 +922,14 @@ def _validate_pricing(
     }
 
 
+def normalize_protocol_reasoning_effort(protocol: Protocol, effort: str) -> str:
+    """Normalize ``effort`` onto values accepted by ``protocol``."""
+    stripped = effort.strip()
+    if protocol is Protocol.CHAT_COMPLETIONS and stripped.casefold() == "xhigh":
+        return "high"
+    return stripped
+
+
 def _validate_throughput_and_strings(
     raw: dict[str, object], values: dict[str, object], protocol: Protocol, location: str
 ) -> dict[str, Any]:
@@ -957,7 +965,7 @@ def _validate_throughput_and_strings(
                 f"{location}.reasoning_effort",
                 f"is not supported with protocol {protocol.value!r}",
             )
-        reasoning_effort = reasoning_effort.strip()
+        reasoning_effort = normalize_protocol_reasoning_effort(protocol, reasoning_effort)
 
     user_agent = raw.get("user_agent")
     if user_agent is not None:

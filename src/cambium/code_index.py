@@ -8,6 +8,7 @@ string array) runs one fresh bounded JSON-RPC session per ``action="lsp"`` query
 from __future__ import annotations
 
 import ast
+import contextlib
 import io
 import json
 import os
@@ -509,6 +510,10 @@ def query_lsp(
         _shutdown_lsp(transport)
         transport.close()
         _terminate_lsp(process)
+        for stream in (process.stdin, process.stdout):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
 
 
 def locations_json(locations: list[SourceLocation]) -> str:
