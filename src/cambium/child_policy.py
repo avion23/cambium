@@ -88,14 +88,6 @@ def parse_child_policy(spec: Mapping[str, Any]) -> ChildPolicy | None:
     return ChildPolicy(context_mode=context_mode, placement=placement)
 
 
-def require_child_policy(spec: Mapping[str, Any]) -> ChildPolicy:
-    """Return the explicit policy required at every model-facing boundary."""
-    policy = parse_child_policy(spec)
-    if policy is None:
-        raise ChildPolicyError("child context_mode and placement are required")
-    return policy
-
-
 def complete_child_policy(
     spec: Mapping[str, Any], *, siblings: int = 1, read_only: bool = False
 ) -> dict[str, Any]:
@@ -127,7 +119,8 @@ def complete_child_policy(
         defaults = _PARALLEL_READ_ONLY_BUDGET if read_only else _PARALLEL_WRITABLE_BUDGET
         for field, value in defaults.items():
             resolved.setdefault(field, value)
-    require_child_policy(resolved)
+    if parse_child_policy(resolved) is None:
+        raise ChildPolicyError("child context_mode and placement are required")
     return resolved
 
 
@@ -138,5 +131,4 @@ __all__ = [
     "ContextMode",
     "Placement",
     "parse_child_policy",
-    "require_child_policy",
 ]

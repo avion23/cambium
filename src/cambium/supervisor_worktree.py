@@ -775,8 +775,8 @@ async def salvage_worktree(
     if not worktree.is_dir():
         return None
     await verify_worktree_identity(host, spec)
-    salvage_ref = Path("salvage") / safe_task_id(task_id) / str(generation) / "workspace.diff"
-    directory = host.session_dir.resolve() / salvage_ref.parent
+    salvage_ref = default_salvage_ref(task_id, generation)
+    directory = host.session_dir.resolve() / Path(salvage_ref).parent
     status = await host.git(
         worktree,
         "status",
@@ -827,18 +827,17 @@ async def salvage_worktree(
         "files_changed": files_changed,
     }
     await asyncio.to_thread(write_salvage_artifacts, directory, bounded, metadata)
-    salvage_ref_text = salvage_ref.as_posix()
     host.salvaged_generations.add(key)
-    host.retain_salvage_ref(task_id, salvage_ref_text)
+    host.retain_salvage_ref(task_id, salvage_ref)
     await host.emit(
         "worktree_salvaged",
         task_id=task_id,
         generation=generation,
-        path=salvage_ref_text,
+        path=salvage_ref,
         bytes=len(bounded),
         _deferred_observers=deferred_observers,
     )
-    return salvage_ref_text
+    return salvage_ref
 
 
 def default_salvage_ref(task_id: str, salvage_generation: int) -> str:

@@ -751,11 +751,7 @@ def result_identity_note(msg: Mapping[str, Any], task_id: str, generation: int) 
 
 
 def _invalid_result_response_meta(msg: Mapping[str, Any]) -> list[str]:
-    invalid: list[str] = []
-    if "response" in msg:
-        invalid.append("response")
-    if "response_valid" in msg:
-        invalid.append("response_valid")
+    invalid = [field for field in ("response", "response_valid") if field in msg]
     caps = (
         ("response_chunk_count", MAX_RESPONSE_CHUNKS),
         ("response_bytes", MAX_RESPONSE_TOTAL_BYTES),
@@ -1565,13 +1561,12 @@ def bounded_metric_breakdown(value: Any) -> dict[str, Any]:
 
 def bounded_strict_envelope(envelope: Mapping[str, Any]) -> dict[str, Any]:
     """Produce the bounded, exact nine-key parent-result envelope."""
-    raw_diff = envelope.get("unified_diff", envelope.get("diff", ""))
-    diff = raw_diff if isinstance(raw_diff, str) else ""
+    diff = wire_str(envelope.get("unified_diff", envelope.get("diff"))) or ""
     bounded_diff = cap_utf8(diff, MAX_ENVELOPE_FIELD_CHARS)
-    raw_summary = envelope.get("summary", "")
-    summary = raw_summary if isinstance(raw_summary, str) else ""
-    raw_status = envelope.get("status", "failed")
-    status = raw_status if isinstance(raw_status, str) else "failed"
+    summary = wire_str(envelope.get("summary")) or ""
+    status = wire_str(envelope.get("status"))
+    if status is None:
+        status = "failed"
 
     def bounded_strings(value: Any) -> list[str]:
         if not isinstance(value, list):
@@ -1582,11 +1577,8 @@ def bounded_strict_envelope(envelope: Mapping[str, Any]) -> dict[str, Any]:
             if isinstance(item, str)
         ]
 
-    parent_task_id = envelope.get("parent_task_id")
-    if not (parent_task_id is None or isinstance(parent_task_id, str)):
-        parent_task_id = None
     return {
-        "parent_task_id": parent_task_id,
+        "parent_task_id": wire_str(envelope.get("parent_task_id")),
         "unified_diff": bounded_diff,
         "diff_truncated": bool(envelope.get("diff_truncated", False)) or bounded_diff != diff,
         "summary": cap_utf8(summary, MAX_ENVELOPE_FIELD_CHARS),
