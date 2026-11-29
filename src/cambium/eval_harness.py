@@ -7,7 +7,7 @@ import math
 import random
 import subprocess
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,6 +15,7 @@ from statistics import median
 from typing import Any
 
 from .benchmark import (
+    EventCounts,
     ExperimentBudget,
     ExperimentBudgetExceeded,
     json_finite,
@@ -73,22 +74,10 @@ def _discover_event_stores(session_dir: Path) -> tuple[Path, tuple[Path, ...]]:
 @dataclass(slots=True)
 class _SessionAccumulator:
     event_count: int = 0
-    task_assigned: int = 0
-    task_started: int = 0
-    run_task: int = 0
-    tasks_succeeded: int = 0
-    tasks_failed: int = 0
-    tasks_suspended: int = 0
-    merges_started: int = 0
-    merges_committed: int = 0
-    last_session_status: str | None = None
     mono_count: int = 0
     min_mono_ms: float | None = None
     max_mono_ms: float | None = None
     max_turn: int = 0
-    calls_total: int = 0
-    agent_calls: int = 0
-    summary_calls: int = 0
     input_tokens: int = 0
     cached_tokens: int = 0
     output_tokens: int = 0
@@ -96,25 +85,10 @@ class _SessionAccumulator:
     cache_hit_events: int = 0
     total_latency_s: float = 0.0
     total_cost_usd: float = 0.0
-    has_positive_cost: bool = False
-    folds_succeeded: int = 0
-    folds_deferred: int = 0
-    folds_failed: int = 0
-    k0_rollovers: int = 0
     max_raw_tail_bytes: int = 0
     max_summary_trunk_bytes: int = 0
-    context_forks: int = 0
-    context_fork_skipped: int = 0
-    children_admitted: int = 0
-    children_integrated: int = 0
-    children_failed: int = 0
-    children_rejected: int = 0
-    tool_calls: int = 0
-    tool_failures: int = 0
-    invalid_actions: int = 0
     fallbacks: int = 0
     read_repeats: int = 0
-    heartbeats: int = 0
     seen_reads: set[tuple[str, str]] = field(default_factory=set)
     providers: set[str] = field(default_factory=set)
     models: set[str] = field(default_factory=set)
@@ -135,13 +109,8 @@ def _record_timestamp_and_turn(
 
 
 def _record_usage(acc: _SessionAccumulator, payload: Mapping[str, Any]) -> None:
-    acc.calls_total += 1
     call_kind = payload.get("call_kind")
     kind_label = call_kind if isinstance(call_kind, str) and call_kind else "agent"
-    if kind_label == "summary":
-        acc.summary_calls += 1
-    else:
-        acc.agent_calls += 1
 
     usage = payload.get("usage")
     usage_map = usage if isinstance(usage, Mapping) else {}
@@ -155,8 +124,7 @@ def _record_usage(acc: _SessionAccumulator, payload: Mapping[str, Any]) -> None:
     cache_hit = payload.get("provider_cache_hit")
     if type(cache_hit) is bool:
         acc.cache_evidence_events += 1
-        if cache_hit:
-            acc.cache_hit_events += 1
+        acc.cache_hit_events += cache_hit
 
     latency = _finite_non_neg_float(payload.get("latency_s"))
     if latency is not None:
@@ -165,7 +133,6 @@ def _record_usage(acc: _SessionAccumulator, payload: Mapping[str, Any]) -> None:
     cost = _finite_non_neg_float(payload.get("estimated_cost_usd"))
     if cost is not None and cost > 0:
         acc.total_cost_usd += cost
-        acc.has_positive_cost = True
 
     raw_tail = _non_neg_int(payload.get("raw_tail_bytes"))
     if raw_tail is not None and raw_tail > acc.max_raw_tail_bytes:
@@ -208,9 +175,6 @@ def _record_usage(acc: _SessionAccumulator, payload: Mapping[str, Any]) -> None:
 
 
 def _record_tool(acc: _SessionAccumulator, payload: Mapping[str, Any]) -> None:
-    acc.tool_calls += 1
-    if payload.get("ok") is False:
-        acc.tool_failures += 1
     tool = payload.get("tool")
     cmd = payload.get("cmd")
     if isinstance(tool, str) and tool in _READ_REPEAT_TOOLS and isinstance(cmd, str) and cmd:
@@ -221,67 +185,19 @@ def _record_tool(acc: _SessionAccumulator, payload: Mapping[str, Any]) -> None:
             acc.seen_reads.add(sig)
 
 
-_EVENT_COUNTER_ATTR: dict[str, str] = {
-    "task_assigned": "task_assigned",
-    "task_started": "task_started",
-    "run_task": "run_task",
-    "task_succeeded": "tasks_succeeded",
-    "task_failed": "tasks_failed",
-    "worker_failed": "tasks_failed",
-    "merge_failed": "tasks_failed",
-    "task_suspended": "tasks_suspended",
-    "merge_started": "merges_started",
-    "merge_committed": "merges_committed",
-    "compaction_deferred": "folds_deferred",
-    "compaction_failed": "folds_failed",
-    "context_fork": "context_forks",
-    "context_fork_skipped": "context_fork_skipped",
-    "child_admitted": "children_admitted",
-    "child_integrated": "children_integrated",
-    "child_failed": "children_failed",
-    "child_rejected": "children_rejected",
-    "heartbeat": "heartbeats",
-}
-
-
-def _record_event_kind(acc: _SessionAccumulator, kind: str, payload: Mapping[str, Any]) -> None:
-    if counter := _EVENT_COUNTER_ATTR.get(kind):
-        setattr(acc, counter, getattr(acc, counter) + 1)
-    elif kind == "result":
-        status = payload.get("status")
-        if status == "succeeded":
-            acc.tasks_succeeded += 1
-        elif status in {"failed", "cancelled"}:
-            acc.tasks_failed += 1
-        elif status == "suspended":
-            acc.tasks_suspended += 1
-    elif kind == "session_ended":
-        session_status = payload.get("session_status")
-        if isinstance(session_status, str) and session_status:
-            acc.last_session_status = session_status
-    elif kind == "context_epoch_advanced":
-        reason = str(payload.get("reason") or "").casefold()
-        if "k0" in reason or "rollover" in reason:
-            acc.k0_rollovers += 1
-        else:
-            acc.folds_succeeded += 1
-    elif kind == "log":
-        message = payload.get("message")
-        if isinstance(message, str) and message.startswith("invalid_action:"):
-            acc.invalid_actions += 1
-
-
-def _resolve_session_status(acc: _SessionAccumulator) -> str:
-    if acc.event_count == 0:
+def _resolve_session_status(
+    counts: EventCounts, tasks_succeeded: int, tasks_failed: int, tasks_suspended: int
+) -> str:
+    if not counts.kinds:
         return "empty"
-    if acc.tasks_failed > 0 or acc.last_session_status in {"failed", "cancelled"}:
+    if tasks_failed or counts.last_session_status in {"failed", "cancelled"}:
         return "failed"
-    if acc.tasks_suspended > 0 and acc.last_session_status != "succeeded":
+    if tasks_suspended and counts.last_session_status != "succeeded":
         return "suspended"
     if (
-        acc.tasks_succeeded > 0
-        or acc.last_session_status == "succeeded"
-        or acc.merges_committed > 0
+        tasks_succeeded
+        or counts.last_session_status == "succeeded"
+        or counts.kinds["merge_committed"]
     ):
         return "succeeded"
     return "failed"
@@ -291,42 +207,48 @@ def inspect_session(session_dir: Path | str) -> dict[str, Any]:
     """Scan a session's durable event stores in one O(E) pass and return metrics."""
     resolved, stores = _discover_event_stores(Path(session_dir))
     acc = _SessionAccumulator()
+    counts = EventCounts()
     for store_path in stores:
         for event in read_events_file(store_path):
             acc.event_count += 1
             kind = str(event.get("kind") or "")
             raw_payload = event.get("payload")
             payload: Mapping[str, Any] = raw_payload if isinstance(raw_payload, Mapping) else {}
+            counts.observe(kind, payload)
             _record_timestamp_and_turn(acc, event, payload)
             if kind == "usage_event":
                 _record_usage(acc, payload)
             elif kind == "tool_event":
                 _record_tool(acc, payload)
-            else:
-                _record_event_kind(acc, kind, payload)
 
     if acc.mono_count >= 2 and acc.min_mono_ms is not None and acc.max_mono_ms is not None:
         wall_s = max(0.0, (acc.max_mono_ms - acc.min_mono_ms) / 1000.0)
     else:
         wall_s = acc.total_latency_s
     effective_tokens_d10 = 10 * acc.input_tokens + 10 * acc.output_tokens - 9 * acc.cached_tokens
-    tasks_started = acc.task_assigned or acc.task_started or acc.run_task
+    kinds, statuses = counts.kinds, counts.result_statuses
+    tasks_started = kinds["task_assigned"] or kinds["task_started"] or kinds["run_task"]
+    tasks_succeeded = kinds["task_succeeded"] + statuses["succeeded"]
+    tasks_failed = sum(kinds[k] for k in ("task_failed", "worker_failed", "merge_failed"))
+    tasks_failed += statuses["failed"] + statuses["cancelled"]
+    tasks_suspended = kinds["task_suspended"] + statuses["suspended"]
+    agent_calls = kinds["usage_event"] - counts.summary_calls
     return {
         "session_dir": str(resolved),
         "db_count": len(stores),
         "event_count": acc.event_count,
         "tasks_started": tasks_started,
-        "tasks_succeeded": acc.tasks_succeeded,
-        "tasks_failed": acc.tasks_failed,
-        "tasks_suspended": acc.tasks_suspended,
-        "merges_started": acc.merges_started,
-        "merges_committed": acc.merges_committed,
-        "status": _resolve_session_status(acc),
+        "tasks_succeeded": tasks_succeeded,
+        "tasks_failed": tasks_failed,
+        "tasks_suspended": tasks_suspended,
+        "merges_started": kinds["merge_started"],
+        "merges_committed": kinds["merge_committed"],
+        "status": _resolve_session_status(counts, tasks_succeeded, tasks_failed, tasks_suspended),
         "wall_s": round(wall_s, 3),
-        "turns": acc.max_turn if acc.max_turn > 0 else acc.agent_calls,
-        "calls_total": acc.calls_total,
-        "agent_calls": acc.agent_calls,
-        "summary_calls": acc.summary_calls,
+        "turns": acc.max_turn if acc.max_turn > 0 else agent_calls,
+        "calls_total": kinds["usage_event"],
+        "agent_calls": agent_calls,
+        "summary_calls": counts.summary_calls,
         "input_tokens": acc.input_tokens,
         "cached_tokens": acc.cached_tokens,
         "uncached_input_tokens": max(0, acc.input_tokens - acc.cached_tokens),
@@ -344,25 +266,25 @@ def inspect_session(session_dir: Path | str) -> dict[str, Any]:
         "output_tokens_per_s": (
             acc.output_tokens / acc.total_latency_s if acc.total_latency_s > 0 else None
         ),
-        "cost_usd": round(acc.total_cost_usd, 6) if acc.has_positive_cost else None,
-        "folds_succeeded": acc.folds_succeeded,
-        "folds_deferred": acc.folds_deferred,
-        "folds_failed": acc.folds_failed,
-        "k0_rollovers": acc.k0_rollovers,
+        "cost_usd": round(acc.total_cost_usd, 6) if acc.total_cost_usd > 0 else None,
+        "folds_succeeded": counts.folds_succeeded,
+        "folds_deferred": kinds["compaction_deferred"],
+        "folds_failed": kinds["compaction_failed"],
+        "k0_rollovers": counts.k0_rollovers,
         "max_raw_tail_bytes": acc.max_raw_tail_bytes,
         "max_summary_trunk_bytes": acc.max_summary_trunk_bytes,
-        "context_forks": acc.context_forks,
-        "context_fork_skipped": acc.context_fork_skipped,
-        "children_admitted": acc.children_admitted,
-        "children_integrated": acc.children_integrated,
-        "children_failed": acc.children_failed,
-        "children_rejected": acc.children_rejected,
-        "tool_calls": acc.tool_calls,
-        "tool_failures": acc.tool_failures,
-        "invalid_actions": acc.invalid_actions,
+        "context_forks": kinds["context_fork"],
+        "context_fork_skipped": kinds["context_fork_skipped"],
+        "children_admitted": kinds["child_admitted"],
+        "children_integrated": kinds["child_integrated"],
+        "children_failed": kinds["child_failed"],
+        "children_rejected": kinds["child_rejected"],
+        "tool_calls": kinds["tool_event"],
+        "tool_failures": counts.tool_failures,
+        "invalid_actions": counts.invalid_actions,
         "fallbacks": acc.fallbacks,
         "read_repeats": acc.read_repeats,
-        "heartbeats": acc.heartbeats,
+        "heartbeats": kinds["heartbeat"],
         "providers": sorted(acc.providers),
         "models": sorted(acc.models),
         "turn_rows": acc.turn_rows,
@@ -502,20 +424,26 @@ def _select_eval_cases(
     return selected
 
 
-def _aggregate_case_trials(case: dict[str, Any], trials: list[dict[str, Any]]) -> dict[str, Any]:
+def _summarize_trials(trials: list[dict[str, Any]]) -> dict[str, Any]:
     total = len(trials)
     passed = sum(1 for t in trials if t["passed"])
+    return {
+        "passed": passed,
+        "total": total,
+        "pass_rate": passed / total if total else 0.0,
+        "median_wall_s": _median_or_none([t["wall_s"] for t in trials]),
+        "median_effective_tokens_d": _median_or_none([t["effective_tokens_d"] for t in trials]),
+    }
+
+
+def _aggregate_case_trials(case: dict[str, Any], trials: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "case_id": case["id"],
         "category": case.get("category"),
         "difficulty": case.get("difficulty"),
         "split": case["split"],
-        "passed": passed,
-        "total": total,
-        "pass_rate": passed / total if total else 0.0,
-        "median_wall_s": _median_or_none([t["wall_s"] for t in trials]),
+        **_summarize_trials(trials),
         "median_calls": _median_or_none([t["calls"] for t in trials]),
-        "median_effective_tokens_d": _median_or_none([t["effective_tokens_d"] for t in trials]),
         "median_cache_hit_rate": _median_or_none([t["cache_hit_rate"] for t in trials]),
         "total_folds_succeeded": sum(t["folds_succeeded"] for t in trials),
         "total_invalid_actions": sum(t["invalid_actions"] for t in trials),
@@ -697,16 +625,19 @@ def run_eval(args: Any) -> int:
         budget_usd=getattr(args, "budget_usd", None),
     )
 
+    metadata = {
+        "tag": tag,
+        "suite": str(suite_path),
+        "provider": provider,
+        "model": model,
+        "reasoning_effort": reasoning_effort,
+        "repeats": repeats,
+        "concurrency": concurrency,
+    }
     if getattr(args, "dry_run", False):
         payload = {
-            "suite": str(suite_path),
+            **metadata,
             "output_dir": str(run_dir),
-            "tag": tag,
-            "repeats": repeats,
-            "concurrency": concurrency,
-            "provider": provider,
-            "model": model,
-            "reasoning_effort": reasoning_effort,
             "budget": {
                 "max_calls": budget.max_calls,
                 "max_tokens": budget.max_tokens,
@@ -748,28 +679,12 @@ def run_eval(args: Any) -> int:
     )
 
     all_trials = [t for c in case_summaries.values() for t in c["trials"]]
-    total_trials = len(all_trials)
-    passed_trials = sum(1 for t in all_trials if t["passed"])
     summary = {
-        "tag": tag,
-        "suite": str(suite_path),
-        "provider": provider,
-        "model": model,
-        "reasoning_effort": reasoning_effort,
-        "repeats": repeats,
-        "concurrency": concurrency,
+        **metadata,
         "git_sha": git_sha,
         "git_dirty": git_dirty,
         "budget_exhausted": budget_exhausted,
-        "overall": {
-            "passed": passed_trials,
-            "total": total_trials,
-            "pass_rate": passed_trials / total_trials if total_trials else 0.0,
-            "median_wall_s": _median_or_none([t["wall_s"] for t in all_trials]),
-            "median_effective_tokens_d": _median_or_none(
-                [t["effective_tokens_d"] for t in all_trials]
-            ),
-        },
+        "overall": _summarize_trials(all_trials),
         "cases": case_summaries,
     }
     write_json_report(run_dir / "summary.json", summary)
@@ -866,38 +781,25 @@ def _rel_pct(base_val: float | int | None, cand_val: float | int | None) -> floa
 def _paired_trial_observations(
     base_case: Mapping[str, Any], cand_case: Mapping[str, Any]
 ) -> tuple[list[float], list[float], list[float]]:
-    b_trials = base_case.get("trials")
-    c_trials = cand_case.get("trials")
+    b_trials, c_trials = base_case.get("trials"), cand_case.get("trials")
+    pairs: Iterable[tuple[Any, Any]]
+    if isinstance(b_trials, list) and isinstance(c_trials, list) and b_trials and c_trials:
+        pairs, prefix = zip(b_trials, c_trials, strict=False), ""
+    else:
+        pairs, prefix = [(base_case, cand_case)], "median_"
     d_pcts: list[float] = []
     wall_pcts: list[float] = []
     cache_pps: list[float] = []
-    if isinstance(b_trials, list) and isinstance(c_trials, list) and b_trials and c_trials:
-        for bt, ct in zip(b_trials, c_trials, strict=False):
-            if not isinstance(bt, Mapping) or not isinstance(ct, Mapping):
-                continue
-            d_pct = _rel_pct(bt.get("effective_tokens_d"), ct.get("effective_tokens_d"))
-            if d_pct is not None:
-                d_pcts.append(d_pct)
-            w_pct = _rel_pct(bt.get("wall_s"), ct.get("wall_s"))
-            if w_pct is not None:
-                wall_pcts.append(w_pct)
-            bc, cc = bt.get("cache_hit_rate"), ct.get("cache_hit_rate")
-            if bc is not None and cc is not None:
-                cache_pps.append((float(cc) - float(bc)) * 100.0)
-        return d_pcts, wall_pcts, cache_pps
-
-    d_pct = _rel_pct(
-        base_case.get("median_effective_tokens_d"),
-        cand_case.get("median_effective_tokens_d"),
-    )
-    if d_pct is not None:
-        d_pcts.append(d_pct)
-    w_pct = _rel_pct(base_case.get("median_wall_s"), cand_case.get("median_wall_s"))
-    if w_pct is not None:
-        wall_pcts.append(w_pct)
-    bc, cc = base_case.get("median_cache_hit_rate"), cand_case.get("median_cache_hit_rate")
-    if bc is not None and cc is not None:
-        cache_pps.append((float(cc) - float(bc)) * 100.0)
+    for bt, ct in pairs:
+        if not isinstance(bt, Mapping) or not isinstance(ct, Mapping):
+            continue
+        for key, values in (("effective_tokens_d", d_pcts), ("wall_s", wall_pcts)):
+            delta = _rel_pct(bt.get(prefix + key), ct.get(prefix + key))
+            if delta is not None:
+                values.append(delta)
+        bc, cc = bt.get(prefix + "cache_hit_rate"), ct.get(prefix + "cache_hit_rate")
+        if bc is not None and cc is not None:
+            cache_pps.append((float(cc) - float(bc)) * 100.0)
     return d_pcts, wall_pcts, cache_pps
 
 

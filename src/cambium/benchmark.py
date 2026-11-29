@@ -15,6 +15,8 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -174,49 +176,85 @@ def _repository(case: dict, root: Path) -> Path:
     return repo
 
 
-def _peak_pending_children(events: list[dict]) -> int:
-    """Count overlapping siblings, including queued work, not a lifetime total."""
+@dataclass(slots=True)
+class EventCounts:
+    """Shared event tallies; manual rollovers are a subset of all K0 rollovers."""
+
+    kinds: Counter[str] = field(default_factory=Counter)
+    result_statuses: Counter[str] = field(default_factory=Counter)
+    summary_calls: int = 0
+    tool_failures: int = 0
+    invalid_actions: int = 0
+    summary_contract_failures: int = 0
+    folds_succeeded: int = 0
+    k0_rollovers: int = 0
+    manual_rollovers: int = 0
+    last_session_status: str | None = None
+
+    def observe(self, kind: str, payload: Mapping[str, Any]) -> None:
+        self.kinds[kind] += 1
+        if kind == "usage_event":
+            self.summary_calls += payload.get("call_kind") == "summary"
+        elif kind == "tool_event":
+            self.tool_failures += payload.get("ok") is False
+        elif kind == "result":
+            status = payload.get("status")
+            if isinstance(status, str):
+                self.result_statuses[status] += 1
+        elif kind == "session_ended":
+            status = payload.get("session_status")
+            if isinstance(status, str) and status:
+                self.last_session_status = status
+        elif kind == "context_epoch_advanced":
+            reason = str(payload.get("reason") or "").casefold()
+            rollover = "k0" in reason or "rollover" in reason
+            self.k0_rollovers += rollover
+            self.folds_succeeded += not rollover
+            self.manual_rollovers += payload.get("reason") == "manual K0 rollover"
+        elif kind == "log":
+            message = payload.get("message")
+            if isinstance(message, str):
+                self.invalid_actions += message.startswith("invalid_action:")
+                self.summary_contract_failures += message.startswith("summary_contract_failure:")
+
+
+def _trace_event_counts(events: list[dict]) -> tuple[EventCounts, int, int, set[str]]:
+    """One trace scan: shared counts and peak queued/dispatched sibling overlap."""
+    counts = EventCounts()
     pending: dict[str | None, set[str]] = {}
-    peak = 0
-    for event in events:
-        data = event.get("payload", {})
-        if event.get("kind") == "child_admitted":
-            parent = data.get("parent_task_id") or event.get("task_id")
-            children = pending.setdefault(parent, set())
-            children.add(data["child_task_id"])
-            peak = max(peak, len(children))
-        elif event.get("kind") == "child_result":
-            pending.get(data.get("parent_task_id"), set()).discard(event.get("task_id"))
-    return peak
-
-
-def _peak_executing_children(events: list[dict]) -> int:
-    """Peak sibling dispatch overlap, not admission or model-call concurrency."""
     parents: dict[str | None, str | None] = {}
     active: dict[str | None, Any] = {}
-    peak = 0
+    peak_pending = peak_active = 0
+    observed_tools: set[str] = set()
     terminal = {"result", "child_result", "exit", "worker_failed", "worker_terminated", "timeout"}
     for event in events:
-        kind = event.get("kind")
+        kind = event.get("kind", "")
         data = event.get("payload", {})
+        counts.observe(kind, data)
         task = event.get("task_id")
         generation = event.get("generation")
+        if kind == "tool_event" and data.get("ok"):
+            observed_tools.add(data.get("tool"))
         if kind == "child_admitted":
-            parents[data["child_task_id"]] = data.get("parent_task_id") or task
+            child = data["child_task_id"]
+            parent = data.get("parent_task_id") or task
+            parents[child] = parent
+            children = pending.setdefault(parent, set())
+            children.add(child)
+            peak_pending = max(peak_pending, len(children))
         elif kind == "run_task" and task in parents:
             active[task] = generation
-            counts: dict[str | None, int] = {}
-            for child in active:
-                parent = parents[child]
-                counts[parent] = counts.get(parent, 0) + 1
-            peak = max(peak, max(counts.values(), default=0))
+            siblings = Counter(parents[child] for child in active)
+            peak_active = max(peak_active, max(siblings.values(), default=0))
         elif kind in terminal:
             # A late exit from an older process must not clear a reused task.
             if generation is None or active.get(task) == generation:
                 active.pop(task, None)
+            if kind == "child_result":
+                pending.get(data.get("parent_task_id"), set()).discard(task)
         elif kind == "session_ended":
             active.clear()
-    return peak
+    return counts, peak_pending, peak_active, observed_tools
 
 
 def _breaker_strike(event: dict) -> bool:
@@ -482,6 +520,7 @@ class _TraceConstraints:
     summary_call_count: int
     rollovers: int
     trace_ok: bool
+    counts: EventCounts
 
 
 def _evaluate_trace(
@@ -492,20 +531,10 @@ def _evaluate_trace(
     turn_heads: list[str],
     user_summaries: list[str],
 ) -> _TraceConstraints:
-    observed_tools = {
-        e.get("payload", {}).get("tool")
-        for e in events
-        if e.get("kind") == "tool_event" and e.get("payload", {}).get("ok")
-    }
+    counts, peak_pending_children, peak_children, observed_tools = _trace_event_counts(events)
     missing_tools = set(case.get("required_tools", [])) - observed_tools
-    children = sum(e.get("kind") == "child_admitted" for e in events)
-    peak_pending_children = _peak_pending_children(events)
-    peak_children = _peak_executing_children(events)
-    summary_call_count = sum(
-        event.get("kind") == "usage_event"
-        and event.get("payload", {}).get("call_kind") == "summary"
-        for event in events
-    )
+    children = counts.kinds["child_admitted"]
+    summary_call_count = counts.summary_calls
     trace_ok = (
         not missing_tools
         and children >= case.get("required_children", 0)
@@ -516,11 +545,7 @@ def _evaluate_trace(
         trace_ok = trace_ok and accepted == base
     if case.get("read_only_followups"):
         trace_ok = trace_ok and bool(turn_heads) and all(h == turn_heads[0] for h in turn_heads)
-    rollovers = sum(
-        e.get("kind") == "context_epoch_advanced"
-        and e.get("payload", {}).get("reason") == "manual K0 rollover"
-        for e in events
-    )
+    rollovers = counts.manual_rollovers
     trace_ok = trace_ok and rollovers >= case.get("required_rollovers", 0)
     expected_summary_substrings = case.get("expected_summary_substrings") or []
     if expected_summary_substrings:
@@ -537,6 +562,7 @@ def _evaluate_trace(
         summary_call_count,
         rollovers,
         trace_ok,
+        counts,
     )
 
 
@@ -566,33 +592,27 @@ def _build_report_row(
         else 0.9
         + 0.1 / (1 + elapsed / 60 + tokens / 10000 + calls / 10 + user_summary_chars / 1000)
     )
-    usage = [e.get("payload", {}) for e in events if e.get("kind") == "usage_event"]
-    failures = [
-        e.get("payload", {})
-        for e in events
-        if e.get("kind") in {"child_rejected", "worker_failed", "merge_failed"}
-        or (e.get("kind") == "result" and e.get("payload", {}).get("status") == "failed")
-    ]
+    failures = []
     task_providers: dict[str, set[str]] = {}
+    failed_calls = output_tokens = cached_tokens = 0
     for event in events:
-        if event.get("kind") == "usage_event" and not event.get("payload", {}).get(
-            "failure_reason"
-        ):
-            task_providers.setdefault(event.get("task_id", "unknown"), set()).add(
-                event.get("payload", {}).get("provider", "unknown")
+        kind, payload = event.get("kind"), event.get("payload", {})
+        if kind == "usage_event":
+            if payload.get("failure_reason"):
+                failed_calls += 1
+            else:
+                task_providers.setdefault(event.get("task_id", "unknown"), set()).add(
+                    payload.get("provider", "unknown")
+                )
+            usage = payload.get("usage") or {}
+            output_tokens += usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0
+            cached_tokens += (
+                usage.get("cached_tokens", usage.get("cache_read_input_tokens", 0)) or 0
             )
-
-    def reported_tokens(key: str, alternate: str) -> int:
-        return sum(
-            (u := item.get("usage") or {}).get(key, u.get(alternate, 0)) or 0 for item in usage
-        )
-
-    def log_prefix_count(prefix: str) -> int:
-        return sum(
-            e.get("kind") == "log"
-            and str(e.get("payload", {}).get("message", "")).startswith(prefix)
-            for e in events
-        )
+        elif kind in {"child_rejected", "worker_failed", "merge_failed"} or (
+            kind == "result" and payload.get("status") == "failed"
+        ):
+            failures.append(payload)
 
     return {
         "id": case["id"],
@@ -619,15 +639,12 @@ def _build_report_row(
         "summary_calls": trace.summary_call_count,
         "user_summary_chars": user_summary_chars,
         "user_summary_lines": user_summary_lines,
-        "failed_provider_calls": sum(bool(e.get("failure_reason")) for e in usage),
-        "malformed_actions": log_prefix_count("invalid_action:"),
-        "summary_contract_failures": log_prefix_count("summary_contract_failure:"),
-        "tool_failures": sum(
-            e.get("kind") == "tool_event" and e.get("payload", {}).get("ok") is False
-            for e in events
-        ),
-        "output_tokens": reported_tokens("completion_tokens", "output_tokens"),
-        "cached_tokens": reported_tokens("cached_tokens", "cache_read_input_tokens"),
+        "failed_provider_calls": failed_calls,
+        "malformed_actions": trace.counts.invalid_actions,
+        "summary_contract_failures": trace.counts.summary_contract_failures,
+        "tool_failures": trace.counts.tool_failures,
+        "output_tokens": output_tokens,
+        "cached_tokens": cached_tokens,
         "task_providers": {k: sorted(v) for k, v in task_providers.items()},
         "child_policies": [
             {

@@ -177,7 +177,7 @@ def _token(value: Any) -> str | None:
 def _text(value: Any) -> str:
     if value is _MISSING:
         return ""
-    if value is None or not isinstance(value, str):
+    if not isinstance(value, str):
         raise TypeError("summary must be a string")
     return value
 
@@ -210,7 +210,7 @@ def _flag(value: Any) -> bool | None:
         return None
     if isinstance(value, bool):
         return value
-    if isinstance(value, int | float) and not isinstance(value, bool):
+    if isinstance(value, int | float):
         return value != 0
     token = _token(value)
     if token in {"true", "yes", "ok", "pass", "passed", "success", "succeeded"}:
@@ -220,9 +220,15 @@ def _flag(value: Any) -> bool | None:
     return None
 
 
-def _has_marker(value: Any, markers: Sequence[str]) -> bool:
+def _matches_signal(value: Any, tokens: frozenset[str], markers: Sequence[str]) -> bool:
     normalized = _token(value)
-    return normalized is not None and any(marker in normalized for marker in markers)
+    return normalized is not None and (
+        normalized in tokens or any(marker in normalized for marker in markers)
+    )
+
+
+def _has_marker(value: Any, markers: Sequence[str]) -> bool:
+    return _matches_signal(value, frozenset(), markers)
 
 
 def _signal_failed(value: Any) -> bool:
@@ -252,13 +258,11 @@ def _signal_rejected(value: Any) -> bool:
         else:
             rejected = _first_wire_value(value, ("rejected",))
             if rejected is not _MISSING:
-                flag = _flag(rejected)
-                return True if flag is None else flag is True
+                return _flag(rejected) is not False
             ok = _first_wire_value(value, ("ok", "passed"))
             if ok is _MISSING:
                 return True
-            flag = _flag(ok)
-            return True if flag is None else flag is False
+            return _flag(ok) is not True
     flag = _flag(value)
     if flag is not None:
         return not flag
@@ -335,11 +339,9 @@ def status_from_wire(
         or fallback_rejection
     ):
         return "rejected"
-    if (
-        raw_token in _REJECT_TOKENS
-        or _token(wire_type) in _REJECT_TOKENS
-        or _has_marker(raw_status, ("evaluator_reject", "evaluator_rejection", "review_reject"))
-        or _has_marker(wire_type, ("evaluator_reject", "review_reject"))
+    if any(
+        _matches_signal(value, _REJECT_TOKENS, ("evaluator_reject", "review_reject"))
+        for value in (raw_status, wire_type)
     ):
         return "rejected"
 
@@ -363,16 +365,9 @@ def status_from_wire(
             "reason",
         ),
     )
-    if (
-        raw_token in _CANCEL_TOKENS
-        or _token(wire_type) in _CANCEL_TOKENS
-        or _has_marker(raw_status, ("cancel", "shutdown"))
-        or _has_marker(wire_type, ("cancel", "shutdown"))
-        or _flag(cancellation_flag) is True
-        or _token(cancellation_flag) in _CANCEL_TOKENS
-        or _has_marker(cancellation_flag, ("cancel", "shutdown"))
-        or _token(cancellation_value) in _CANCEL_TOKENS
-        or _has_marker(cancellation_value, ("cancel", "shutdown"))
+    if _flag(cancellation_flag) is True or any(
+        _matches_signal(value, _CANCEL_TOKENS, ("cancel", "shutdown"))
+        for value in (raw_status, wire_type, cancellation_flag, cancellation_value)
     ):
         return "cancelled"
 
@@ -381,15 +376,11 @@ def status_from_wire(
         wire, ("timeout", "timed_out", "watchdog_timeout", "timeout_phase")
     )
     if (
-        raw_token in _TIMEOUT_TOKENS
-        or _token(wire_type) in _TIMEOUT_TOKENS
-        or _has_marker(raw_status, _TIMEOUT_REASON_MARKERS)
-        or _has_marker(wire_type, _TIMEOUT_REASON_MARKERS)
-        or _flag(timeout_value) is True
-        or timeout_value is not _MISSING
-        and timeout_value is not None
-        and _token(timeout_value) in _TIMEOUT_TOKENS
-        or _has_marker(timeout_value, _TIMEOUT_REASON_MARKERS)
+        _flag(timeout_value) is True
+        or any(
+            _matches_signal(value, _TIMEOUT_TOKENS, _TIMEOUT_REASON_MARKERS)
+            for value in (raw_status, wire_type, timeout_value)
+        )
         or raw_token != "suspended"
         and (
             _has_marker(failure_value, _TIMEOUT_REASON_MARKERS)
@@ -399,10 +390,10 @@ def status_from_wire(
         return "timeout"
 
     hard_failure = (
-        raw_token in _HARD_FAILURE_TOKENS
-        or _token(wire_type) in _HARD_FAILURE_TOKENS
-        or _has_marker(raw_status, _FAILURE_MARKERS)
-        or _has_marker(wire_type, _FAILURE_MARKERS)
+        any(
+            _matches_signal(value, _HARD_FAILURE_TOKENS, _FAILURE_MARKERS)
+            for value in (raw_status, wire_type)
+        )
         or _has_marker(failure_value, _FAILURE_MARKERS)
         or _flag(_first_wire_value(wire, ("crashed", "crash", "protocol_error"))) is True
         or _flag(
@@ -465,13 +456,11 @@ def _metrics_from_wire(wire: Mapping[str, Any]) -> tuple[Any, Any]:
             score = metrics.get("metric_score", _MISSING)
         if breakdown is _MISSING:
             breakdown = metrics.get("metric_breakdown", _MISSING)
-    if score is _MISSING:
-        score = None
     if breakdown is _MISSING or breakdown is None:
         breakdown = {}
     if not isinstance(breakdown, Mapping):
         raise TypeError("metric_breakdown must be a mapping")
-    return score, dict(breakdown)
+    return score, breakdown
 
 
 def wire_to_child_result(
@@ -504,13 +493,10 @@ def wire_to_child_result(
     if diff is _MISSING:
         diff = _wire_value(wire, "diff")
     if diff is _MISSING:
-        unified_diff = ""
-    elif not isinstance(diff, str):
+        diff = ""
+    if not isinstance(diff, str):
         raise TypeError("unified_diff must be a string")
-    elif not include_diff:
-        unified_diff = ""
-    else:
-        unified_diff = diff
+    unified_diff = diff if include_diff else ""
 
     metric_score, metric_breakdown = _metrics_from_wire(wire)
     summary = _wire_value(wire, "summary")
@@ -532,7 +518,8 @@ def wire_to_child_result(
     return {key: values[key] for key in CHILD_RESULT_KEYS}
 
 
-def _final_metric_score(value: Any) -> float:
+def _unit_metric_score(value: Any) -> float:
+    """Coerce a metric score and enforce the public [0.0, 1.0] contract."""
     if value is None or value is _MISSING:
         return 0.0
     if isinstance(value, bool):
@@ -543,6 +530,8 @@ def _final_metric_score(value: Any) -> float:
         raise TypeError("metric_score must be numeric") from exc
     if not math.isfinite(score):
         raise ValueError("metric_score must be finite")
+    if not 0.0 <= score <= 1.0:
+        raise ValueError(f"metric_score must be in [0.0, 1.0], got {score!r}")
     return score
 
 
@@ -555,14 +544,6 @@ def _final_timestamp(value: Any) -> float:
     if not math.isfinite(timestamp):
         raise ValueError("timestamps must be finite")
     return timestamp
-
-
-def _unit_metric_score(value: Any) -> float:
-    """Coerce a metric score and enforce the public [0.0, 1.0] contract."""
-    score = _final_metric_score(value)
-    if not 0.0 <= score <= 1.0:
-        raise ValueError(f"metric_score must be in [0.0, 1.0], got {score!r}")
-    return score
 
 
 def _final_metric_breakdown(value: Any) -> dict[str, float]:
@@ -883,59 +864,6 @@ def _failure_reason(wire: Mapping[str, Any], status: str) -> str | None:
     return status
 
 
-def _root_from_child(
-    child: Mapping[str, Any],
-    *,
-    session_dir: Path | str,
-    session_id: str,
-    started_at: float | None,
-    ended_at: float | None,
-    failure_reason: str | None,
-    provider: str | None = None,
-    fell_back_from: str | None = None,
-    recovery: Mapping[str, Any] | None = None,
-) -> Result:
-    if not isinstance(child, Mapping):
-        raise TypeError("child result must be a mapping")
-    if not isinstance(session_id, str) or not session_id:
-        raise ValueError("session_id must be an explicit non-empty string")
-    session_root = Path(session_dir).resolve()
-    # Interactive turns keep immutable per-turn stores. The session-root URI
-    # remains the logical event-log reference; supervisor.read_events merges
-    # those leaves without rewriting archived result history.
-    event_log_ref = f"sqlite:{session_root / '.cambium' / 'events.db'}"
-    status = status_from_wire(child)
-    unified_diff = child.get("unified_diff", "")
-    if not isinstance(unified_diff, str):
-        raise TypeError("unified_diff must be a string")
-    exit_code = _final_exit_code(child.get("exit_code", _MISSING))
-    if exit_code is not None and status == "done" and exit_code != 0:
-        raise ValueError(f"exit_code {exit_code} does not match status {status!r}")
-    recovery = recovery or {}
-    return Result(
-        status=status,
-        exit_code=EXIT_CODES[status],
-        commits=_final_sequence(child.get("commits", _MISSING)),
-        files_changed=_final_sequence(child.get("files_changed", _MISSING)),
-        unified_diff=unified_diff,
-        diff_truncated=_final_bool(child.get("diff_truncated", _MISSING)),
-        summary=_text(child.get("summary", "")),
-        metric_score=_unit_metric_score(child.get("metric_score", None)),
-        metric_breakdown=_final_metric_breakdown(child.get("metric_breakdown", {})),
-        parent_task_id=None,
-        event_log_ref=event_log_ref,
-        session_id=session_id,
-        started_at=_timestamp_or_now(started_at),
-        ended_at=_timestamp_or_now(ended_at),
-        failure_reason=(
-            failure_reason if failure_reason is not None else _failure_reason(child, status)
-        ),
-        provider=provider,
-        fell_back_from=fell_back_from,
-        **{key: recovery.get(key) for key in _RECOVERY_RESULT_KEYS},
-    )
-
-
 def root_result_from_wire(
     wire: Mapping[str, Any],
     session_dir: Path | str,
@@ -968,16 +896,21 @@ def root_result_from_wire(
         metadata = wire
     provider = metadata.get("provider")
     fell_back_from = metadata.get("fell_back_from")
-    return _root_from_child(
-        child,
-        session_dir=session_dir,
+    if not isinstance(session_id, str) or not session_id:
+        raise ValueError("session_id must be an explicit non-empty string")
+    # Child fields are already normalized; only root identity and recovery differ.
+    child["parent_task_id"] = None
+    return Result(
+        **child,
+        exit_code=EXIT_CODES[status],
+        event_log_ref=f"sqlite:{Path(session_dir).resolve() / '.cambium' / 'events.db'}",
         session_id=session_id,
-        started_at=started,
-        ended_at=ended,
+        started_at=_timestamp_or_now(started),
+        ended_at=_timestamp_or_now(ended),
         failure_reason=_failure_reason(wire, status),
         provider=provider if isinstance(provider, str) else None,
         fell_back_from=fell_back_from if isinstance(fell_back_from, str) else None,
-        recovery=trusted_recovery,
+        **trusted_recovery,
     )
 
 
@@ -1057,10 +990,7 @@ def write_result(
     state_dir.mkdir(parents=True, exist_ok=True)
     _reject_symlink(state_dir, "the session .cambium directory")
     os.chmod(state_dir, 0o700)
-    try:
-        mode = os.lstat(state_dir).st_mode
-    except OSError:
-        raise
+    mode = os.lstat(state_dir).st_mode
     if not stat.S_ISDIR(mode) or stat.S_IMODE(mode) != 0o700:
         raise PermissionError("the session .cambium directory could not be made private")
     target = state_dir / "result.json"

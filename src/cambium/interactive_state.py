@@ -91,6 +91,13 @@ def event_payload(event: Mapping[str, Any]) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
+def target_generation(event: Mapping[str, Any], payload: Mapping[str, Any]) -> int | None:
+    if payload.get("task_id") not in (None, INTERACTIVE_TASK_ID):
+        return None
+    generation = event.get("generation")
+    return generation if type(generation) is int and generation > 0 else None
+
+
 def _safe_relative(value: str) -> Path:
     relative = Path(value)
     if relative.is_absolute() or not relative.parts or ".." in relative.parts:
@@ -121,11 +128,12 @@ def checkpoint_path(session_dir: Path, checkpoint_ref: str) -> Path:
 
 
 def fork_descriptor(checkpoint_ref: str, cache_key: Mapping[str, Any]) -> dict[str, Any] | None:
-    descriptor: dict[str, Any] = {"checkpoint_ref": checkpoint_ref}
-    for field in _FORK_FIELDS:
-        if field not in cache_key:
-            return None
-        descriptor[field] = copy.deepcopy(cache_key[field])
+    if not all(field in cache_key for field in _FORK_FIELDS):
+        return None
+    descriptor = {
+        "checkpoint_ref": checkpoint_ref,
+        **{field: copy.deepcopy(cache_key[field]) for field in _FORK_FIELDS},
+    }
     provider = descriptor.get("provider")
     model = descriptor.get("model")
     if not isinstance(provider, str) or not provider:
@@ -157,11 +165,6 @@ def atomic_json(path: Path, document: Mapping[str, Any]) -> None:
             temporary.unlink()
         except FileNotFoundError:
             pass
-
-
-def _lock_document(path: Path) -> dict[str, Any] | None:
-    """Read lock metadata without treating an unreadable file as ownership."""
-    return read_manifest_document(path, max_bytes=4096)
 
 
 def _pid_alive(pid: Any) -> bool:
@@ -229,7 +232,7 @@ class InteractiveSessionLock:
         except OSError:
             pass
         existed = self.path.is_file()
-        previous = _lock_document(self.path) if existed else None
+        previous = read_manifest_document(self.path, max_bytes=4096) if existed else None
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
         flags |= getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(self.path, flags, 0o600)
@@ -484,12 +487,8 @@ class _TurnEvidenceTracker:
         if self.session_ended_seen and not self.allow_post_terminal_context:
             self._clear_latest_context(taint=True)
             return
-        generation = event.get("generation")
-        if type(generation) is not int or generation <= 0:
-            self._clear_latest_context(taint=True)
-            return
-        payload_task_id = event_payload(event).get("task_id")
-        if payload_task_id is not None and payload_task_id != INTERACTIVE_TASK_ID:
+        generation = target_generation(event, event_payload(event))
+        if generation is None:
             self._clear_latest_context(taint=True)
             return
         if generation in self.failed_generations:
@@ -512,11 +511,8 @@ class _TurnEvidenceTracker:
     def _validated_target_generation(
         event: Mapping[str, Any], payload: Mapping[str, Any], seen: set[int]
     ) -> int | None:
-        payload_task_id = payload.get("task_id")
-        if payload_task_id is not None and payload_task_id != INTERACTIVE_TASK_ID:
-            return None
-        generation = event.get("generation")
-        if type(generation) is not int or generation <= 0:
+        generation = target_generation(event, payload)
+        if generation is None:
             return None
         payload_generation = payload.get("generation")
         if payload_generation is not None and payload_generation != generation:
@@ -624,24 +620,20 @@ class _TurnEvidenceTracker:
         return True
 
     def is_valid(self, *, context_required: bool) -> bool:
-        return not (
+        if (
             self.assigned_seq is None
             or self.successful_result is None
             or self.clean_exit is None
             or self.session_success_seq is None
             or self.context_tainted
-            or (
-                self.latest_context is not None
-                and self.latest_context_generation != self.successful_result[1]
-            )
-            or (
-                self.latest_context is not None
-                and self.assigned_seq is not None
-                and (
-                    self.latest_context_seq is None or self.latest_context_seq <= self.assigned_seq
-                )
-            )
-            or (context_required and self.latest_context is None)
+        ):
+            return False
+        if self.latest_context is None:
+            return not context_required
+        return (
+            self.latest_context_generation == self.successful_result[1]
+            and self.latest_context_seq is not None
+            and self.latest_context_seq > self.assigned_seq
         )
 
 
@@ -809,14 +801,9 @@ def _assignment_matches_plan(task: Mapping[str, Any], event: Mapping[str, Any]) 
     if envelope_task_id is None and payload_task_id is None:
         return False
     for field in ("repo", "worktree_path", "branch", "task"):
-        expected = task.get(field)
-        actual = payload.get(field)
-        if expected is not None and actual != expected:
+        if payload.get(field) != task.get(field):
             return False
-        if expected is None and actual is not None:
-            return False
-    parent_task_id = payload.get("parent_task_id")
-    return parent_task_id is None
+    return payload.get("parent_task_id") is None
 
 
 def durable_turn_evidence(
@@ -898,15 +885,7 @@ def iter_durable_context_seeds(
                 ):
                     continue
                 payload = event_payload(event)
-                payload_task_id = payload.get("task_id")
-                if payload_task_id is not None and payload_task_id != INTERACTIVE_TASK_ID:
-                    continue
-                generation = event.get("generation")
-                if (
-                    isinstance(generation, bool)
-                    or not isinstance(generation, int)
-                    or generation <= 0
-                ):
+                if target_generation(event, payload) is None:
                     continue
                 candidate = context_seed_from_event(turn_dir, event, strict=True)
                 if candidate is not None:
@@ -915,32 +894,47 @@ def iter_durable_context_seeds(
         return
 
 
-def is_reconnectable(root: Path, repo: Path) -> bool:
-    if not root.is_dir():
-        return False
-    sessions_root = session_root(repo)
+def confined_session_path(requested: Path, sessions_root: Path) -> Path:
+    """Resolve a continuation path without following symlinked session components."""
     if sessions_root.parent.is_symlink() or sessions_root.is_symlink():
-        return False
+        raise InteractiveSessionError(
+            "repository session root contains a symlink; refusing continuation"
+        )
     sessions_root = sessions_root.resolve()
-    lexical = Path(os.path.abspath(os.fspath(root)))
+    lexical = Path(os.path.abspath(os.fspath(requested)))
     try:
         relative = lexical.relative_to(sessions_root)
-    except ValueError:
-        return False
+    except ValueError as exc:
+        raise InteractiveSessionError(
+            "interactive session path must stay under the repository session root"
+        ) from exc
     current = sessions_root
     for component in relative.parts:
         current /= component
         if current.is_symlink():
-            return False
+            raise InteractiveSessionError(
+                "interactive session path must not contain symlinked components"
+            )
+    candidate = lexical.resolve()
     try:
-        root = lexical.resolve()
-        root.relative_to(sessions_root)
-    except (OSError, ValueError):
+        candidate.relative_to(sessions_root)
+    except ValueError as exc:
+        raise InteractiveSessionError(
+            "interactive session path must stay under the repository session root"
+        ) from exc
+    return candidate
+
+
+def is_reconnectable(root: Path, repo: Path) -> bool:
+    if not root.is_dir():
         return False
-    document = read_manifest_document(root / ".cambium" / MANIFEST_NAME)
-    if document is None or document.get("schema") != INTERACTIVE_SCHEMA:
+    try:
+        root = confined_session_path(root, session_root(repo))
+    except (OSError, InteractiveSessionError):
         return False
-    if document.get("repo") != str(repo):
+    try:
+        document = read_interactive_manifest(root / ".cambium" / MANIFEST_NAME, repo)
+    except (InteractiveSessionError, RecursionError):
         return False
     turn = document.get("turn")
     max_listed_turn = max(
