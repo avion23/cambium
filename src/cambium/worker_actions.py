@@ -119,15 +119,7 @@ EDIT_TOOL_NAMES = frozenset({"edit_file", "write_file"})
 EFFECTFUL_TOOL_NAMES = frozenset({"run_shell", "write_file", "edit_file", "git_op"})
 # Allowlist, not a denylist: a batch runs concurrently only when EVERY call is
 # a known read-only tool. Anything new or unknown defaults to sequential.
-CONCURRENT_TOOL_NAMES = frozenset(
-    {
-        "read_file",
-        "read_batch",
-        "repo_query",
-        "branch_history",
-        "inspect_state",
-    }
-)
+CONCURRENT_TOOL_NAMES = EVIDENCE_READ_TOOL_NAMES
 
 _USAGE_COUNT_FIELDS = frozenset(
     {
@@ -252,7 +244,7 @@ def is_evidence_read_call(call: Mapping[str, Any]) -> bool:
 def _repair_tool_batch_closer(text: str) -> tuple[Any, int] | None:
     """Normalize one observed provider typo without guessing action semantics."""
     if not (
-        text.startswith('{"type":"tool_call","calls":[') or text.startswith('{"calls":[')
+        text.startswith(('{"type":"tool_call","calls":[', '{"calls":['))
     ) or not text.endswith("}]}]}"):
         return None
     repaired = text[:-5] + "}}]}"
@@ -931,8 +923,8 @@ def _provider_error_details(
     exc: BaseException,
 ) -> tuple[str | None, float | None, str | None, str | None, str]:
     explicit_reason = getattr(exc, "reason", None)
-    has_explicit = isinstance(explicit_reason, str) and bool(explicit_reason)
-    failure_reason = explicit_reason if has_explicit else exc.__class__.__name__
+    explicit_reason = explicit_reason if isinstance(explicit_reason, str) else ""
+    failure_reason = explicit_reason or exc.__class__.__name__
     error: ProviderError | None = None
     if isinstance(exc, ProviderError):
         error = exc
@@ -940,7 +932,7 @@ def _provider_error_details(
         error = exc.last_error
     if error is None:
         return None, None, None, None, failure_reason
-    if not has_explicit:
+    if not explicit_reason:
         failure_reason = f"{error.outcome.value}: {error.message}"
     return (
         error.provider,
@@ -1052,7 +1044,7 @@ def cumulative_provider_metadata(loop_outcome: dict[str, Any]) -> dict[str, Any]
 # ---------------------------------------------------------------------------
 
 
-def transcript_chars(transcript: list[dict[str, Any]]) -> int:
+def transcript_chars(transcript: Sequence[dict[str, Any]]) -> int:
     total = 0
     for message in transcript:
         content = message.get("content")
@@ -1283,12 +1275,10 @@ def parent_envelope_lines(parent_envelope: dict[str, Any]) -> str:
     summary = parent_envelope.get("summary")
     if isinstance(summary, str) and summary.strip():
         lines.append(f"parent summary: {summary}")
-    files = parent_envelope.get("files_changed")
-    if isinstance(files, list) and files:
-        lines.append("parent files changed: " + ", ".join(map(str, files)))
-    commits = parent_envelope.get("commits")
-    if isinstance(commits, list) and commits:
-        lines.append("parent commits: " + ", ".join(map(str, commits)))
+    for key in ("files_changed", "commits"):
+        items = parent_envelope.get(key)
+        if isinstance(items, list) and items:
+            lines.append(f"parent {key.replace('_', ' ')}: " + ", ".join(map(str, items)))
     status = parent_envelope.get("status")
     if isinstance(status, str) and status.strip():
         lines.append(f"parent status: {status}")
@@ -1311,13 +1301,7 @@ def child_task_lines(task: str, parent_envelope: dict[str, Any] | None) -> str:
     """Render the bounded child task block appended to a forked epoch."""
     lines = [f"Child task: {bounded_text(task, MAX_ENVELOPE_FIELD_CHARS)}"]
     if parent_envelope:
-        lines.extend(
-            [
-                "<cambium-parent-context>",
-                parent_envelope_lines(parent_envelope),
-                "</cambium-parent-context>",
-            ]
-        )
+        lines.append(parent_envelope_message(parent_envelope)["content"])
     return "\n".join(lines)
 
 
@@ -1427,7 +1411,7 @@ def _verify_forked_prompt_integrity(
         if forked["messages"][: len(checkpoint.full_messages)] != checkpoint.full_messages:
             return "fork base message mismatch"
         validate_prompt_structure(forked)
-    except Exception as exc:  # noqa: BLE001  PromptStructureError and friends
+    except Exception as exc:
         return f"fork prompt invalid: {exc.__class__.__name__}"
     return None
 
@@ -2066,9 +2050,9 @@ class ProgressDetector:
                 if snapshot is not None:
                     branch_updates[identities[0][0]] = snapshot
         elif name == "inspect_state":
-            snapshot = self._inspect_snapshots.get(identities[0][0])
-            if snapshot is not None:
-                inspect_updates[identities[0][0]] = snapshot
+            inspect_snapshot = self._inspect_snapshots.get(identities[0][0])
+            if inspect_snapshot is not None:
+                inspect_updates[identities[0][0]] = inspect_snapshot
 
     def _record_tool_results(
         self, tool_results: Sequence[tuple[Mapping[str, Any], bool, str]]
@@ -2213,11 +2197,9 @@ class ProgressDetector:
                     break
                 observation = messages[result_index]
                 observation_content = observation.get("content")
-                match = (
-                    _OBSERVATION_HEADER_RE.match(observation_content)
-                    if observation.get("role") == "user" and isinstance(observation_content, str)
-                    else None
-                )
+                if observation.get("role") != "user" or not isinstance(observation_content, str):
+                    break
+                match = _OBSERVATION_HEADER_RE.match(observation_content)
                 if match is None or match.group("name") != call.get("name"):
                     break
                 result_index += 1

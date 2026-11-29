@@ -20,7 +20,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypeGuard, cast
 
 from cambium.auth import scrub_environment
 from cambium.diffundo import (
@@ -648,6 +648,10 @@ def context_message(value: Any, location: str) -> dict[str, Any]:
     return dict(value)
 
 
+def _context_messages(messages: Sequence[Any], field: str) -> list[dict[str, Any]]:
+    return [context_message(message, f"{field}[{i}]") for i, message in enumerate(messages)]
+
+
 def ensure_private_directory(path: Path) -> None:
     """Create a directory tree without following a symlink component."""
     if not path.is_absolute():
@@ -836,7 +840,7 @@ def map_action_prose(
         "git_op": ("args",),
         "repo_query": ("query",),
     }
-    for field in prose_fields.get(name, ()):
+    for field in prose_fields.get(cast(str, name), ()):
         if field in arguments:
             arguments[field] = map_prose_values(arguments[field], transform)
     if name == "delegate" and isinstance(arguments.get("spec"), dict):
@@ -985,19 +989,25 @@ def _extract_delegate_child_task_ids(messages: Sequence[Mapping[str, Any]]) -> l
     return child_ids
 
 
-def _is_non_negative_int(value: Any) -> bool:
+def _is_non_negative_int(value: Any) -> TypeGuard[int]:
     return not isinstance(value, bool) and isinstance(value, int) and value >= 0
 
 
-def _is_positive_int(value: Any) -> bool:
+def _is_positive_int(value: Any) -> TypeGuard[int]:
     return not isinstance(value, bool) and isinstance(value, int) and value > 0
 
 
-def _is_finite_number(value: Any) -> bool:
+def _is_finite_number(value: Any) -> TypeGuard[int | float]:
     return (
         not isinstance(value, bool)
         and isinstance(value, int | float)
         and math.isfinite(float(value))
+    )
+
+
+def _valid_usage_counts(value: Any) -> TypeGuard[Mapping[str, int]]:
+    return isinstance(value, Mapping) and all(
+        isinstance(key, str) and _is_non_negative_int(count) for key, count in value.items()
     )
 
 
@@ -1020,10 +1030,7 @@ def _validate_epoch_write_scalars(
     ):
         if not _is_non_negative_int(value):
             raise ContextForkError(f"checkpoint {name} must be a non-negative integer")
-    if not isinstance(cumulative_usage, Mapping) or any(
-        not isinstance(key, str) or not _is_non_negative_int(value)
-        for key, value in cumulative_usage.items()
-    ):
+    if not _valid_usage_counts(cumulative_usage):
         raise ContextForkError("checkpoint cumulative_usage has invalid counts")
     if not _is_finite_number(wall_deadline) or wall_deadline <= 0:
         raise ContextForkError("checkpoint wall_deadline must be finite and positive")
@@ -1046,37 +1053,18 @@ def _validate_epoch_write_children(
     return resolved
 
 
-def _build_cache_key_descriptor(
-    *,
-    provider: str | None,
-    model: str,
-    cache_identity: str,
-    protocol: str,
-    reasoning_effort: str | None,
-    tools_sha256: str,
-    provider_messages: list[dict[str, Any]],
-    continuation_suffix: list[dict[str, Any]],
-    redacted: bool,
-    boundary: dict[str, Any],
-) -> CacheKeyDescriptor:
-    full_messages = [*provider_messages, *continuation_suffix]
-    return CacheKeyDescriptor(
-        provider=provider,
-        model=model,
-        cache_identity=cache_identity,
-        protocol=protocol,
-        reasoning_effort=reasoning_effort,
-        system_sha256=sha256_hex(str(provider_messages[0].get("content", "")).encode("utf-8")),
-        tools_sha256=tools_sha256,
-        prefix_sha256=messages_sha256(provider_messages),
-        suffix_sha256=messages_sha256(continuation_suffix),
-        full_sha256=messages_sha256(full_messages),
-        prefix_bytes=prompt_prefix_bytes({"messages": provider_messages}) or 0,
-        message_count=len(provider_messages),
-        redacted=redacted,
-        provider_boundary=boundary,
-    )
-
+def _message_fingerprints(
+    provider_messages: list[dict[str, Any]], continuation_suffix: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Compute the same byte identity for publication, fitting and validation."""
+    return {
+        "system_sha256": sha256_hex(provider_messages[0]["content"].encode("utf-8")),
+        "prefix_sha256": messages_sha256(provider_messages),
+        "suffix_sha256": messages_sha256(continuation_suffix),
+        "full_sha256": messages_sha256([*provider_messages, *continuation_suffix]),
+        "prefix_bytes": prompt_prefix_bytes({"messages": provider_messages}),
+        "message_count": len(provider_messages),
+    }
 
 def _apply_checkpoint_redaction(
     checkpoint: ContextCheckpoint,
@@ -1085,32 +1073,19 @@ def _apply_checkpoint_redaction(
     payload = asdict(replace(checkpoint, checkpoint_ref=placeholder_ref))
     redacted_provider = fit_checkpoint_messages(checkpoint.provider_messages)
     redacted_suffix = fit_checkpoint_messages(checkpoint.continuation_suffix)
-    unchanged = (
+    if (
         redacted_provider == payload["provider_messages"]
         and redacted_suffix == payload["continuation_suffix"]
-    )
+    ):
+        return payload, checkpoint.cache_key
     payload["provider_messages"] = redacted_provider
     payload["continuation_suffix"] = redacted_suffix
-    if unchanged:
-        return payload, checkpoint.cache_key
     redacted_key = payload["cache_key"]
-    redacted_key.update(
-        {
-            "system_sha256": sha256_hex(str(redacted_provider[0]["content"]).encode("utf-8")),
-            "prefix_sha256": messages_sha256(redacted_provider),
-            "suffix_sha256": messages_sha256(redacted_suffix),
-            "full_sha256": messages_sha256([*redacted_provider, *redacted_suffix]),
-            "prefix_bytes": prompt_prefix_bytes({"messages": redacted_provider}) or 0,
-            "message_count": len(redacted_provider),
-            "redacted": True,
-        }
-    )
+    redacted_key.update(_message_fingerprints(redacted_provider, redacted_suffix), redacted=True)
     redacted_key["provider_boundary"] = validate_provider_boundary(
         redacted_key["provider_boundary"]
     )
-    persisted = CacheKeyDescriptor(**{field: redacted_key[field] for field in _CACHE_KEY_FIELDS})
-    return payload, persisted
-
+    return payload, CacheKeyDescriptor(**redacted_key)
 
 def _publish_epoch_checkpoint(path: Path, content: str) -> None:
     try:
@@ -1157,14 +1132,8 @@ def write_epoch_checkpoint(
         else (messages if messages is not None else [])
     )
     raw_suffix = [] if continuation_suffix is None else continuation_suffix
-    validated_provider = [
-        context_message(message, f"provider_messages[{index}]")
-        for index, message in enumerate(raw_provider)
-    ]
-    validated_suffix = [
-        context_message(message, f"continuation_suffix[{index}]")
-        for index, message in enumerate(raw_suffix)
-    ]
+    validated_provider = _context_messages(raw_provider, "provider_messages")
+    validated_suffix = _context_messages(raw_suffix, "continuation_suffix")
     if not validated_provider or validated_provider[0]["role"] != "system":
         raise ContextForkError("checkpoint provider_messages must start with system")
     resolved_usage = {} if cumulative_usage is None else cumulative_usage
@@ -1195,17 +1164,16 @@ def write_epoch_checkpoint(
     child_ids = _validate_epoch_write_children(
         admitted_child_task_ids, [*validated_provider, *validated_suffix]
     )
-    cache_key = _build_cache_key_descriptor(
+    cache_key = CacheKeyDescriptor(
         provider=provider,
         model=model,
         cache_identity=cache_identity,
         protocol=protocol,
         reasoning_effort=reasoning_effort,
         tools_sha256=tools_sha256,
-        provider_messages=validated_provider,
-        continuation_suffix=validated_suffix,
         redacted=inherited_redacted,
-        boundary=boundary,
+        provider_boundary=boundary,
+        **_message_fingerprints(validated_provider, validated_suffix),
     )
     checkpoint = ContextCheckpoint(
         schema=CHECKPOINT_EPOCH_SCHEMA,
@@ -1215,8 +1183,8 @@ def write_epoch_checkpoint(
         turn=turn,
         created_at=created_at if created_at is not None else time.time(),
         cache_key=cache_key,
-        provider_messages=copy.deepcopy(validated_provider),
-        continuation_suffix=copy.deepcopy(validated_suffix),
+        provider_messages=validated_provider,
+        continuation_suffix=validated_suffix,
         admitted_child_task_ids=child_ids,
         checkpoint_ref="",
         code_changed=code_changed,
@@ -1299,36 +1267,11 @@ def _validate_epoch_messages(
         or any(not isinstance(child_id, str) or not child_id for child_id in admitted_raw)
     ):
         raise ContextForkError("checkpoint admitted_child_task_ids invalid")
-    provider_messages = [
-        context_message(message, f"provider_messages[{index}]")
-        for index, message in enumerate(provider_raw)
-    ]
-    continuation_suffix = [
-        context_message(message, f"continuation_suffix[{index}]")
-        for index, message in enumerate(suffix_raw)
-    ]
+    provider_messages = _context_messages(provider_raw, "provider_messages")
+    continuation_suffix = _context_messages(suffix_raw, "continuation_suffix")
     if provider_messages[0]["role"] != "system":
         raise ContextForkError("checkpoint provider_messages must start with system")
     return provider_messages, continuation_suffix, list(admitted_raw)
-
-
-def _validate_epoch_cache_key_hashes(
-    cache_key: Mapping[str, Any],
-    provider_messages: list[dict[str, Any]],
-    continuation_suffix: list[dict[str, Any]],
-) -> None:
-    messages = [*provider_messages, *continuation_suffix]
-    expected = {
-        "system_sha256": sha256_hex(str(provider_messages[0]["content"]).encode("utf-8")),
-        "prefix_sha256": messages_sha256(provider_messages),
-        "suffix_sha256": messages_sha256(continuation_suffix),
-        "full_sha256": messages_sha256(messages),
-        "message_count": len(provider_messages),
-        "prefix_bytes": prompt_prefix_bytes({"messages": provider_messages}),
-    }
-    for key, value in expected.items():
-        if cache_key.get(key) != value:
-            raise ContextForkError(f"checkpoint {key} mismatch")
 
 
 def _validate_epoch_cache_key_fields(
@@ -1382,7 +1325,9 @@ def _validate_epoch_cache_key(
     )
     if set(cache_key) != expected_keys:
         raise ContextForkError("checkpoint cache_key has an invalid key set")
-    _validate_epoch_cache_key_hashes(cache_key, provider_messages, continuation_suffix)
+    for key, value in _message_fingerprints(provider_messages, continuation_suffix).items():
+        if cache_key.get(key) != value:
+            raise ContextForkError(f"checkpoint {key} mismatch")
     try:
         return _validate_epoch_cache_key_fields(cache_key, schema)
     except (KeyError, TypeError) as exc:
@@ -1397,10 +1342,7 @@ def _validate_epoch_runtime_state(data: Mapping[str, Any]) -> tuple[dict[str, in
         if not _is_non_negative_int(data.get(key)):
             raise ContextForkError(f"checkpoint {key} invalid")
     usage = data.get("cumulative_usage")
-    if not isinstance(usage, dict) or any(
-        not isinstance(key, str) or not _is_non_negative_int(value)
-        for key, value in usage.items()
-    ):
+    if not isinstance(usage, dict) or not _valid_usage_counts(usage):
         raise ContextForkError("checkpoint cumulative_usage invalid")
     created_at = data.get("created_at")
     wall_deadline = data.get("wall_deadline")
@@ -1431,27 +1373,22 @@ def validate_epoch_checkpoint_data(
         joined, schema, provider_messages, continuation_suffix
     )
     usage, created_at, wall_deadline = _validate_epoch_runtime_state(joined)
-    return ContextCheckpoint(
-        schema=CHECKPOINT_EPOCH_SCHEMA,
-        task_id=joined["task_id"],
-        generation=generation,
-        epoch=epoch,
-        turn=turn,
-        created_at=created_at,
-        cache_key=cache_key_descriptor,
-        provider_messages=provider_messages,
-        continuation_suffix=continuation_suffix,
-        admitted_child_task_ids=admitted_child_task_ids,
-        checkpoint_ref=checkpoint_ref,
-        code_changed=joined["code_changed"],
-        verified_after_change=joined["verified_after_change"],
-        verification_failed=joined["verification_failed"],
-        no_progress_actions=joined["no_progress_actions"],
-        budget_new_tokens=joined["budget_new_tokens"],
-        previous_prompt_tokens=joined["previous_prompt_tokens"],
-        cumulative_usage=usage,
-        wall_deadline=wall_deadline,
-    )
+    # The header enforces the exact dataclass key set; normalize only fields
+    # whose validated representation differs from the persisted JSON.
+    return ContextCheckpoint(**{
+        **joined,
+        "schema": CHECKPOINT_EPOCH_SCHEMA,
+        "generation": generation,
+        "epoch": epoch,
+        "turn": turn,
+        "created_at": created_at,
+        "cache_key": cache_key_descriptor,
+        "provider_messages": provider_messages,
+        "continuation_suffix": continuation_suffix,
+        "admitted_child_task_ids": admitted_child_task_ids,
+        "cumulative_usage": usage,
+        "wall_deadline": wall_deadline,
+    })
 
 
 def _read_checkpoint_json(root: Path, checkpoint_ref: str) -> Any:
@@ -1529,9 +1466,8 @@ def _validate_turn_budget_window(budget_window: Any) -> dict[str, Any]:
     }:
         raise ContextForkError("checkpoint budget_window invalid")
     try:
-        descriptor = budget_window_descriptor(
-            {key: budget_window[key] for key in ("id", "turn_limit")},
-            "checkpoint",
+        budget_window_descriptor(
+            {key: budget_window[key] for key in ("id", "turn_limit")}, "checkpoint"
         )
     except ValueError as exc:
         raise ContextForkError(str(exc)) from exc
@@ -1545,12 +1481,7 @@ def _validate_turn_budget_window(budget_window: Any) -> dict[str, Any]:
         or any(not isinstance(value, str) or not value for value in usage_source)
     ):
         raise ContextForkError("checkpoint budget_window usage_source invalid")
-    return {
-        **descriptor,
-        "new_tokens": budget_window["new_tokens"],
-        "previous_prompt_tokens": budget_window["previous_prompt_tokens"],
-        "usage_source": usage_source,
-    }
+    return dict(budget_window)
 
 
 def _validate_turn_header(data: Any, config: Any, ref_turn: int) -> tuple[bool, str | None]:
@@ -1596,15 +1527,9 @@ def _validate_turn_body(
         transcript_cap += MAX_TOOL_CALLS_PER_BATCH + 3
     if not isinstance(raw_transcript, list) or len(raw_transcript) > transcript_cap:
         raise ContextForkError("checkpoint transcript invalid")
-    transcript = [
-        context_message(message, f"transcript[{index}]")
-        for index, message in enumerate(raw_transcript)
-    ]
+    transcript = _context_messages(raw_transcript, "transcript")
     usage = data.get("usage")
-    if not isinstance(usage, dict) or any(
-        not isinstance(key, str) or not _is_non_negative_int(value)
-        for key, value in usage.items()
-    ):
+    if not isinstance(usage, dict) or not _valid_usage_counts(usage):
         raise ContextForkError("checkpoint usage invalid")
     commits = data.get("commits_so_far")
     if not isinstance(commits, list) or not all(isinstance(commit, str) for commit in commits):

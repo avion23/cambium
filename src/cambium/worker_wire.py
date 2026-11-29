@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -550,14 +550,33 @@ def _finalize_noop_worktree(
     outcome.update(
         status="succeeded",
         failure_reason=None,
-        commits=[],
-        files_changed=[],
-        diff="",
-        diff_truncated=False,
         summary=(loop_outcome.get("summary") or f"completed {config.task_id}")[:MAX_SUMMARY_CHARS],
     )
     if terminal_checkpoint is not None:
         outcome["_context_checkpoint"] = terminal_checkpoint
+    return outcome
+
+
+def loop_result_envelope(
+    loop_outcome: dict[str, Any], *, status: str, failure_reason: str | None,
+    requires_commit: bool,
+) -> dict[str, Any]:
+    outcome: dict[str, Any] = {
+        "status": status,
+        "failure_reason": failure_reason,
+        "requires_commit": requires_commit,
+        "commits": [],
+        "files_changed": [],
+        "diff": "",
+        "diff_truncated": False,
+        "summary": loop_outcome.get("summary", "")[:MAX_SUMMARY_CHARS],
+    }
+    response = loop_outcome.get("response")
+    if isinstance(response, str) and response:
+        outcome["response"] = response
+    terminal_action = loop_outcome.get("terminal_action")
+    if isinstance(terminal_action, dict):
+        outcome["terminal_action"] = dict(terminal_action)
     return outcome
 
 
@@ -575,25 +594,12 @@ def finalize_worktree(
     """Stage the agent's changed files (excluding ``.cambium/``) and make at
     most ONE fenced worker-owned commit with generation + identity trailers.
     """
-    outcome: dict[str, Any] = {
-        "status": "failed",
-        "failure_reason": None,
-        "requires_commit": config.requires_commit,
-        "commits": [],
-        "files_changed": [],
-        "diff": "",
-        "diff_truncated": False,
-        "summary": loop_outcome.get("summary", "")[:MAX_SUMMARY_CHARS],
-    }
-    response = loop_outcome.get("response")
-    if isinstance(response, str) and response:
-        outcome["response"] = response
+    outcome = loop_result_envelope(
+        loop_outcome, status="failed", failure_reason=None, requires_commit=config.requires_commit
+    )
     provider_metadata = cumulative_provider_metadata(loop_outcome)
     if provider_metadata is not None:
         outcome["provider_metadata"] = provider_metadata
-    terminal_action = loop_outcome.get("terminal_action")
-    if isinstance(terminal_action, dict):
-        outcome["terminal_action"] = dict(terminal_action)
 
     def _write_terminal_epoch() -> ContextCheckpoint | None:
         terminal_epoch = loop_outcome.get("_terminal_epoch")
@@ -855,12 +861,7 @@ async def run_task(
                 await hb
             except asyncio.CancelledError:
                 pass
-    if cancellation_requested and outcome.get("status") in {
-        TaskStatus.SUCCEEDED.value,
-        TaskStatus.SUSPENDED.value,
-    }:
-        outcome["status"] = TaskStatus.CANCELLED.value
-        outcome["failure_reason"] = "task cancelled before terminal result"
+    cancel_terminal_if_requested(outcome, cancellation_requested)
     outcome["request_id"] = run_rid
     outcome["task_id"] = task_id
     outcome["generation"] = generation
@@ -868,12 +869,7 @@ async def run_task(
     outcome["started_at"] = started_at
     outcome["ended_at"] = time.time()
     await _emit_proposed_children(writer, run, task_id)
-    if _external_stop_requested(stop) and outcome.get("status") in {
-        TaskStatus.SUCCEEDED.value,
-        TaskStatus.SUSPENDED.value,
-    }:
-        outcome["status"] = TaskStatus.CANCELLED.value
-        outcome["failure_reason"] = "task cancelled before terminal result"
+    cancel_terminal_if_requested(outcome, _external_stop_requested(stop))
     return outcome
 
 
@@ -1006,6 +1002,14 @@ async def _emit_response_chunks(writer: asyncio.StreamWriter, outcome: dict[str,
     outcome["response_bytes"] = response_bytes
 
 
+def cancel_terminal_if_requested(outcome: dict[str, Any], requested: bool) -> None:
+    if requested and outcome.get("status") in {
+        TaskStatus.SUCCEEDED.value, TaskStatus.SUSPENDED.value,
+    }:
+        outcome["status"] = TaskStatus.CANCELLED.value
+        outcome["failure_reason"] = "task cancelled before terminal result"
+
+
 async def emit_terminal_outcome(
     writer: asyncio.StreamWriter,
     outcome: dict[str, Any],
@@ -1014,16 +1018,7 @@ async def emit_terminal_outcome(
 ) -> None:
     """Chunk a terminal response, then emit its bounded result envelope."""
 
-    def _cancel_terminal_if_requested() -> None:
-        if (
-            stop is not None
-            and _external_stop_requested(stop)
-            and outcome.get("status") in {TaskStatus.SUCCEEDED.value, TaskStatus.SUSPENDED.value}
-        ):
-            outcome["status"] = TaskStatus.CANCELLED.value
-            outcome["failure_reason"] = "task cancelled before terminal result"
-
-    _cancel_terminal_if_requested()
+    cancel_terminal_if_requested(outcome, stop is not None and _external_stop_requested(stop))
     try:
         await _emit_response_chunks(writer, outcome)
     except (TypeError, ValueError) as exc:
@@ -1035,7 +1030,7 @@ async def emit_terminal_outcome(
         outcome.pop("response_bytes", None)
         outcome["status"] = TaskStatus.FAILED.value
         outcome["failure_reason"] = f"response chunking failed: {exc}"
-    _cancel_terminal_if_requested()
+    cancel_terminal_if_requested(outcome, stop is not None and _external_stop_requested(stop))
     await _emit_result_envelope(writer, outcome)
 
 
@@ -1066,37 +1061,16 @@ async def _await_on_shutdown(
     }
 
 
-async def _send_ok(
-    writer: asyncio.StreamWriter,
-    msg: dict[str, Any],
-    task_id: str,
-    generation: int,
+async def _send_ack(
+    writer: asyncio.StreamWriter, msg: dict[str, Any], session: _WireSession, kind: str = "ok"
 ) -> None:
     await send(
         writer,
         {
-            "type": "ok",
+            "type": kind,
             "request_id": msg.get("request_id") if isinstance(msg, dict) else None,
-            "task_id": task_id,
-            "generation": generation,
-            "monotonic_ms": _monotonic_ms(),
-        },
-    )
-
-
-async def _send_pong(
-    writer: asyncio.StreamWriter,
-    msg: dict[str, Any],
-    task_id: str,
-    generation: int,
-) -> None:
-    await send(
-        writer,
-        {
-            "type": "pong",
-            "request_id": msg.get("request_id"),
-            "task_id": task_id,
-            "generation": generation,
+            "task_id": session.init_config.task_id,
+            "generation": session.init_config.generation,
             "monotonic_ms": _monotonic_ms(),
         },
     )
@@ -1116,15 +1090,8 @@ async def _fatal(writer: asyncio.StreamWriter, msg: Any, message: str) -> int:
             "recoverable": False,
         },
     )
-    await send(
-        writer,
-        {
-            "type": "exit_message",
-            "task_id": context.get("task_id"),
-            "generation": context.get("generation"),
-            "reason": "fatal",
-            "monotonic_ms": _monotonic_ms(),
-        },
+    await _send_exit(
+        writer, task_id=context.get("task_id"), generation=context.get("generation"), reason="fatal"
     )
     return 1
 
@@ -1132,12 +1099,7 @@ async def _fatal(writer: asyncio.StreamWriter, msg: Any, message: str) -> int:
 @dataclass
 class _WireSession:
     first: dict[str, Any]
-    init_rid: str
-    task_id: str
-    generation: int
-    init_fanout_config: Any
     init_config: AgentConfig
-    worker_reuse: bool
     current: asyncio.Task[dict[str, Any]] | None = None
     current_request_id: str | None = None
     lifecycle_ack_waiters: dict[tuple[str, str], asyncio.Future[dict[str, Any]]] = field(
@@ -1146,30 +1108,23 @@ class _WireSession:
     stop: CancellationEvent = field(default_factory=CancellationEvent)
 
 
-async def _send_ready(
-    writer: asyncio.StreamWriter,
-    *,
-    request_id: str,
-    task_id: str,
-    generation: int,
-    proto: Any,
-) -> None:
+async def _send_ready(writer: asyncio.StreamWriter, session: _WireSession) -> None:
     await send(
         writer,
         {
             "type": "ready",
-            "request_id": request_id,
-            "task_id": task_id,
+            "request_id": session.first["request_id"],
+            "task_id": session.init_config.task_id,
             "pid": os.getpid(),
-            "generation": generation,
-            "proto": proto,
+            "generation": session.init_config.generation,
+            "proto": session.first.get("proto", PROTO),
             "monotonic_ms": _monotonic_ms(),
         },
     )
 
 
 async def _send_exit(
-    writer: asyncio.StreamWriter, *, task_id: str, generation: int, reason: str
+    writer: asyncio.StreamWriter, *, task_id: Any, generation: Any, reason: str
 ) -> None:
     await send(
         writer,
@@ -1198,8 +1153,8 @@ async def _resolve_tool_lifecycle_ack(
     if (
         (require_running and session.current is None)
         or waiter is None
-        or msg.get("task_id") != session.task_id
-        or msg.get("generation") != session.generation
+        or msg.get("task_id") != session.init_config.task_id
+        or msg.get("generation") != session.init_config.generation
     ):
         return await _fatal(writer, msg, "unknown or stale tool lifecycle acknowledgement")
     if not waiter.done():
@@ -1245,7 +1200,7 @@ async def _handle_completed_task(
     except Exception as exc:
         return await _fatal(writer, {}, f"task crashed: {exc}")
     if ready_control is not None and ready_control.get("type") in {"cancel", "shutdown"}:
-        await _send_ok(writer, ready_control, session.task_id, session.generation)
+        await _send_ack(writer, ready_control, session)
     await emit_terminal_outcome(writer, outcome, stop=session.stop)
     if ready_control is not None and ready_control.get("type") == "shutdown":
         await _send_exit(
@@ -1255,7 +1210,7 @@ async def _handle_completed_task(
             reason="shutdown",
         )
         return 0
-    if not session.worker_reuse:
+    if not session.first.get("worker_reuse"):
         await _send_exit(
             writer,
             task_id=outcome["task_id"],
@@ -1276,47 +1231,39 @@ async def _handle_completed_task(
     return None
 
 
+def _parse_wire_init(msg: dict[str, Any]) -> AgentConfig:
+    generation = msg.get("generation", 1)
+    if isinstance(generation, bool) or not isinstance(generation, int) or generation <= 0:
+        raise ValueError("init generation must be a positive integer")
+    try:
+        return AgentConfig.from_init(msg)
+    except ValueError as exc:
+        raise ValueError(f"invalid init config: {exc}") from exc
+
+
 async def _handle_rebind_init(
     writer: asyncio.StreamWriter, msg: dict[str, Any], session: _WireSession
 ) -> int | None:
-    if not session.worker_reuse:
+    if not session.first.get("worker_reuse"):
         return await _fatal(writer, msg, "init after init (reuse not enabled)")
     if session.current is not None:
         return await _fatal(writer, msg, "init while a task is already running")
     if "request_id" not in msg:
         return await _fatal(writer, msg, "init without a request_id")
-    new_generation = msg.get("generation", 1)
-    if (
-        isinstance(new_generation, bool)
-        or not isinstance(new_generation, int)
-        or new_generation <= 0
-    ):
-        return await _fatal(writer, msg, "init generation must be a positive integer")
     try:
-        new_config = AgentConfig.from_init(msg)
+        new_config = _parse_wire_init(msg)
     except ValueError as exc:
-        return await _fatal(writer, msg, f"invalid init config: {exc}")
+        return await _fatal(writer, msg, str(exc))
     if new_config.worktree is not None:
         try:
             os.chdir(new_config.worktree)
         except OSError as exc:
             return await _fatal(writer, msg, f"worktree chdir failed: {exc}")
     session.first = msg
-    session.init_rid = msg["request_id"]
-    session.task_id = msg.get("task_id", "unknown")
-    session.generation = new_generation
-    session.init_fanout_config = msg.get("fanout_config")
     session.init_config = new_config
-    session.worker_reuse = bool(msg.get("worker_reuse"))
     session.stop = CancellationEvent()
     session.lifecycle_ack_waiters = {}
-    await _send_ready(
-        writer,
-        request_id=session.init_rid,
-        task_id=session.task_id,
-        generation=session.generation,
-        proto=msg.get("proto", PROTO),
-    )
+    await _send_ready(writer, session)
     return None
 
 
@@ -1325,7 +1272,7 @@ RunTask = Callable[
         asyncio.StreamWriter, dict[str, Any], str, int, threading.Event, AgentConfig,
         dict[tuple[str, str], asyncio.Future[dict[str, Any]]] | None,
     ],
-    Awaitable[dict[str, Any]],
+    Coroutine[Any, Any, dict[str, Any]],
 ]
 
 
@@ -1337,20 +1284,20 @@ async def _handle_run_task_message(
         return await _fatal(writer, msg, "run_task while a task is already running")
     if "request_id" not in msg:
         return await _fatal(writer, msg, "run_task without a request_id")
-    if msg.get("generation", session.generation) != session.generation:
+    if msg.get("generation", session.init_config.generation) != session.init_config.generation:
         return await _fatal(writer, msg, "run_task generation does not match init")
-    task_run = {**msg, "generation": session.generation}
+    task_run = {**msg, "generation": session.init_config.generation}
     session.stop = CancellationEvent()
-    if session.init_fanout_config is not None:
-        task_run["fanout_config"] = session.init_fanout_config
+    if session.first.get("fanout_config") is not None:
+        task_run["fanout_config"] = session.first.get("fanout_config")
     task_config = merge_task_config(session.init_config, session.first, task_run)
     session.current_request_id = msg["request_id"]
     session.current = asyncio.create_task(
         run_task_fn(
             writer,
             task_run,
-            session.task_id,
-            session.generation,
+            session.init_config.task_id,
+            session.init_config.generation,
             session.stop,
             task_config,
             session.lifecycle_ack_waiters,
@@ -1369,11 +1316,8 @@ async def _handle_wire_message(
         return await _handle_rebind_init(writer, msg, session)
     if mtype == "run_task":
         return await _handle_run_task_message(writer, msg, session, run_task_fn)
-    if mtype == "check_health":
-        await _send_ok(writer, msg, session.task_id, session.generation)
-        return None
-    if mtype == "ping":
-        await _send_pong(writer, msg, session.task_id, session.generation)
+    if mtype in {"check_health", "ping"}:
+        await _send_ack(writer, msg, session, "pong" if mtype == "ping" else "ok")
         return None
     if mtype == "steer":
         payload = msg.get("payload") or {}
@@ -1385,11 +1329,11 @@ async def _handle_wire_message(
         return None
     if mtype == "cancel":
         logger.info("cancel: aborting current task")
-        await _send_ok(writer, msg, session.task_id, session.generation)
+        await _send_ack(writer, msg, session)
         session.stop.request_cancel()
         return None
     if mtype == "shutdown":
-        await _send_ok(writer, msg, session.task_id, session.generation)
+        await _send_ack(writer, msg, session)
         if session.current is not None:
             session.stop.request_cancel()
             task = session.current
@@ -1397,11 +1341,12 @@ async def _handle_wire_message(
             request_id = session.current_request_id
             session.current_request_id = None
             outcome = await _await_on_shutdown(
-                task, session.task_id, session.generation, request_id
+                task, session.init_config.task_id, session.init_config.generation, request_id
             )
             await emit_terminal_outcome(writer, outcome, stop=session.stop)
         await _send_exit(
-            writer, task_id=session.task_id, generation=session.generation, reason="shutdown"
+            writer, task_id=session.init_config.task_id,
+            generation=session.init_config.generation, reason="shutdown"
         )
         return 0
     return await _fatal(writer, msg, f"unknown message type {mtype!r}")
@@ -1420,29 +1365,12 @@ async def _open_wire_session(
         return None, 1
     if not isinstance(first, dict) or first.get("type") != "init" or "request_id" not in first:
         return None, await _fatal(writer, first, "expected init as the first message")
-    generation = first.get("generation", 1)
-    if isinstance(generation, bool) or not isinstance(generation, int) or generation <= 0:
-        return None, await _fatal(writer, first, "init generation must be a positive integer")
     try:
-        init_config = AgentConfig.from_init(first)
+        init_config = _parse_wire_init(first)
     except ValueError as exc:
-        return None, await _fatal(writer, first, f"invalid init config: {exc}")
-    session = _WireSession(
-        first=first,
-        init_rid=first["request_id"],
-        task_id=first.get("task_id", "unknown"),
-        generation=generation,
-        init_fanout_config=first.get("fanout_config"),
-        init_config=init_config,
-        worker_reuse=bool(first.get("worker_reuse")),
-    )
-    await _send_ready(
-        writer,
-        request_id=session.init_rid,
-        task_id=session.task_id,
-        generation=session.generation,
-        proto=first.get("proto", PROTO),
-    )
+        return None, await _fatal(writer, first, str(exc))
+    session = _WireSession(first=first, init_config=init_config)
+    await _send_ready(writer, session)
     return session, 0
 
 
@@ -1486,7 +1414,8 @@ async def run_wire(
                 except BaseException:
                     pass
             await _send_exit(
-                writer, task_id=session.task_id, generation=session.generation, reason="idle"
+                writer, task_id=session.init_config.task_id,
+                generation=session.init_config.generation, reason="idle"
             )
             return 0
         except MessageTooLong:
@@ -1495,10 +1424,11 @@ async def run_wire(
             return await _fatal(writer, {}, f"wire read failed: {exc}")
 
         if msg is None:
-            if session.worker_reuse and session.current is None:
+            if session.first.get("worker_reuse") and session.current is None:
                 return 0
             await _send_exit(
-                writer, task_id=session.task_id, generation=session.generation, reason="crash"
+                writer, task_id=session.init_config.task_id,
+                generation=session.init_config.generation, reason="crash"
             )
             return 1
 

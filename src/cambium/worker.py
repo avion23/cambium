@@ -118,7 +118,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from itertools import count
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from cambium.checkpoints import (
     MAX_CONTEXT_MESSAGES,
@@ -299,11 +299,13 @@ from cambium.worker_context import (
 )
 from cambium.worker_wire import (
     await_tool_lifecycle_ack,
+    cancel_terminal_if_requested,
     emit_child_proposal,
     emit_terminal_outcome,
     emit_tool_event,
     finalize_worktree,
     finish_tool_lifecycle,
+    loop_result_envelope,
     open_stdio,
     run_task,
     run_tool_with_lifecycle,
@@ -332,19 +334,12 @@ _emit_terminal_outcome = emit_terminal_outcome
 
 
 def _loop_failure_outcome(loop_outcome: dict[str, Any]) -> dict[str, Any]:
-    outcome = {
-        "status": loop_outcome.get("status", "failed"),
-        "failure_reason": loop_outcome.get("failure_reason"),
-        "requires_commit": bool(loop_outcome.get("requires_commit", False)),
-        "commits": [],
-        "files_changed": [],
-        "diff": "",
-        "diff_truncated": False,
-        "summary": loop_outcome.get("summary", "")[:MAX_SUMMARY_CHARS],
-    }
-    response = loop_outcome.get("response")
-    if isinstance(response, str) and response:
-        outcome["response"] = response
+    outcome = loop_result_envelope(
+        loop_outcome,
+        status=loop_outcome.get("status", "failed"),
+        failure_reason=loop_outcome.get("failure_reason"),
+        requires_commit=bool(loop_outcome.get("requires_commit", False)),
+    )
     if outcome["status"] == TaskStatus.SUSPENDED.value:
         outcome["epoch"] = loop_outcome.get("epoch")
         outcome["checkpoint_ref"] = loop_outcome.get("checkpoint_ref")
@@ -355,9 +350,6 @@ def _loop_failure_outcome(loop_outcome: dict[str, Any]) -> dict[str, Any]:
             "wall_clock",
         }:
             outcome["suspension_reason"] = loop_outcome["suspension_reason"]
-    terminal_action = loop_outcome.get("terminal_action")
-    if isinstance(terminal_action, dict):
-        outcome["terminal_action"] = dict(terminal_action)
     return outcome
 
 
@@ -621,15 +613,22 @@ class _AgentLoopRunner:
 
     async def _pause_or_fail_budget(
         self,
-        reason: str,
-        *,
-        completed_turn: int,
+        reason: Literal["token_budget", "wall_clock"],
         fallback_turn: int,
-        fallback_message: str,
+        *,
+        completed_turn: int | None = None,
+        fallback_message: str | None = None,
     ) -> dict[str, Any]:
-        paused = await self._suspended_budget_checkpoint(reason, completed_turn)
+        paused = await self._suspended_budget_checkpoint(
+            reason, fallback_turn if completed_turn is None else completed_turn
+        )
         if paused is not None:
             return paused
+        if fallback_message is None:
+            fallback_message = {
+                "token_budget": "token budget exhausted without a resumable checkpoint",
+                "wall_clock": "wall admission deadline exceeded without a resumable checkpoint",
+            }[reason]
         return self._result("failed", fallback_message, fallback_turn)
 
     async def _restore_turn_context(self) -> None:
@@ -748,6 +747,12 @@ class _AgentLoopRunner:
         source = checkpoint_budget_window["usage_source"]
         self.state.previous_usage_source = tuple(source) if source is not None else None
 
+    def _load_progress(self, messages: list[dict[str, Any]], no_progress_actions: int) -> None:
+        self.progress_detector.restore(messages)
+        self.no_progress_actions = no_progress_actions
+        self.progress_detector.no_progress_actions = no_progress_actions
+        self.outcome["no_progress_actions"] = no_progress_actions
+
     def _restore_from_turn_checkpoint(
         self, resume: dict[str, Any], standalone_resume: bool
     ) -> dict[str, Any] | None:
@@ -765,10 +770,7 @@ class _AgentLoopRunner:
             self.had_successful_tool_call = self.code_changed or _transcript_has_completed_work(
                 self.state.transcript
             )
-            self.progress_detector.restore(self.state.transcript)
-            self.no_progress_actions = turn_checkpoint["no_progress_actions"]
-            self.progress_detector.no_progress_actions = self.no_progress_actions
-            self.outcome["no_progress_actions"] = self.no_progress_actions
+            self._load_progress(self.state.transcript, turn_checkpoint["no_progress_actions"])
             self.first_turn = turn_checkpoint["turn"] + 1
             self.last_turn_checkpoint = turn_checkpoint["turn"]
             self.turn_checkpoint_resumed = True
@@ -853,10 +855,7 @@ class _AgentLoopRunner:
         self.verification_failed = (
             False if workspace_changed else resume_checkpoint.verification_failed
         )
-        self.no_progress_actions = resume_checkpoint.no_progress_actions
-        self.outcome["no_progress_actions"] = self.no_progress_actions
-        self.progress_detector.restore(resume_checkpoint.full_messages)
-        self.progress_detector.no_progress_actions = self.no_progress_actions
+        self._load_progress(resume_checkpoint.full_messages, resume_checkpoint.no_progress_actions)
         self._restore_epoch_budget_accounting(resume_checkpoint, standalone_resume)
         self.first_turn = resume_checkpoint.turn + 1
         self.state.epoch_count = resume_checkpoint.epoch
@@ -962,10 +961,6 @@ class _AgentLoopRunner:
         if self.config.context_fork is None or required_context_mode not in {None, "trunk"}:
             return None
         fork_messages, fork_skip = resolve_fork_prefix(self.config, self.tools, self.model)
-        if required_context_mode == "trunk" and fork_skip is not None:
-            return self._result(
-                "failed", f"required context_mode=trunk unavailable: {fork_skip}", 0
-            )
         if fork_messages is not None:
             try:
                 fork_checkpoint = load_epoch_checkpoint(
@@ -1043,12 +1038,12 @@ class _AgentLoopRunner:
             )
         except ContextForkError as exc:
             return self._result("failed", f"context_resume_failed: {exc}", 0)
-        if resume is not None and resume_kind == "turn":
-            early = self._restore_from_turn_checkpoint(resume, standalone_resume)
-            if early is not None:
-                return early
-        elif resume is not None:
-            early = self._restore_from_epoch_checkpoint(resume, standalone_resume)
+        if resume is not None:
+            restore = (
+                self._restore_from_turn_checkpoint if resume_kind == "turn"
+                else self._restore_from_epoch_checkpoint
+            )
+            early = restore(resume, standalone_resume)
             if early is not None:
                 return early
 
@@ -1117,10 +1112,7 @@ class _AgentLoopRunner:
             return self._result("cancelled", None, turn - 1)
         if self.config.max_tokens > 0 and self.state.budget_new_tokens >= self.config.max_tokens:
             return await self._pause_or_fail_budget(
-                "token_budget",
-                completed_turn=self.last_turn_checkpoint or turn - 1,
-                fallback_turn=turn - 1,
-                fallback_message="token budget exhausted without a resumable checkpoint",
+                "token_budget", turn - 1, completed_turn=self.last_turn_checkpoint or turn - 1
             )
         if time.monotonic() >= self.wall_deadline:
             return self._result(
@@ -1132,9 +1124,7 @@ class _AgentLoopRunner:
             )
         if time.monotonic() >= self.admission_deadline:
             return await self._pause_or_fail_budget(
-                "wall_clock",
-                completed_turn=self.last_turn_checkpoint or turn - 1,
-                fallback_turn=turn - 1,
+                "wall_clock", turn - 1, completed_turn=self.last_turn_checkpoint or turn - 1,
                 fallback_message=phase_failure(
                     "wall admission deadline exceeded", final_synthesis=self.final_synthesis_call
                 ),
@@ -1174,12 +1164,7 @@ class _AgentLoopRunner:
                 )
             if isinstance(compaction_failure, WallPause):
                 return await self._pause_or_fail_budget(
-                    "wall_clock",
-                    completed_turn=self.last_turn_checkpoint or turn - 1,
-                    fallback_turn=turn - 1,
-                    fallback_message=(
-                        "wall admission deadline exceeded without a resumable checkpoint"
-                    ),
+                    "wall_clock", turn - 1, completed_turn=self.last_turn_checkpoint or turn - 1
                 )
             if compaction_failure is not None:
                 return self._result(
@@ -1192,10 +1177,7 @@ class _AgentLoopRunner:
                 )
         if self.config.max_tokens > 0 and self.state.budget_new_tokens >= self.config.max_tokens:
             return await self._pause_or_fail_budget(
-                "token_budget",
-                completed_turn=self.last_turn_checkpoint or turn - 1,
-                fallback_turn=turn - 1,
-                fallback_message="token budget exhausted without a resumable checkpoint",
+                "token_budget", turn - 1, completed_turn=self.last_turn_checkpoint or turn - 1
             )
         if self.state.finalized and not any(
             message.get("content") == FINAL_SYNTHESIS_DIRECTIVE
@@ -1209,6 +1191,20 @@ class _AgentLoopRunner:
                 self.config,
             )
         return None
+
+    def _state_message(self, turn: int, situation_frame: str | None = None) -> dict[str, Any]:
+        return context_state_message(
+            code_changed=self.code_changed,
+            verified_after_change=self.verified_after_change,
+            verification_failed=self.verification_failed,
+            no_progress_actions=self.no_progress_actions,
+            budget_new_tokens=self.state.budget_new_tokens,
+            previous_prompt_tokens=self.state.previous_prompt_tokens,
+            turn=turn,
+            context_epoch=self.state.epoch_count,
+            max_tokens=self.config.max_tokens,
+            situation_frame=situation_frame,
+        )
 
     def _build_turn_prompt(
         self, turn: int
@@ -1245,18 +1241,7 @@ class _AgentLoopRunner:
         )
         situation_frame = situation_message(situation_state)["content"]
         situation_provenance = situation_frame_provenance(situation_state, situation_frame)
-        state_message = context_state_message(
-            code_changed=self.code_changed,
-            verified_after_change=self.verified_after_change,
-            verification_failed=self.verification_failed,
-            no_progress_actions=self.no_progress_actions,
-            budget_new_tokens=self.state.budget_new_tokens,
-            previous_prompt_tokens=self.state.previous_prompt_tokens,
-            turn=turn,
-            context_epoch=self.state.epoch_count,
-            max_tokens=self.config.max_tokens,
-            situation_frame=situation_frame,
-        )
+        state_message = self._state_message(turn, situation_frame)
         prompt["messages"].append(state_message)
         # Keep everything already sent until the raw range is folded.
         # Removing the old frame breaks Codex growing-prefix caching even
@@ -1340,9 +1325,7 @@ class _AgentLoopRunner:
             )
         if time.monotonic() >= self.admission_deadline:
             return await self._pause_or_fail_budget(
-                "wall_clock",
-                completed_turn=self.last_turn_checkpoint or turn - 1,
-                fallback_turn=turn - 1,
+                "wall_clock", turn - 1, completed_turn=self.last_turn_checkpoint or turn - 1,
                 fallback_message=phase_failure(
                     "wall admission deadline exceeded without a resumable checkpoint",
                     final_synthesis=self.final_synthesis_call,
@@ -1376,12 +1359,7 @@ class _AgentLoopRunner:
             )
         if time.monotonic() >= self.admission_deadline:
             paused = await self._pause_or_fail_budget(
-                "wall_clock",
-                completed_turn=self.last_turn_checkpoint or turn - 1,
-                fallback_turn=turn - 1,
-                fallback_message=(
-                    "wall admission deadline exceeded without a resumable checkpoint"
-                ),
+                "wall_clock", turn - 1, completed_turn=self.last_turn_checkpoint or turn - 1
             )
             return None, [], paused
         provider_errors: list[ProviderError] = []
@@ -1605,12 +1583,7 @@ class _AgentLoopRunner:
                 turn,
             )
         if self.config.max_tokens > 0 and self.state.budget_new_tokens >= self.config.max_tokens:
-            return await self._pause_or_fail_budget(
-                "token_budget",
-                completed_turn=turn,
-                fallback_turn=turn,
-                fallback_message="token budget exhausted without a resumable checkpoint",
-            )
+            return await self._pause_or_fail_budget("token_budget", turn)
         return None
 
     async def _handle_finish_action(
@@ -1975,17 +1948,10 @@ class _AgentLoopRunner:
                 ({"name": name, "arguments": arguments}, tool_result.ok, result_content)
             )
             batch_messages.append({"role": "user", "content": observation_content})
-        if batch_cancelled:
+        if batch_cancelled or batch_deadline_exceeded:
+            reason = "batch cancelled" if batch_cancelled else "task hard wall deadline exceeded"
             batch_messages.extend(
-                {"role": "user", "content": "not executed: batch cancelled"}
-                for _tool_call in tool_calls[len(batch_results) :]
-            )
-        elif batch_deadline_exceeded:
-            batch_messages.extend(
-                {
-                    "role": "user",
-                    "content": "not executed: task hard wall deadline exceeded",
-                }
+                {"role": "user", "content": f"not executed: {reason}"}
                 for _tool_call in tool_calls[len(batch_results) :]
             )
         self.continuation_suffix = [
@@ -2022,21 +1988,9 @@ class _AgentLoopRunner:
                 turn,
             )
         if self.config.max_tokens > 0 and self.state.budget_new_tokens >= self.config.max_tokens:
-            return await self._pause_or_fail_budget(
-                "token_budget",
-                completed_turn=turn,
-                fallback_turn=turn,
-                fallback_message="token budget exhausted without a resumable checkpoint",
-            )
+            return await self._pause_or_fail_budget("token_budget", turn)
         if time.monotonic() >= self.admission_deadline:
-            return await self._pause_or_fail_budget(
-                "wall_clock",
-                completed_turn=turn,
-                fallback_turn=turn,
-                fallback_message=(
-                    "wall admission deadline exceeded without a resumable checkpoint"
-                ),
-            )
+            return await self._pause_or_fail_budget("wall_clock", turn)
         return None
 
     async def _emit_batch_events_and_checkpoint(
@@ -2085,21 +2039,9 @@ class _AgentLoopRunner:
         pre_fold_checkpoint = self.state.current_epoch_checkpoint
         folded, compaction_failure = await self._bound_context(turn, force=True)
         if self.config.max_tokens > 0 and self.state.budget_new_tokens >= self.config.max_tokens:
-            return None, await self._pause_or_fail_budget(
-                "token_budget",
-                completed_turn=turn,
-                fallback_turn=turn,
-                fallback_message="token budget exhausted without a resumable checkpoint",
-            )
+            return None, await self._pause_or_fail_budget("token_budget", turn)
         if isinstance(compaction_failure, WallPause):
-            return None, await self._pause_or_fail_budget(
-                "wall_clock",
-                completed_turn=turn,
-                fallback_turn=turn,
-                fallback_message=(
-                    "wall admission deadline exceeded without a resumable checkpoint"
-                ),
-            )
+            return None, await self._pause_or_fail_budget("wall_clock", turn)
         if compaction_failure is not None:
             return None, self._result("failed", f"compaction_failed: {compaction_failure}", turn)
         batch_checkpoint = self.state.current_epoch_checkpoint
@@ -2148,17 +2090,7 @@ class _AgentLoopRunner:
             if self.state.base_messages is None:
                 self.continuation_suffix = [
                     *self.continuation_suffix,
-                    context_state_message(
-                        code_changed=self.code_changed,
-                        verified_after_change=self.verified_after_change,
-                        verification_failed=self.verification_failed,
-                        no_progress_actions=self.no_progress_actions,
-                        budget_new_tokens=self.state.budget_new_tokens,
-                        previous_prompt_tokens=self.state.previous_prompt_tokens,
-                        turn=turn,
-                        context_epoch=self.state.epoch_count,
-                        max_tokens=self.config.max_tokens,
-                    ),
+                    self._state_message(turn),
                 ]
             batch_checkpoint = await asyncio.to_thread(
                 write_epoch_checkpoint,
@@ -2301,6 +2233,7 @@ class _AgentLoopRunner:
         )
         if early is not None:
             return early
+        assert result is not None
         early = await self._record_provider_response(
             turn, result, provider_errors, sent_prompt, situation_provenance, post_call_messages
         )
@@ -2550,12 +2483,7 @@ async def _publish_finalized_outcome(
         await emit_context_checkpoint(
             writer, config, terminal_checkpoint, request_id=run.get("request_id")
         )
-    if stop.is_set() and outcome.get("status") in {
-        TaskStatus.SUCCEEDED.value,
-        TaskStatus.SUSPENDED.value,
-    }:
-        outcome["status"] = TaskStatus.CANCELLED.value
-        outcome["failure_reason"] = "task cancelled before terminal result"
+    cancel_terminal_if_requested(outcome, stop.is_set())
     return outcome
 
 
