@@ -32,11 +32,11 @@ import re
 import stat
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypedDict, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
 from .auth import effective_home, validate_derived_env_name, validate_provider_id
@@ -45,7 +45,6 @@ from .provider_scheduler import BillingMode, CacheCapability, QuotaWindowSpec
 
 if TYPE_CHECKING:
     from .diffundo import ProviderConfig, ProviderTier
-
 
 logger = logging.getLogger(__name__)
 
@@ -59,75 +58,29 @@ class AuthMode(Enum):
 
 
 class Protocol(Enum):
-    """Wire protocol spoken with a provider; ``CHAT_COMPLETIONS`` is the
-    unchanged default."""
+    """Wire protocol spoken with a provider; ``CHAT_COMPLETIONS`` is the default."""
 
     CHAT_COMPLETIONS = "chat_completions"
     CODEX_RESPONSES = "codex_responses"
 
 
-# Pinned Codex-ChatGPT OAuth profile (codex-oauth plan W1). A provider tagged
-# ``auth=codex_chatgpt`` always targets this endpoint; providers.json must not
-# override it (see _validate_provider_mapping) so a modified provider file can
-# never redirect the bearer token to an attacker URL. Tests inject a loopback
-# profile only by constructing ProviderConfig directly; the pinned constants
-# are not configurable from providers.json.
+# Pinned Codex-ChatGPT OAuth profile. A provider tagged ``auth=codex_chatgpt``
+# always targets this endpoint; providers.json must not override it so a
+# modified provider file can never redirect the bearer token to another URL.
+# Refresh tokens are bound to the official shared public OAuth client_id below.
 CODEX_CHATGPT_PROFILE: dict[str, object] = {
     "issuer": "https://auth.openai.com",
     "api_origin": "https://chatgpt.com",
     "api_path": "/backend-api/codex/responses",
     "scopes": ["openid", "profile", "email", "offline_access"],
-    # The official shared Codex/ChatGPT public OAuth client: the codex CLI
-    # embeds this id and existing ChatGPT sessions are minted by it (verified:
-    # the session's JWT carries this client_id, and a refresh with it succeeds
-    # while the codex-native uuid id returns invalid_client). Refresh tokens
-    # are bound to their issuing client, so this id is REQUIRED to refresh.
     "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
 }
 
 DEFAULT_PROVIDER_PATH = effective_home() / ".config" / "cambium" / "providers.json"
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _TOP_LEVEL_FIELDS = frozenset({"providers"})
-_PROVIDER_FIELDS = frozenset(
+_CACHE_CAPABILITY_KEYS = frozenset(
     {
-        "name",
-        "tier",
-        "base_url",
-        "api_key",
-        "api_key_env",
-        "required",
-        "timeout_s",
-        "max_retries",
-        "rpm",
-        "requests_per_minute",
-        "enabled",
-        "model",
-        "priority",
-        "cooldown_s",
-        "price",
-        "token_window_allowance",
-        "auth",
-        "protocol",
-        "context_window",
-        "reasoning_effort",
-        "max_concurrency",
-        "max_in_flight",
-        "billing_mode",
-        "user_agent",
-        "quota_windows",
-        "price_per_1m_in",
-        "price_per_1m_cached_in",
-        "price_per_1m_out",
-        "pricing_known",
-        "throughput_hint_tps",
-        "tokens_per_s",
-        "interactive_wall_budget_s",
-        "supports_native_tools",
-        "supports_python_tool",
-        "allow_model_substitution",
-        "cache_capability",
-        "cache_capabilities",
-        "cache",
         "minimum_cacheable_tokens",
         "min_cacheable_tokens",
         "min_cacheable_block_tokens",
@@ -149,7 +102,7 @@ _DEFAULTS: dict[str, object] = {
     "timeout_s": 30.0,
     "max_retries": 2,
     "rpm": 60,
-    # New routing spelling; ``None`` means use the legacy rpm value.
+    # Canonical routing rate spelling; ``None`` defers to legacy ``rpm``.
     "requests_per_minute": None,
     "enabled": True,
     "required": False,
@@ -157,19 +110,14 @@ _DEFAULTS: dict[str, object] = {
     "priority": 0,
     "cooldown_s": 60.0,
     "price": 0.0,
-    # Optional admission-balancing window (solution C); 0/absent falls back
-    # to routing.DEFAULT_TOKEN_WINDOW_ALLOWANCE.
+    # Admission-balancing window; 0/absent falls back to DEFAULT_TOKEN_WINDOW_ALLOWANCE.
     "token_window_allowance": 0.0,
-    # Optional context-window capacity in tokens (H2); 0/absent means the
-    # provider declares no capacity, so min_context_window tasks exclude it.
+    # Context capacity in tokens; 0/absent means undeclared (excluded by min_context_window).
     "context_window": 0,
     "max_concurrency": 1,
-    # New independent concurrency dimension; ``None`` preserves the
-    # conservative legacy derivation in ProviderConfig.__post_init__.
+    # Independent concurrency cap; ``None`` preserves legacy derivation in ProviderConfig.
     "max_in_flight": None,
     "billing_mode": "metered",
-    # Optional per-provider User-Agent override (some backends admit or bill
-    # differently per client tag); None means the shared default.
     "user_agent": None,
     "quota_windows": (),
     "price_per_1m_in": 0.0,
@@ -179,52 +127,36 @@ _DEFAULTS: dict[str, object] = {
     "throughput_hint_tps": 0.0,
     "tokens_per_s": None,
     "interactive_wall_budget_s": None,
-    # Native function-call wire support is opt-in. An omitted declaration is
-    # deliberately conservative: the textual JSON action protocol is universal.
+    # Native function-call wire support is opt-in; textual JSON actions are universal.
     "supports_native_tools": False,
     "supports_python_tool": True,
     "allow_model_substitution": False,
     "cache_capability": None,
 }
-
-
-class _ProviderMapping(TypedDict):
-    name: str
-    tier: str
-    base_url: str
-    api_key: str | None
-    api_key_env: str
-    required: bool
-    timeout_s: float
-    max_retries: int
-    rpm: int
-    requests_per_minute: int | None
-    enabled: bool
-    model: str
-    priority: int
-    cooldown_s: float
-    price: float
-    token_window_allowance: float
-    auth: AuthMode
-    protocol: Protocol
-    context_window: int
-    reasoning_effort: str | None
-    max_concurrency: int
-    max_in_flight: int | None
-    billing_mode: BillingMode
-    user_agent: str | None
-    quota_windows: tuple[QuotaWindowSpec, ...]
-    price_per_1m_in: float
-    price_per_1m_cached_in: float
-    price_per_1m_out: float
-    pricing_known: bool
-    throughput_hint_tps: float
-    tokens_per_s: float | None
-    interactive_wall_budget_s: float | None
-    supports_native_tools: bool
-    supports_python_tool: bool
-    allow_model_substitution: bool
-    cache_capability: CacheCapability
+_PROVIDER_FIELDS = frozenset(
+    {
+        "name",
+        "tier",
+        "base_url",
+        "api_key",
+        "api_key_env",
+        "auth",
+        "protocol",
+        "reasoning_effort",
+        "cache_capabilities",
+        "cache",
+        *_DEFAULTS,
+        *_CACHE_CAPABILITY_KEYS,
+    }
+)
+_BOOL_FIELDS = (
+    "enabled",
+    "required",
+    "supports_native_tools",
+    "supports_python_tool",
+    "allow_model_substitution",
+)
+_NONNEG_NUM_FIELDS = ("cooldown_s", "price", "token_window_allowance")
 
 
 class _LoadedProviders(list[Any]):
@@ -279,11 +211,10 @@ DEFAULT_SAMPLE: dict[str, list[dict[str, object]]] = {
 
 _VALID_TIERS = frozenset({"fast", "balanced", "strong", "reasoning"})
 # Plaintext http transport is permitted only for loopback hosts; every remote
-# provider must use https so the Authorization: Bearer key stays encrypted.
+# provider must use https so Authorization: Bearer keys stay encrypted in transit.
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
-# Quarantine files are diagnostics, not a second configuration store.  Keep
-# them bounded and make the copy of an invalid entry safe to retain.
+# Quarantine sidecars are bounded diagnostics, never a second configuration store.
 MAX_QUARANTINE_RECORD_BYTES = 64 * 1024
 MAX_QUARANTINE_SIDECAR_BYTES = 1024 * 1024
 _MAX_QUARANTINE_ENTRY_DEPTH = 128
@@ -320,16 +251,25 @@ def _config_path(source: str | Path | None) -> Path:
     return Path(source)
 
 
+def _loads_strict_json(text: str) -> Any:
+    return json.loads(
+        text,
+        object_pairs_hook=reject_duplicate_keys(
+            lambda _key: ValueError("provider config contains duplicate JSON fields")
+        ),
+        parse_constant=reject_json_constant(
+            lambda value: ValueError(f"provider config root: non-standard JSON constant {value!r}")
+        ),
+    )
+
+
 def provider_quarantine_path(source: str | Path) -> Path:
     """Return the sidecar path used for invalid entries from ``source``."""
-
     path = Path(source)
     return path.with_name(path.name + ".quarantine")
 
 
 def _quarantine_byte_length(value: str) -> int:
-    """Measure text without allowing lone surrogates to escape the boundary."""
-
     return len(value.encode("utf-8", errors="surrogatepass"))
 
 
@@ -347,7 +287,6 @@ def _quarantine_string(value: str, key: str | None) -> str:
 
 def _quarantine_size_hint(value: object) -> int:
     """Return a bounded, non-sensitive byte-size estimate for a deep value."""
-
     pending: list[object] = [value]
     seen: set[int] = set()
     total = 0
@@ -357,46 +296,45 @@ def _quarantine_size_hint(value: object) -> int:
         nodes += 1
         if isinstance(candidate, str):
             total += _quarantine_byte_length(candidate)
-        elif isinstance(candidate, dict):
-            identity = id(candidate)
-            if identity in seen:
-                total += 9  # len(json.dumps("<cyclic>"))
-                continue
-            seen.add(identity)
-            total += 2
-            for key, child in candidate.items():
-                if isinstance(key, str):
-                    total += _quarantine_byte_length(key) + 3
-                pending.append(child)
-        elif isinstance(candidate, list):
+        elif isinstance(candidate, dict | list):
             identity = id(candidate)
             if identity in seen:
                 total += 9
                 continue
             seen.add(identity)
             total += 2
-            pending.extend(candidate)
+            if isinstance(candidate, dict):
+                for key, child in candidate.items():
+                    if isinstance(key, str):
+                        total += _quarantine_byte_length(key) + 3
+                    pending.append(child)
+            else:
+                pending.extend(candidate)
         else:
             total += 8
-    if pending:
-        total += len(pending) * 8
-    return max(total, 1)
+    return max(total + len(pending) * 8, 1)
+
+
+def _sanitize_quarantine_scalar(value: object, key: str | None) -> object:
+    if isinstance(value, str):
+        return _quarantine_string(value, key)
+    if value is None or isinstance(value, bool | int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else "<non-finite>"
+    return "<unserializable>"
 
 
 def _sanitize_quarantine_entry(entry: object) -> object:
     """Copy an entry iteratively, redacting secret-shaped string values."""
-
-    def scalar(value: object, key: str | None) -> object:
-        if isinstance(value, str):
-            return _quarantine_string(value, key)
-        if value is None or isinstance(value, bool | int):
-            return value
-        if isinstance(value, float):
-            return value if math.isfinite(value) else "<non-finite>"
-        return "<unserializable>"
-
     if not isinstance(entry, dict | list):
-        return scalar(entry, None)
+        return _sanitize_quarantine_scalar(entry, None)
+
+    def _emit(container: object, key: object, item: object) -> None:
+        if isinstance(container, dict):
+            container[key] = item
+        else:
+            cast(list[object], container).append(item)
 
     root: object = {} if isinstance(entry, dict) else []
     active = {id(entry)}
@@ -419,80 +357,48 @@ def _sanitize_quarantine_entry(entry: object) -> object:
             frames.pop()
             continue
 
-        key: str | None
-        if isinstance(original, dict):
-            key = raw_key if isinstance(raw_key, str) else None
-            safe_key = (
-                _quarantine_string(raw_key, None)
-                if isinstance(raw_key, str)
-                else f"<key:{type(raw_key).__name__}>"
-            )
+        key = raw_key if isinstance(original, dict) and isinstance(raw_key, str) else None
+        safe_key = (
+            _quarantine_string(raw_key, None)
+            if isinstance(raw_key, str)
+            else f"<key:{type(raw_key).__name__}>"
+        )
+        if not isinstance(child, dict | list):
+            _emit(output, safe_key, _sanitize_quarantine_scalar(child, key))
+            continue
+        if depth >= _MAX_QUARANTINE_ENTRY_DEPTH or nodes >= _MAX_QUARANTINE_ENTRY_NODES:
+            _emit(output, safe_key, f"<oversized: {_quarantine_size_hint(child)} bytes>")
+        elif id(child) in active:
+            _emit(output, safe_key, "<cyclic>")
         else:
-            key = None
-            safe_key = None
-
-        safe_child: object
-        if isinstance(child, dict | list):
-            if depth >= _MAX_QUARANTINE_ENTRY_DEPTH or nodes >= _MAX_QUARANTINE_ENTRY_NODES:
-                safe_child = f"<oversized: {_quarantine_size_hint(child)} bytes>"
-            elif id(child) in active:
-                safe_child = "<cyclic>"
-            else:
-                safe_child = {} if isinstance(child, dict) else []
-                if isinstance(output, dict):
-                    output[safe_key] = safe_child
-                else:
-                    cast(list[object], output).append(safe_child)
-                active.add(id(child))
-                nodes += 1
-                frames.append(
-                    (
-                        child,
-                        safe_child,
-                        iter(child.items()) if isinstance(child, dict) else iter(enumerate(child)),
-                        depth + 1,
-                        id(child),
-                    )
+            safe_child: object = {} if isinstance(child, dict) else []
+            _emit(output, safe_key, safe_child)
+            active.add(id(child))
+            nodes += 1
+            frames.append(
+                (
+                    child,
+                    safe_child,
+                    iter(child.items()) if isinstance(child, dict) else iter(enumerate(child)),
+                    depth + 1,
+                    id(child),
                 )
-                continue
-        else:
-            safe_child = scalar(child, key)
-
-        if isinstance(output, dict):
-            output[safe_key] = safe_child
-        else:
-            cast(list[object], output).append(safe_child)
+            )
     return root
 
 
 def _quarantine_json_bytes(value: object, *, indent: int | None = None) -> bytes:
     """Serialize quarantine data as ASCII-safe, finite JSON bytes."""
-
     if indent is None:
         rendered = json.dumps(
-            value,
-            ensure_ascii=True,
-            allow_nan=False,
-            sort_keys=True,
-            separators=(",", ":"),
+            value, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":")
         )
     else:
         rendered = json.dumps(value, ensure_ascii=True, allow_nan=False, indent=indent)
     return rendered.encode("ascii")
 
 
-def _quarantine_record(entry: object, reason: str) -> dict[str, object]:
-    safe_entry = _bounded_quarantine_entry(entry)
-    return {
-        "entry": safe_entry,
-        "reason": reason,
-        "quarantined_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-    }
-
-
 def _bounded_quarantine_entry(entry: object) -> object:
-    """Sanitize an entry and replace an over-large serialized copy with a stub."""
-
     safe_entry = _sanitize_quarantine_entry(entry)
     try:
         serialized_entry = _quarantine_json_bytes(safe_entry)
@@ -500,77 +406,53 @@ def _bounded_quarantine_entry(entry: object) -> object:
         safe_entry = "<unserializable>"
         serialized_entry = _quarantine_json_bytes(safe_entry)
     if len(serialized_entry) > MAX_QUARANTINE_RECORD_BYTES:
-        safe_entry = f"<oversized: {len(serialized_entry)} bytes>"
+        return f"<oversized: {len(serialized_entry)} bytes>"
     return safe_entry
 
 
-def _sanitize_quarantine_record(record: dict[str, object]) -> dict[str, object]:
-    """Return a safe copy of a record while preserving its reason verbatim."""
-
-    if "entry" not in record:
-        return dict(record)
-    safe_record = dict(record)
-    safe_record["entry"] = _bounded_quarantine_entry(record["entry"])
-    return safe_record
+def _quarantine_record(entry: object, reason: str) -> dict[str, object]:
+    return {
+        "entry": _bounded_quarantine_entry(entry),
+        "reason": reason,
+        "quarantined_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+    }
 
 
 def _quarantine_record_key(record: object) -> tuple[str, str] | None:
-    if not isinstance(record, dict):
-        return None
-    reason = record.get("reason")
-    if not isinstance(reason, str):
+    if not isinstance(record, dict) or not isinstance(reason := record.get("reason"), str):
         return None
     try:
-        entry = _quarantine_json_bytes(record.get("entry")).decode("ascii")
+        return _quarantine_json_bytes(record.get("entry")).decode("ascii"), reason
     except (OverflowError, RecursionError, TypeError, UnicodeEncodeError, ValueError):
         return None
-    return entry, reason
 
 
 def _read_quarantine_sidecar(path: Path) -> tuple[list[object], bool]:
     """Read a regular sidecar without following a replaceable final symlink."""
-
-    try:
-        path_stat = path.lstat()
-    except FileNotFoundError:
-        return [], False
-    if stat.S_ISLNK(path_stat.st_mode):
-        raise OSError(f"provider quarantine path must not be a symlink: {path}")
-    if not stat.S_ISREG(path_stat.st_mode):
-        raise OSError(f"provider quarantine path is not a file: {path}")
-
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     descriptor: int | None = None
     try:
         try:
             descriptor = os.open(path, flags)
         except FileNotFoundError:
-            # A concurrent remover is equivalent to an absent sidecar.
             return [], False
         except OSError as exc:
-            if exc.errno == getattr(errno, "ELOOP", 40):
+            if exc.errno in {errno.ELOOP, getattr(errno, "EMLINK", -1)}:
                 raise OSError(f"provider quarantine path must not be a symlink: {path}") from exc
             raise
 
         sidecar_stat = os.fstat(descriptor)
-        if stat.S_ISLNK(sidecar_stat.st_mode):
-            raise OSError(f"provider quarantine path must not be a symlink: {path}")
         if not stat.S_ISREG(sidecar_stat.st_mode):
             raise OSError(f"provider quarantine path is not a file: {path}")
-        if sidecar_stat.st_size > MAX_QUARANTINE_SIDECAR_BYTES:
-            logger.warning(
-                "provider quarantine sidecar %s exceeds the %d-byte limit; "
-                "new records were not appended",
-                path,
-                MAX_QUARANTINE_SIDECAR_BYTES,
-            )
-            return [], True
-
-        sidecar = os.fdopen(descriptor, "rb")
-        descriptor = None
-        with sidecar:
-            raw = sidecar.read(MAX_QUARANTINE_SIDECAR_BYTES + 1)
-        if len(raw) > MAX_QUARANTINE_SIDECAR_BYTES:
+        raw = b""
+        oversized = sidecar_stat.st_size > MAX_QUARANTINE_SIDECAR_BYTES
+        if not oversized:
+            sidecar = os.fdopen(descriptor, "rb")
+            descriptor = None
+            with sidecar:
+                raw = sidecar.read(MAX_QUARANTINE_SIDECAR_BYTES + 1)
+            oversized = len(raw) > MAX_QUARANTINE_SIDECAR_BYTES
+        if oversized:
             logger.warning(
                 "provider quarantine sidecar %s exceeds the %d-byte limit; "
                 "new records were not appended",
@@ -587,17 +469,7 @@ def _read_quarantine_sidecar(path: Path) -> tuple[list[object], bool]:
             os.close(descriptor)
 
     try:
-        existing_raw = json.loads(
-            text,
-            object_pairs_hook=reject_duplicate_keys(
-                lambda _key: ValueError("provider config contains duplicate JSON fields")
-            ),
-            parse_constant=reject_json_constant(
-                lambda value: ValueError(
-                    f"provider config root: non-standard JSON constant {value!r}"
-                )
-            ),
-        )
+        existing_raw = _loads_strict_json(text)
     except (json.JSONDecodeError, RecursionError) as exc:
         raise ValueError(f"invalid provider quarantine JSON in {path}: {exc}") from exc
     if not isinstance(existing_raw, list):
@@ -605,9 +477,16 @@ def _read_quarantine_sidecar(path: Path) -> tuple[list[object], bool]:
     return existing_raw, False
 
 
+def _sanitize_record_dict(item: dict[str, object]) -> dict[str, object]:
+    return (
+        {**item, "entry": _bounded_quarantine_entry(item["entry"])}
+        if "entry" in item
+        else dict(item)
+    )
+
+
 def _append_quarantine(source: Path, records: Sequence[dict[str, object]]) -> Path | None:
     """Merge newly quarantined entries into the source's JSON-list sidecar."""
-
     if not records:
         return None
     path = provider_quarantine_path(source)
@@ -615,15 +494,13 @@ def _append_quarantine(source: Path, records: Sequence[dict[str, object]]) -> Pa
     if sidecar_limited:
         return path
     existing = [
-        _sanitize_quarantine_record(item) if isinstance(item, dict) else item for item in existing
+        _sanitize_record_dict(item) if isinstance(item, dict) else item for item in existing
     ]
-    safe_records = tuple(_sanitize_quarantine_record(record) for record in records)
-
     existing_keys = {key for item in existing if (key := _quarantine_record_key(item)) is not None}
-    # Loading provider specs and then full providers is common (doctor does
-    # both). Avoid repeating records already persisted by the earlier load.
+
     additions: list[dict[str, object]] = []
-    for record in safe_records:
+    for raw_record in records:
+        record = _sanitize_record_dict(raw_record)
         key = _quarantine_record_key(record)
         if key is None or key not in existing_keys:
             additions.append(record)
@@ -701,7 +578,6 @@ def _log_quarantine(
 
 def provider_quarantine_notice(providers: Sequence[object]) -> str | None:
     """Return a content-free warning for a load that quarantined entries."""
-
     count = getattr(providers, "_quarantined_count", 0)
     path = getattr(providers, "_quarantine_path", None)
     if not isinstance(count, int) or count <= 0 or not isinstance(path, Path):
@@ -715,7 +591,6 @@ def provider_quarantine_notice(providers: Sequence[object]) -> str | None:
 
 def all_providers_quarantined_path(providers: Sequence[object]) -> Path | None:
     """Return the sidecar path when a load produced no live providers."""
-
     path = getattr(providers, "_quarantine_path", None)
     count = getattr(providers, "_quarantined_count", 0)
     if not providers and isinstance(count, int) and count > 0 and isinstance(path, Path):
@@ -729,25 +604,67 @@ def _require_string(value: object, location: str) -> str:
     return value
 
 
-def _require_number(value: object, location: str) -> float:
+def _require_bool(value: object, location: str) -> bool:
+    if type(value) is not bool:
+        raise _error(location, "must be a boolean")
+    return value
+
+
+def _require_number(
+    value: object,
+    location: str,
+    *,
+    positive: bool = False,
+    nonnegative: bool = False,
+) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise _error(location, "must be a number")
     try:
-        finite = math.isfinite(float(value))
+        number = float(value)
     except (TypeError, ValueError, OverflowError):
         raise _error(location, "must be a number") from None
-    if not finite:
+    if not math.isfinite(number):
         raise _error(location, "must be a finite number")
-    try:
-        return float(value)
-    except (TypeError, ValueError, OverflowError):  # pragma: no cover - double guard
-        raise _error(location, "must be a number") from None
+    if positive and number <= 0:
+        raise _error(location, "must be greater than 0")
+    if nonnegative and number < 0:
+        raise _error(location, "must not be negative")
+    return number
 
 
-def _require_integer(value: object, location: str) -> int:
+def _require_integer(
+    value: object,
+    location: str,
+    *,
+    positive: bool = False,
+    nonnegative: bool = False,
+) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise _error(location, "must be an integer")
+    if positive and value <= 0:
+        raise _error(location, "must be greater than 0")
+    if nonnegative and value < 0:
+        raise _error(location, "must not be negative")
     return value
+
+
+def _parse_enum[EnumT: Enum](
+    value: object,
+    enum_cls: type[EnumT],
+    location: str,
+    type_msg: str,
+    label: str,
+    *,
+    sort_choices: bool = True,
+) -> EnumT:
+    if not isinstance(value, str):
+        raise _error(location, type_msg)
+    try:
+        return enum_cls(value)
+    except ValueError as exc:
+        members = [member.value for member in enum_cls]
+        choices = ", ".join(sorted(members) if sort_choices else members)
+        raise _error(location, f"invalid {label} {value!r}; expected {choices}") from exc
 
 
 def _validate_base_url(value: object, location: str) -> str:
@@ -764,7 +681,7 @@ def _validate_base_url(value: object, location: str) -> str:
         raise _error(location, "must not contain URL credentials")
     if parsed.query or parsed.fragment:
         raise _error(location, "must not contain query parameters or a fragment")
-    if parsed.scheme.lower() == "http" and not is_loopback_host(parsed.hostname or ""):
+    if parsed.scheme.lower() == "http" and not is_loopback_host(hostname):
         raise _error(
             location,
             "http transport is allowed only for loopback hosts "
@@ -781,51 +698,6 @@ def _validate_api_key_env(value: object, location: str, provider: str) -> str:
         return validate_derived_env_name(provider, api_key_env)
     except ValueError as exc:
         raise _error(location, "must be the derived CAMBIUM provider environment name") from exc
-
-
-def _parse_auth_mode(raw: dict[str, object], location: str) -> AuthMode:
-    """Parse the optional ``auth`` tag; an explicit malformed value fails closed.
-
-    An absent tag defaults to ``AuthMode.API_KEY``; a present tag that is not a
-    valid mode name is an error, never a silent default.
-    """
-    value = raw.get("auth", AuthMode.API_KEY.value)
-    if not isinstance(value, str):
-        raise _error(f"{location}.auth", "must be an auth mode name")
-    try:
-        return AuthMode(value)
-    except ValueError as exc:
-        choices = ", ".join(sorted(member.value for member in AuthMode))
-        raise _error(
-            f"{location}.auth", f"invalid auth mode {value!r}; expected {choices}"
-        ) from exc
-
-
-def _parse_protocol(raw: dict[str, object], location: str) -> Protocol:
-    """Parse the optional ``protocol`` tag; an explicit malformed value fails
-    closed. An absent tag defaults to ``Protocol.CHAT_COMPLETIONS``; a present
-    tag that is not a valid protocol name is an error, never a silent default.
-    """
-    value = raw.get("protocol", Protocol.CHAT_COMPLETIONS.value)
-    if not isinstance(value, str):
-        raise _error(f"{location}.protocol", "must be a protocol name")
-    try:
-        return Protocol(value)
-    except ValueError as exc:
-        choices = ", ".join(sorted(member.value for member in Protocol))
-        raise _error(
-            f"{location}.protocol", f"invalid protocol {value!r}; expected {choices}"
-        ) from exc
-
-
-def _parse_billing_mode(value: object, location: str) -> BillingMode:
-    if not isinstance(value, str):
-        raise _error(location, "must be a billing-mode string")
-    try:
-        return BillingMode(value)
-    except ValueError as exc:
-        choices = ", ".join(mode.value for mode in BillingMode)
-        raise _error(location, f"invalid billing mode {value!r}; expected {choices}") from exc
 
 
 def _parse_quota_windows(value: object, location: str) -> tuple[QuotaWindowSpec, ...]:
@@ -849,45 +721,19 @@ def _parse_quota_windows(value: object, location: str) -> tuple[QuotaWindowSpec,
     return tuple(windows)
 
 
-_CACHE_CAPABILITY_KEYS = frozenset(
-    {
-        "minimum_cacheable_tokens",
-        "min_cacheable_tokens",
-        "min_cacheable_block_tokens",
-        "cache_ttl_s",
-        "ttl_s",
-        "ttl_seconds",
-        "cache_ttl_seconds",
-        "cache_granularity_tokens",
-        "granularity",
-        "granularity_tokens",
-        "cache_block_granularity_tokens",
-        "cache_read_price",
-        "cache_read_price_per_1m",
-        "cache_write_price",
-        "cache_write_price_per_1m",
-    }
-)
-
-
 def _parse_cache_capability(raw: Mapping[str, object], location: str) -> CacheCapability:
     """Parse nested or flat provider cache capability metadata.
 
-    Provider files in the wild use both ``cache`` and
-    ``cache_capability``.  Supporting both at this boundary keeps the rest of
-    the runtime on one typed object while retaining strict unknown-field
-    rejection inside the capability mapping.
+    Accepts ``cache`` / ``cache_capability`` / ``cache_capabilities`` or flat
+    keys at the config boundary while normalizing into one typed object and
+    rejecting conflicting or duplicate declarations.
     """
     nested_values: list[Mapping[str, object]] = []
     for key in ("cache_capability", "cache_capabilities", "cache"):
-        if key not in raw:
-            continue
-        value = raw[key]
-        if value is None:
-            continue
-        if not isinstance(value, dict):
-            raise _error(f"{location}.{key}", "must be an object")
-        nested_values.append(value)
+        if (value := raw.get(key)) is not None:
+            if not isinstance(value, dict):
+                raise _error(f"{location}.{key}", "must be an object")
+            nested_values.append(value)
     if len(nested_values) > 1:
         first = dict(nested_values[0])
         if any(dict(value) != first for value in nested_values[1:]):
@@ -911,47 +757,43 @@ def _parse_cache_capability(raw: Mapping[str, object], location: str) -> CacheCa
         raise _error(f"{location}.cache_capability", str(exc)) from exc
 
 
-def _require_bool(value: object, location: str) -> bool:
-    if type(value) is not bool:
-        raise _error(location, "must be a boolean")
-    return value
-
-
-def _require_positive_number(value: object, location: str) -> float:
-    number = _require_number(value, location)
-    if number <= 0:
-        raise _error(location, "must be greater than 0")
-    return number
-
-
-def _require_nonnegative_number(value: object, location: str) -> float:
-    number = _require_number(value, location)
-    if number < 0:
-        raise _error(location, "must not be negative")
-    return number
-
-
-def _require_positive_integer(value: object, location: str) -> int:
-    integer = _require_integer(value, location)
-    if integer <= 0:
-        raise _error(location, "must be greater than 0")
-    return integer
-
-
-def _require_nonnegative_integer(value: object, location: str) -> int:
-    integer = _require_integer(value, location)
-    if integer < 0:
-        raise _error(location, "must not be negative")
-    return integer
-
-
-def _validate_provider_identity_and_transport(
+def _resolve_provider_cache_capability(
     raw: dict[str, object], location: str
-) -> tuple[str, str, AuthMode, str | None, Protocol, str, str]:
+) -> CacheCapability:
+    # Preserve legacy ``price_per_1m_cached_in`` as the effective cache-read
+    # tariff when no explicit ``cache_read_price`` was supplied in the cache block.
+    cache_capability = _parse_cache_capability(raw, location)
+    has_explicit_read_price = (
+        "cache_read_price" in raw
+        or "cache_read_price_per_1m" in raw
+        or any(
+            isinstance(nested := raw.get(key), dict)
+            and ("cache_read_price" in nested or "cache_read_price_per_1m" in nested)
+            for key in ("cache_capability", "cache_capabilities", "cache")
+        )
+    )
+    if "price_per_1m_cached_in" not in raw or has_explicit_read_price:
+        return cache_capability
+    try:
+        return CacheCapability(
+            minimum_cacheable_tokens=cache_capability.minimum_cacheable_tokens,
+            cache_ttl_s=cache_capability.cache_ttl_s,
+            cache_granularity_tokens=cache_capability.cache_granularity_tokens,
+            cache_read_price=_require_number(
+                raw["price_per_1m_cached_in"], f"{location}.price_per_1m_cached_in"
+            ),
+            cache_write_price=cache_capability.cache_write_price,
+        )
+    except ValueError as exc:
+        raise _error(f"{location}.price_per_1m_cached_in", str(exc)) from exc
+
+
+def _validate_identity_and_transport(
+    raw: dict[str, object], location: str
+) -> dict[str, Any]:
     unknown = sorted(set(raw) - _PROVIDER_FIELDS)
     if unknown:
         raise _error(location, f"unknown field(s): {', '.join(map(repr, unknown))}")
-
     missing = sorted(field for field in ("name", "tier") if field not in raw)
     if missing:
         raise _error(location, f"missing required field(s): {', '.join(missing)}")
@@ -966,12 +808,27 @@ def _validate_provider_identity_and_transport(
     if not isinstance(tier_value, str):
         raise _error(f"{location}.tier", "must be a tier name")
     if tier_value not in _VALID_TIERS:
-        choices = ", ".join(sorted(_VALID_TIERS))
-        raise _error(f"{location}.tier", f"invalid tier {tier_value!r}; expected {choices}")
+        raise _error(
+            f"{location}.tier",
+            f"invalid tier {tier_value!r}; expected {', '.join(sorted(_VALID_TIERS))}",
+        )
 
-    auth = _parse_auth_mode(raw, location)
+    auth = _parse_enum(
+        raw.get("auth", AuthMode.API_KEY.value),
+        AuthMode,
+        f"{location}.auth",
+        "must be an auth mode name",
+        "auth mode",
+    )
+    protocol = _parse_enum(
+        raw.get("protocol", Protocol.CHAT_COMPLETIONS.value),
+        Protocol,
+        f"{location}.protocol",
+        "must be a protocol name",
+        "protocol",
+    )
     api_key = _require_string(raw["api_key"], f"{location}.api_key") if "api_key" in raw else None
-    protocol = _parse_protocol(raw, location)
+
     if protocol is Protocol.CODEX_RESPONSES and auth is not AuthMode.CODEX_CHATGPT:
         raise _error(
             f"{location}.auth",
@@ -985,8 +842,6 @@ def _validate_provider_identity_and_transport(
                 f"auth {AuthMode.CODEX_CHATGPT.value!r} requires protocol "
                 f"{Protocol.CODEX_RESPONSES.value!r}",
             )
-        # The pinned profile fixes the endpoint and token flow; a modified
-        # provider file must never redirect the bearer token to another URL.
         for forbidden in ("base_url", "api_key_env"):
             if forbidden in raw:
                 raise _error(
@@ -994,170 +849,105 @@ def _validate_provider_identity_and_transport(
                     f"must not be set with auth {AuthMode.CODEX_CHATGPT.value!r}: "
                     "the pinned CODEX_CHATGPT_PROFILE fixes the endpoint and token flow",
                 )
-        return name, tier_value, auth, api_key, protocol, "", ""
-
-    if "base_url" not in raw:
-        raise _error(location, "missing required field(s): base_url")
-    base_url = _validate_base_url(raw["base_url"], f"{location}.base_url")
-    api_key_env = (
-        _validate_api_key_env(raw["api_key_env"], f"{location}.api_key_env", name)
-        if "api_key_env" in raw
-        else ""
-    )
-    return name, tier_value, auth, api_key, protocol, base_url, api_key_env
-
-
-def _validate_provider_rate_and_retry(
-    raw: dict[str, object], values: dict[str, object], location: str
-) -> tuple[float, int, int, int | None]:
-    timeout_s = _require_positive_number(values["timeout_s"], f"{location}.timeout_s")
-    max_retries = _require_nonnegative_integer(values["max_retries"], f"{location}.max_retries")
-    rpm = _require_positive_integer(values["rpm"], f"{location}.rpm")
-    raw_requests_per_minute = raw.get("requests_per_minute")
-    if raw_requests_per_minute is None:
-        # An rpm-only provider stays on the legacy path.  ProviderConfig
-        # derives its conservative in-flight default while retaining rpm for
-        # the transport token bucket.
-        return timeout_s, max_retries, rpm, None
-    requests_per_minute = _require_positive_integer(
-        raw_requests_per_minute, f"{location}.requests_per_minute"
-    )
-    if "rpm" in raw and requests_per_minute != rpm:
-        raise _error(location, "rpm and requests_per_minute must agree when both are declared")
-    return timeout_s, max_retries, rpm, requests_per_minute
-
-
-def _validate_provider_concurrency(
-    raw: dict[str, object], values: dict[str, object], location: str
-) -> tuple[int, int | None]:
-    max_concurrency = _require_positive_integer(
-        values["max_concurrency"], f"{location}.max_concurrency"
-    )
-    raw_max_in_flight = raw.get("max_in_flight")
-    if raw_max_in_flight is None:
-        return max_concurrency, None
-    max_in_flight = _require_positive_integer(raw_max_in_flight, f"{location}.max_in_flight")
-    if "max_concurrency" in raw and max_concurrency != max_in_flight:
-        raise _error(
-            location,
-            "max_concurrency and max_in_flight must agree when both are declared",
+        base_url, api_key_env = "", ""
+    else:
+        if "base_url" not in raw:
+            raise _error(location, "missing required field(s): base_url")
+        base_url = _validate_base_url(raw["base_url"], f"{location}.base_url")
+        api_key_env = (
+            _validate_api_key_env(raw["api_key_env"], f"{location}.api_key_env", name)
+            if "api_key_env" in raw
+            else ""
         )
-    return max_concurrency, max_in_flight
+
+    return {
+        "name": name,
+        "tier": tier_value,
+        "auth": auth,
+        "protocol": protocol,
+        "api_key": api_key,
+        "base_url": base_url,
+        "api_key_env": api_key_env,
+    }
 
 
-def _validate_provider_pricing(
+def _paired_positive_int(
+    raw: dict[str, object],
+    values: dict[str, object],
+    legacy_key: str,
+    canonical_key: str,
+    location: str,
+) -> tuple[int, int | None]:
+    legacy = _require_integer(values[legacy_key], f"{location}.{legacy_key}", positive=True)
+    raw_canonical = raw.get(canonical_key)
+    if raw_canonical is None:
+        return legacy, None
+    canonical = _require_integer(raw_canonical, f"{location}.{canonical_key}", positive=True)
+    if legacy_key in raw and canonical != legacy:
+        raise _error(
+            location, f"{legacy_key} and {canonical_key} must agree when both are declared"
+        )
+    return legacy, canonical
+
+
+def _validate_pricing(
     raw: dict[str, object], legacy_price: float, location: str
-) -> tuple[float, float, float, bool]:
-    price_per_1m_in = _require_number(
-        raw.get("price_per_1m_in", legacy_price), f"{location}.price_per_1m_in"
+) -> dict[str, Any]:
+    price_in = _require_number(
+        raw.get("price_per_1m_in", legacy_price), f"{location}.price_per_1m_in", nonnegative=True
     )
-    price_per_1m_cached_in = _require_number(
-        raw.get("price_per_1m_cached_in", price_per_1m_in),
+    price_cached = _require_number(
+        raw.get("price_per_1m_cached_in", price_in),
         f"{location}.price_per_1m_cached_in",
+        nonnegative=True,
     )
-    price_per_1m_out = _require_number(
-        raw.get("price_per_1m_out", legacy_price), f"{location}.price_per_1m_out"
+    price_out = _require_number(
+        raw.get("price_per_1m_out", legacy_price), f"{location}.price_per_1m_out", nonnegative=True
     )
-    for key, amount in (
-        ("price_per_1m_in", price_per_1m_in),
-        ("price_per_1m_cached_in", price_per_1m_cached_in),
-        ("price_per_1m_out", price_per_1m_out),
-    ):
-        if amount < 0:
-            raise _error(f"{location}.{key}", "must not be negative")
     pricing_known = _require_bool(
         raw.get(
             "pricing_known",
-            "price" in raw
-            or any(
-                key in raw
-                for key in (
-                    "price_per_1m_in",
-                    "price_per_1m_cached_in",
-                    "price_per_1m_out",
-                )
+            any(
+                k in raw
+                for k in ("price", "price_per_1m_in", "price_per_1m_cached_in", "price_per_1m_out")
             ),
         ),
         f"{location}.pricing_known",
     )
-    return price_per_1m_in, price_per_1m_cached_in, price_per_1m_out, pricing_known
+    return {
+        "price_per_1m_in": price_in,
+        "price_per_1m_cached_in": price_cached,
+        "price_per_1m_out": price_out,
+        "pricing_known": pricing_known,
+    }
 
 
-def _validate_provider_throughput_and_wall(
-    raw: dict[str, object], values: dict[str, object], location: str
-) -> tuple[float, float | None, float | None]:
+def _validate_throughput_and_strings(
+    raw: dict[str, object], values: dict[str, object], protocol: Protocol, location: str
+) -> dict[str, Any]:
     throughput_hint_tps = _require_number(
-        values["throughput_hint_tps"], f"{location}.throughput_hint_tps"
+        values["throughput_hint_tps"], f"{location}.throughput_hint_tps", nonnegative=True
     )
-    raw_tokens_per_s = raw.get("tokens_per_s")
-    tokens_per_s: float | None
-    if raw_tokens_per_s is None:
-        tokens_per_s = None
-    else:
-        tokens_per_s = _require_number(raw_tokens_per_s, f"{location}.tokens_per_s")
-        if tokens_per_s < 0:
-            raise _error(f"{location}.tokens_per_s", "must be non-negative")
-        if "throughput_hint_tps" in raw and throughput_hint_tps not in (0, tokens_per_s):
-            raise _error(
-                location,
-                "throughput_hint_tps and tokens_per_s must agree when both are declared",
-            )
-    interactive_wall_budget_value = values["interactive_wall_budget_s"]
+    raw_tps = raw.get("tokens_per_s")
+    tokens_per_s = (
+        None
+        if raw_tps is None
+        else _require_number(raw_tps, f"{location}.tokens_per_s", nonnegative=True)
+    )
+    if tokens_per_s is not None and "throughput_hint_tps" in raw and throughput_hint_tps not in (
+        0,
+        tokens_per_s,
+    ):
+        raise _error(
+            location, "throughput_hint_tps and tokens_per_s must agree when both are declared"
+        )
+    wall_raw = values["interactive_wall_budget_s"]
     interactive_wall_budget_s = (
         None
-        if interactive_wall_budget_value is None
-        else _require_positive_number(
-            interactive_wall_budget_value, f"{location}.interactive_wall_budget_s"
-        )
+        if wall_raw is None
+        else _require_number(wall_raw, f"{location}.interactive_wall_budget_s", positive=True)
     )
-    if throughput_hint_tps < 0:
-        raise _error(f"{location}.throughput_hint_tps", "must be non-negative")
-    return throughput_hint_tps, tokens_per_s, interactive_wall_budget_s
 
-
-def _resolve_provider_cache_capability(
-    raw: dict[str, object], location: str
-) -> CacheCapability:
-    cache_capability = _parse_cache_capability(raw, location)
-    # ``price_per_1m_cached_in`` predates the typed capability object.  Keep it
-    # as the effective read tariff when a provider has not supplied one in the
-    # new cache block, so existing configurations participate in CAST pricing
-    # without a migration.
-    has_explicit_read_price = (
-        "cache_read_price" in raw
-        or "cache_read_price_per_1m" in raw
-        or any(
-            isinstance(raw.get(key), dict)
-            and any(
-                field_name in raw[key]
-                for field_name in ("cache_read_price", "cache_read_price_per_1m")
-            )
-            for key in ("cache_capability", "cache_capabilities", "cache")
-        )
-    )
-    if "price_per_1m_cached_in" not in raw or has_explicit_read_price:
-        return cache_capability
-    try:
-        return CacheCapability(
-            minimum_cacheable_tokens=cache_capability.minimum_cacheable_tokens,
-            cache_ttl_s=cache_capability.cache_ttl_s,
-            cache_granularity_tokens=cache_capability.cache_granularity_tokens,
-            cache_read_price=_require_number(
-                raw["price_per_1m_cached_in"],
-                f"{location}.price_per_1m_cached_in",
-            ),
-            cache_write_price=cache_capability.cache_write_price,
-        )
-    except ValueError as exc:
-        raise _error(f"{location}.price_per_1m_cached_in", str(exc)) from exc
-
-
-def _validate_provider_optional_strings(
-    raw: dict[str, object], protocol: Protocol, location: str
-) -> tuple[str | None, str | None]:
-    # Optional reasoning effort (supported on codex_responses and
-    # chat_completions providers); an absent value keeps the request body free
-    # of reasoning fields.
     reasoning_effort = raw.get("reasoning_effort")
     if reasoning_effort is not None:
         if not isinstance(reasoning_effort, str) or not reasoning_effort.strip():
@@ -1169,154 +959,67 @@ def _validate_provider_optional_strings(
             )
         reasoning_effort = reasoning_effort.strip()
 
-    # Optional per-provider User-Agent override; transport-generic, so no
-    # protocol coupling. Absent/blank means the shared default.
     user_agent = raw.get("user_agent")
     if user_agent is not None:
         if not isinstance(user_agent, str) or not user_agent.strip():
             raise _error(f"{location}.user_agent", "must be a non-empty string")
         user_agent = user_agent.strip()
-    return reasoning_effort, user_agent
+
+    return {
+        "throughput_hint_tps": throughput_hint_tps,
+        "tokens_per_s": tokens_per_s,
+        "interactive_wall_budget_s": interactive_wall_budget_s,
+        "reasoning_effort": reasoning_effort,
+        "user_agent": user_agent,
+    }
 
 
-def _validate_provider_mapping(raw: object, index: int) -> _ProviderMapping:
+def _validate_provider_mapping(raw: object, index: int) -> dict[str, Any]:
     location = f"providers[{index}]"
     if not isinstance(raw, dict):
         raise _error(location, "must be an object")
 
-    (
-        name,
-        tier_value,
-        auth,
-        api_key,
-        protocol,
-        base_url,
-        api_key_env,
-    ) = _validate_provider_identity_and_transport(raw, location)
+    result = _validate_identity_and_transport(raw, location)
     values = {**_DEFAULTS, **raw}
-    timeout_s, max_retries, rpm, requests_per_minute = _validate_provider_rate_and_retry(
-        raw, values, location
+    result["timeout_s"] = _require_number(
+        values["timeout_s"], f"{location}.timeout_s", positive=True
     )
-    enabled = _require_bool(values["enabled"], f"{location}.enabled")
-    required = _require_bool(values["required"], f"{location}.required")
+    result["max_retries"] = _require_integer(
+        values["max_retries"], f"{location}.max_retries", nonnegative=True
+    )
+    result["rpm"], result["requests_per_minute"] = _paired_positive_int(
+        raw, values, "rpm", "requests_per_minute", location
+    )
+    result["max_concurrency"], result["max_in_flight"] = _paired_positive_int(
+        raw, values, "max_concurrency", "max_in_flight", location
+    )
+    for key in _BOOL_FIELDS:
+        result[key] = _require_bool(values[key], f"{location}.{key}")
     model = _require_string(values["model"], f"{location}.model")
     if not model.strip():
         raise _error(f"{location}.model", "must not be blank")
-    priority = _require_integer(values["priority"], f"{location}.priority")
-    cooldown_s = _require_nonnegative_number(values["cooldown_s"], f"{location}.cooldown_s")
-    price = _require_nonnegative_number(values["price"], f"{location}.price")
-    token_window_allowance = _require_nonnegative_number(
-        values["token_window_allowance"], f"{location}.token_window_allowance"
+    result["model"] = model
+    result["priority"] = _require_integer(values["priority"], f"{location}.priority")
+    for key in _NONNEG_NUM_FIELDS:
+        result[key] = _require_number(values[key], f"{location}.{key}", nonnegative=True)
+    result["context_window"] = _require_integer(
+        values["context_window"], f"{location}.context_window", nonnegative=True
     )
-    context_window = _require_nonnegative_integer(
-        values["context_window"], f"{location}.context_window"
+    result["billing_mode"] = _parse_enum(
+        values["billing_mode"],
+        BillingMode,
+        f"{location}.billing_mode",
+        "must be a billing-mode string",
+        "billing mode",
+        sort_choices=False,
     )
-    max_concurrency, max_in_flight = _validate_provider_concurrency(raw, values, location)
-    billing_mode = _parse_billing_mode(values["billing_mode"], f"{location}.billing_mode")
-    quota_windows = _parse_quota_windows(raw.get("quota_windows", []), f"{location}.quota_windows")
-    (
-        price_per_1m_in,
-        price_per_1m_cached_in,
-        price_per_1m_out,
-        pricing_known,
-    ) = _validate_provider_pricing(raw, price, location)
-    (
-        throughput_hint_tps,
-        tokens_per_s,
-        interactive_wall_budget_s,
-    ) = _validate_provider_throughput_and_wall(raw, values, location)
-    supports_native_tools = _require_bool(
-        values["supports_native_tools"], f"{location}.supports_native_tools"
+    result["quota_windows"] = _parse_quota_windows(
+        raw.get("quota_windows", []), f"{location}.quota_windows"
     )
-    supports_python_tool = _require_bool(
-        values["supports_python_tool"], f"{location}.supports_python_tool"
-    )
-    allow_model_substitution = _require_bool(
-        values["allow_model_substitution"], f"{location}.allow_model_substitution"
-    )
-    cache_capability = _resolve_provider_cache_capability(raw, location)
-    reasoning_effort, user_agent = _validate_provider_optional_strings(raw, protocol, location)
-
-    return {
-        "name": name,
-        "tier": tier_value,
-        "base_url": base_url,
-        "api_key": api_key,
-        "api_key_env": api_key_env,
-        "required": required,
-        "timeout_s": timeout_s,
-        "max_retries": max_retries,
-        "rpm": rpm,
-        "requests_per_minute": requests_per_minute,
-        "enabled": enabled,
-        "model": model,
-        "priority": priority,
-        "cooldown_s": cooldown_s,
-        "price": price,
-        "token_window_allowance": token_window_allowance,
-        "auth": auth,
-        "protocol": protocol,
-        "context_window": context_window,
-        "reasoning_effort": reasoning_effort,
-        "max_concurrency": max_concurrency,
-        "max_in_flight": max_in_flight,
-        "billing_mode": billing_mode,
-        "user_agent": user_agent,
-        "quota_windows": quota_windows,
-        "price_per_1m_in": price_per_1m_in,
-        "price_per_1m_cached_in": price_per_1m_cached_in,
-        "price_per_1m_out": price_per_1m_out,
-        "pricing_known": pricing_known,
-        "throughput_hint_tps": throughput_hint_tps,
-        "tokens_per_s": tokens_per_s,
-        "interactive_wall_budget_s": interactive_wall_budget_s,
-        "supports_native_tools": supports_native_tools,
-        "supports_python_tool": supports_python_tool,
-        "allow_model_substitution": allow_model_substitution,
-        "cache_capability": cache_capability,
-    }
-
-
-def _reject_duplicate_raw_provider_names(entries: list[object]) -> None:
-    # Duplicate names are a document-level invariant and remain fatal even if
-    # one of the duplicate entries would otherwise be quarantined.
-    names_by_value: dict[str, int] = {}
-    for index, entry in enumerate(entries):
-        if not isinstance(entry, dict):
-            continue
-        name = entry.get("name")
-        if not isinstance(name, str):
-            continue
-        if name in names_by_value:
-            raise _error(f"providers[{index}].name", f"duplicate provider name {name!r}")
-        names_by_value[name] = index
-
-
-def _register_validated_provider(
-    mapping: _ProviderMapping,
-    index: int,
-    names: set[str],
-    env_names: dict[str, str],
-) -> None:
-    name = mapping["name"]
-    if not isinstance(name, str):  # _validate_provider_mapping guarantees this.
-        raise TypeError("validated provider name is not a string")
-    if name in names:
-        raise _error(f"providers[{index}].name", f"duplicate provider name {name!r}")
-    names.add(name)
-    env_name = mapping["api_key_env"]
-    if not isinstance(env_name, str):
-        raise TypeError("validated provider environment name is not a string")
-    # Only api_key providers carry an env-var name; codex_chatgpt providers
-    # share the empty marker and must not collide with each other.
-    if env_name:
-        previous = env_names.get(env_name)
-        if previous is not None:
-            raise _error(
-                f"providers[{index}].name",
-                f"provider mapping collides with provider {previous!r}",
-            )
-        env_names[env_name] = name
+    result.update(_validate_pricing(raw, result["price"], location))
+    result.update(_validate_throughput_and_strings(raw, values, result["protocol"], location))
+    result["cache_capability"] = _resolve_provider_cache_capability(raw, location)
+    return result
 
 
 def _validated_provider_mappings(
@@ -1324,24 +1027,26 @@ def _validated_provider_mappings(
     *,
     source: Path | None = None,
     quarantined: list[dict[str, object]] | None = None,
-) -> list[_ProviderMapping]:
+) -> list[dict[str, Any]]:
     if not isinstance(raw, dict):
         raise _error("root", "must be an object with a 'providers' field")
-
     unknown = sorted(set(raw) - _TOP_LEVEL_FIELDS)
     if unknown:
         raise _error("root", f"unknown field(s): {', '.join(map(repr, unknown))}")
-
     if "providers" not in raw:
         raise _error("root", "missing required field(s): providers")
     entries = raw.get("providers")
     if not isinstance(entries, list):
         raise _error("providers", "must be a list")
 
-    _reject_duplicate_raw_provider_names(entries)
+    seen_raw_names: set[str] = set()
+    for index, entry in enumerate(entries):
+        if isinstance(entry, dict) and isinstance(name := entry.get("name"), str):
+            if name in seen_raw_names:
+                raise _error(f"providers[{index}].name", f"duplicate provider name {name!r}")
+            seen_raw_names.add(name)
 
-    mappings: list[_ProviderMapping] = []
-    names: set[str] = set()
+    mappings: list[dict[str, Any]] = []
     env_names: dict[str, str] = {}
     records = quarantined if quarantined is not None else []
     for index, entry in enumerate(entries):
@@ -1352,8 +1057,17 @@ def _validated_provider_mappings(
                 raise
             records.append(_quarantine_record(entry, str(exc)))
             continue
-        _register_validated_provider(mapping, index, names, env_names)
+        env_name = mapping["api_key_env"]
+        if env_name:
+            previous = env_names.get(env_name)
+            if previous is not None:
+                raise _error(
+                    f"providers[{index}].name",
+                    f"provider mapping collides with provider {previous!r}",
+                )
+            env_names[env_name] = mapping["name"]
         mappings.append(mapping)
+
     if source is not None and records:
         quarantine_path = _append_quarantine(source, records)
         if quarantine_path is not None:
@@ -1361,141 +1075,75 @@ def _validated_provider_mappings(
     return mappings
 
 
-def validate_provider_specs(raw: object) -> tuple[ProviderEnvSpec, ...]:
-    """Validate a provider document without importing the Diffundo router."""
-
+def _to_env_specs(mappings: Sequence[dict[str, Any]]) -> tuple[ProviderEnvSpec, ...]:
     return tuple(
         ProviderEnvSpec(
-            name=mapping["name"],
-            api_key_env=mapping["api_key_env"],
-            required=mapping["required"],
-            api_key=mapping["api_key"],
+            name=m["name"],
+            api_key_env=m["api_key_env"],
+            required=m["required"],
+            api_key=m["api_key"],
         )
-        for mapping in _validated_provider_mappings(raw)
+        for m in mappings
     )
 
 
-def _provider_from_values(values: _ProviderMapping, index: int) -> ProviderConfig:
+def validate_provider_specs(raw: object) -> tuple[ProviderEnvSpec, ...]:
+    """Validate a provider document without importing the Diffundo router."""
+    return _to_env_specs(_validated_provider_mappings(raw))
+
+
+def _provider_from_values(values: dict[str, Any], index: int) -> ProviderConfig:
     from .diffundo import ProviderConfig, ProviderTier
 
-    location = f"providers[{index}]"
     tier_value = values["tier"]
     try:
         tier = ProviderTier(tier_value)
     except ValueError as exc:
         choices = ", ".join(member.value for member in ProviderTier)
         raise _error(
-            f"{location}.tier", f"invalid tier {tier_value!r}; expected {choices}"
+            f"providers[{index}].tier", f"invalid tier {tier_value!r}; expected {choices}"
         ) from exc
-
-    config_values: dict[str, object] = {
-        "name": values["name"],
-        "tier": tier,
-        "base_url": values["base_url"],
-        "api_key": values["api_key"],
-        "api_key_env": values["api_key_env"],
-        "timeout_s": values["timeout_s"],
-        "max_retries": values["max_retries"],
-        "rpm": values["rpm"],
-        "requests_per_minute": values["requests_per_minute"],
-        "enabled": values["enabled"],
-        "model": values["model"],
-        "priority": values["priority"],
-        "cooldown_s": values["cooldown_s"],
-        "token_window_allowance": values["token_window_allowance"],
-        "auth": values["auth"],
-        "protocol": values["protocol"],
-        "context_window": values["context_window"],
-        "reasoning_effort": values["reasoning_effort"],
-        "max_concurrency": values["max_concurrency"],
-        "max_in_flight": values["max_in_flight"],
-        "billing_mode": values["billing_mode"],
-        "user_agent": values["user_agent"],
-        "quota_windows": values["quota_windows"],
-        "price_per_1m_cached_in": values["price_per_1m_cached_in"],
-        "cache_capability": values["cache_capability"],
-        "pricing_known": values["pricing_known"],
-        "throughput_hint_tps": values["throughput_hint_tps"],
-        "tokens_per_s": values["tokens_per_s"],
-        "interactive_wall_budget_s": values["interactive_wall_budget_s"],
-        "supports_native_tools": values["supports_native_tools"],
-        "supports_python_tool": values["supports_python_tool"],
-        "allow_model_substitution": values["allow_model_substitution"],
-    }
-    price = values["price"]
-    provider_fields = {field.name for field in fields(ProviderConfig)}
-    if {"price_per_1m_in", "price_per_1m_out"} <= provider_fields:
-        config_values["price_per_1m_in"] = values["price_per_1m_in"]
-        config_values["price_per_1m_out"] = values["price_per_1m_out"]
-    elif "price" in provider_fields:
-        config_values["price"] = price
-    else:
-        raise RuntimeError("ProviderConfig has no supported price field")
-
+    kwargs = {k: v for k, v in values.items() if k not in ("required", "price")}
+    kwargs["tier"] = tier
     provider_constructor = cast(Callable[..., "ProviderConfig"], ProviderConfig)
-    return provider_constructor(**config_values)
+    return provider_constructor(**kwargs)
 
 
 def _read_config(source: str | Path | None) -> object:
     path = _config_path(source)
-
     if not path.is_file():
         raise FileNotFoundError(
             f"provider config file not found: {path} "
             f"(set CAMBIUM_PROVIDERS or create {DEFAULT_PROVIDER_PATH})"
         )
-
     try:
-        text = path.read_text(encoding="utf-8")
-        return json.loads(
-            text,
-            object_pairs_hook=reject_duplicate_keys(
-                lambda _key: ValueError("provider config contains duplicate JSON fields")
-            ),
-            parse_constant=reject_json_constant(
-                lambda value: ValueError(
-                    f"provider config root: non-standard JSON constant {value!r}"
-                )
-            ),
-        )
+        return _loads_strict_json(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         raise ValueError(f"invalid provider config JSON in {path}: {exc}") from exc
 
 
 def load_provider_specs(source: str | Path | None = None) -> tuple[ProviderEnvSpec, ...]:
     """Load and validate provider environment metadata without Diffundo."""
-
     path = _config_path(source)
     records: list[dict[str, object]] = []
-    mappings = _validated_provider_mappings(_read_config(path), source=path, quarantined=records)
-    return tuple(
-        ProviderEnvSpec(
-            name=mapping["name"],
-            api_key_env=mapping["api_key_env"],
-            required=mapping["required"],
-            api_key=mapping["api_key"],
-        )
-        for mapping in mappings
+    return _to_env_specs(
+        _validated_provider_mappings(_read_config(path), source=path, quarantined=records)
     )
 
 
 def load_providers(source: str | Path | None = None) -> list[ProviderConfig]:
     """Load providers, quarantining invalid entries from a JSON config file.
 
-    ``source`` overrides ``CAMBIUM_PROVIDERS``. With neither set, the loader
-    reads :data:`DEFAULT_PROVIDER_PATH`, under the effective user's home. The
-    presence of each ``api_key_env`` variable is intentionally not checked;
-    Diffundo resolves key values at call time. File-level and document-level
-    structural errors remain fatal; individual provider schema errors are
-    recorded in ``<source>.quarantine`` and omitted from the returned list.
+    ``source`` overrides ``CAMBIUM_PROVIDERS``; with neither set, reads
+    :data:`DEFAULT_PROVIDER_PATH` under the effective user's home. Presence of
+    each ``api_key_env`` variable is checked at call time by Diffundo.
+    Document-level structural errors remain fatal; individual entry schema
+    errors are recorded in ``<source>.quarantine`` and omitted.
     """
     path = _config_path(source)
     records: list[dict[str, object]] = []
     mappings = _validated_provider_mappings(_read_config(path), source=path, quarantined=records)
-    providers: list[ProviderConfig] = []
-    for index, mapping in enumerate(mappings):
-        providers.append(_provider_from_values(mapping, index))
-
+    providers = [_provider_from_values(mapping, index) for index, mapping in enumerate(mappings)]
     return _LoadedProviders(
         providers,
         quarantine_path=provider_quarantine_path(path) if records else None,
@@ -1515,13 +1163,10 @@ def select_provider(
 ) -> ProviderConfig:
     """Deterministically select one enabled configured provider.
 
-    With an explicit ``name``, return that provider when it is configured and
-    enabled. Otherwise select the first enabled provider by ascending
-    ``priority`` order — optionally restricted to ``tier`` — matching the
-    ordering Diffundo applies to cascade candidates. A missing name, a disabled
-    choice, or no enabled candidate raises ``ProviderSelectionError``. The
-    decision is pure: it reads only validated config fields and never the
-    environment or a secret value.
+    With an explicit ``name``, returns that provider when configured and
+    enabled; otherwise selects the first enabled provider by ascending
+    ``priority`` (optionally restricted to ``tier``). Pure over config fields;
+    never reads the environment or secret values.
     """
     quarantine_path = all_providers_quarantined_path(providers)
     if quarantine_path is not None:
@@ -1540,12 +1185,8 @@ def select_provider(
         )
 
     candidates = sorted(
-        (
-            provider
-            for provider in providers
-            if provider.enabled and (tier is None or provider.tier is tier)
-        ),
-        key=lambda provider: provider.priority,
+        (p for p in providers if p.enabled and (tier is None or p.tier is tier)),
+        key=lambda p: p.priority,
     )
     if not candidates:
         if tier is not None:
