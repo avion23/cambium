@@ -106,18 +106,20 @@ until coordinator replay settles it.
 The first supported slice is read-only. A continuation of an existing logical
 session must use one of these actual next-context representations:
 
-* `trunk`: exact compatible, unredacted context, after CACHE-2's active
-  endpoint/authentication/enabled-provider/effective-environment checks have
-  been implemented and verified; or
+* `trunk`: exact compatible, unfitted context whose persisted messages equal the
+  bytes sent to the provider (without `cache_key.redacted=true`, the historical
+  field name for oversized messages fitted to checkpoint caps), after CACHE-2's
+  active endpoint/authentication/enabled-provider/effective-environment checks
+  have been implemented and verified; or
 * `semantic`: a validated summary-only checkpoint.
 
 The `fresh` context mode is valid for initial work, not a silent replacement
-for a prior logical-session head. A redacted terminal raw tail cannot become
-semantic context: never strip it, invent a summary, or silently downgrade. The
-current terminal finish path writes an exact epoch context checkpoint
-containing provider messages and a continuation suffix, without an extra paid
-summary. This is not an ordinary turn/recovery checkpoint, and its exact
-persistence does not make a redacted raw tail summary-only or eligible for
+for a prior logical-session head. A fitted (non-exact) checkpoint's terminal raw
+tail cannot become semantic context: never strip it, invent a summary, or
+silently downgrade. The current terminal finish path writes an epoch context
+checkpoint containing provider messages and a continuation suffix, without an
+extra paid summary. This is not an ordinary turn/recovery checkpoint, and its
+persistence does not make a fitted raw tail summary-only or eligible for
 semantic continuation. A completed child is not automatically continuable. If
 an ordinary execution does not yield a valid exact continuation representation,
 the implementation must produce a genuine validated semantic checkpoint

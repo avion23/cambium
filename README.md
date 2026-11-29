@@ -38,8 +38,10 @@ context forks, child joins, Git publication, cancellation, and recovery.
   A bounded local SituationFrame supplies current worker context without an
   additional model call.
 - **Optimization path:** `cambium optimize prompts` runs real repository
-  benchmarks with GEPA or a zero baseline and installs a measurably better
-  coding/summary policy automatically (`optimize.py`, `prompt_optimize.py`).
+  benchmarks with GEPA or a zero baseline, evaluates baseline and candidate
+  symmetrically on validation and held-out `test` splits, and installs a
+  measurably better coding/summary policy automatically (`prompt_optimize.py`,
+  `benchmark.py`).
 
 An evidence-linked WorkLedger and versioned ResultCapsule remain proposals.
 Checkpointing a finish or exact/fresh delegation does not force a summary call;
@@ -99,6 +101,12 @@ uv run cambium doctor
 uv run cambium quota status
 uv run cambium monitor /path/to/session
 uv run cambium inspect-state /path/to/session
+```
+
+Dry-run offline prompt optimization:
+
+```bash
+uv run cambium optimize prompts --optimizer gepa --dry-run
 ```
 
 ## Verification

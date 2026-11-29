@@ -13,8 +13,8 @@ that splits every request mentioning two files.
 `prompts.CODING_POLICY` asks the model to keep tiny or coupled work local and
 to batch two or more independent targets, hosts, modules, or investigations
 with disjoint ownership and completion checks before serializing them locally.
-A GEPA experiment can change that policy text. The `should_decompose` decision
-module is an offline experiment, not a hidden step in the worker loop.
+A GEPA experiment can change that policy text offline; no extra classifier
+runs in the worker loop.
 
 ```text
 general request

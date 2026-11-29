@@ -77,14 +77,17 @@ run's authorized provider set. Providers with `enabled=false` or an active
 and every fallback path. A successful usage event clears the disable record.
 Because an excluded provider is never called, the record also stops excluding
 it 15 minutes after `disable_at` (`routing.QUARANTINE_RETRY_S`); the next call
-then clears the record or renews it.
+then clears the record or renews it. By contrast, transient HTTP 5xx responses
+and single timeouts use bounded per-provider cooldown and circuit-breaker
+recovery rather than permanent router-lifetime blacklisting.
 
-The configured logical
-call budget is capped by the worker task's remaining wall time; summary headroom
-can lengthen the configured summary budget relative to ordinary calls, but never
-past that remaining task wall. A timed-out blocking transport may still finish
-inside its executor thread, so the worker subprocess remains the hard kill
-boundary; the logical call and fallback do not wait for that late transport.
+The socket inactivity timeout scales with the configured reasoning effort and
+summary headroom. The configured logical call budget is capped by the worker
+task's remaining wall time; summary headroom can lengthen the configured summary
+budget relative to ordinary calls, but never past that remaining task wall. A
+timed-out blocking transport may still finish inside its executor thread, so the
+worker subprocess remains the hard kill boundary; the logical call and fallback
+do not wait for that late transport.
 
 Summaries and child calls pass through the same accounting rather than becoming
 invisible side traffic. A coding/child call that actually falls back moves that
@@ -115,13 +118,16 @@ it does not turn a locally chosen cooldown into a known account-window reset.
 Already-running workers do not receive a new cross-process backoff broadcast.
 
 OpenAI-compatible Chat Completions use SSE streaming when the endpoint returns
-`text/event-stream`; Codex Responses uses the same bounded SSE reader. Reasoning
-and visible text deltas update worker progress without changing the final
-provider result or accounting. Private reasoning text is not forwarded to the
-operator. A provider that ignores streaming and returns ordinary JSON still
-uses the same completed-response path. Observability callbacks are read-only:
-a broken renderer/progress callback cannot turn a valid provider response into
-a failed attempt.
+`text/event-stream`; Codex Responses uses the same bounded SSE reader. On a
+native-tool Codex Responses lane, a single prose-only reply without a tool call
+is handled as a repairable invalid action by the worker rather than triggering
+permanent `config_error` (`CONFIG_ERROR`) quarantine. Reasoning and visible
+text deltas update worker progress without changing the final provider result or
+accounting. Private reasoning text is not forwarded to the operator. A provider
+that ignores streaming and returns ordinary JSON still uses the same
+completed-response path. Observability callbacks are read-only: a broken
+renderer/progress callback cannot turn a valid provider response into a failed
+attempt.
 
 Child placement is described once in [context branches](context-branches.md).
 `spread` prefers another feasible provider; it is not permission to ignore

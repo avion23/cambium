@@ -23,8 +23,6 @@ Execution artifacts remain in each rollout directory.
 DSPy format is useful at this optimization boundary, not everywhere. Tools,
 Git effects, provider configuration and the normal action protocol stay ordinary
 code. There is no additional classification or approval request per action.
-The separate `should_decompose` and `should_review` optimizers still exist for
-small decision experiments; they are not the coding worker's runtime policy.
 
 ## Run it
 
@@ -65,15 +63,18 @@ than roughly 320 aggregate characters or three lines per turn is called out to
 reflection. This is guidance, not a correctness gate; executable task checks
 still dominate the score.
 
-After the validation baseline, Cambium estimates one conservative case cost from
-the most expensive validation rollout and reserves enough calls/tokens/cash to
-rerun validation plus held-out cases. `effective_max_evals` may therefore be
-lower than the requested `--max-evals`. Search must not consume the experiment
-budget and then mislabel a budget-cancelled held-out task as a candidate
-regression. The experiment budget includes reflection requests and reported
-task usage. Concurrent in-flight requests can finish after a limit is observed;
-these limits are not a provider-enforced account quota. A zero cash estimate
-does not make subscription tokens unlimited.
+After the baseline runs on `val` and `test`, Cambium estimates one conservative
+case cost from the most expensive baseline rollout and reserves enough calls,
+tokens, and configured cash budget to evaluate the candidate across both `val`
+and `test`. `effective_max_evals` may therefore be lower than the requested
+`--max-evals`. Search must not consume the experiment budget and then mislabel a
+budget-cancelled held-out task as a candidate regression. The experiment budget
+includes reflection requests and reported task usage. `--budget-usd` enforces
+cash limits only when provider tariffs (`price_per_1m_in`,
+`price_per_1m_out`, `price_per_1m_cached_in`) are configured; unknown tariffs
+stay unknown, and a zero cash estimate does not make subscription tokens
+unlimited. Concurrent in-flight requests can finish after a limit is observed;
+these limits are not a provider-enforced account quota.
 
 `--max-wall-s` covers one complete harness rollout across all of its operator
 turns, child joins and reconnects. It is not restarted for every follow-up.
@@ -87,10 +88,13 @@ The normal artifact is `~/.config/cambium/prompts.json` (or the corresponding
 `XDG_CONFIG_HOME` path). `CAMBIUM_PROMPTS` selects another artifact. It contains
 versioned JSON with plain `coding` and `summary` text, not an executable pickle.
 
-A changed candidate is installed when validation completion count does not
-regress, average validation score improves, and the held-out checks pass.
-Replacement is atomic. This is experiment selection, not an online agent gate.
-A failed or interrupted experiment does not replace the current policy.
+GEPA evaluates both the baseline and the candidate symmetrically on `val` and
+`test`. A changed candidate is installed only when neither `val` nor `test`
+regresses (pass count and average score on both splits do not drop) and the
+candidate achieves a real gain (higher pass count or at least a `0.01`
+average-score margin). Replacement is atomic. This is experiment selection, not
+an online agent gate. A failed or interrupted experiment does not replace the
+current policy.
 
 New sessions load the artifact automatically; a missing default artifact uses
 the built-in policy. An interactive session pins its policy in its durable

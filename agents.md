@@ -1,118 +1,63 @@
 # Cambium contributor notes
 
-Read the relevant source and follow one live path before editing. Start with
+Read live source and follow one live path before editing. Start with
 [the runtime map](docs/architecture/architecture.md), then the owning subsystem
-document. Source describes what runs; a proposal or a green fixture is not
-proof that a feature is wired or correct.
+doc. Source and executable checks take precedence over docs and proposals.
 
-## Work style
+## Style and simplicity
 
-Keep the harness small: ordinary functions, explicit data and ownership, local
-control flow, existing code and the standard library before new dependencies.
-Fix the cause at its owner. Do not add a planner, reviewer, approval gate,
-compatibility layer, fallback, memory database or scheduler merely to conceal
-a failed call or incomplete integration.
+Keep the harness small: ordinary functions, explicit ownership, local control
+flow, stdlib and existing code before new dependencies. Fix causes at their
+owner; delete dead paths instead of adding flags, wrappers, or compatibility
+shims. Never add a guard, refusal, fallback, or lint suppression without a
+concrete measured failure behind it.
 
-## Parallel work and publication
+## Git workflow
 
-Work in an isolated worktree based on freshly fetched `origin/main`. Reuse it
-for continued work. Preserve other checkouts, uncommitted changes and active
-parallel branches. Do not reset, clean or force-push shared work.
+Work in an isolated worktree based on `origin/main`. Inspect untruncated
+`git diff` and commit only task-owned changes. Merge and delete finished
+branches and worktrees once landed. Never discard uncommitted user work,
+reset/clean shared checkouts, or force-push. Push only with explicit approval
+and verify the remote ref; never open or offer PRs.
 
-Inspect the diff and commit only task-owned changes. Before local integration,
-recheck the target HEAD and affected files; preserve concurrent edits and hand
-off the commit if they overlap. Push only with explicit user approval, then
-verify the remote ref. Never open or offer pull requests for this private fork.
-A handoff states the commit, checks actually executed and remaining limitations;
-do not claim a merge, publication or test run without observing it.
+## Runtime and CAST invariants
 
-## Runtime owners
-
-```text
-CLI / interactive session -> supervisor -> isolated worker -> provider/tools
-                                   |              |
-                                   |              +-> context checkpoints
-                                   +-> child lifetime, joins and publication
-
-events + checkpoints + Git + provider usage -> inspection and TUI
-```
-
-The root and children use one worker implementation. A model proposes actions;
-the harness executes them. A model saying a check passed or a child merged is
-not evidence that it happened. Keep task ancestry, context lineage, provider
-identity and accepted Git state separate.
-
-The active tools are defined once in `schemas.py` and dispatched in `tools.py`.
-Navigation and history are live read-only tools; do not duplicate their roster
-in a source-pinning test. A direct name/arguments tool request is unambiguous
-without an extra type tag. Validate actual arguments and tool ownership at the
-execution boundary, including argument-dependent effects: a nominally read-only
-operation is not proof that every invocation is read-only. History retrieval
-reads existing artifacts; it must not rerun tools or mutate execution state.
-
-Keep repository artifacts, durable session evidence and disposable caches
-distinct. Trace an artifact's producer and consumers before changing cache
-classification, publication filters or cleanup. A hidden path or toolchain
-configuration is not disposable merely because it resembles runtime state.
-Check recovery and publication together; local survival alone proves neither.
-
-## Context and resources
-
-[CAST](docs/architecture/context-engine.md) owns the context model: stable head,
-append-only semantic entries, bounded raw tail, and a separate K0 rollover.
-Earlier evidence remains in history. Cache hits come from provider usage, not
-matching hashes or warm worker processes.
-
-[Delegation](docs/architecture/context-branches.md) explains model-directed
-work splitting and automatic context/placement defaults. The supervisor owns
-child workspaces and provider selection. Parents join or cancel their children
-before releasing their integration workspace. Preserve unrelated local work.
-
-Provider admission belongs to routing/supervisor; call-time attempts belong to
-Diffundo; account windows and cache capabilities have their existing owners.
-Unknown quota or tariff stays unknown. Prompt tokens are not output throughput.
-Cambium does not mask content: events, checkpoints, tool output and history
-hold what the model and tools produced. Provider credentials stay out of the
-worker's argv and out of the repository; a worker receives only the provider
-keys its task is authorized for. Terminal sanitization strips control
-sequences for display and is unrelated to secrets. Do not change credentials,
-authentication or network exposure without explicit user approval.
-
-DSPy optimizes policy text offline. [Prompt replacement](docs/architecture/optimization.md)
-applies to new sessions; it does not rewrite an active prefix or add an online
-classifier call. Do not make the coding loop depend on DSPy imports.
+- **One worker** runs both root and children (`supervisor.py`, `worker.py`). Keep
+  task ancestry, context lineage, provider identity, and accepted Git state separate.
+- **Active tools** are defined once in `schemas.py` and dispatched in `tools.py`.
+  Validate actual arguments before treating a call as read-only; `branch_history`
+  reads existing artifacts and never reruns tools.
+- **CAST** ([`docs/architecture/context-engine.md`](docs/architecture/context-engine.md)):
+  stable `H + M` head, append-only immutable semantic entries `S1..Sn`,
+  deterministic K0 rollover, bounded raw tail `R`, and immutable sent
+  `SituationFrame`s until folded. Checkpointing (local persistence) is separate
+  from summarizing (paid model call). Cache hits come only from provider-reported
+  usage, never matching hashes or warm processes.
+- **Routing and boundaries**: admission belongs to `routing.py`/`supervisor.py`,
+  call-time attempts to `diffundo.py`; unknown quota or tariff stays unknown.
+  Cambium does not mask content, but credentials stay out of argv and the repo,
+  and workers receive only authorized keys. Never change credentials, auth, or
+  network exposure without explicit approval.
+- **DSPy** optimizes policy text offline for new sessions; the coding loop must
+  not import DSPy or rewrite an active prefix.
 
 ## Verification
 
-Run the smallest check that reproduces the changed behavior, then the affected
-suite. Use real PTYs for input/resize claims and real providers for model-loop
-claims. Check accepted Git artifacts, not only the model's summary. A successful
-shell command alone is not general verification.
-
-Useful commands, in the repository's installed environment:
+Run the smallest check that reproduces the change, then the affected suite. Use
+real PTYs for input/resize claims and real providers for model-loop claims.
+Verify accepted Git artifacts, not model claims. Report actual commands run,
+failed trials, and accepted Git commits.
 
 ```sh
 ruff check src tests
 python -m pytest -q
-python -m pytest -o addopts='' tests/scenarios/<affected-file>.py -q
+python -m pytest -o addopts='' tests/scenarios/<affected>.py -q
 python -m pytest -o addopts='' -m acceptance tests/acceptance/test_live_frontends.py -q
 git diff --check
 ```
 
-Commands are verification options, not evidence they ran. Record the actual
-command, scope and result; distinguish offline, process/PTY and live-provider
-coverage. Default pytest runs every retained offline contract, not a fast subset;
-coverage tradeoffs and timings are in [test-runtime research](docs/research/test-runtime.md).
-Live tests use configured providers and consume quota. Report failed
-trials as well as passing reruns. Do not manufacture success when a budget ends
-or delete a meaningful regression simply to get a green run. Consolidate
-repeated fixtures and tests that pin implementation trivia; retain checks for
-actual effects, data loss, cancellation, replay and publication.
-
 ## Documentation
 
-Give each contract one owner: architecture for rationale/ownership, reference
-for exact shapes, how-to for sequences, research for measurements. Link rather
-than copy. Mark proposals explicitly. Update the owning document
-when behavior changes; do not require a documentation or certification ritual
-before a normal tool call.
+One contract, one owner: architecture for rationale/ownership, reference for
+exact shapes, how-to for sequences, research for measurements. Update the owning
+doc when behavior changes; keep proposals marked explicitly.

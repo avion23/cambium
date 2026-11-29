@@ -39,7 +39,7 @@ The supervisor owns these transitions and their ordering.
 | `code_index.py`, `lsp_query.py` | Bounded source scans and optional configured LSP queries |
 | `observability.py`, `tui.py`, `tui_screen.py`, `terminal_input.py` | Incremental display, event-loop-owned POSIX input and rendering |
 | `prompts.py` | Versioned coding and summary instructions |
-| `optimize.py`, `prompt_optimize.py`, `benchmark.py` | Offline DSPy experiments, real rollouts and automatic policy replacement |
+| `prompt_optimize.py`, `benchmark.py` | Offline DSPy prompt experiments, real rollouts and automatic policy replacement |
 
 Paths in this table are relative to `src/cambium/`. Large ownership modules,
 especially worker and supervisor, still contain too much policy. Extract only a
