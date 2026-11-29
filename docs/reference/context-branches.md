@@ -1,9 +1,7 @@
 # Context and navigation reference
 
-**Status:** current model tools and context-policy values. Rationale belongs in
-[context branches](../architecture/context-branches.md), lifecycle in
-[child agents](../architecture/subagents.md), and proposed state shapes in
-[agent-state](agent-state.md).
+**Status:** current model tools and context-policy values. Delegation semantics and the policy matrix: [subagents](../architecture/subagents.md).
+State inspection: [agent-state](agent-state.md).
 
 ## Delegate policy
 
@@ -30,8 +28,7 @@ also receive bounded defaults when the model omits budgets: read-only children
 use 8 turns / 300 seconds and writable children use 12 turns / 600 seconds.
 Explicit context, placement, and budget values win. The worker records the
 resolved policy before admission. The supervisor derives repo, worktree, branch
-and inherited execution settings. See
-[automatic delegation](../architecture/context-branches.md).
+and inherited execution settings. Full default table: [subagents](../architecture/subagents.md#defaults-for-omitted-fields).
 
 The proven-good read-only fan-out is one batch of `kind=investigation` delegates
 with disjoint read scope and omitted policy fields: completion resolves siblings

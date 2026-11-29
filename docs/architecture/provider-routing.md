@@ -1,20 +1,15 @@
-# Providers are resources
+# Provider routing
 
 **Status:** current routing/accounting map, followed by explicitly unimplemented
 optimization work. Exact configuration is owned by
 [provider_config.py](../../src/cambium/provider_config.py).
 
-## Objective
+## Resource dimensions
 
-Optimize **correct, useful work per unit of time and available quota**, not raw
-token production. Track generated output per second and tokens consumed per
-provider window, but do not reward verbosity, repeated reads, speculative
-children, or failed retries merely because they increase throughput.
-
-A subscription has finite capacity even when incremental cash cost is zero.
-A free provider can be slow or congested. A faster model can waste more tokens
-than a slower one. Cache reads, uncached input, generated output, time, requests,
-and cash are different dimensions; none is a universal substitute for the rest.
+Request rate, in-flight capacity, output speed, token windows, cash, context
+capacity, and cache affinity are separate quantities; none substitutes for
+another. A zero cash price does not mean unlimited capacity. Unknown quota stays
+unknown.
 
 ## One owner at each boundary
 
@@ -143,7 +138,7 @@ completed-response path. Observability callbacks are read-only: a broken
 renderer/progress callback cannot turn a valid provider response into a failed
 attempt.
 
-Child placement is described once in [context branches](context-branches.md).
+Child placement is defined in [subagents](subagents.md#context_mode--placement).
 `spread` prefers another feasible provider; it is not permission to ignore
 quota or to migrate an exact same-provider prefix to an incompatible backend.
 
@@ -196,22 +191,12 @@ screen redraws. `cambium quota observe` is the explicit mutation command.
 At narrow widths the status row clips optional fields rather than creating a
 second pane. A missing observation stays unavailable.
 
-## Remaining optimization work
+## Not yet established
 
-Observed remaining capacity and reset times now affect admission; a long-run
-improvement in accepted tasks/hour has not yet been established. Compare the
-ranking on repeated task mixes and real weekly windows, including fallback,
-summary cost and integration time. Context migration is not free cache transfer.
-Do not add another scheduler to compensate for missing measurements.
-
-Important measurements are accepted tasks/hour, end-to-end output tokens/s,
-uncached/cached input and output per task, retries and summaries, child overhead,
-and consumption against each provider's actual window. Latency distributions
-and errors matter more than an isolated fast sample.
-
-`inspect_state` and TUI `/inspect` expose the same recorded branch resource
-facts through `state_view.py`; unavailable facts remain unknown. This is an
-on-demand read, not a mandatory policy decision on every turn.
+Remaining capacity and reset times affect admission, but no measurement yet
+shows an improvement in accepted tasks/hour. Evaluate ranking changes with
+[paired runs](optimization.md#statistical-measurement-rules) on repeated task
+mixes, including fallback, summary cost, and integration time.
 
 ## Regression evidence
 

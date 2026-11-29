@@ -1,182 +1,182 @@
 # Runtime architecture
 
-**Status:** current runtime map. Source and executable tests take precedence.
-Design rationale is in [agent operating model](agent-operating-model.md).
+**Status:** current runtime map. Source and executable checks take precedence
+over this file. Paths are relative to `src/cambium/`.
 
-## Five orthogonal domains
+## Five domains
 
-Cambium separates five independent concerns; never conflate one with another:
+Each domain has its own owners and identities. A value from one domain never
+proves a fact in another: a summary does not prove a merge, a compatible
+checkpoint does not prove a cache hit, a task id does not name a provider.
 
-| Domain | Primary owners | Owns | Does NOT own |
+| Domain | Primary owners | Owns | Does not own |
 | --- | --- | --- | --- |
-| **LLM Context (CAST)** | `summary_trunk.py`, `context_policy.py`, `worker_context.py` | Prompt working set `H + M + S1..Sn + R`, deterministic K0 rollover, `trunk` / `semantic` / `fresh` fork projections | Git state, remote cache residency, task ownership |
-| **Git & Workspace** | `merge.py`, `supervisor_worktree.py`, `supervisor_merge.py` | Isolated worktree, base commit, candidate branch, serialized supervisor integration, accepted `main` | Model claims or summaries |
-| **Execution & Budgets** | `supervisor.py`, `supervisor_plan.py`, `supervisor_children.py`, `worker.py`, `child_policy.py`, `fencing.py`, `tasktree.py` | Root/child task ancestry, worker process & generation fence, budget allocation (`turns`, `tokens`, `wall D/H`) | Role hierarchy or context representation |
-| **Provider, Transport & Cache** | `provider_config.py`, `auth.py`, `oauth.py`, `routing.py`, `selection.py`, `diffundo.py` (`diffundo_*`), `provider_scheduler.py` | Route/model/auth, lease, lane concurrency, quota windows & shared cooldowns, retries/fallback, provider-reported cache hits | Local prefix hash equality or durable memory |
-| **Durable Evidence & Measurement** | `store.py`, `checkpoints.py`, `event_replay.py`, `branch_model.py`, `branch_state.py`, `eval_harness.py` | Append-only `events.db`, immutable checkpoints, read-only history retrieval, derived `BranchState`/`SituationFrame`, session inspection & paired comparison | Live prompt rewriting or speculative predictions |
+| LLM context (CAST) | `summary_trunk.py`, `context_policy.py`, `worker_context.py`, `checkpoints.py` | Working set `H + M + S1..Sn + R`, K0 rollover, `trunk` / `semantic` / `fresh` fork projections | Git state, provider cache residency, task ownership |
+| Git and workspace | `merge.py`, `supervisor_worktree.py`, `supervisor_merge.py`, `fencing.py` | Isolated worktree, base commit, candidate branch, serialized integration, accepted `main` | Model claims or summaries |
+| Execution and budgets | `supervisor.py`, `supervisor_generation.py`, `supervisor_plan.py`, `supervisor_children.py`, `worker.py`, `child_policy.py`, `tasktree.py` | Task ancestry, worker process and generation fence, turn/token/wall budgets | Context representation |
+| Provider, transport, cache | `provider_config.py`, `auth.py`, `oauth.py`, `routing.py`, `selection.py`, `diffundo*.py`, `provider_scheduler.py` | Route, model, credential, lease, lane concurrency, quota windows, shared cooldowns, retry/fallback, provider-reported cache hits | Local prefix-hash equality, durable memory |
+| Durable evidence and measurement | `store.py`, `event_replay.py`, `branch_model.py`, `branch_state.py`, `situation.py`, `eval_harness.py` | Append-only `events.db`, immutable checkpoints, read-only history, derived `BranchState` / `SituationFrame`, paired comparison | Live prompt rewriting |
 
 ## Execution path
 
 ```text
 CLI / TUI
-  -> oneshot or persistent interactive session
-  -> supervisor: admit task, allocate worktree, assign provider, start worker
+  -> oneshot.py (one prompt) or interactive.py (durable turn-NNNN sequence)
+  -> supervisor: admit task, allocate worktree, assign provider lane, start worker
   -> worker: build context, request action, execute tools, checkpoint
   -> Diffundo: provider transport, deadlines, retry/fallback, usage
-  -> worker result
-  -> supervisor: verify artifact boundary, publish, join children, resume parent
-  -> durable events -> operator display / inspection
+  -> worker result envelope
+  -> supervisor: validate artifact against worktree, publish, join children, resume parent
+  -> durable events -> render.py / cambium.ui / inspection commands
 ```
 
-A provider call does not publish code. A successful tool does not finish a task.
-A child result does not by itself put the child's code into the parent's tree.
-The supervisor owns these transitions and their ordering.
+The supervisor owns these transitions: a provider call does not publish code, a
+successful tool does not finish a task, and a child result does not put the
+child's code into the parent tree.
 
-## Module ownership
+## Module ownership (76 modules)
 
-| Owner | Responsibility |
+| Module | Owns |
 | --- | --- |
-| `__init__.py` | Lazy top-level public API (`OneShotConfig`, `run_oneshot`, `run_plan`, `PlanResult`, `TaskResult`, `InteractiveSession`, `inspect_state`, `inspect_session`, `compare_runs`); never imports `cambium.ui` or `dspy` |
-| `cli.py`, `cli_support.py`, `doctor.py` | Command parsing, frontend selection, quota CLI support, readiness checks, and host health probes |
-| `oneshot.py`, `interactive.py`, `interactive_state.py`, `conversations.py`, `session.py`, `results.py` | Single-prompt runs, persistent interactive branch across operator turns, durable interactive session state, conversation index, session discovery, and run result summaries |
-| `supervisor.py`, `fencing.py`, `tasktree.py`, `ipc.py`, `process_env.py` | Process/task orchestration (`run_plan`), generation fencing, task-tree invariants, line-framed IPC, and sanitized worker environments |
-| `supervisor_generation.py` | One worker generation: process lifecycle, wire validation, and warm reuse |
-| `supervisor_plan.py` | Plan validation, provider admission and lane assignment, child specs, `PlanResult`/`TaskResult` aggregation |
-| `supervisor_children.py`, `child_policy.py` | Dynamic child admission, deterministic `context_mode` × `placement` defaults, context-fork and placement pinning, child-result publication |
-| `supervisor_merge.py`, `merge.py` | Merge sequencer, startup reconciliation, serialized integration, suspended-parent join invariants, conflict-resolver staging |
+| `__init__.py` | Lazy public API: `OneShotConfig`, `run_oneshot`, `run_plan`, `PlanResult`, `TaskResult`, `InteractiveSession`, `inspect_state`, `inspect_session`, `compare_runs` |
+| `__main__.py` | `python -m cambium` forwarding to `cli.py` |
+| `cli.py` | Argument parsing and subcommand dispatch |
+| `cli_support.py` | CLI argument types and helpers shared without importing `cli.py` |
+| `doctor.py` | `cambium doctor` readiness checks, optional live OAuth probe |
+| `oneshot.py` | `cambium run`: one prompt, one supervisor session, canonical root result |
+| `interactive.py` | `InteractiveSession`: one branch across operator turns, one `turn-NNNN` run directory per turn |
+| `interactive_state.py` | Interactive manifest, turn-directory discovery, seed/anchor advancement, reconnect adoption |
+| `session.py` | Read-only session discovery for `cambium session` |
+| `results.py` | Canonical worker, parent, and root `Result` shapes |
+| `supervisor.py` | Asyncio runtime, `run_plan`, event emission, restarts, shutdown |
+| `supervisor_generation.py` | One worker generation: process lifecycle, wire validation, warm reuse |
+| `supervisor_plan.py` | Plan validation, provider admission, lane routing, `PlanResult` / `TaskResult` aggregation |
+| `supervisor_children.py` | Dynamic child admission, context-fork and lane pinning, child-result publication |
+| `supervisor_merge.py` | Merge publication, startup reconciliation, conflict-resolver children, join invariant |
 | `supervisor_wire.py` | Worker wire validation, bounded envelopes, response reconstruction |
-| `supervisor_worktree.py` | Worktree lifecycle, history fencing, salvage and orphan reclamation |
-| `worker.py` | Model/action loop and tool execution orchestration |
+| `supervisor_worktree.py` | Worktree lifecycle, history fencing, salvage capture, orphan reclamation |
+| `merge.py` | Serialized merge sequencer: expected-old ref advance, staging, quarantine |
+| `fencing.py` | Worktree-local generation fencing |
+| `tasktree.py` | Task DAG; `MAX_DEPTH = 3`, `MAX_WIDTH = 8` |
+| `child_policy.py` | `context_mode` × `placement` validation and defaults |
+| `ipc.py` | NDJSON line framing for supervisor/worker messages |
+| `process_env.py` | Least-privilege subprocess environments |
+| `worker.py` | Model/action loop and tool-execution orchestration |
 | `worker_config.py` | Worker configuration, wire payload validation, provider routing, fenced Git |
-| `worker_wire.py` | Stdio wire session, tool-lifecycle acknowledgements and streaming, heartbeat, fenced worktree commit publication |
+| `worker_wire.py` | Stdio wire session, tool-lifecycle acknowledgements, heartbeats, fenced commit publication |
 | `worker_actions.py` | Action parsing, usage telemetry, prompt/fork assembly, stall detection |
-| `worker_context.py` | Provider progress bridge, SituationFrame projection, checkpoint and CAST fold orchestration |
-| `schemas.py`, `tools.py`, `lint_diag.py` | Model-facing tool contract, workspace-contained dispatch, and post-edit Python syntax/lint diagnostics |
-| `diffundo.py`, `diffundo_wire.py`, `diffundo_errors.py`, `diffundo_types.py`, `diffundo_runtime.py` | Call-time routing, wire/SSE codecs, HTTP/error classification, deadlines, retries, shared-cooldown pauses (`DEFAULT_PAUSE_TIMEOUT_S = 15.0`), low-effort `summary_call`, provider usage, and the lower-layer router runtime state (provider health, token bucket/pauses, cooldown and quota coordination, lane pins and candidate ordering) |
-| `auth.py`, `oauth.py`, `provider_config.py`, `routing.py`, `selection.py` | API-key and Codex OAuth credentials, declared capabilities, task admission, and candidate ordering |
-| `provider_scheduler.py` | Shared lease/cache values, SQLite `QuotaLedger` reservations, and cross-process transient cooldowns; not another task scheduler |
-| `store.py`, `jsonutil.py` | Append-only SQLite durable execution records and canonical JSON encoding |
-| `checkpoints.py` | Shared immutable checkpoint I/O, hashing, chunking and provider compatibility |
-| `event_replay.py` | Durable event replay, interactive cursor paging and status projection |
-| `summary_trunk.py`, `context_policy.py` | Immutable summary entries, deterministic K0 rollover, and trunk bounds |
-| `branch_model.py`, `branch_state.py`, `situation.py`, `state_view.py` | Canonical branch values, replay-derived state and bounded `SituationFrame` for model, CLI and TUI inspection |
-| `branch_history.py`, `branch_refs.py` | Read-only historical tool/transcript retrieval, stable references and evidence validation |
-| `code_index.py` | Bounded source scans and optional configured LSP queries |
-| `textutil.py`, `render.py` | Pure text sanitization/formatting and headless CLI result/event rendering |
-| `observability.py` | Incremental event reduction and display counters |
-| `cambium.ui` (`ui/`) | Terminal controller, primary-buffer timeline renderer, POSIX input, live monitor, session picker, and streaming Markdown rendering; imported only at frontend boundaries |
-| `prompts.py` | Versioned coding and summary instructions |
-| `eval_harness.py`, `stats.py` | Session inspection, 16-case default benchmark suite, concurrent rollouts and paired statistical comparison |
-| `prompt_optimize.py`, `benchmark.py`, `lm.py` | Offline DSPy/GEPA prompt experiments via lazy `CambiumLM`, real rollouts and automatic policy replacement |
+| `worker_context.py` | Provider progress bridge, `SituationFrame` projection, checkpoints, CAST folds |
+| `schemas.py` | Model-facing tool and action JSON Schemas |
+| `tools.py` | Workspace-contained tool implementations |
+| `lint_diag.py` | Post-edit Ruff diagnostics fed back to the worker |
+| `code_index.py` | `repo_query` scans and the optional one-shot LSP query |
+| `diffundo.py` | Call-time router: attempts, retry/fallback, shared-cooldown pause (`DEFAULT_PAUSE_TIMEOUT_S = 15.0`), `summary_call` |
+| `diffundo_runtime.py` | Router runtime state: provider health, `TokenBucket` / `TierPauses`, `SharedQuota`, `LanePins`, candidate ordering |
+| `diffundo_wire.py` | Chat Completions and Codex Responses wire codecs, SSE reader |
+| `diffundo_errors.py` | Failure vocabulary and HTTP/provider error classification |
+| `diffundo_types.py` | Leaf types and constants (`DEFAULT_SUMMARY_CALL_BUDGET_S = 120.0`) |
+| `provider_config.py` | `providers.json` loading and validation |
+| `auth.py` | API-key store (`cambium auth set --stdin`) and fixed launch profiles |
+| `oauth.py` | Codex ChatGPT OAuth store, refresh manager, device flow |
+| `routing.py` | Task admission candidates, debt balancing, quarantine expiry (`QUARANTINE_RETRY_S = 900`) |
+| `selection.py` | Pure quality/cost/latency scoring of candidates |
+| `provider_scheduler.py` | Lease values, SQLite `QuotaLedger` reservations, `provider_cooldowns` table |
+| `store.py` | SQLite WAL `EventStore` with one writer thread |
+| `jsonutil.py` | Strict JSON parser hooks |
+| `checkpoints.py` | Immutable checkpoint I/O, hashing, chunking, provider-boundary descriptors |
+| `event_replay.py` | Durable replay, interactive cursor paging, status projection |
+| `summary_trunk.py` | Append-only summary entries, K0 projection and rollover |
+| `context_policy.py` | `CastPolicy` bounds |
+| `branch_model.py` | Immutable branch value types and versioned serialization |
+| `branch_state.py` | `BranchState` reducer and `inspect_state` |
+| `situation.py` | Bounded `SituationFrame` renderer (full, epoch, delta) |
+| `state_view.py` | One recorded-state reader for model, CLI, and TUI |
+| `branch_history.py` | Read-only history projection behind `branch_history` |
+| `branch_refs.py` | Stable `branch:` / `tool:` references |
+| `textutil.py` | Pure sanitization, formatting, display width |
+| `render.py` | Headless result, event, and usage rendering |
+| `observability.py` | Event-sourced `SessionSnapshot` and counters |
+| `stats.py` | Pure aggregation of `usage_event` rows |
+| `prompts.py` | Fixed protocols plus replaceable `coding` / `summary` policy text |
+| `eval_harness.py` | `inspect-run`, `eval`, `compare` |
+| `benchmark.py` | Repository-task rollouts through the normal supervisor |
+| `prompt_optimize.py` | `cambium optimize prompts` (GEPA / zero) and atomic policy deployment |
+| `lm.py` | Lazy DSPy `CambiumLM` adapter routing through `Diffundo.call` |
+| `ui/__init__.py` | Frontend package marker; imported only at frontend boundaries |
+| `ui/tui.py` | Interactive controller, slash commands, focus |
+| `ui/tui_screen.py` | Primary-buffer linear timeline, transient status and input rows |
+| `ui/terminal.py` | Terminal capability probes, POSIX key input via `add_reader`, synchronized frame output |
+| `ui/transcript.py` | Bounded transcript projection from durable and streaming events |
+| `ui/history.py` | Transcript reconstruction from durable session history on reconnect |
+| `ui/activity.py` | Live event activity into the status description |
+| `ui/status.py` | Pure session/quota projection into status rows |
+| `ui/event_kinds.py` | Event vocabulary shared by transcript and activity |
+| `ui/formatting.py` | Terminal formatting and renderer-owned SGR |
+| `ui/render_markdown.py` | Rich Markdown rendering |
+| `ui/monitor.py` | `cambium monitor` / `cambium-monitor` live dashboard |
 
-Paths in this table are relative to `src/cambium/` (with `__main__.py`
-forwarding `python -m cambium` to `cli.py`). The supervisor, worker, and
-Diffundo orchestrators drive their respective lower-layer modules
-(`supervisor_*`, `worker_*`, `diffundo_*`), which do not import back into the
-orchestrators. Headless core and `cambium`'s lazy top-level exports do not
-import `cambium.ui` or `dspy`.
+## Import boundaries
 
-## Current agent tools
+- Orchestrators (`supervisor.py`, `worker.py`, `diffundo.py`) import their
+  lower layers (`supervisor_*`, `worker_*`, `diffundo_*`); lower layers never
+  import back.
+- Headless core and the lazy exports in `__init__.py` never import `cambium.ui`
+  or `dspy`. Only `lm.py` / `prompt_optimize.py` import DSPy, lazily.
+- No module imports another module's `_private` name.
+- Every tool in `schemas.py` has exactly one dispatcher in `tools.py`, and
+  vice versa.
 
-The active schema and dispatch contain:
+[`scripts/check_architecture.py`](../../scripts/check_architecture.py) enforces
+these boundaries.
+
+## Worker tools
+
+`schemas.py` exposes nine tools; `tools.py` dispatches each:
 
 ```text
-read_batch   write_file   edit_file   git_op   run_shell   delegate
-repo_query   branch_history   inspect_state
+read_batch  write_file  edit_file  run_shell  git_op
+repo_query  branch_history  inspect_state  delegate
 ```
 
-Permissions still determine which effects a worker may perform. Navigation and
-history are read-only and can share the independent-read batch path. Tool calls
-can use direct `name`/`arguments` or a `calls` batch without a redundant type tag;
-actual tool arguments still follow their schema.
+Exact arguments and history-reference shapes: [context-branch reference](../reference/context-branches.md).
+State inspection: [agent-state reference](../reference/agent-state.md).
+Delegation semantics: [subagents](subagents.md).
 
-The model chooses delegation in its ordinary action call. Omitted child policy
-and workspace fields are filled by the worker/supervisor; see
-[automatic delegation](context-branches.md). No separate classifier runs first.
+## Boundaries
 
-`prompts.py` loads the deployed coding/summary policies for new sessions.
-Interactive sessions pin that text, so replacement does not rewrite a live
-CAST prefix. [Optimization](optimization.md) describes GEPA and deployment.
-Budget pressure does not disable tools, and a successful shell command is not a
-universal completion certificate. A run without a terminal verdict is incomplete.
+- Task ownership, conversation context, accepted Git state, and provider cache
+  lineage are separate identities ([subagents](subagents.md), [CAST](context-engine.md)).
+- Provider feasibility is checked before ranking; leases, call-time health, and
+  account quotas have different owners ([provider routing](provider-routing.md)).
+- Published context prefixes are immutable; cache availability never changes the
+  semantic request.
+- Tool observations, executed checks, and accepted Git heads establish effects;
+  model text proposes them.
+- Frontends render durable events and send operator input; widget memory is not
+  recovery state ([terminal interface](terminal-interface.md)).
 
-`repo_query` exposes the existing tree/search/symbol/reference/window scans and
-optional LSP adapter. The portable reference scan is lexical, not a semantic
-language-service answer. A missing LSP configuration is reported as unavailable.
-
-`branch_history` lists branches or calls, reopens a returned call reference, or
-pages a checkpoint transcript. It reads existing artifacts and never reruns a
-tool. Interactive references include the enclosing operator turn so counters
-repeated in later turns cannot resolve to unrelated evidence.
-
-Exact navigation examples are in [agent-state reference](../reference/agent-state.md);
-history and delegation formats are in
-[context-branch reference](../reference/context-branches.md).
-
-## State: implemented versus proposed
-
-`state_view.py` uses the existing `BranchState` reducer for model `inspect_state`,
-CLI `inspect-state DIR [TASK]`, and TUI `/inspect [TASK]`. It replays the latest
-relevant turn separately: sequence numbers from different turns must never be
-interleaved. Inspection includes running tasks with no terminal result yet.
-The CLI prints the full JSON value. Model and TUI inspection use the same bounded
-SituationFrame renderer, including pending/terminal results and provider identity.
-Live children precede completed children when space is tight. Truncation points
-to existing `branch_history` operations, not unsupported inspection arguments.
-
-The worker also renders a bounded local SituationFrame into its final user-role
-loop-state message. It uses BranchState semantics over worker-local observations;
-its local watermark is not a durable event-store sequence. After child joins,
-the `<cambium-situation>` view exposes the current `task_base` and child
-`files_changed` evidence so the parent can audit integrated changes against its
-scope. Sent loop-state frames remain in raw history and turn snapshots until a
-context fold, so later requests extend rather than rewrite the previous input.
-Summary prompts exclude these generated views, but preserve tool observations,
-including explicit `inspect_state` output. Immutable epoch checkpoints retain
-exact provider-sent bytes for prefix identity. `inspect_state` reads the durable
-view shared with the operator. Neither path makes an extra provider request.
-
-`observability.py` still provides incremental display counters. An evidence-linked
-WorkLedger and versioned ResultCapsule remain proposals. Existing semantic
-entries, child results and Git joins own their data; there is no parallel state
-database.
-
-The current source/tests for a feature must land before its status changes from
-proposed to implemented. Architecture diagrams and data types alone do not
-establish that a worker can use it.
-
-## Important boundaries
-
-* Task ownership, conversation history, accepted Git state and provider cache
-  lineage are distinct. See [context branches](context-branches.md).
-* Provider feasibility is checked before ranking; leases, call-time health and
-  account quotas have different owners. See [provider routing](provider-routing.md).
-* Published context prefixes stay immutable. Raw history survives projection
-  changes; cache availability never changes the semantic request.
-* Model text proposes actions and claims. Tool observations, actual checks and
-  accepted Git heads establish effects. Worktree isolation protects parallel
-  changes and is not an optional prompt instruction.
-* Frontends render events and send operator input; widget memory is not recovery
-  state. See [interactive TUI](interactive-tui.md).
-
-## Executable checks
-
-Use focused tests for the owner being changed. The default minimal contract
-suite includes every retained offline check, including process checks; only live
-acceptance is excluded. Deep offline PTY/reconnect coverage is not in the
-minimal contract suite; a green default run does not prove a real terminal or
-provider ran.
+## Verification gates
 
 ```sh
-python -m pytest -q
-python -m pytest -n 0 -m acceptance tests/acceptance/test_live_frontends.py -q
-python -m pytest -n 0 -m acceptance tests/acceptance/test_live_coding_gate.py -q
+./scripts/install_hooks.sh          # sets core.hooksPath to .githooks (pre-commit, pre-push)
+ruff format --check src tests scripts
+ruff check src tests scripts        # C901 <= 15, PLE, RUF100, PIE, T10
+mypy src/cambium
+python3 scripts/check_architecture.py
+python3 -m pytest -q
 ```
 
-The live frontend tests exercise CLI publication and a real PTY coding turn
-followed by exact historical retrieval. They use disposable repositories and
-configured provider credentials. Report model/provider failures as failures,
-not as evidence that the harness path passed.
+`check_architecture.py` fails on: a cycle in the layer DAG, a headless module
+importing `cambium.ui` or `dspy`, a cross-module `_private` import, a mismatch
+between `schemas.py` tools and `tools.py` dispatchers, and a module path named
+in docs that does not exist.
 
-Record open proposals in the owning document,
-not in another copy of the runtime map.
+`pytest -q` runs every offline contract, including process checks, and excludes
+`-m acceptance`. It does not exercise a real terminal or provider. Live
+acceptance consumes real quota:
+
+```sh
+python3 -m pytest -n 0 -m acceptance tests/acceptance/test_live_frontends.py -q
+python3 -m pytest -n 0 -m acceptance tests/acceptance/test_live_coding_gate.py -q
+python3 -m pytest -n 0 -m acceptance tests/acceptance/test_live_provider_matrix.py -q
+```

@@ -1,6 +1,6 @@
 # Self-improvement, evaluation, and prompt optimization
 
-**Status:** Cambium provides first-class session inspection, repeatable benchmark evaluation, and statistical comparison (`eval_harness.py`) alongside DSPy/GEPA prompt optimization (`prompt_optimize.py`, `benchmark.py`). Ordinary worker turns never import DSPy.
+**Status:** implemented. `eval_harness.py` owns `inspect-run`, `eval`, and `compare`; `prompt_optimize.py`, `benchmark.py`, and `lm.py` own offline DSPy/GEPA optimization through the lazy `CambiumLM` adapter. The worker loop never imports DSPy.
 
 ## Self-improvement workflow (`inspect-run`, `eval`, `compare`)
 

@@ -1,48 +1,28 @@
 # Documentation map
 
-Start with the [runtime map](architecture/architecture.md). It states what is
-implemented and which module owns each effect. Source and executable checks are
-the final authority.
+Source and executable checks are authoritative. Each contract has one owning
+file below; other files link to it.
 
-## Runtime contracts
-
-| Topic | Owner |
+| File | Single responsibility |
 | --- | --- |
-| Runtime flow and module ownership | [architecture](architecture/architecture.md) |
-| CAST working context and K0 | [context engine](architecture/context-engine.md) |
-| Delegation and context/placement defaults | [context branches](architecture/context-branches.md) |
-| Child admission, suspension, joins and failure | [subagents](architecture/subagents.md) |
-| Provider capacity, quota and routing | [provider routing](architecture/provider-routing.md) |
-| Persistent interactive sessions | [interactive TUI](architecture/interactive-tui.md) |
-| Terminal input, focus and timeline layout | [terminal interface](architecture/terminal-interface.md) |
-| Durable events | [events](architecture/events.md) |
-| Recovery and publication | [operations](architecture/operations.md) |
-| Self-improvement, evaluation, and prompt optimization | [optimization](architecture/optimization.md) |
-| Design rationale | [agent operating model](architecture/agent-operating-model.md) |
+| [architecture/architecture.md](architecture/architecture.md) | Five domains, execution path, 76-module ownership table, import boundaries, verification gates |
+| [architecture/context-engine.md](architecture/context-engine.md) | CAST working set `H + M + S1..Sn + R`, ordinary folds, K0 rollover, low-effort `summary_call`, cache lineage |
+| [architecture/subagents.md](architecture/subagents.md) | `delegate` lifecycle, `context_mode` × `placement` matrix and defaults, merge/join acceptance |
+| [architecture/provider-routing.md](architecture/provider-routing.md) | Admission vs call-time selection, `QuotaLedger` and shared 429 cooldowns, OAuth routing, usage semantics |
+| [architecture/terminal-interface.md](architecture/terminal-interface.md) | Durable `turn-NNNN` sessions, reconnect, primary-buffer timeline, input, slash commands |
+| [architecture/optimization.md](architecture/optimization.md) | `inspect-run`, `eval`, `compare`, `D = I + O - 0.9*R`, offline `optimize prompts` |
+| [reference/agent-state.md](reference/agent-state.md) | `BranchState`, `SituationFrame` (full, epoch, delta), root `Result`, `inspect_state` |
+| [reference/context-branches.md](reference/context-branches.md) | Tool arguments for `delegate`, `repo_query`, `branch_history`; fork descriptor and history-ref shapes |
+| [reference/events.md](reference/events.md) | Durable `EventStore` event kinds and emit sites |
+| [how-to/codex-activation.md](how-to/codex-activation.md) | Codex OAuth login/import, status, removal |
+| [how-to/operations.md](how-to/operations.md) | Install, provider config, credentials, preflight, canary, recovery, monitoring, rollback |
 
-## Exact interfaces
-
-- [Agent state](reference/agent-state.md): `BranchState`, `SituationFrame`,
-  `inspect_state`, and state/reference semantics.
-- [Context branches](reference/context-branches.md): `delegate`, `repo_query`,
-  `branch_history`, context modes, placement values, and stable history refs.
-- CLI `--help` and `schemas.py` remain authoritative for command/tool arguments.
-
-## Workflows and operations
-
-- [Agent driving loop](how-to/agent-driving-loop.md)
-- [Delegation workflow](how-to/context-branches.md)
-- [Production deployment](how-to/production-deployment.md)
-- [Codex OAuth activation](how-to/codex-activation.md)
-
-`WorkLedger` and `ResultCapsule-v2` are proposals. Shared recorded inspection
-through `BranchState`/`SituationFrame` is implemented for the model, CLI and TUI.
-Do not infer runtime support from a proposed type name.
+Contributor rules: [agents.md](../agents.md). CLI `--help` and `schemas.py` are
+authoritative for command and tool arguments.
 
 ## Editing rule
 
-One contract gets one owner. Architecture explains rationale and ownership;
-reference gives exact values; how-to gives sequences. Keep dated run logs and
-completed implementation plans out of the active documentation tree. Link
-instead of copying schemas, command tables, defaults or status prose into
-several documents.
+Architecture states ownership and invariants; reference states exact shapes and
+values; how-to states command sequences. Proposed shapes (`WorkLedger`,
+`ResultCapsule-v2`) are labelled as proposals and are not runtime contracts.
+Dated run logs and completed plans stay out of this tree.
