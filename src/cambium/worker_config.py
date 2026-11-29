@@ -174,6 +174,7 @@ _DIFFUNDO_OPTIONS = frozenset(
         "breaker_failure_threshold",
         "open_backoff_base",
         "retry_base_delay_s",
+        "strict_pin",
         "summary_call_budget_s",
     }
 )

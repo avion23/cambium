@@ -1375,6 +1375,8 @@ def _is_deferrable_summary_provider_error(exc: BaseException, *, force: bool) ->
     provider_error = exc.last_error if isinstance(exc, AllProvidersFailed) else exc
     if not isinstance(provider_error, ProviderError):
         return False
+    if provider_error.outcome is ProviderOutcome.RATE_LIMITED:
+        return True
     if provider_error.outcome not in (ProviderOutcome.TIMEOUT, ProviderOutcome.ERROR):
         return False
     return (

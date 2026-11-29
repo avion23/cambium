@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import math
 import os
+import random
 import sqlite3
 import threading
 import time
@@ -295,6 +296,17 @@ class QuotaReservation:
     requests: int
 
 
+@dataclass(frozen=True, slots=True)
+class ProviderCooldown:
+    """Shared cross-process provider cooldown/quota-reset record."""
+
+    provider: str
+    cooldown_until: float
+    reason: str
+    reset_at: float | None
+    updated_at: float
+
+
 class QuotaLedgerError(RuntimeError):
     """The durable quota ledger could not complete an operation."""
 
@@ -413,7 +425,8 @@ class QuotaLedger:
                         raise QuotaLedgerBusyError(
                             f"quota ledger {operation} remained busy until its deadline"
                         ) from exc
-                    sleep_for = min(delay, remaining)
+                    jittered = random.uniform(delay * 0.25, delay)
+                    sleep_for = min(jittered, remaining)
                     if cancel_event is not None:
                         if cancel_event.wait(sleep_for):
                             raise InterruptedError(f"quota ledger {operation} cancelled") from exc
@@ -487,6 +500,15 @@ class QuotaLedger:
                     name TEXT NOT NULL,
                     reset_at REAL NOT NULL,
                     PRIMARY KEY(reservation_id, provider, name)
+                )"""
+            )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS provider_cooldowns (
+                    provider TEXT PRIMARY KEY,
+                    cooldown_until REAL NOT NULL,
+                    reason TEXT NOT NULL,
+                    reset_at REAL,
+                    updated_at REAL NOT NULL
                 )"""
             )
             self._prune_reconciled(connection, time.time() - _RESERVATION_RETENTION_S)
@@ -775,6 +797,136 @@ class QuotaLedger:
         )
         return tuple(QuotaWindowSnapshot(*row) for row in rows)
 
+    def record_cooldown(
+        self,
+        provider: str,
+        *,
+        cooldown_until: float,
+        reason: str,
+        reset_at: float | None = None,
+        now: float | None = None,
+        deadline: float | None = None,
+    ) -> None:
+        """Persist a cross-process cooldown/quota window without shortening a longer one."""
+        if not provider:
+            raise ValueError("provider must be non-empty")
+        if not reason:
+            raise ValueError("cooldown reason must be non-empty")
+        timestamp = time.time() if now is None else float(now)
+        until = float(cooldown_until)
+        parsed_reset = None if reset_at is None else float(reset_at)
+        if not math.isfinite(timestamp) or not math.isfinite(until):
+            raise ValueError("cooldown timestamps must be finite")
+        if parsed_reset is not None and not math.isfinite(parsed_reset):
+            raise ValueError("cooldown reset_at must be finite")
+        if until <= timestamp:
+            return
+
+        def upsert(connection: sqlite3.Connection) -> None:
+            connection.execute(
+                "INSERT INTO provider_cooldowns"
+                "(provider,cooldown_until,reason,reset_at,updated_at) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(provider) DO UPDATE SET "
+                "cooldown_until=MAX(provider_cooldowns.cooldown_until,excluded.cooldown_until), "
+                "reason=CASE WHEN excluded.cooldown_until>=provider_cooldowns.cooldown_until "
+                "THEN excluded.reason ELSE provider_cooldowns.reason END, "
+                "reset_at=CASE WHEN excluded.reset_at IS NOT NULL AND ("
+                "provider_cooldowns.reset_at IS NULL OR "
+                "excluded.reset_at>=provider_cooldowns.reset_at) "
+                "THEN excluded.reset_at ELSE provider_cooldowns.reset_at END, "
+                "updated_at=MAX(provider_cooldowns.updated_at,excluded.updated_at)",
+                (provider, until, reason, parsed_reset, timestamp),
+            )
+
+        self._run_transaction("record_cooldown", upsert, deadline=deadline)
+
+    def clear_cooldown(
+        self,
+        provider: str,
+        *,
+        as_of: float | None = None,
+        deadline: float | None = None,
+    ) -> None:
+        """Remove a provider's shared cooldown if it predates *as_of* (or unconditionally)."""
+        if not provider:
+            raise ValueError("provider must be non-empty")
+        cutoff = None if as_of is None else float(as_of)
+        if cutoff is not None and not math.isfinite(cutoff):
+            raise ValueError("clear_cooldown as_of must be finite")
+
+        def delete(connection: sqlite3.Connection) -> None:
+            if cutoff is None:
+                connection.execute("DELETE FROM provider_cooldowns WHERE provider=?", (provider,))
+            else:
+                connection.execute(
+                    "DELETE FROM provider_cooldowns WHERE provider=? AND updated_at<=?",
+                    (provider, cutoff),
+                )
+
+        self._run_transaction("clear_cooldown", delete, deadline=deadline)
+
+    def active_cooldown(
+        self,
+        provider: str,
+        *,
+        now: float | None = None,
+        deadline: float | None = None,
+    ) -> ProviderCooldown | None:
+        """Return the active cross-process cooldown for *provider*, if unexpired."""
+        if not provider:
+            raise ValueError("provider must be non-empty")
+        timestamp = time.time() if now is None else float(now)
+        if not math.isfinite(timestamp):
+            raise ValueError("active_cooldown time must be finite")
+        row = self._run_with_retry(
+            "active_cooldown",
+            lambda connection: connection.execute(
+                "SELECT provider,cooldown_until,reason,reset_at,updated_at "
+                "FROM provider_cooldowns WHERE provider=? AND cooldown_until>?",
+                (provider, timestamp),
+            ).fetchone(),
+            deadline=deadline,
+        )
+        if row is None:
+            return None
+        return ProviderCooldown(
+            provider=str(row[0]),
+            cooldown_until=float(row[1]),
+            reason=str(row[2]),
+            reset_at=None if row[3] is None else float(row[3]),
+            updated_at=float(row[4]),
+        )
+
+    def active_cooldowns(
+        self,
+        *,
+        now: float | None = None,
+        deadline: float | None = None,
+    ) -> dict[str, ProviderCooldown]:
+        """Return all unexpired cross-process provider cooldowns."""
+        timestamp = time.time() if now is None else float(now)
+        if not math.isfinite(timestamp):
+            raise ValueError("active_cooldowns time must be finite")
+        rows = self._run_with_retry(
+            "active_cooldowns",
+            lambda connection: connection.execute(
+                "SELECT provider,cooldown_until,reason,reset_at,updated_at "
+                "FROM provider_cooldowns WHERE cooldown_until>?",
+                (timestamp,),
+            ).fetchall(),
+            deadline=deadline,
+        )
+        return {
+            str(row[0]): ProviderCooldown(
+                provider=str(row[0]),
+                cooldown_until=float(row[1]),
+                reason=str(row[2]),
+                reset_at=None if row[3] is None else float(row[3]),
+                updated_at=float(row[4]),
+            )
+            for row in rows
+        }
+
 
 def read_quota_snapshots(
     path: str | Path | None = None, provider: str | None = None
@@ -809,6 +961,7 @@ def quota_snapshot_json(snapshot: QuotaWindowSnapshot) -> dict[str, Any]:
 
 __all__ = [
     "BillingMode",
+    "ProviderCooldown",
     "ProviderLease",
     "QuotaLedger",
     "QuotaLedgerBusyError",

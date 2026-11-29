@@ -289,8 +289,12 @@ def _reflection_lm(args: Any, budget: ExperimentBudget) -> Any:
     if selected.auth is AuthMode.CODEX_CHATGPT:
         from .oauth import TokenManager
 
-        token, account = TokenManager(selected.name).ensure_fresh()
+        manager = TokenManager(selected.name)
+        token, account = manager.ensure_fresh()
         options["credential_source"] = CredentialSource(access_token=token, account_id=account)
+        options["credential_refresh"] = lambda _name, rejected: CredentialSource(
+            *manager.ensure_fresh(rejected=rejected)
+        )
 
     router = _wrap_tracking_diffundo(Diffundo(providers, **options), _CostLedger(budget))
     return CambiumLM(router, selected.tier, budget_usd=args.budget_usd, max_tokens=2048)

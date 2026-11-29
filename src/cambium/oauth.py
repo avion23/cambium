@@ -26,6 +26,7 @@ import fcntl
 import http.client
 import json
 import os
+import random
 import secrets
 import stat
 import threading
@@ -884,14 +885,50 @@ def _account_id_from_id_token(id_token: str | None) -> str | None:
 # --------------------------------------------------------------------------- #
 
 
+_REFRESH_MAX_RETRIES = 2
+_REFRESH_RETRY_BASE_DELAY_S = 0.5
+_REFRESH_RETRY_MAX_DELAY_S = 5.0
+
+
+def _parse_refreshed_tokens(body: bytes) -> RefreshedTokens:
+    payload = _parse_json_object(body)
+    access_token = _validate_token(payload.get("access_token"), "access token")
+    account_id = _account_id_from_id_token(payload.get("id_token"))
+    if account_id is None:
+        value = payload.get("account_id")
+        account_id = value if isinstance(value, str) and value else None
+    refresh_token_out = payload.get("refresh_token")
+    if refresh_token_out is not None:
+        refresh_token_out = _validate_token(refresh_token_out, "refresh token")
+    return RefreshedTokens(
+        access_token=access_token,
+        expires_in=_parse_float(payload.get("expires_in"), DEFAULT_EXPIRES_IN_S),
+        refresh_token=refresh_token_out,
+        account_id=account_id,
+    )
+
+
+def _refresh_backoff_delay(attempt: int, base_delay_s: float) -> float:
+    base = max(0.0, float(base_delay_s))
+    if base == 0.0:
+        return 0.0
+    upper = min(_REFRESH_RETRY_MAX_DELAY_S, base * (2.0 ** (attempt + 1)))
+    return random.uniform(base * 0.5, max(base * 0.5, upper))
+
+
 def refresh_access_token(
     issuer: str,
     client_id: str,
     refresh_token: str,
     timeout_s: float = DEFAULT_HTTP_TIMEOUT_S,
+    *,
+    max_retries: int = _REFRESH_MAX_RETRIES,
+    retry_base_delay_s: float = _REFRESH_RETRY_BASE_DELAY_S,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> RefreshedTokens:
     """Exchange a refresh token for a new access token.
 
+    Retries transient HTTP 429/5xx responses with bounded jittered backoff.
     Raises ``InvalidGrantError`` when the issuer rejects the refresh token and
     ``RefreshUnavailableError`` for transient failures (429/5xx/timeout or a
     malformed issuer response) so the caller keeps the last-good document.
@@ -899,39 +936,34 @@ def refresh_access_token(
     if not isinstance(client_id, str) or not client_id:
         raise OAuthError("a client id is required to refresh oauth tokens")
     _validate_token(refresh_token, "refresh token")
+    validated_issuer = validate_issuer(issuer)
+    attempts = max(0, int(max_retries)) + 1
     try:
-        status, body = _request(
-            validate_issuer(issuer),
-            _REFRESH_ENDPOINT,
-            payload={
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_token,
-                "client_id": client_id,
-            },
-            form=True,
-            timeout_s=timeout_s,
-        )
-        if status != 200:
+        for attempt in range(attempts):
+            status, body = _request(
+                validated_issuer,
+                _REFRESH_ENDPOINT,
+                payload={
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                    "client_id": client_id,
+                },
+                form=True,
+                timeout_s=timeout_s,
+            )
+            if status == 200:
+                return _parse_refreshed_tokens(body)
             error = _error_code(body)
             if status in (400, 401) and error in {"invalid_grant", "refresh_token_reused"}:
                 raise InvalidGrantError("refresh token was rejected; re-login is required")
+            is_transient = status == 429 or 500 <= status <= 599
+            if is_transient and attempt + 1 < attempts:
+                delay = _refresh_backoff_delay(attempt, retry_base_delay_s)
+                if delay > 0:
+                    sleep(delay)
+                continue
             raise RefreshUnavailableError(f"refresh unavailable: HTTP {status}")
-        payload = _parse_json_object(body)
-        access_token = payload.get("access_token")
-        access_token = _validate_token(access_token, "access token")
-        account_id = _account_id_from_id_token(payload.get("id_token"))
-        if account_id is None:
-            value = payload.get("account_id")
-            account_id = value if isinstance(value, str) and value else None
-        refresh_token_out = payload.get("refresh_token")
-        if refresh_token_out is not None:
-            refresh_token_out = _validate_token(refresh_token_out, "refresh token")
-        return RefreshedTokens(
-            access_token=access_token,
-            expires_in=_parse_float(payload.get("expires_in"), DEFAULT_EXPIRES_IN_S),
-            refresh_token=refresh_token_out,
-            account_id=account_id,
-        )
+        raise RefreshUnavailableError("refresh unavailable: retry budget exhausted")
     except (InvalidGrantError, RefreshUnavailableError):
         raise
     except OAuthError as exc:

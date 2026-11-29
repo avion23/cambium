@@ -314,6 +314,29 @@ def _copy_debts(debts: Mapping[str, ProviderDebt]) -> dict[str, ProviderDebt]:
     return {name: replace(debt) for name, debt in debts.items()}
 
 
+def _merge_retry_at(
+    base: ProviderDebt,
+    local: ProviderDebt,
+    baseline: ProviderDebt | None,
+    local_successes: int,
+) -> float | None:
+    """Merge retry_at without overwriting a longer on-disk retry window with None."""
+    if local.retry_at is not None:
+        if base.retry_at is None:
+            return local.retry_at
+        return max(base.retry_at, local.retry_at)
+    if base.retry_at is None:
+        return None
+    baseline_retry_at = baseline.retry_at if baseline is not None else None
+    same_as_baseline = baseline_retry_at == base.retry_at
+    if local_successes > 0 and local.last_seen is not None:
+        if same_as_baseline and (base.last_seen is None or local.last_seen > base.last_seen):
+            return None
+        if local.last_seen >= base.retry_at:
+            return None
+    return base.retry_at
+
+
 class DebtStore:
     """Usage-debt ledger: durable file plus in-memory session accumulator.
 
@@ -451,10 +474,7 @@ class DebtStore:
         if local.last_seen is not None and (last_seen is None or local.last_seen > last_seen):
             last_seen = local.last_seen
         updates["last_seen"] = last_seen
-        if local.last_seen is not None and (
-            base.last_seen is None or local.last_seen >= base.last_seen
-        ):
-            updates["retry_at"] = local.retry_at
+        updates["retry_at"] = _merge_retry_at(base, local, baseline, local_successes)
         merged = replace(base, **updates)
         if merged.tokens_per_s_count > 0 and merged.tokens_per_s_total >= 0:
             merged.tokens_per_s = merged.tokens_per_s_total / merged.tokens_per_s_count

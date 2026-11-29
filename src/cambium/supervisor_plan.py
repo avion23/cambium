@@ -524,7 +524,7 @@ def worker_environment(
     worktree = Path(spec["worktree_path"]).resolve() if "worktree_path" in spec else None
     env = strip_sensitive_env(
         source,
-        allowed_keys=allowed_provider_keys | {"CAMBIUM_LSP_COMMAND"},
+        allowed_keys=allowed_provider_keys | {"CAMBIUM_LSP_COMMAND", "CAMBIUM_QUOTA_DB"},
         worktree=worktree,
         overrides=overrides,
     )

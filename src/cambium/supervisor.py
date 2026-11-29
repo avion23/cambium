@@ -3932,9 +3932,16 @@ class _Runtime:
         for name, entry in debt.items():
             values: dict[str, Any] = {
                 "requests": entry.requests,
+                "failed_requests": entry.failed_requests,
+                "retry_after_count": entry.retry_after_count,
+                "cost": entry.cost,
                 "cache_hit_count": entry.cache_hit_count,
+                "cache_report_count": entry.cache_report_count,
                 "latency_total_s": entry.latency_total_s,
                 "latency_count": entry.latency_count,
+                "tokens_per_s": entry.tokens_per_s,
+                "tokens_per_s_total": entry.tokens_per_s_total,
+                "tokens_per_s_count": entry.tokens_per_s_count,
                 "last_seen": entry.last_seen,
             }
             if entry.retry_at is not None:

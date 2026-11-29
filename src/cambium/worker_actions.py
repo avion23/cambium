@@ -39,6 +39,7 @@ from cambium.diffundo import (
     CallResult,
     Diffundo,
     ProviderError,
+    ProviderOutcome,
     prompt_prefix_bytes,
     validate_prompt_structure,
 )
@@ -682,15 +683,49 @@ def is_content_flagged(exc: BaseException) -> bool:
     return False
 
 
+def _format_reset_duration(seconds: float) -> str:
+    """Format a positive reset delay in concise human-readable units."""
+    if seconds < 10.0:
+        return f"{seconds:.1f}s"
+    total_s = int(round(seconds))
+    if total_s < 60:
+        return f"{total_s}s"
+    if total_s < 3600:
+        minutes, rem_s = divmod(total_s, 60)
+        return f"{minutes}m {rem_s}s" if rem_s else f"{minutes}m"
+    hours, rem = divmod(total_s, 3600)
+    minutes = rem // 60
+    return f"{hours}h {minutes}m" if minutes else f"{hours}h"
+
+
+def _format_provider_error_detail(cause: ProviderError) -> str:
+    """Format provider outcome, reset hint, quota owner, and redacted message."""
+    parts = [f"{cause.provider}: {cause.outcome.value}"]
+    retry_after = cause.retry_after_s
+    if (
+        cause.outcome in (ProviderOutcome.QUOTA, ProviderOutcome.RATE_LIMITED)
+        and retry_after is not None
+        and math.isfinite(retry_after)
+        and retry_after > 0
+    ):
+        parts.append(f"resets in {_format_reset_duration(retry_after)}")
+    if cause.outcome is ProviderOutcome.QUOTA and cause.account_quota_owner:
+        parts.append(f"account={cause.account_quota_owner}")
+    bracket = " [" + "; ".join(parts) + "]"
+    if cause.outcome is ProviderOutcome.QUOTA and cause.message:
+        snippet = cap_utf8(" ".join(cause.message.split()), 240)
+        if snippet:
+            return f"{bracket}: {snippet}"
+    return bracket
+
+
 def provider_call_failure_reason(exc: BaseException) -> str:
-    """Keep the provider content outcome parseable in the loop result."""
+    """Keep the provider outcome, reset time, and redacted quota message parseable."""
     explicit_reason = getattr(exc, "reason", None)
     if isinstance(explicit_reason, str) and explicit_reason:
         return explicit_reason
     cause = exc.last_error if isinstance(exc, AllProvidersFailed) else exc
-    detail = (
-        f" [{cause.provider}: {cause.outcome.value}]" if isinstance(cause, ProviderError) else ""
-    )
+    detail = _format_provider_error_detail(cause) if isinstance(cause, ProviderError) else ""
     suffix = " (content_flagged)" if is_content_flagged(exc) else ""
     return f"provider call failed: {exc.__class__.__name__}{detail}{suffix}"
 

@@ -94,6 +94,7 @@ import copy
 import errno
 import hashlib
 import http.client
+import inspect
 import json
 import math
 import os
@@ -108,9 +109,9 @@ import urllib.request
 import uuid
 import weakref
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import UTC
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from enum import Enum
 from typing import Any, cast
@@ -123,9 +124,11 @@ from .provider_config import CODEX_CHATGPT_PROFILE, AuthMode, Protocol, is_loopb
 from .provider_scheduler import (
     BillingMode,
     CacheCapability,
+    ProviderCooldown,
     ProviderLease,
     QuotaLedger,
     QuotaLedgerBusyError,
+    QuotaLedgerError,
     QuotaWindowSpec,
     quota_snapshot_json,
 )
@@ -159,6 +162,8 @@ _URL_CREDENTIALS_RE = re.compile(
 _REDACTED = "[REDACTED]"
 MAX_PROVIDER_RESPONSE_BYTES = 4 * 1024 * 1024
 DEFAULT_SUMMARY_CALL_BUDGET_S = 120.0
+DEFAULT_RETRY_BASE_DELAY_S = 1.0
+DEFAULT_RETRY_MAX_DELAY_S = 20.0
 _REASONING_EFFORT_MULTIPLIERS: Mapping[str, float] = {
     "medium": 1.5,
     "high": 2.0,
@@ -208,14 +213,15 @@ _HTTP_403_AUTH_MARKERS = (
     "api key is invalid",
     "api key not valid",
 )
+_ERROR_DISPLAY_MAX_CHARS = 500
 _HTTP_403_QUOTA_MARKERS = (
     "insufficient_quota",
     "insufficient quota",
+    "insufficient balance",
+    "no resource package",
     "quota_exceeded",
     "quota exceeded",
     "exceeded your current quota",
-    "rate_limit",
-    "rate limit",
     "billing_hard_limit",
     "billing hard limit",
     "billing",
@@ -226,7 +232,20 @@ _HTTP_403_QUOTA_MARKERS = (
     "credits exhausted",
     "spend limit",
     "usage limit",
+    "usage limit reached",
     "subscription limit",
+    "plan limit",
+    "weekly limit",
+    "5-hour limit",
+    "daily limit",
+)
+_QUOTA_TEXT_MARKERS = _HTTP_403_QUOTA_MARKERS
+_RATE_LIMIT_TEXT_MARKERS = (
+    "rate_limit",
+    "rate limit",
+    "too many requests",
+    "requests per minute",
+    "tokens per minute",
 )
 _HTTP_403_MODEL_MARKERS = (
     "model_not_found",
@@ -417,11 +436,19 @@ _STRUCTURED_HTTP_OUTCOMES = {
     "invalid_token": ProviderOutcome.AUTH_ERROR,
     "authentication_error": ProviderOutcome.AUTH_ERROR,
     "unauthorized": ProviderOutcome.AUTH_ERROR,
+    "account_deactivated": ProviderOutcome.AUTH_ERROR,
     "insufficient_quota": ProviderOutcome.QUOTA,
+    "insufficient_balance": ProviderOutcome.QUOTA,
+    "credit_balance_too_low": ProviderOutcome.QUOTA,
+    "billing_not_active": ProviderOutcome.QUOTA,
     "quota_exceeded": ProviderOutcome.QUOTA,
     "usage_limit_reached": ProviderOutcome.QUOTA,
+    "rate_limit": ProviderOutcome.RATE_LIMITED,
     "rate_limit_error": ProviderOutcome.RATE_LIMITED,
     "rate_limit_exceeded": ProviderOutcome.RATE_LIMITED,
+    "too_many_requests": ProviderOutcome.RATE_LIMITED,
+    "overloaded_error": ProviderOutcome.ERROR,
+    "1113": ProviderOutcome.QUOTA,
     "1302": ProviderOutcome.RATE_LIMITED,
     "1308": ProviderOutcome.QUOTA,
     "billing_hard_limit": ProviderOutcome.QUOTA,
@@ -1255,6 +1282,12 @@ class _TokenBucket:
         self._refill()
         return self._tokens >= 1.0
 
+    def seconds_until_token(self) -> float:
+        self._refill()
+        if self._tokens >= 1.0:
+            return 0.0
+        return max(0.0, (1.0 - self._tokens) / self._tokens_per_s)
+
     def try_take(self) -> bool:
         self._refill()
         if self._tokens >= 1.0:
@@ -1675,30 +1708,36 @@ def _redact_error_text(message: str, api_key: str) -> str:
     return _URL_CREDENTIALS_RE.sub(r"\g<scheme>" + _REDACTED + "@", redacted)
 
 
-def _parse_retry_after(headers: Any) -> float | None:
-    """Parse one provider Retry-After value into a nonnegative delay."""
-    values: Sequence[Any] | None
+_DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m|h|d)", re.IGNORECASE)
+_DURATION_FULL_RE = re.compile(r"^(?:\d+(?:\.\d+)?(?:ms|s|m|h|d))+$", re.IGNORECASE)
+_DURATION_UNITS_S: Mapping[str, float] = {
+    "ms": 0.001,
+    "s": 1.0,
+    "m": 60.0,
+    "h": 3600.0,
+    "d": 86400.0,
+}
+_NUMERIC_DELAY_RE = re.compile(r"^\d+(?:\.\d+)?$")
+
+
+def _header_values(headers: Any, name: str) -> list[str]:
+    """Read all string values for *name* case-insensitively."""
+    raw_values: Sequence[Any] | None
     get_all = getattr(headers, "get_all", None)
     if callable(get_all):
-        values = cast(Sequence[Any] | None, get_all("Retry-After"))
+        raw_values = cast(Sequence[Any] | None, get_all(name))
     elif isinstance(headers, Mapping):
-        value = headers.get("Retry-After")
-        values = [value] if value is not None else None
+        folded = name.casefold()
+        matched = [v for k, v in headers.items() if isinstance(k, str) and k.casefold() == folded]
+        raw_values = matched if matched else None
     else:
-        values = None
-    if not values or len(values) != 1:
-        return None
-    value = values[0]
-    if not isinstance(value, str):
-        return None
-    value = value.strip()
-    if not value:
-        return None
-    if value.isascii() and value.isdecimal():
-        delay = float(value)
-        if math.isfinite(delay):
-            return delay
-        return None
+        raw_values = None
+    if not raw_values:
+        return []
+    return [value for value in raw_values if isinstance(value, str)]
+
+
+def _parse_http_date_delay(value: str) -> float | None:
     comma_count = value.count(",")
     if comma_count > 1 or (comma_count == 1 and not re.match(r"^[A-Za-z]+,\s", value)):
         return None
@@ -1714,18 +1753,226 @@ def _parse_retry_after(headers: Any) -> float | None:
     return max(0.0, delay)
 
 
-def _body_retry_after(message: str) -> float | None:
-    """Read a bounded reset delay from a provider's structured error body."""
-    try:
-        payload = json.loads(message)
-    except (json.JSONDecodeError, ValueError):
+def _parse_iso_timestamp_delay(value: str) -> float | None:
+    if "T" not in value and "t" not in value and "-" not in value:
         return None
+    normalized = value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    delay = parsed.timestamp() - time.time()
+    if not math.isfinite(delay):
+        return None
+    return max(0.0, delay)
+
+
+def _parse_duration_seconds(value: str) -> float | None:
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if _NUMERIC_DELAY_RE.match(stripped):
+        return _finite_nonnegative_float(stripped)
+    if _DURATION_FULL_RE.match(stripped):
+        total = 0.0
+        for amount_str, unit in _DURATION_TOKEN_RE.findall(stripped):
+            amount = _finite_nonnegative_float(amount_str)
+            if amount is None:
+                return None
+            total += amount * _DURATION_UNITS_S[unit.lower()]
+        return total if math.isfinite(total) else None
+    return None
+
+
+def _epoch_to_delay(raw_epoch: float, *, allow_relative: bool) -> float | None:
+    if not math.isfinite(raw_epoch) or raw_epoch < 0:
+        return None
+    if raw_epoch >= 1e14:
+        return max(0.0, raw_epoch / 1_000_000.0 - time.time())
+    if raw_epoch >= 1e11:
+        return max(0.0, raw_epoch / 1_000.0 - time.time())
+    if allow_relative and raw_epoch < 1e9:
+        return raw_epoch
+    return max(0.0, raw_epoch - time.time())
+
+
+def _parse_reset_value(candidate: Any, *, allow_relative: bool = False) -> float | None:
+    if isinstance(candidate, bool):
+        return None
+    if isinstance(candidate, int | float):
+        parsed = _finite_nonnegative_float(candidate)
+        if parsed is None:
+            return None
+        if not allow_relative and parsed == 0:
+            return None
+        return _epoch_to_delay(parsed, allow_relative=allow_relative)
+    if not isinstance(candidate, str):
+        return None
+    stripped = candidate.strip()
+    if not stripped:
+        return None
+    if _NUMERIC_DELAY_RE.match(stripped):
+        parsed = _finite_nonnegative_float(stripped)
+        if parsed is None or (not allow_relative and parsed == 0):
+            return None
+        return _epoch_to_delay(parsed, allow_relative=allow_relative)
+    if allow_relative:
+        duration = _parse_duration_seconds(stripped)
+        if duration is not None:
+            return duration
+    iso_delay = _parse_iso_timestamp_delay(stripped)
+    if iso_delay is not None:
+        return iso_delay
+    return _parse_http_date_delay(stripped)
+
+
+def _header_single(headers: Any, name: str) -> str | None:
+    values = _header_values(headers, name)
+    if len(values) != 1:
+        return None
+    stripped = values[0].strip()
+    return stripped or None
+
+
+def _header_zero_remaining(headers: Any, name: str) -> bool:
+    raw = _header_single(headers, name)
+    if raw is None:
+        return False
+    parsed = _finite_nonnegative_float(raw)
+    return parsed is not None and parsed == 0.0
+
+
+def _header_full_used(headers: Any, name: str) -> bool:
+    raw = _header_single(headers, name)
+    if raw is None:
+        return False
+    parsed = _finite_nonnegative_float(raw)
+    return parsed is not None and parsed >= 100.0
+
+
+def _parse_rate_limit_headers(headers: Any) -> float | None:
+    """Extract reset delay from provider rate-limit headers when Retry-After is absent."""
+    # 1. Codex headers (primary/secondary windows).
+    codex_exhausted: list[float] = []
+    codex_any: list[float] = []
+    for scope in ("primary", "secondary"):
+        raw_after = _header_single(headers, f"x-codex-{scope}-reset-after-seconds")
+        delay = _parse_duration_seconds(raw_after) if raw_after is not None else None
+        if delay is None:
+            raw_at = _header_single(headers, f"x-codex-{scope}-reset-at")
+            if raw_at is not None:
+                delay = _parse_reset_value(raw_at, allow_relative=False)
+        if delay is not None:
+            codex_any.append(delay)
+            if _header_full_used(headers, f"x-codex-{scope}-used-percent"):
+                codex_exhausted.append(delay)
+    if codex_exhausted:
+        return max(codex_exhausted)
+    if codex_any:
+        return max(codex_any)
+
+    # 2. Anthropic ratelimit headers.
+    anthropic_pairs = (
+        ("anthropic-ratelimit-requests-reset", "anthropic-ratelimit-requests-remaining"),
+        ("anthropic-ratelimit-tokens-reset", "anthropic-ratelimit-tokens-remaining"),
+        ("anthropic-ratelimit-input-tokens-reset", "anthropic-ratelimit-input-tokens-remaining"),
+        ("anthropic-ratelimit-output-tokens-reset", "anthropic-ratelimit-output-tokens-remaining"),
+        ("anthropic-ratelimit-unified-reset", None),
+    )
+    exhausted: list[float] = []
+    fallback: list[float] = []
+    for reset_hdr, remaining_hdr in anthropic_pairs:
+        raw = _header_single(headers, reset_hdr)
+        if raw is None:
+            continue
+        delay = _parse_reset_value(raw, allow_relative=True)
+        if delay is None:
+            continue
+        fallback.append(delay)
+        if remaining_hdr is not None and _header_zero_remaining(headers, remaining_hdr):
+            exhausted.append(delay)
+    if exhausted:
+        return max(exhausted)
+    if fallback:
+        return max(fallback)
+
+    # 3. Standard / OpenAI / OpenRouter x-ratelimit-reset-* headers.
+    standard_pairs = (
+        ("x-ratelimit-reset-requests", "x-ratelimit-remaining-requests"),
+        ("x-ratelimit-reset-tokens", "x-ratelimit-remaining-tokens"),
+        ("x-ratelimit-reset", "x-ratelimit-remaining"),
+        ("ratelimit-reset", "ratelimit-remaining"),
+    )
+    for reset_hdr, remaining_hdr in standard_pairs:
+        raw = _header_single(headers, reset_hdr)
+        if raw is None:
+            continue
+        delay = _parse_reset_value(raw, allow_relative=True)
+        if delay is None:
+            continue
+        fallback.append(delay)
+        if _header_zero_remaining(headers, remaining_hdr):
+            exhausted.append(delay)
+    if exhausted:
+        return max(exhausted)
+    if fallback:
+        return max(fallback)
+    return None
+
+
+def _parse_retry_after(headers: Any) -> float | None:
+    """Parse Retry-After (int/float seconds or HTTP-date) or rate-limit reset headers."""
+    values = _header_values(headers, "Retry-After")
+    if values:
+        if len(values) != 1:
+            return None
+        value = values[0].strip()
+        if not value:
+            return None
+        if _NUMERIC_DELAY_RE.match(value):
+            return _finite_nonnegative_float(value)
+        return _parse_http_date_delay(value)
+    return _parse_rate_limit_headers(headers)
+
+
+_BODY_RETRY_AFTER_RELATIVE_KEYS = (
+    "retry_after",
+    "retry_after_s",
+    "reset_after",
+    "reset_after_s",
+    "resets_in_seconds",
+    "reset_in_seconds",
+    "retryAfter",
+    "retryAfterSeconds",
+    "resetAfterSeconds",
+)
+_BODY_RETRY_AFTER_AT_KEYS = (
+    "reset_at",
+    "resets_at",
+    "resetAt",
+    "resetsAt",
+    "reset_time",
+    "resetTime",
+)
+
+
+def _body_retry_after(message: str | Mapping[str, Any]) -> float | None:
+    """Read a bounded reset delay from a provider's structured error body."""
+    if isinstance(message, Mapping):
+        payload: Any = message
+    else:
+        try:
+            payload = json.loads(message)
+        except (json.JSONDecodeError, ValueError, TypeError):
+            return None
 
     pending: list[Any] = [payload]
     while pending:
         value = pending.pop()
         if isinstance(value, Mapping):
-            for key in ("retry_after", "retry_after_s", "reset_after", "reset_after_s"):
+            for key in _BODY_RETRY_AFTER_RELATIVE_KEYS:
                 candidate = value.get(key)
                 if isinstance(candidate, bool):
                     continue
@@ -1734,19 +1981,16 @@ def _body_retry_after(message: str) -> float | None:
                     if delay is not None:
                         return delay
                 elif isinstance(candidate, str) and candidate.strip():
-                    try:
-                        delay = float(candidate)
-                    except ValueError:
-                        continue
-                    if math.isfinite(delay) and delay >= 0:
+                    delay = _parse_duration_seconds(candidate)
+                    if delay is not None:
                         return delay
-            for key in ("reset_at", "resetAt", "reset_time", "resetTime"):
+            for key in _BODY_RETRY_AFTER_AT_KEYS:
                 candidate = value.get(key)
-                if isinstance(candidate, bool) or not isinstance(candidate, int | float):
+                if candidate is None:
                     continue
-                reset_at = _finite_nonnegative_float(candidate)
-                if reset_at is not None and reset_at > 0:
-                    return max(0.0, reset_at - time.time())
+                delay = _parse_reset_value(candidate, allow_relative=False)
+                if delay is not None:
+                    return delay
             pending.extend(value.values())
         elif isinstance(value, list):
             pending.extend(value)
@@ -2293,23 +2537,36 @@ def _codex_stream_error(
     provider: ProviderConfig, error: Mapping[str, Any], access_token: str
 ) -> ProviderError:
     """Classify one in-stream codex error object into a ProviderError."""
-    text = json.dumps(error, default=str)
+    raw_text = json.dumps(error, default=str)
+    redacted_text = _redact_error_text(raw_text, access_token)
+    retry_after_s = _body_retry_after(error)
+    account_quota_owner = _account_quota_owner(raw_text, access_token)
     if _sandbox_restriction_detected(error):
-        outcome = ProviderOutcome.SANDBOX_RESTRICTED
+        outcome: ProviderOutcome | None = ProviderOutcome.SANDBOX_RESTRICTED
     elif _codex_config_400(error):
         outcome = ProviderOutcome.CONFIG_ERROR
     else:
-        outcome = _structured_error_outcome(
-            error,
-            policy_outcome=ProviderOutcome.REFUSAL,
-            strict_prompt_flag=True,
-        )
+        outcome = _structured_http_outcome(error)
+        if outcome is None:
+            outcome = _structured_error_outcome(
+                error,
+                policy_outcome=ProviderOutcome.REFUSAL,
+                strict_prompt_flag=True,
+            )
     if outcome is None:
-        outcome = _keyword_codex_outcome(_error_message_text(error))
+        lowered = _error_message_text(error).casefold()
+        if any(marker in lowered for marker in _QUOTA_TEXT_MARKERS):
+            outcome = ProviderOutcome.QUOTA
+        elif any(marker in lowered for marker in _RATE_LIMIT_TEXT_MARKERS):
+            outcome = ProviderOutcome.RATE_LIMITED
+        else:
+            outcome = _keyword_codex_outcome(_error_message_text(error))
     return ProviderError(
         provider.name,
         outcome,
-        f"codex stream error: {_redact_error_text(text[:300], access_token)}",
+        f"codex stream error: {redacted_text[:300]}",
+        retry_after_s=retry_after_s,
+        account_quota_owner=account_quota_owner,
     )
 
 
@@ -2466,7 +2723,12 @@ def _chat_stream_progress(
                         on_delta("streaming", arguments)
 
 
-def _chat_stream_error(provider: ProviderConfig, error: Mapping[str, Any]) -> ProviderError:
+def _chat_stream_error(
+    provider: ProviderConfig, error: Mapping[str, Any], *, api_key: str = ""
+) -> ProviderError:
+    raw_text = json.dumps(error, default=str)
+    retry_after_s = _body_retry_after(error)
+    account_quota_owner = _account_quota_owner(raw_text, api_key)
     outcome = _structured_http_outcome(error)
     if outcome is None:
         outcome = _structured_error_outcome(
@@ -2474,15 +2736,24 @@ def _chat_stream_error(provider: ProviderConfig, error: Mapping[str, Any]) -> Pr
             policy_outcome=ProviderOutcome.REFUSAL,
             strict_prompt_flag=True,
         )
+    if outcome is None:
+        lowered = _error_message_text(error).casefold()
+        if any(marker in lowered for marker in _QUOTA_TEXT_MARKERS):
+            outcome = ProviderOutcome.QUOTA
+        elif any(marker in lowered for marker in _RATE_LIMIT_TEXT_MARKERS):
+            outcome = ProviderOutcome.RATE_LIMITED
+    display = _redact_error_text(_error_message_text(error), api_key)[:300]
     return ProviderError(
         provider.name,
         outcome or ProviderOutcome.ERROR,
-        f"chat stream error: {_error_message_text(error)[:300] or 'unknown provider error'}",
+        f"chat stream error: {display or 'unknown provider error'}",
+        retry_after_s=retry_after_s,
+        account_quota_owner=account_quota_owner,
     )
 
 
 def _chat_stream_payload(
-    provider: ProviderConfig, events: Sequence[Mapping[str, Any]]
+    provider: ProviderConfig, events: Sequence[Mapping[str, Any]], *, api_key: str = ""
 ) -> dict[str, Any]:
     """Assemble one explicitly completed chat choice into the response shape."""
     content: list[str] = []
@@ -2497,7 +2768,7 @@ def _chat_stream_payload(
     for event in events:
         error = event.get("error")
         if isinstance(error, Mapping):
-            raise _chat_stream_error(provider, error)
+            raise _chat_stream_error(provider, error, api_key=api_key)
         if isinstance(event.get("model"), str):
             model = cast(str, event["model"])
         if isinstance(event.get("usage"), dict):
@@ -2765,6 +3036,7 @@ def _classify_http_403(
     content_flagged: bool,
 ) -> ProviderError:
     """Classify the provider-specific meanings carried by HTTP 403."""
+    display = message[:_ERROR_DISPLAY_MAX_CHARS]
     if retry_after_s is None:
         retry_after_s = _body_retry_after(message)
     if _WAF_403_RE.search(message) or _CLOUDFLARE_1010_RE.search(message):
@@ -2773,18 +3045,20 @@ def _classify_http_403(
         return ProviderError(
             provider.name,
             ProviderOutcome.ERROR,
-            f"HTTP 403 WAF/network block: {message}",
+            f"HTTP 403 WAF/network block: {display}",
             cause,
             retry_after_s=retry_after_s,
+            http_status=403,
         )
     lowered = _error_message_text(message).casefold()
     if structured_http is ProviderOutcome.RATE_LIMITED:
         return ProviderError(
             provider.name,
             ProviderOutcome.RATE_LIMITED,
-            f"HTTP 403 request rate limit: {message}",
+            f"HTTP 403 request rate limit: {display}",
             cause,
             retry_after_s=retry_after_s,
+            http_status=403,
         )
     if structured_http is ProviderOutcome.QUOTA or any(
         marker in lowered for marker in _HTTP_403_QUOTA_MARKERS
@@ -2792,10 +3066,20 @@ def _classify_http_403(
         return ProviderError(
             provider.name,
             ProviderOutcome.QUOTA,
-            f"HTTP 403 quota/billing: {message}",
+            f"HTTP 403 quota/billing: {display}",
             cause,
             retry_after_s=retry_after_s,
             account_quota_owner=account_quota_owner,
+            http_status=403,
+        )
+    if any(marker in lowered for marker in _RATE_LIMIT_TEXT_MARKERS):
+        return ProviderError(
+            provider.name,
+            ProviderOutcome.RATE_LIMITED,
+            f"HTTP 403 request rate limit: {display}",
+            cause,
+            retry_after_s=retry_after_s,
+            http_status=403,
         )
     if structured_http is ProviderOutcome.CONFIG_ERROR or any(
         marker in lowered for marker in _HTTP_403_MODEL_MARKERS
@@ -2803,41 +3087,52 @@ def _classify_http_403(
         return ProviderError(
             provider.name,
             ProviderOutcome.CONFIG_ERROR,
-            f"HTTP 403 model entitlement: {message}",
+            f"HTTP 403 model entitlement: {display}",
             cause,
+            http_status=403,
         )
     if content_flagged:
         return ProviderError(
             provider.name,
             ProviderOutcome.CONTENT_FLAGGED,
-            f"HTTP 403 policy/content flag: {message}",
+            f"HTTP 403 policy/content flag: {display}",
             cause,
+            http_status=403,
         )
     if structured_http is ProviderOutcome.AUTH_ERROR:
         return ProviderError(
             provider.name,
             ProviderOutcome.AUTH_ERROR,
-            f"HTTP 403 credential rejected: {message}",
+            f"HTTP 403 credential rejected: {display}",
             cause,
+            http_status=403,
         )
     if any(marker in lowered for marker in _HTTP_403_REFUSAL_MARKERS):
         return ProviderError(
             provider.name,
             ProviderOutcome.REFUSAL,
-            f"HTTP 403 policy/content refusal: {message}",
+            f"HTTP 403 policy/content refusal: {display}",
             cause,
+            http_status=403,
         )
     if any(marker in lowered for marker in _HTTP_403_AUTH_MARKERS):
         return ProviderError(
             provider.name,
             ProviderOutcome.AUTH_ERROR,
-            f"HTTP 403 credential rejected: {message}",
+            f"HTTP 403 credential rejected: {display}",
             cause,
+            http_status=403,
         )
     # An unlabelled 403 remains fail-closed as an auth failure. Known
     # provider/WAF, entitlement, quota, and policy shapes above avoid
     # damaging provider health for their respective non-auth causes.
-    return ProviderError(provider.name, ProviderOutcome.AUTH_ERROR, f"HTTP 403: {message}", cause)
+    return ProviderError(
+        provider.name,
+        ProviderOutcome.AUTH_ERROR,
+        f"HTTP 403: {display}",
+        cause,
+        http_status=403,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -2980,7 +3275,7 @@ class _ChatCompletionsTransport:
                         provider.name,
                         lambda event: _chat_stream_progress(event, on_delta),
                     )
-                    payload = _chat_stream_payload(provider, events)
+                    payload = _chat_stream_payload(provider, events, api_key=api_key)
                 else:
                     response_body = _read_provider_response(response, provider.name)
                     payload = json.loads(response_body.decode("utf-8"))
@@ -3009,14 +3304,16 @@ class _ChatCompletionsTransport:
                     f"HTTP {status} error response body read failed",
                     read_cause,
                 ) from read_cause
-            safe_body = _redact_error_text(error_body, api_key)[:500]
+            redacted_body = _redact_error_text(error_body, api_key)
             http_cause = _SanitizedHTTPError(status, _redact_error_text(str(exc.reason), api_key))
             http_error = router._classify_http(
                 provider,
                 status,
-                safe_body,
+                redacted_body,
                 cause=http_cause,
-                retry_after_s=(_parse_retry_after(exc.headers) if status in (403, 429) else None),
+                retry_after_s=(
+                    _parse_retry_after(exc.headers) if status in (403, 429, 503, 529) else None
+                ),
                 account_quota_owner=_account_quota_owner(error_body, api_key),
             )
         except urllib.error.URLError as exc:
@@ -3159,16 +3456,18 @@ class _CodexResponsesTransport:
                     f"HTTP {status} error response body read failed",
                     read_cause,
                 ) from read_cause
-            safe_body = _redact_error_text(error_body, access_token)[:500]
+            redacted_body = _redact_error_text(error_body, access_token)
             http_cause = _SanitizedHTTPError(
                 status, _redact_error_text(str(exc.reason), access_token)
             )
             http_error = router._classify_http(
                 provider,
                 status,
-                safe_body,
+                redacted_body,
                 cause=http_cause,
-                retry_after_s=(_parse_retry_after(exc.headers) if status in (403, 429) else None),
+                retry_after_s=(
+                    _parse_retry_after(exc.headers) if status in (403, 429, 503, 529) else None
+                ),
                 account_quota_owner=_account_quota_owner(error_body, access_token),
             )
         except urllib.error.URLError as exc:
@@ -3231,15 +3530,21 @@ class Diffundo:
         breaker_window_size: int = 20,
         breaker_failure_threshold: float = 0.5,
         open_backoff_base: float = 2.0,
-        retry_base_delay_s: float = 0.05,
+        retry_base_delay_s: float = DEFAULT_RETRY_BASE_DELAY_S,
         summary_call_budget_s: float | None = None,
         rotation_seed: int = 0,
         primary_provider: str | None = None,
+        strict_pin: bool = False,
         credential_source: CredentialSource | None = None,
+        credential_refresh: (
+            Callable[[str, str], CredentialSource | None | Awaitable[CredentialSource | None]]
+            | None
+        ) = None,
         codex_profile: Mapping[str, object] | None = None,
         debt: Mapping[str, Any] | None = None,
         task_id: str | None = None,
         requirements: Mapping[str, Any] | None = None,
+        quota_ledger: QuotaLedger | None = None,
     ) -> None:
         self._providers = tuple(providers)
         # OpenCode Go requires a stable per-conversation x-opencode-session;
@@ -3258,9 +3563,16 @@ class Diffundo:
             tuple(requirements.items()) if requirements else ()
         )
         self._provider_lease: ProviderLease | None = None
-        self._quota_ledger = (
-            QuotaLedger() if any(provider.quota_windows for provider in self._providers) else None
-        )
+        if quota_ledger is not None:
+            self._quota_ledger: QuotaLedger | None = quota_ledger
+        else:
+            requires_quota_windows = any(provider.quota_windows for provider in self._providers)
+            try:
+                self._quota_ledger = QuotaLedger()
+            except (OSError, QuotaLedgerError):
+                if requires_quota_windows:
+                    raise
+                self._quota_ledger = None
         self._runtimes = tuple(
             _ProviderRuntime(provider, breaker_window_size) for provider in self._providers
         )
@@ -3283,6 +3595,7 @@ class Diffundo:
                 raise ValueError(f"primary provider {primary_provider!r} is not configured")
             self._primary_provider = primary_provider
         self._pinned_provider = self._primary_provider
+        self._strict_pin = bool(strict_pin)
         self._pinned_model_override: str | None = None
         self._fallback_origin: str | None = None
         self._active_tier: ProviderTier | None = None
@@ -3315,6 +3628,7 @@ class Diffundo:
         # is pinned by default — the constructor override is a test/DI seam
         # only, providers.json can never set it.
         self._credential_source = credential_source
+        self._credential_refresh = credential_refresh
         self._codex_profile = (
             dict(CODEX_CHATGPT_PROFILE) if codex_profile is None else dict(codex_profile)
         )
@@ -3505,6 +3819,16 @@ class Diffundo:
                     incumbent_timeout = exc.outcome is ProviderOutcome.TIMEOUT and (
                         provider.name == self._pinned_provider or lease_matches_provider
                     )
+                    repeated_overload = (
+                        self._runtime(provider.name).health is HealthState.OPEN
+                        and exc.outcome in (ProviderOutcome.ERROR, ProviderOutcome.RATE_LIMITED)
+                    )
+                    hard_lease_failover = (
+                        exc.is_real_death
+                        or exc.outcome is ProviderOutcome.QUOTA
+                        or incumbent_timeout
+                        or repeated_overload
+                    )
                     if exc.is_real_death:
                         # Once terminal death moves this semantic branch away
                         # from a provider, do not bounce back to it merely
@@ -3514,16 +3838,24 @@ class Diffundo:
                         self._terminal_death_providers = self._terminal_death_providers | {
                             provider.name
                         }
-                    if lease_matches_provider and (exc.is_real_death or incumbent_timeout):
-                        # A lease keeps a healthy incumbent sticky, but a hard-
-                        # failed or timed-out holder no longer owns the branch.
+                    if not self._strict_pin and lease_matches_provider and hard_lease_failover:
+                        # A soft lease keeps a healthy incumbent sticky through
+                        # transient retries, but hard quota/auth/config/death
+                        # or persistent timeout releases the branch to fail over.
                         self._provider_lease = None
                     tried.append(provider.name)
                     last_error = exc
-                    pinned_fallback = (
-                        (provider.name == self._pinned_provider or lease_matches_provider)
-                        and (exc.is_real_death or exc.outcome is ProviderOutcome.TIMEOUT)
-                    ) or (exc.is_real_death and model is not None and allow_model_substitution)
+                    pinned_fallback = (not self._strict_pin) and (
+                        (
+                            (provider.name == self._pinned_provider or lease_matches_provider)
+                            and hard_lease_failover
+                        )
+                        or (
+                            (exc.is_real_death or exc.outcome is ProviderOutcome.QUOTA)
+                            and model is not None
+                            and allow_model_substitution
+                        )
+                    )
                     if pinned_fallback:
                         fallback_origin = provider.name
                         existing = {item.name for item in pending}
@@ -3583,6 +3915,7 @@ class Diffundo:
         # copy without mutating the parent router.
         summary._provider_lease = None
         summary._pinned_provider = None
+        summary._strict_pin = False
         summary._pinned_model_override = None
         summary._fallback_origin = None
         summary._active_tier = None
@@ -3641,18 +3974,26 @@ class Diffundo:
         retry_after_s: float,
         source_runtime: _ProviderRuntime,
     ) -> None:
-        """Carry summary Retry-After cooldown without migrating routing state."""
+        """Carry summary Retry-After cooldown without double-escalating parent health."""
         target = self._runtime(provider.name)
-        self._record_failure(target.provider, retry_after_s=retry_after_s)
         if target.health is HealthState.DISABLED:
             return
+        now = time.monotonic()
         if source_runtime.health is HealthState.OPEN:
             target.health = HealthState.OPEN
-            target.open_until = max(target.open_until, source_runtime.open_until)
+            target.open_until = max(
+                target.open_until, source_runtime.open_until, now + retry_after_s
+            )
             return
-        if source_runtime.health is HealthState.COOLDOWN and target.health is not HealthState.OPEN:
-            target.health = HealthState.COOLDOWN
-            target.cooldown_until = max(target.cooldown_until, source_runtime.cooldown_until)
+        if target.health is HealthState.OPEN:
+            target.open_until = max(target.open_until, now + retry_after_s)
+            return
+        target.health = HealthState.COOLDOWN
+        target.cooldown_until = max(
+            target.cooldown_until,
+            source_runtime.cooldown_until,
+            now + retry_after_s,
+        )
 
     @staticmethod
     def _summary_runtime(source: _ProviderRuntime) -> _ProviderRuntime:
@@ -3778,10 +4119,16 @@ class Diffundo:
             return ProviderStatus.OPEN
         if runtime.health is HealthState.COOLDOWN:
             if runtime.cooldown_until <= time.monotonic():
+                shared = self._shared_cooldown_until(name)
+                if shared is not None and shared > time.time():
+                    return ProviderStatus.COOLDOWN
                 return ProviderStatus.AVAILABLE
             return ProviderStatus.COOLDOWN
         if runtime.health is HealthState.HALF_OPEN:
             return ProviderStatus.HALF_OPEN
+        shared = self._shared_cooldown_until(name)
+        if shared is not None and shared > time.time():
+            return ProviderStatus.COOLDOWN
         if runtime.health is HealthState.UNKNOWN:
             if runtime.bucket.has_token():
                 return ProviderStatus.AVAILABLE
@@ -4022,10 +4369,9 @@ class Diffundo:
             pinned = [provider for provider in candidates if provider.name == self._pinned_provider]
             if pinned:
                 candidates = pinned
-            elif self._pinned_provider_is_waiting():
-                # A soft circuit state is not permission to spend on a sibling.
-                # The bounded recovery wait owns this case; actual timeout/death
-                # fallback is triggered only after an attempted call fails.
+            elif self._strict_pin or self._pinned_provider_is_waiting():
+                # A strict pin or soft circuit state is not permission to spend
+                # on a sibling. Under strict_pin, never fall back to siblings.
                 candidates = []
         requested_model = model
         if isinstance(requested_model, str) and requested_model:
@@ -4038,7 +4384,8 @@ class Diffundo:
             substitutes = [
                 provider
                 for provider in candidates
-                if allow_model_substitution
+                if not self._strict_pin
+                and allow_model_substitution
                 and provider.model != requested_model
                 and provider.allow_model_substitution
             ]
@@ -4053,21 +4400,48 @@ class Diffundo:
                 and item.name not in self._terminal_death_providers
                 for item in self._providers
             )
-            if declared:
+            if declared or self._strict_pin:
                 # ponytail: exact lane exists but is softly unavailable
                 # (cooldown/open/rate-limit) -> wait, don't spend on Luna.
                 return []
             return substitutes
         return candidates
 
-    def _persisted_retry_blocked(self, provider_name: str) -> bool:
-        """Whether durable Retry-After evidence still excludes this provider."""
+    def _shared_cooldowns(self) -> dict[str, ProviderCooldown]:
+        """Read unexpired cross-process provider cooldowns from SQLite WAL."""
+        ledger = self._quota_ledger
+        if ledger is None:
+            return {}
+        try:
+            return ledger.active_cooldowns()
+        except QuotaLedgerError:
+            return {}
+
+    def _shared_cooldown_until(self, provider_name: str) -> float | None:
+        """Return the unexpired shared cooldown epoch timestamp for *provider_name*."""
+        ledger = self._quota_ledger
+        if ledger is None:
+            return None
+        try:
+            entry = ledger.active_cooldown(provider_name)
+        except QuotaLedgerError:
+            return None
+        return None if entry is None else entry.cooldown_until
+
+    def _persisted_retry_until(self, provider_name: str) -> float | None:
+        """Return the active persisted Retry-After epoch timestamp, if any."""
         if self._debt is None:
-            return False
+            return None
         from .routing import retry_at
 
-        retry_at = retry_at(dict(self._debt).get(provider_name))
-        return retry_at is not None and retry_at > time.time()
+        value = retry_at(dict(self._debt).get(provider_name))
+        if value is not None and value > time.time():
+            return value
+        return None
+
+    def _persisted_retry_blocked(self, provider_name: str) -> bool:
+        """Whether durable Retry-After evidence still excludes this provider."""
+        return self._persisted_retry_until(provider_name) is not None
 
     def _pinned_provider_is_waiting(self) -> bool:
         """Whether the explicit provider pin is only temporarily unavailable."""
@@ -4076,6 +4450,9 @@ class Diffundo:
         if self._pinned_provider in self._terminal_death_providers:
             return False
         if self._persisted_retry_blocked(self._pinned_provider):
+            return True
+        shared_until = self._shared_cooldown_until(self._pinned_provider)
+        if shared_until is not None and shared_until > time.time():
             return True
         return self.status(self._pinned_provider) in {
             ProviderStatus.OPEN,
@@ -4103,6 +4480,8 @@ class Diffundo:
         model, the pin is a configuration error and no candidate is returned.
         """
         now = time.monotonic()
+        wall_now = time.time()
+        shared_cooldowns = self._shared_cooldowns()
         eligible: list[ProviderConfig] = []
         model_declared = model is None
         provider_satisfies_request = None
@@ -4124,6 +4503,9 @@ class Diffundo:
             if provider_exclusion_reason(provider, routing_debt) is not None:
                 continue
             if self._persisted_retry_blocked(provider.name):
+                continue
+            shared_entry = shared_cooldowns.get(provider.name)
+            if shared_entry is not None and shared_entry.cooldown_until > wall_now:
                 continue
             if model is not None and (
                 provider.model == model
@@ -4232,7 +4614,7 @@ class Diffundo:
         request: Any | None,
     ) -> str | None:
         """Return a dead strict lane's provider when model relaxation is safe."""
-        if model is None:
+        if model is None or self._strict_pin:
             return None
         pinned = [
             provider
@@ -4299,6 +4681,82 @@ class Diffundo:
         )
         return candidates, None, relaxed_request, origin
 
+    def _next_recovery_delay(
+        self,
+        tier: ProviderTier,
+        model: str | None = None,
+        *,
+        allow_model_substitution: bool = False,
+        request: Any | None = None,
+    ) -> float | None:
+        """Compute the earliest time until any candidate matching this call can recover."""
+        now = time.monotonic()
+        wall_now = time.time()
+        shared_cooldowns = self._shared_cooldowns()
+        lease = self._provider_lease
+        earliest: float | None = None
+        for runtime in self._runtimes:
+            provider = runtime.provider
+            if provider.tier is not tier or not provider.enabled:
+                continue
+            if provider.name in self._terminal_death_providers:
+                continue
+            if lease is not None:
+                if provider.name != lease.provider or (
+                    provider.model != lease.model and provider.name != self._pinned_provider
+                ):
+                    continue
+            elif self._fallback_origin is not None and provider.name == self._fallback_origin:
+                continue
+            elif self._pinned_provider is not None and (
+                self._strict_pin or self._pinned_provider_is_waiting()
+            ):
+                if provider.name != self._pinned_provider:
+                    continue
+            if isinstance(model, str) and model:
+                matches_exact = provider.model == model or (
+                    self._pinned_provider is not None and provider.name == self._pinned_provider
+                )
+                matches_sub = (
+                    not self._strict_pin
+                    and allow_model_substitution
+                    and provider.allow_model_substitution
+                )
+                if not matches_exact and not matches_sub:
+                    continue
+            if runtime.health is HealthState.DISABLED:
+                self._release_auth_quarantine(runtime)
+                if runtime.health is HealthState.DISABLED:
+                    continue
+            wait_s = 0.0
+            if runtime.health is HealthState.OPEN and runtime.open_until > now:
+                wait_s = max(wait_s, runtime.open_until - now)
+            if runtime.health is HealthState.COOLDOWN and runtime.cooldown_until > now:
+                wait_s = max(wait_s, runtime.cooldown_until - now)
+            persisted_until = self._persisted_retry_until(provider.name)
+            if persisted_until is not None and persisted_until > wall_now:
+                wait_s = max(wait_s, persisted_until - wall_now)
+            shared_entry = shared_cooldowns.get(provider.name)
+            if shared_entry is not None and shared_entry.cooldown_until > wall_now:
+                wait_s = max(wait_s, shared_entry.cooldown_until - wall_now)
+            if not runtime.bucket.has_token():
+                wait_s = max(wait_s, runtime.bucket.seconds_until_token())
+            if runtime.health in (HealthState.HALF_OPEN, HealthState.COOLDOWN) and (
+                runtime.probe_in_flight
+            ):
+                wait_s = max(wait_s, 0.05) if wait_s == 0.0 else min(wait_s, 0.05)
+            earliest = wait_s if earliest is None else min(earliest, wait_s)
+        return earliest
+
+    def _wake_tier_waiters(self, tier: ProviderTier) -> None:
+        """Notify any paused dispatch in *tier* that provider state changed."""
+        try:
+            state = self._pauses[self._tier_index(tier)].current()
+        except RuntimeError:
+            return
+        if state.waiters > 0:
+            state.event.set()
+
     async def _await_candidates(
         self,
         tier: ProviderTier,
@@ -4331,7 +4789,24 @@ class Diffundo:
                 deadline if admission_deadline is None else min(deadline, admission_deadline)
             )
             max_wait = min(self._pause_timeout_s - paused_total, admission_end - now)
-            paused_total += await self._pause_for(tier, max_wait)
+            paused_total += await self._pause_for(
+                tier,
+                max_wait,
+                ready=lambda: bool(
+                    self._candidates(
+                        tier,
+                        model,
+                        allow_model_substitution=allow_model_substitution,
+                        request=request,
+                    )
+                ),
+                next_delay=lambda: self._next_recovery_delay(
+                    tier,
+                    model,
+                    allow_model_substitution=allow_model_substitution,
+                    request=request,
+                ),
+            )
 
     def _is_available(self, name: str) -> bool:
         """True when a provider could serve a dispatch right now."""
@@ -4341,6 +4816,9 @@ class Diffundo:
         if not provider.enabled:
             return False
         if self._persisted_retry_blocked(name):
+            return False
+        shared_until = self._shared_cooldown_until(name)
+        if shared_until is not None and shared_until > time.time():
             return False
         if runtime.health is HealthState.DISABLED:
             self._release_auth_quarantine(runtime)
@@ -4361,27 +4839,54 @@ class Diffundo:
     def _tier_index(tier: ProviderTier) -> int:
         return list(ProviderTier).index(tier)
 
-    async def _pause_for(self, tier: ProviderTier, max_wait: float) -> float:
-        """Arm the recovery monitor and block up to ``max_wait`` for a provider
-        to recover. Returns the time actually spent paused.
+    async def _pause_for(
+        self,
+        tier: ProviderTier,
+        max_wait: float,
+        *,
+        ready: Callable[[], bool] | None = None,
+        next_delay: Callable[[], float | None] | None = None,
+    ) -> float:
+        """Block up to ``max_wait`` for a matching provider candidate to recover.
 
-        Waiters block on the tracker's ``asyncio.Event``; the event is set ONLY
-        by the recovery monitor (a provider recovered). A stale wake signal from
-        an earlier recovery is consumed by ``clear()`` before each wait, so a
-        waiter that wakes to an already-consumed recovery re-blocks instead of
-        busy-spinning.
+        When ``ready`` is supplied, checks the exact candidate predicate and
+        sleeps until the earliest matching provider's recovery time (never
+        busy-spinning when an unrelated sibling in the same tier is healthy).
         """
         start = time.monotonic()
+        if max_wait <= 0:
+            return 0.0
         state = self._pauses[self._tier_index(tier)].current()
         state.waiters += 1
         try:
-            if state.monitor is None or state.monitor.done():
-                state.monitor = asyncio.create_task(self._recovery_monitor(tier))
-            try:
-                state.event.clear()
-                await asyncio.wait_for(state.event.wait(), timeout=max(0.0, max_wait))
-            except TimeoutError:
-                pass
+            if ready is None:
+                if state.monitor is None or state.monitor.done():
+                    state.monitor = asyncio.create_task(self._recovery_monitor(tier))
+                try:
+                    state.event.clear()
+                    await asyncio.wait_for(state.event.wait(), timeout=max_wait)
+                except TimeoutError:
+                    pass
+            else:
+                pause_deadline = start + max_wait
+                while True:
+                    if ready():
+                        break
+                    remaining = pause_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    hint = next_delay() if next_delay is not None else 0.05
+                    if hint is None:
+                        sleep_s = min(remaining, 0.05)
+                    elif hint <= 0:
+                        sleep_s = min(remaining, 0.01)
+                    else:
+                        sleep_s = min(remaining, hint)
+                    state.event.clear()
+                    try:
+                        await asyncio.wait_for(state.event.wait(), timeout=sleep_s)
+                    except TimeoutError:
+                        pass
         finally:
             state.waiters -= 1
             if state.waiters == 0:
@@ -4393,19 +4898,17 @@ class Diffundo:
         return time.monotonic() - start
 
     async def _recovery_monitor(self, tier: ProviderTier) -> None:
-        """Wake the paused dispatch of ``tier`` when any provider recovers."""
+        """Wake the paused dispatch of ``tier`` when any matching provider recovers."""
         while True:
             state = self._pauses[self._tier_index(tier)].current()
             if state.waiters == 0:
                 return
-            if any(
-                self._is_available(runtime.provider.name)
-                for runtime in self._runtimes
-                if runtime.provider.tier is tier and runtime.provider.enabled
-            ):
+            hint = self._next_recovery_delay(tier)
+            if hint is not None and hint <= 0:
                 state.event.set()
                 return
-            await asyncio.sleep(0.05)
+            sleep_s = 0.05 if hint is None else max(0.01, min(hint, 0.05))
+            await asyncio.sleep(sleep_s)
 
     # -- provider attempt ---------------------------------------------------- #
 
@@ -4538,7 +5041,9 @@ class Diffundo:
             )
         except BaseException:
             if reservation is not None and ledger is not None:
-                await self._reconcile_quota(ledger, reservation, policy.quota_windows, 0)
+                await self._reconcile_quota(
+                    ledger, reservation, policy.quota_windows, 0, actual_requests=0
+                )
             raise
         if reservation is not None and ledger is not None:
             usage = result.usage if isinstance(result.usage, dict) else {}
@@ -4591,6 +5096,70 @@ class Diffundo:
             )
         return result
 
+    async def _record_shared_cooldown(
+        self,
+        provider_name: str,
+        *,
+        delay_s: float,
+        reason: str,
+        reset_at: float | None = None,
+    ) -> None:
+        """Publish an active cooldown/quota reset to the shared SQLite WAL ledger."""
+        ledger = self._quota_ledger
+        if ledger is None or not math.isfinite(delay_s) or delay_s <= 0:
+            return
+        wall_now = time.time()
+        try:
+            await asyncio.to_thread(
+                ledger.record_cooldown,
+                provider_name,
+                cooldown_until=wall_now + delay_s,
+                reason=reason,
+                reset_at=reset_at,
+                now=wall_now,
+            )
+        except QuotaLedgerError:
+            pass
+
+    async def _clear_shared_cooldown(self, provider_name: str, *, as_of: float) -> None:
+        """Clear a shared cooldown older than a confirmed recovery attempt."""
+        ledger = self._quota_ledger
+        if ledger is None:
+            return
+        try:
+            await asyncio.to_thread(ledger.clear_cooldown, provider_name, as_of=as_of)
+        except QuotaLedgerError:
+            pass
+
+    async def _refresh_codex_credential(self, provider_name: str) -> bool:
+        """Attempt one bounded OAuth refresh after a mid-session HTTP 401."""
+        refresher = self._credential_refresh
+        current = self._credential_source
+        if refresher is None or current is None or not current.access_token:
+            return False
+        rejected = current.access_token
+        try:
+            if inspect.iscoroutinefunction(refresher):
+                refreshed = await refresher(provider_name, rejected)
+            else:
+                outcome = await asyncio.to_thread(refresher, provider_name, rejected)
+                refreshed = await outcome if inspect.isawaitable(outcome) else outcome
+        except Exception:
+            return False
+        if (
+            not isinstance(refreshed, CredentialSource)
+            or not refreshed.access_token
+            or refreshed.access_token == rejected
+        ):
+            return False
+        self._credential_source = refreshed
+        summary_parent = getattr(self, "_summary_parent", None)
+        if isinstance(summary_parent, Diffundo):
+            summary_parent._credential_source = refreshed
+        runtime = self._runtime(provider_name)
+        self._release_auth_quarantine(runtime)
+        return True
+
     async def _quota_wrapped_attempt(
         self,
         provider: ProviderConfig,
@@ -4603,20 +5172,13 @@ class Diffundo:
     ) -> CallResult:
         """One provider attempt: the full retry sequence, then health bookkeeping.
 
-        Returns a ``CallResult`` on success; raises ``ProviderError`` otherwise.
-        Health transitions follow cascade-design §2.4: retryable exhaustion moves
-        the provider to COOLDOWN (or OPEN for a failed probe), auth/config errors
-        disable it, and refusals/content flags/sandbox restrictions leave it
-        untouched. A content flag is not retried here; the caller owns its one
-        context-transform retry before normal cascade failover.
-
-        When ``deadline`` is given it bounds the whole attempt: the per-attempt
-        HTTP timeout is capped at the remaining budget, retry backoff is skipped
-        when it no longer fits, and a spent attempt raises a typed timeout. The
-        caller may continue to another provider while the overall call deadline
-        still has budget (cascade-design §2.2).
+        Locks only admission (probe guard + token bucket) and health state
+        transitions; HTTP I/O and retry sleeps run outside ``runtime.lock`` so
+        concurrent callers sharing a router are never serialized behind one
+        in-flight stream or backoff sleep.
         """
         runtime = self._runtime(provider.name)
+        owns_probe = False
         async with runtime.lock.get():
             self._ensure_admission(admission_deadline)
             probing = runtime.health in (HealthState.HALF_OPEN, HealthState.COOLDOWN)
@@ -4636,202 +5198,360 @@ class Diffundo:
                 )
             if probing:
                 runtime.probe_in_flight = True
-            try:
-                last_exc: ProviderError | None = None
-                last_retry_after: float | None = None
-                last_quota_owner: str | None = None
-                for attempt_no in range(provider.max_retries + 1):
-                    self._ensure_admission(admission_deadline)
-                    remaining = self._remaining(deadline)
-                    if remaining is not None and remaining <= 0:
-                        if last_exc is not None:
-                            # A real provider response was observed before the
-                            # budget ran out; preserve its outcome and reset
-                            # evidence (e.g. Retry-After) for scheduler use.
-                            if last_exc.outcome in (
-                                ProviderOutcome.CONTENT_FLAGGED,
-                                ProviderOutcome.SANDBOX_RESTRICTED,
-                                ProviderOutcome.REFUSAL,
-                                ProviderOutcome.AUTH_ERROR,
-                                ProviderOutcome.CONFIG_ERROR,
-                            ):
-                                request_rate_status = self.status(provider.name).value
-                            else:
-                                request_rate_status = self._record_failure(
-                                    provider, retry_after_s=last_retry_after
-                                )
-                            raise ProviderError(
-                                provider.name,
-                                last_exc.outcome,
-                                "call budget exhausted",
-                                last_exc.cause,
-                                budget_exhausted=True,
-                                retry_after_s=self._failure_retry_after(provider, last_retry_after)
-                                if last_exc.outcome
-                                in (ProviderOutcome.RATE_LIMITED, ProviderOutcome.QUOTA)
-                                else last_retry_after,
-                                request_rate_status=request_rate_status,
-                                account_quota_owner=last_quota_owner,
-                            ) from last_exc
-                        raise ProviderError(
-                            provider.name,
-                            ProviderOutcome.TIMEOUT,
-                            "call budget exhausted",
-                            budget_exhausted=True,
-                        )
-                    timeout_s = _attempt_budget(provider.timeout_s, provider)
-                    if getattr(self, "_summary_parent", None) is not None:
-                        timeout_s = max(timeout_s, 120.0)
-                    if remaining is not None:
-                        timeout_s = min(timeout_s, remaining)
-                    try:
-                        _notify_observer(
-                            on_status,
-                            {
-                                "kind": "provider_attempt",
-                                "provider": provider.name,
-                                "model": provider.model,
-                            },
-                        )
-                        raw = await self._post_with_deadline(
-                            provider,
-                            prompt,
-                            timeout_s=timeout_s,
-                            deadline=deadline,
-                            idle_timeout_s=timeout_s,
-                            on_delta=on_delta,
-                        )
-                        result = raw.to_result(
-                            provider,
-                            prompt,
-                            retry_after_s=last_retry_after,
-                            account_quota_owner=last_quota_owner,
-                        )
-                    except ProviderError as exc:
-                        last_exc = exc
-                        if (
-                            admission_deadline is not None
-                            and time.monotonic() >= admission_deadline
-                        ):
-                            break
-                        if exc.outcome is ProviderOutcome.RATE_LIMITED and not exc.retry_after_s:
-                            # A request throttle is not a transient socket error.
-                            # Without a provider reset, back off from the configured
-                            # cooldown/request spacing, not the millisecond transport jitter.
-                            base = max(provider.cooldown_s, 60.0 / provider.rpm)
-                            exc.retry_after_s = base * (2.0**attempt_no) + self._retry_delay(
-                                attempt_no
-                            )
-                        if exc.retry_after_s is not None:
-                            last_retry_after = exc.retry_after_s
-                        if exc.account_quota_owner is not None:
-                            last_quota_owner = exc.account_quota_owner
-                        if exc.outcome is ProviderOutcome.CONTENT_FLAGGED:
-                            # The caller may shrink/transform the context once;
-                            # this outcome is request-level and must not alter
-                            # provider health or consume retry backoff.
-                            break
-                        if exc.outcome is ProviderOutcome.SANDBOX_RESTRICTED:
-                            # The restriction belongs to the harness
-                            # environment, not the provider lane.
-                            break
-                        if exc.outcome is ProviderOutcome.REFUSAL:
-                            break
-                        if exc.outcome in (
+                owns_probe = True
+
+        attempt_started_wall = time.time()
+        warm_lease_active = (
+            self._provider_lease is not None and self._provider_lease.provider == provider.name
+        )
+        timeout_retries = 0
+        auth_refreshed = False
+        prev_backoff_delay: float | None = None
+        last_exc: ProviderError | None = None
+        last_retry_after: float | None = None
+        last_quota_owner: str | None = None
+        attempt_no = 0
+        try:
+            while True:
+                self._ensure_admission(admission_deadline)
+                remaining = self._remaining(deadline)
+                if remaining is not None and remaining <= 0:
+                    if last_exc is not None:
+                        if last_exc.outcome in (
+                            ProviderOutcome.CONTENT_FLAGGED,
+                            ProviderOutcome.SANDBOX_RESTRICTED,
+                            ProviderOutcome.REFUSAL,
                             ProviderOutcome.AUTH_ERROR,
                             ProviderOutcome.CONFIG_ERROR,
                         ):
+                            request_rate_status = self.status(provider.name).value
+                        else:
+                            async with runtime.lock.get():
+                                request_rate_status = self._record_failure(
+                                    provider,
+                                    retry_after_s=last_retry_after,
+                                    outcome=last_exc.outcome,
+                                    fallback_delay_s=prev_backoff_delay,
+                                )
+                        raise ProviderError(
+                            provider.name,
+                            last_exc.outcome,
+                            "call budget exhausted",
+                            last_exc.cause,
+                            budget_exhausted=True,
+                            retry_after_s=self._failure_retry_after(provider, last_retry_after)
+                            if last_exc.outcome
+                            in (ProviderOutcome.RATE_LIMITED, ProviderOutcome.QUOTA)
+                            else last_retry_after,
+                            request_rate_status=request_rate_status,
+                            account_quota_owner=last_quota_owner,
+                            http_status=last_exc.http_status,
+                        ) from last_exc
+                    raise ProviderError(
+                        provider.name,
+                        ProviderOutcome.TIMEOUT,
+                        "call budget exhausted",
+                        budget_exhausted=True,
+                    )
+                timeout_s = _attempt_budget(provider.timeout_s, provider)
+                if getattr(self, "_summary_parent", None) is not None:
+                    timeout_s = max(timeout_s, 120.0)
+                if remaining is not None:
+                    timeout_s = min(timeout_s, remaining)
+                try:
+                    _notify_observer(
+                        on_status,
+                        {
+                            "kind": "provider_attempt",
+                            "provider": provider.name,
+                            "model": provider.model,
+                        },
+                    )
+                    raw = await self._post_with_deadline(
+                        provider,
+                        prompt,
+                        timeout_s=timeout_s,
+                        deadline=deadline,
+                        idle_timeout_s=timeout_s,
+                        on_delta=on_delta,
+                    )
+                    result = raw.to_result(
+                        provider,
+                        prompt,
+                        retry_after_s=last_retry_after,
+                        account_quota_owner=last_quota_owner,
+                    )
+                except ProviderError as exc:
+                    last_exc = exc
+                    if (
+                        admission_deadline is not None
+                        and time.monotonic() >= admission_deadline
+                    ):
+                        break
+                    if exc.retry_after_s is not None:
+                        last_retry_after = exc.retry_after_s
+                    if exc.account_quota_owner is not None:
+                        last_quota_owner = exc.account_quota_owner
+
+                    # Attempt one bounded OAuth token refresh on mid-session 401
+                    # before disabling/quarantining Codex.
+                    if (
+                        exc.outcome is ProviderOutcome.AUTH_ERROR
+                        and exc.http_status == 401
+                        and provider.auth is AuthMode.CODEX_CHATGPT
+                        and self._credential_refresh is not None
+                        and not auth_refreshed
+                    ):
+                        auth_refreshed = True
+                        if await self._refresh_codex_credential(provider.name):
+                            continue
+
+                    if exc.outcome in (
+                        ProviderOutcome.CONTENT_FLAGGED,
+                        ProviderOutcome.SANDBOX_RESTRICTED,
+                        ProviderOutcome.REFUSAL,
+                    ):
+                        break
+                    if exc.outcome in (
+                        ProviderOutcome.AUTH_ERROR,
+                        ProviderOutcome.CONFIG_ERROR,
+                    ):
+                        async with runtime.lock.get():
                             self._record_disable(
                                 provider,
                                 auth_quarantine=exc.outcome is ProviderOutcome.AUTH_ERROR,
                             )
-                            break
-                        # A transport timeout means the endpoint (or a CDN in
-                        # front of it) is tarpitting this client; re-POSTing
-                        # into the same black hole at backoff scale burns the
-                        # call budget that sibling candidates still need. The
-                        # cascade IS the retry: fall through immediately.
-                        if exc.outcome is ProviderOutcome.TIMEOUT:
-                            break
-                        if exc.outcome is ProviderOutcome.QUOTA and not exc.retry_after_s:
-                            # Exhausted usage/billing needs an observed reset;
-                            # do not guess a short transport retry can cure it.
-                            break
-                        if attempt_no >= provider.max_retries:
-                            break
-                        delay = (
-                            exc.retry_after_s
-                            if exc.retry_after_s is not None
-                            else self._retry_delay(attempt_no)
+                        break
+
+                    # Exhausted quota/billing must never sleep inline in the
+                    # retry loop: publish reset to SQLite WAL and exit so soft
+                    # leases fail over immediately or strict pins report reset.
+                    if exc.outcome is ProviderOutcome.QUOTA:
+                        shared_delay = max(
+                            provider.cooldown_s,
+                            exc.retry_after_s if exc.retry_after_s is not None else 0.0,
                         )
-                        # Keep even an arbitrarily large provider delay: the
-                        # call deadline check below skips it without jitter.
-                        remaining = self._remaining(deadline)
-                        if remaining is not None and remaining <= delay:
-                            exc.budget_exhausted = True
-                            break
-                        _notify_observer(
-                            on_status,
-                            {
-                                "kind": "provider_backoff",
-                                "provider": provider.name,
-                                "model": provider.model,
-                                "outcome": exc.outcome.value,
-                                "retry_after_s": delay,
-                            },
+                        reset_at = (
+                            time.time() + exc.retry_after_s
+                            if exc.retry_after_s is not None and exc.retry_after_s > 0
+                            else None
                         )
-                        await asyncio.sleep(delay)
-                        self._ensure_admission(admission_deadline)
-                        continue
+                        await self._record_shared_cooldown(
+                            provider.name,
+                            delay_s=shared_delay,
+                            reason=exc.outcome.value,
+                            reset_at=reset_at,
+                        )
+                        break
+
+                    # Preserve a warm KV-cache lease across a single transient
+                    # timeout via 1 bounded retry when budget allows; cold calls
+                    # or a second timeout fail through immediately.
+                    if exc.outcome is ProviderOutcome.TIMEOUT:
+                        if warm_lease_active and not exc.budget_exhausted and timeout_retries < 1:
+                            timeout_retries += 1
+                            delay = self._retry_delay(0, prev_delay=prev_backoff_delay)
+                            prev_backoff_delay = delay
+                            if (
+                                admission_deadline is not None
+                                and (admission_deadline - time.monotonic()) <= delay
+                            ):
+                                async with runtime.lock.get():
+                                    self._record_failure(
+                                        provider,
+                                        retry_after_s=last_retry_after,
+                                        outcome=exc.outcome,
+                                        fallback_delay_s=prev_backoff_delay,
+                                    )
+                                raise CallAdmissionDeadlineExceeded(
+                                    "provider admission deadline exceeded"
+                                ) from exc
+                            remaining = self._remaining(deadline)
+                            if remaining is not None and remaining <= delay:
+                                exc.budget_exhausted = True
+                                break
+                            _notify_observer(
+                                on_status,
+                                {
+                                    "kind": "provider_backoff",
+                                    "provider": provider.name,
+                                    "model": provider.model,
+                                    "outcome": exc.outcome.value,
+                                    "retry_after_s": delay,
+                                },
+                            )
+                            await asyncio.sleep(delay)
+                            self._ensure_admission(admission_deadline)
+                            continue
+                        break
+
+                    # Compute transient backoff delay for RATE_LIMITED / 5xx /
+                    # overload / disconnect, decoupled from provider.cooldown_s.
+                    if exc.retry_after_s is not None:
+                        delay = self._jittered_retry_after(exc.retry_after_s)
+                    else:
+                        delay = self._retry_delay(attempt_no, prev_delay=prev_backoff_delay)
+                        prev_backoff_delay = delay
+
+                    # Publish transient 429 / 503 / 529 backoff to SQLite WAL
+                    # immediately so concurrent workers coordinate instead of
+                    # stampeding while this worker backs off.
+                    if exc.outcome is ProviderOutcome.RATE_LIMITED or exc.http_status in (
+                        503,
+                        529,
+                    ):
+                        if exc.retry_after_s is not None and exc.retry_after_s > 0:
+                            shared_delay = exc.retry_after_s
+                            reset_at = time.time() + exc.retry_after_s
+                        elif provider.cooldown_s > 0:
+                            shared_delay = min(provider.cooldown_s, delay)
+                            reset_at = None
+                        else:
+                            shared_delay = 0.0
+                            reset_at = None
+                        if shared_delay > 0:
+                            await self._record_shared_cooldown(
+                                provider.name,
+                                delay_s=shared_delay,
+                                reason=exc.outcome.value,
+                                reset_at=reset_at,
+                            )
+
+                    if attempt_no >= provider.max_retries:
+                        break
+                    # Never sleep past admission_deadline or call deadline.
+                    if (
+                        admission_deadline is not None
+                        and (admission_deadline - time.monotonic()) <= delay
+                    ):
+                        async with runtime.lock.get():
+                            self._record_failure(
+                                provider,
+                                retry_after_s=last_retry_after,
+                                outcome=exc.outcome,
+                                fallback_delay_s=prev_backoff_delay,
+                            )
+                        raise CallAdmissionDeadlineExceeded(
+                            "provider admission deadline exceeded"
+                        ) from exc
+                    remaining = self._remaining(deadline)
+                    if remaining is not None and remaining <= delay:
+                        exc.budget_exhausted = True
+                        break
+                    _notify_observer(
+                        on_status,
+                        {
+                            "kind": "provider_backoff",
+                            "provider": provider.name,
+                            "model": provider.model,
+                            "outcome": exc.outcome.value,
+                            "retry_after_s": delay,
+                        },
+                    )
+                    await asyncio.sleep(delay)
+                    self._ensure_admission(admission_deadline)
+                    attempt_no += 1
+                    continue
+
+                async with runtime.lock.get():
                     request_rate_status = self._record_success(provider)
-                    return replace(result, request_rate_status=request_rate_status)
-                assert last_exc is not None
-                if last_exc.outcome in (
-                    ProviderOutcome.CONTENT_FLAGGED,
-                    ProviderOutcome.SANDBOX_RESTRICTED,
-                    ProviderOutcome.REFUSAL,
-                    ProviderOutcome.AUTH_ERROR,
-                    ProviderOutcome.CONFIG_ERROR,
-                ):
-                    request_rate_status = self.status(provider.name).value
-                    raise ProviderError(
-                        provider.name,
-                        last_exc.outcome,
-                        last_exc.message,
-                        last_exc.cause,
-                        budget_exhausted=last_exc.budget_exhausted,
-                        retry_after_s=last_exc.retry_after_s,
-                        request_rate_status=request_rate_status,
-                        account_quota_owner=last_exc.account_quota_owner,
-                    ) from last_exc
-                request_rate_status = self._record_failure(
-                    provider, retry_after_s=last_exc.retry_after_s
-                )
+                await self._clear_shared_cooldown(provider.name, as_of=attempt_started_wall)
+                return replace(result, request_rate_status=request_rate_status)
+
+            assert last_exc is not None
+            if last_exc.outcome in (
+                ProviderOutcome.CONTENT_FLAGGED,
+                ProviderOutcome.SANDBOX_RESTRICTED,
+                ProviderOutcome.REFUSAL,
+                ProviderOutcome.AUTH_ERROR,
+                ProviderOutcome.CONFIG_ERROR,
+            ):
+                request_rate_status = self.status(provider.name).value
                 raise ProviderError(
                     provider.name,
                     last_exc.outcome,
                     last_exc.message,
                     last_exc.cause,
                     budget_exhausted=last_exc.budget_exhausted,
-                    retry_after_s=self._failure_retry_after(provider, last_exc.retry_after_s)
-                    if last_exc.outcome in (ProviderOutcome.RATE_LIMITED, ProviderOutcome.QUOTA)
-                    else last_exc.retry_after_s,
+                    retry_after_s=last_exc.retry_after_s,
                     request_rate_status=request_rate_status,
                     account_quota_owner=last_exc.account_quota_owner,
+                    http_status=last_exc.http_status,
                 ) from last_exc
-            except asyncio.CancelledError:
-                if last_exc is not None and last_exc.outcome in (
-                    ProviderOutcome.RATE_LIMITED,
-                    ProviderOutcome.QUOTA,
-                ):
-                    self._record_failure(provider, retry_after_s=last_retry_after)
-                raise
-            finally:
+            async with runtime.lock.get():
+                request_rate_status = self._record_failure(
+                    provider,
+                    retry_after_s=last_exc.retry_after_s,
+                    outcome=last_exc.outcome,
+                    fallback_delay_s=prev_backoff_delay,
+                )
+            if last_exc.outcome in (
+                ProviderOutcome.RATE_LIMITED,
+                ProviderOutcome.QUOTA,
+            ) or last_exc.http_status in (503, 529):
+                effective_cd = self._failure_retry_after(provider, last_exc.retry_after_s)
+                if effective_cd > 0:
+                    reset_at = (
+                        time.time() + last_exc.retry_after_s
+                        if last_exc.retry_after_s is not None and last_exc.retry_after_s > 0
+                        else None
+                    )
+                    await self._record_shared_cooldown(
+                        provider.name,
+                        delay_s=effective_cd,
+                        reason=last_exc.outcome.value,
+                        reset_at=reset_at,
+                    )
+            raise ProviderError(
+                provider.name,
+                last_exc.outcome,
+                last_exc.message,
+                last_exc.cause,
+                budget_exhausted=last_exc.budget_exhausted,
+                retry_after_s=self._failure_retry_after(provider, last_exc.retry_after_s)
+                if last_exc.outcome in (ProviderOutcome.RATE_LIMITED, ProviderOutcome.QUOTA)
+                else last_exc.retry_after_s,
+                request_rate_status=request_rate_status,
+                account_quota_owner=last_exc.account_quota_owner,
+                http_status=last_exc.http_status,
+            ) from last_exc
+        except asyncio.CancelledError:
+            if last_exc is not None and last_exc.outcome in (
+                ProviderOutcome.RATE_LIMITED,
+                ProviderOutcome.QUOTA,
+            ):
+                self._record_failure(
+                    provider,
+                    retry_after_s=last_retry_after,
+                    outcome=last_exc.outcome,
+                    fallback_delay_s=prev_backoff_delay,
+                )
+            raise
+        finally:
+            if owns_probe:
                 runtime.probe_in_flight = False
+                self._wake_tier_waiters(provider.tier)
 
-    def _retry_delay(self, attempt_no: int) -> float:
-        # Full jitter (mirrors arch §7.4): uniform(0, base * backoff ** n).
-        return random.uniform(0.0, self._retry_base_delay_s * (2.0**attempt_no))
+    def _retry_delay(self, attempt_no: int, *, prev_delay: float | None = None) -> float:
+        # Decorrelated jitter decoupled from provider.cooldown_s: starts at
+        # retry_base_delay_s (~1.0s) and caps at DEFAULT_RETRY_MAX_DELAY_S (20s).
+        base = max(0.0, float(self._retry_base_delay_s))
+        if base == 0.0:
+            return 0.0
+        cap = max(base, DEFAULT_RETRY_MAX_DELAY_S)
+        if prev_delay is None:
+            upper = min(cap, base * (2.0 ** (attempt_no + 1)))
+        else:
+            upper = min(cap, max(base, prev_delay) * 3.0)
+        return random.uniform(base, max(base, upper))
+
+    @staticmethod
+    def _jittered_retry_after(retry_after_s: float) -> float:
+        """Honor server Retry-After with positive jitter to break thundering herds."""
+        delay = max(0.0, float(retry_after_s))
+        if delay == 0.0:
+            return 0.0
+        return delay + random.uniform(0.0, min(1.0, 0.2 * delay))
 
     def _failure_retry_after(self, provider: ProviderConfig, reset: float | None) -> float:
         """Export the effective local cooldown, including failures without a server hint."""
@@ -5016,6 +5736,7 @@ class Diffundo:
         retry_after_s: float | None = None,
         account_quota_owner: str | None = None,
     ) -> ProviderError:
+        display = message[:_ERROR_DISPLAY_MAX_CHARS]
         transport_outcome = self._transports[provider.protocol].classify_error(status, message)
         structured = _structured_error_outcome(
             message,
@@ -5028,8 +5749,9 @@ class Diffundo:
             return ProviderError(
                 provider.name,
                 ProviderOutcome.SANDBOX_RESTRICTED,
-                f"HTTP {status} sandbox restriction: {message}",
+                f"HTTP {status} sandbox restriction: {display}",
                 cause,
+                http_status=status,
             )
         if status in (301, 302, 303, 307, 308):
             # Reached only via _NoRedirectHandler: a completion endpoint that
@@ -5040,24 +5762,70 @@ class Diffundo:
                 ProviderOutcome.AUTH_ERROR,
                 f"HTTP {status} redirect: provider completion endpoints must not redirect",
                 cause,
+                http_status=status,
             )
         if status in (401, 429) and content_flagged:
             return ProviderError(
                 provider.name,
                 ProviderOutcome.CONTENT_FLAGGED,
-                f"HTTP {status} policy/content flag: {message}",
+                f"HTTP {status} policy/content flag: {display}",
                 cause,
+                http_status=status,
             )
-        if status == 429:
+        if status == 402:
             if retry_after_s is None:
                 retry_after_s = _body_retry_after(message)
             return ProviderError(
                 provider.name,
-                structured_http or ProviderOutcome.RATE_LIMITED,
-                f"HTTP 429: {message}",
+                ProviderOutcome.QUOTA,
+                f"HTTP 402 quota/billing: {display}",
                 cause,
                 retry_after_s=retry_after_s,
                 account_quota_owner=account_quota_owner,
+                http_status=402,
+            )
+        if status in (404, 410):
+            return ProviderError(
+                provider.name,
+                ProviderOutcome.CONFIG_ERROR,
+                f"HTTP {status}: {display}",
+                cause,
+                http_status=status,
+            )
+        if status in (413, 422):
+            if content_flagged:
+                return ProviderError(
+                    provider.name,
+                    ProviderOutcome.CONTENT_FLAGGED,
+                    f"HTTP {status} prompt/content flag: {display}",
+                    cause,
+                    http_status=status,
+                )
+            return ProviderError(
+                provider.name,
+                ProviderOutcome.REFUSAL,
+                f"HTTP {status}: {display}",
+                cause,
+                http_status=status,
+            )
+        if status == 429:
+            if retry_after_s is None:
+                retry_after_s = _body_retry_after(message)
+            outcome = structured_http
+            if outcome is None:
+                lowered = _error_message_text(message).casefold()
+                if any(marker in lowered for marker in _QUOTA_TEXT_MARKERS):
+                    outcome = ProviderOutcome.QUOTA
+                else:
+                    outcome = ProviderOutcome.RATE_LIMITED
+            return ProviderError(
+                provider.name,
+                outcome,
+                f"HTTP 429: {display}",
+                cause,
+                retry_after_s=retry_after_s,
+                account_quota_owner=account_quota_owner,
+                http_status=429,
             )
         if status == 403:
             return _classify_http_403(
@@ -5071,22 +5839,40 @@ class Diffundo:
             )
         if status == 401:
             return ProviderError(
-                provider.name, ProviderOutcome.AUTH_ERROR, f"HTTP {status}: {message}", cause
+                provider.name,
+                ProviderOutcome.AUTH_ERROR,
+                f"HTTP {status}: {display}",
+                cause,
+                http_status=401,
             )
         if status == 400:
             if transport_outcome is not None:
                 return ProviderError(
                     provider.name,
                     transport_outcome,
-                    f"HTTP 400: {message}",
+                    f"HTTP 400: {display}",
                     cause,
+                    http_status=400,
+                )
+            if structured_http is ProviderOutcome.QUOTA:
+                if retry_after_s is None:
+                    retry_after_s = _body_retry_after(message)
+                return ProviderError(
+                    provider.name,
+                    ProviderOutcome.QUOTA,
+                    f"HTTP 400 quota/billing: {display}",
+                    cause,
+                    retry_after_s=retry_after_s,
+                    account_quota_owner=account_quota_owner,
+                    http_status=400,
                 )
             if content_flagged:
                 return ProviderError(
                     provider.name,
                     ProviderOutcome.CONTENT_FLAGGED,
-                    f"HTTP 400 prompt/content flag: {message}",
+                    f"HTTP 400 prompt/content flag: {display}",
                     cause,
+                    http_status=400,
                 )
             # Deterministic HTTP 400s are permanent request-level rejections
             # (verified live: zai 1214 'messages illegal' was retried then
@@ -5094,17 +5880,37 @@ class Diffundo:
             # class; classify it as REFUSAL so it is never retried and never
             # drives a health transition.
             return ProviderError(
-                provider.name, ProviderOutcome.REFUSAL, f"HTTP 400: {message}", cause
+                provider.name,
+                ProviderOutcome.REFUSAL,
+                f"HTTP 400: {display}",
+                cause,
+                http_status=400,
             )
         if content_flagged:
             return ProviderError(
                 provider.name,
                 ProviderOutcome.CONTENT_FLAGGED,
-                f"HTTP {status} prompt/content flag: {message}",
+                f"HTTP {status} prompt/content flag: {display}",
                 cause,
+                http_status=status,
+            )
+        if status in (503, 529):
+            if retry_after_s is None:
+                retry_after_s = _body_retry_after(message)
+            return ProviderError(
+                provider.name,
+                ProviderOutcome.ERROR,
+                f"HTTP {status}: {display}",
+                cause,
+                retry_after_s=retry_after_s,
+                http_status=status,
             )
         return ProviderError(
-            provider.name, ProviderOutcome.ERROR, f"HTTP {status}: {message}", cause
+            provider.name,
+            ProviderOutcome.ERROR,
+            f"HTTP {status}: {display}",
+            cause,
+            http_status=status,
         )
 
     # -- health bookkeeping -------------------------------------------------- #
@@ -5116,20 +5922,48 @@ class Diffundo:
         runtime.auth_quarantine_fingerprint = None
         if runtime.health in (HealthState.UNKNOWN, HealthState.COOLDOWN, HealthState.HALF_OPEN):
             runtime.health = HealthState.HEALTHY
+        self._wake_tier_waiters(provider.tier)
         return self.status(provider.name).value
 
     def _record_failure(
-        self, provider: ProviderConfig, *, retry_after_s: float | None = None
+        self,
+        provider: ProviderConfig,
+        *,
+        retry_after_s: float | None = None,
+        outcome: ProviderOutcome | None = None,
+        fallback_delay_s: float | None = None,
     ) -> str:
         """Record one failure; returns the provider's request-rate status."""
         runtime = self._runtime(provider.name)
         runtime.outcomes.append(False)
         now = time.monotonic()
-        cooldown_s = provider.cooldown_s
-        if retry_after_s is not None and math.isfinite(retry_after_s) and retry_after_s >= 0:
-            # A provider reset is stronger evidence than the local default;
-            # do not probe a quota/billing failure before that reset.
-            cooldown_s = max(cooldown_s, retry_after_s)
+        has_retry_after = (
+            retry_after_s is not None and math.isfinite(retry_after_s) and retry_after_s >= 0
+        )
+        if outcome is ProviderOutcome.RATE_LIMITED:
+            if has_retry_after:
+                # Transient rate limits honor the server's actual Retry-After
+                # instead of inflating a 2s burst into a 60s cooldown.
+                cooldown_s = float(retry_after_s)
+            else:
+                short_base = max(
+                    fallback_delay_s or 0.0,
+                    self._retry_base_delay_s * 2.0,
+                    60.0 / provider.rpm,
+                )
+                cooldown_s = min(provider.cooldown_s, short_base)
+        elif outcome is ProviderOutcome.QUOTA:
+            cooldown_s = max(
+                provider.cooldown_s,
+                float(retry_after_s) if has_retry_after else 0.0,
+            )
+        elif outcome is ProviderOutcome.ERROR and has_retry_after:
+            # Server Retry-After on 503/529 governs cooldown directly.
+            cooldown_s = float(retry_after_s)
+        else:
+            cooldown_s = provider.cooldown_s
+            if has_retry_after:
+                cooldown_s = max(cooldown_s, float(retry_after_s))
         if runtime.health in (HealthState.UNKNOWN, HealthState.HEALTHY):
             runtime.health = HealthState.COOLDOWN
             runtime.cooldown_until = now + cooldown_s
@@ -5152,7 +5986,7 @@ class Diffundo:
         ):
             runtime.health = HealthState.OPEN
             runtime.open_until = now + cooldown_s * self._open_backoff_base
-        if retry_after_s is not None and math.isfinite(retry_after_s) and retry_after_s >= 0:
+        if has_retry_after:
             summary_parent = getattr(self, "_summary_parent", None)
             if isinstance(summary_parent, Diffundo):
                 summary_parent._merge_summary_retry_after(

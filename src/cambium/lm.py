@@ -717,7 +717,7 @@ class _CambiumLMMixin(_DspyLMType):
                 breaker_window_size=data.get("breaker_window_size", 20),
                 breaker_failure_threshold=data.get("breaker_failure_threshold", 0.5),
                 open_backoff_base=data.get("open_backoff_base", 2.0),
-                retry_base_delay_s=data.get("retry_base_delay_s", 0.05),
+                retry_base_delay_s=data.get("retry_base_delay_s", 1.0),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise RuntimeError("invalid serialized Diffundo state") from exc
