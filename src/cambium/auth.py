@@ -318,9 +318,7 @@ def validate_file_stat(value: os.stat_result) -> None:
         raise AuthStoreError("auth store file has an invalid link count")
 
 
-def _open_child_directory(
-    parent_fd: int, name: str, flags: int, *, create: bool
-) -> int | None:
+def _open_child_directory(parent_fd: int, name: str, flags: int, *, create: bool) -> int | None:
     if create:
         try:
             os.mkdir(name, AUTH_DIRECTORY_MODE, dir_fd=parent_fd)
@@ -337,8 +335,7 @@ def _open_child_directory(
     except OSError as exc:
         if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
             raise AuthStoreError(
-                "auth store directory path must not contain a symlink "
-                "or non-directory component"
+                "auth store directory path must not contain a symlink or non-directory component"
             ) from exc
         raise AuthStoreError("could not open the auth store directory") from exc
 
@@ -538,7 +535,7 @@ def inspect_metadata(path: Path | None = None) -> StoreMetadata:
         return StoreMetadata(path=target)
 
     directory_stat = os.fstat(directory_fd)
-    base = {
+    base: dict[str, Any] = {
         "path": target,
         "directory_exists": True,
         "directory_secure": True,

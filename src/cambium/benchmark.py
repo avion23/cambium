@@ -136,7 +136,7 @@ def load_cases(path: Path) -> list[dict[str, Any]]:
     return cases
 
 
-def _root_summaries(result: Any, task_id: str) -> list[str]:
+def _root_summaries(result: Any, task_id: str | None) -> list[str]:
     """Return the one user-facing root summary, if the plan produced one."""
     selected = next(
         (item for item in result.results if item.task_id == task_id),
@@ -176,7 +176,7 @@ def _repository(case: dict, root: Path) -> Path:
 
 def _peak_pending_children(events: list[dict]) -> int:
     """Count overlapping siblings, including queued work, not a lifetime total."""
-    pending: dict[str, set[str]] = {}
+    pending: dict[str | None, set[str]] = {}
     peak = 0
     for event in events:
         data = event.get("payload", {})
@@ -192,8 +192,8 @@ def _peak_pending_children(events: list[dict]) -> int:
 
 def _peak_executing_children(events: list[dict]) -> int:
     """Peak sibling dispatch overlap, not admission or model-call concurrency."""
-    parents: dict[str, str] = {}
-    active: dict[str, Any] = {}
+    parents: dict[str | None, str | None] = {}
+    active: dict[str | None, Any] = {}
     peak = 0
     terminal = {"result", "child_result", "exit", "worker_failed", "worker_terminated", "timeout"}
     for event in events:
@@ -205,7 +205,7 @@ def _peak_executing_children(events: list[dict]) -> int:
             parents[data["child_task_id"]] = data.get("parent_task_id") or task
         elif kind == "run_task" and task in parents:
             active[task] = generation
-            counts: dict[str, int] = {}
+            counts: dict[str | None, int] = {}
             for child in active:
                 parent = parents[child]
                 counts[parent] = counts.get(parent, 0) + 1
@@ -415,11 +415,25 @@ async def _execute_rollout(
         )
         if case.get("followups"):
             result = await _execute_interactive(
-                case, resolved, repo, root, tracker, max_workers, turn_heads, user_summaries,
+                case,
+                resolved,
+                repo,
+                root,
+                tracker,
+                max_workers,
+                turn_heads,
+                user_summaries,
             )
         else:
             result = await _execute_single_turn(
-                resolved, environment, repo, root, tracker, max_workers, turn_heads, user_summaries,
+                resolved,
+                environment,
+                repo,
+                root,
+                tracker,
+                max_workers,
+                turn_heads,
+                user_summaries,
             )
         return result.exit_code, "; ".join(r.reason for r in result.results if r.reason)
 
@@ -516,8 +530,13 @@ def _evaluate_trace(
             for sub in expected_summary_substrings
         )
     return _TraceConstraints(
-        missing_tools, children, peak_pending_children, peak_children,
-        summary_call_count, rollovers, trace_ok,
+        missing_tools,
+        children,
+        peak_pending_children,
+        peak_children,
+        summary_call_count,
+        rollovers,
+        trace_ok,
     )
 
 
@@ -534,9 +553,7 @@ def _build_report_row(
     exit_code: int,
     error: str,
 ) -> dict[str, Any]:
-    trace = _evaluate_trace(
-        case, events, base, verification.accepted, turn_heads, user_summaries
-    )
+    trace = _evaluate_trace(case, events, base, verification.accepted, turn_heads, user_summaries)
     passed = exit_code == 0 and verification.checked and verification.scope_ok and trace.trace_ok
     calls, tokens = tracker.rollout_calls, tracker.rollout_tokens
     user_summary_chars = sum(len(text.strip()) for text in user_summaries)
@@ -703,8 +720,17 @@ def run_case(
     )
     verification = _verify_accepted(case, repo, root, base)
     row = _build_report_row(
-        case, root, base, verification, events, tracker, turn_heads, user_summaries,
-        elapsed, exit_code, error,
+        case,
+        root,
+        base,
+        verification,
+        events,
+        tracker,
+        turn_heads,
+        user_summaries,
+        elapsed,
+        exit_code,
+        error,
     )
     budget.append_row(row)
     write_json_report(root / "report.json", row)

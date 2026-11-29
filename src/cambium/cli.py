@@ -65,12 +65,6 @@ def _add_supervisor_arguments(parser: argparse.ArgumentParser) -> None:
         "--warm-pool-size", type=int, default=0, help="maximum reusable idle workers (default: 0)"
     )
     parser.add_argument(
-        "--conversations",
-        action="store_true",
-        help="persist child-revision conversations at "
-        "<session-dir>/.cambium/conversations.db for the session",
-    )
-    parser.add_argument(
         "--max-workers", type=non_negative_int, default=0, metavar="N", help=_MAX_WORKERS_HELP
     )
 
@@ -493,8 +487,6 @@ def _supervisor_args(args: argparse.Namespace) -> list[str]:
         delegated.append("--demo")
     if args.warm_pool_size:
         delegated.extend(["--warm-pool-size", str(args.warm_pool_size)])
-    if args.conversations:
-        delegated.append("--conversations")
     if args.max_workers:
         delegated.extend(["--max-workers", str(args.max_workers)])
     return delegated
@@ -858,6 +850,7 @@ def _run_session(args: argparse.Namespace) -> int:
         else Path(args.session_dir).expanduser().resolve()
     )
     target = session_target_path(root, getattr(args, "session_id", ""))
+    text: Path | str | None
     match args.session_command:
         case "list":
             for path in session.list_sessions(root):

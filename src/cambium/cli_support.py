@@ -7,11 +7,11 @@ import json
 import math
 import os
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from enum import IntEnum
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, NoReturn, overload
 
 from .auth import validate_provider_id
 
@@ -27,11 +27,23 @@ class ExitCode(IntEnum):
 class SafeArgumentParser(argparse.ArgumentParser):
     """Do not echo arbitrary rejected tokens, which may be credentials."""
 
+    @overload
     def parse_known_args(
-        self, args: Sequence[str] | None = None, namespace: Any = None
+        self, args: Iterable[str] | None = None, namespace: None = None
+    ) -> tuple[argparse.Namespace, list[str]]: ...
+    @overload
+    def parse_known_args[N](
+        self, args: Iterable[str] | None, namespace: N
+    ) -> tuple[N, list[str]]: ...
+    @overload
+    def parse_known_args[N](self, *, namespace: N) -> tuple[N, list[str]]: ...
+    def parse_known_args(
+        self, args: Iterable[str] | None = None, namespace: Any = None
     ) -> tuple[Any, list[str]]:
-        if args is not None and "--" in args and self.prog.endswith(" run"):
-            self.error("invalid command arguments")
+        if args is not None:
+            args = list(args)
+            if "--" in args and self.prog.endswith(" run"):
+                self.error("invalid command arguments")
         return super().parse_known_args(args, namespace)
 
     def error(self, message: str) -> NoReturn:
@@ -133,7 +145,7 @@ def positive_float(value: str) -> float:
     return parsed
 
 
-def budget_or_default(value: float | int | None, default: float | int) -> float | int:
+def budget_or_default[T: (int, float)](value: T | None, default: T) -> T:
     return default if value is None else value
 
 

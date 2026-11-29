@@ -66,7 +66,7 @@ class MergeHost:
     resolver_max_attempts: int
     task_group: asyncio.TaskGroup | None
     worktree_host: WorktreeHost
-    emit: Callable[..., Awaitable[None]]
+    emit: Callable[..., Coroutine[Any, Any, None]]
     notify_deferred_observers: Callable[[list[tuple[dict[str, Any], bool]]], Awaitable[None]]
     record_accepted_envelope: Callable[[str, dict[str, Any]], None]
     git: Callable[..., Awaitable[subprocess.CompletedProcess[str]]]
@@ -153,12 +153,8 @@ async def flush_sequencer_events(
             match = re.match(r"merge/task-([0-9a-f]{16})/", quarantine_id)
             if match:
                 task_id = task_keys.get(match.group(1))
-        await host.emit(
-            kind, task_id=task_id, _deferred_observers=deferred_observers, **payload
-        )
-        recovered = kind == "merge_committed" and payload.get("reason") == (
-            "recovered-ref-advance"
-        )
+        await host.emit(kind, task_id=task_id, _deferred_observers=deferred_observers, **payload)
+        recovered = kind == "merge_committed" and payload.get("reason") == ("recovered-ref-advance")
         if (kind == "merge_reconciled" or recovered) and task_id is not None:
             host.results[task_id] = TaskResult(
                 task_id=task_id,
@@ -185,8 +181,7 @@ async def reconcile(host: MergeHost, specs: list[dict[str, Any]]) -> None:
             durable_quarantines_by_id.pop(quarantine_id, None)
     durable_quarantines = list(durable_quarantines_by_id.values())
     task_keys = {
-        hashlib.sha256(spec["task_id"].encode()).hexdigest()[:16]: spec["task_id"]
-        for spec in specs
+        hashlib.sha256(spec["task_id"].encode()).hexdigest()[:16]: spec["task_id"] for spec in specs
     }
     for spec in specs:
         repo = Path(spec["repo"])
@@ -329,9 +324,7 @@ async def accept_parent_suspension_snapshot(
     integrity = await host.worker_success_integrity(spec, worktree)
     if integrity is not None:
         return None, integrity
-    head = await host.git_stdout(
-        worktree, "rev-parse", "--verify", "HEAD^{commit}", check=False
-    )
+    head = await host.git_stdout(worktree, "rev-parse", "--verify", "HEAD^{commit}", check=False)
     if head is None:
         return None, "worker_head_failed"
     prior_base = str(spec["base_commit"])
@@ -479,22 +472,16 @@ def build_resolver_spec(
     )
     raw_evidence = conflict.get("diff_evidence", "")
     diff_evidence = (
-        cap_utf8(raw_evidence, MAX_ENVELOPE_FIELD_CHARS)
-        if isinstance(raw_evidence, str)
-        else ""
+        cap_utf8(raw_evidence, MAX_ENVELOPE_FIELD_CHARS) if isinstance(raw_evidence, str) else ""
     )
     task_id = spec["task_id"]
     digest = hashlib.sha256(f"{task_id}:{attempt}:{time.time_ns()}".encode()).hexdigest()[:16]
     resolver_task_id = f"{task_id}-resolver-{attempt}-{digest}"
     resolver_branch = f"cambium-resolver/{digest}-{attempt}"
-    resolver_worktree = (
-        host.session_dir / ".cambium" / "resolver-wt" / f"task-{digest}-{attempt}"
-    )
+    resolver_worktree = host.session_dir / ".cambium" / "resolver-wt" / f"task-{digest}-{attempt}"
     parent_task_id = spec.get("parent_task_id")
     parent_task_id = parent_task_id if isinstance(parent_task_id, str) else None
-    parent_envelope = strict_envelope(
-        spec, dict(envelope) if envelope is not None else {}
-    )
+    parent_envelope = strict_envelope(spec, dict(envelope) if envelope is not None else {})
     resolver_worker = spec.get("resolver_worker", spec.get("worker", "cambium.worker"))
     if not isinstance(resolver_worker, str) or not resolver_worker:
         resolver_worker = "cambium.worker"
@@ -558,9 +545,7 @@ async def prepare_resolver_worktree(host: MergeHost, spec: dict[str, Any]) -> No
     if not isinstance(source_branch, str) or not source_branch:
         raise ValueError("resolver source branch is missing")
     async with host.merge_lock:
-        integration_head = await host.git_stdout(
-            repo, "rev-parse", "refs/heads/main", check=False
-        )
+        integration_head = await host.git_stdout(repo, "rev-parse", "refs/heads/main", check=False)
         if not integration_head:
             raise RuntimeError("no refs/heads/main to seed resolver staging")
         spec["base_commit"] = integration_head
@@ -596,13 +581,15 @@ async def prepare_resolver_worktree(host: MergeHost, spec: dict[str, Any]) -> No
                 f"resolver worktree reset failed: {(reset.stderr + reset.stdout).strip()[:512]}"
             )
         history_reason = await host.worktree_history_guard(
-            repo, worktree, spec["branch"], spec["base_commit"],
+            repo,
+            worktree,
+            spec["branch"],
+            spec["base_commit"],
             base_is_published=bool(spec.get("_base_is_published", True)),
         )
         if history_reason:
             raise WorktreeRecoveryError(
-                f"resolver worktree reseed deferred ({history_reason}); "
-                f"changes left in {worktree}"
+                f"resolver worktree reseed deferred ({history_reason}); changes left in {worktree}"
             )
         clean = await host.git(worktree, "clean", "-fd", "-e", ".cambium/", check=False)
         if clean.returncode != 0:
@@ -641,9 +628,7 @@ async def prepare_resolver_worktree(host: MergeHost, spec: dict[str, Any]) -> No
             worktree, "diff", "--no-ext-diff", "--no-color", "--binary", "--", check=False
         )
         if conflicted:
-            bounded_conflicted = [
-                cap_utf8(path, MAX_ENVELOPE_FIELD_CHARS) for path in conflicted
-            ]
+            bounded_conflicted = [cap_utf8(path, MAX_ENVELOPE_FIELD_CHARS) for path in conflicted]
             spec["conflicted_files"] = list(
                 dict.fromkeys([*spec.get("conflicted_files", ()), *bounded_conflicted])
             )[:MAX_ENVELOPE_ITEMS]
@@ -753,8 +738,7 @@ async def _try_publish_resolver_attempt(
     )
     if merged is not None:
         if parent_spec is not None and not await assert_parent_join_invariant(
-            host,
-            parent_spec, [spec["task_id"], resolver_task_id], handle.generation
+            host, parent_spec, [spec["task_id"], resolver_task_id], handle.generation
         ):
             await _fail_resolver_join_invariant(
                 host,
@@ -845,8 +829,7 @@ async def resolve_merge_conflict(
 
     for attempt in range(1, max_attempts + 1):
         resolver_spec = build_resolver_spec(
-            host,
-            spec, conflict, envelope, attempt=attempt, max_attempts=max_attempts
+            host, spec, conflict, envelope, attempt=attempt, max_attempts=max_attempts
         )
         resolver_task_id = resolver_spec["task_id"]
         host.session_tasks.append(
@@ -989,9 +972,7 @@ async def _emit_merge_failure(
         "generation": generation,
     }
     if isinstance(exc, ResolverJoinInvariantError):
-        payload.update(
-            status="join_invariant_failed", reason="parent_worktree_head_mismatch"
-        )
+        payload.update(status="join_invariant_failed", reason="parent_worktree_head_mismatch")
     elif isinstance(exc, MergeConflictError):
         # Keep the legacy evidence aliases for existing event consumers.
         payload.update(
@@ -1001,9 +982,9 @@ async def _emit_merge_failure(
             diff_truncated=exc.diff_truncated,
             integration_head=exc.integration_head or fallback_head,
         )
-        payload.update(dict.fromkeys(
-            ("diff_evidence", "evidence", "diff", "unified_diff"), exc.diff_evidence
-        ))
+        payload.update(
+            dict.fromkeys(("diff_evidence", "evidence", "diff", "unified_diff"), exc.diff_evidence)
+        )
         if record_conflict:
             host.merge_conflicts[task_id] = dict(payload)
     elif not (handle_non_fast_forward and error_type == "NonFastForwardError"):
@@ -1129,8 +1110,7 @@ async def _integrate_child_into_suspended_parent(
             )
             prepared_persisted = True
             await _ff_and_verify_parent_worktree(
-                host,
-                parent_spec, parent_worktree, repo, branch_ref, source_head, staging_tip
+                host, parent_spec, parent_worktree, repo, branch_ref, source_head, staging_tip
             )
             await host.emit(
                 "child_integrated",
@@ -1145,8 +1125,7 @@ async def _integrate_child_into_suspended_parent(
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         merge_failed = True
         await _emit_merge_failure(
-            host,
-            exc, task_id=task_id, generation=handle.generation, fallback_head=parent_head
+            host, exc, task_id=task_id, generation=handle.generation, fallback_head=parent_head
         )
     finally:
         cleanup_failed = await _cleanup_merge_staging(
@@ -1199,9 +1178,7 @@ async def _prepare_publish_staging_tip(
 ) -> str:
     task_id = spec["task_id"]
     if not spec.get("_resolver_child"):
-        return await asyncio.to_thread(
-            seq.prepare_staging, repo, throwaway, branch, current_main
-        )
+        return await asyncio.to_thread(seq.prepare_staging, repo, throwaway, branch, current_main)
     parent_task_id = spec.get("parent_task_id")
     parent_spec = (
         session_spec(host.session_tasks, parent_task_id)
@@ -1246,9 +1223,7 @@ async def merge_task(host: MergeHost, spec: dict[str, Any], handle: Any) -> str 
     task_id = spec["task_id"]
     repo = Path(spec["repo"])
     branch = spec["branch"]
-    await host.emit(
-        "merge_started", task_id=task_id, branch=branch, generation=handle.generation
-    )
+    await host.emit("merge_started", task_id=task_id, branch=branch, generation=handle.generation)
     task_key = hashlib.sha256(task_id.encode()).hexdigest()[:16]
     throwaway = host.session_dir / ".cambium" / "merge-wt" / f"task-{task_key}"
     deferred: list[tuple[dict[str, Any], bool]] = []
@@ -1262,9 +1237,7 @@ async def merge_task(host: MergeHost, spec: dict[str, Any], handle: Any) -> str 
     host.merge_conflicts.pop(task_id, None)
     try:
         async with host.merge_lock:  # Unio single-writer: serialized merges
-            current_main = await host.git_stdout(
-                repo, "rev-parse", "refs/heads/main", check=False
-            )
+            current_main = await host.git_stdout(repo, "rev-parse", "refs/heads/main", check=False)
             if not current_main:
                 raise RuntimeError("no refs/heads/main to publish onto")
             source_head = await host.git_stdout(
@@ -1273,8 +1246,7 @@ async def merge_task(host: MergeHost, spec: dict[str, Any], handle: Any) -> str 
             if source_head is None:
                 raise RuntimeError("task source branch has no commit to publish")
             staging_tip = await _prepare_publish_staging_tip(
-                host,
-                spec, handle, seq, repo, throwaway, branch, current_main
+                host, spec, handle, seq, repo, throwaway, branch, current_main
             )
             # publish_merge is ref-only by contract. If this repository's
             # primary worktree has ``main`` checked out, advancing the ref

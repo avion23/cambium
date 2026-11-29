@@ -80,29 +80,33 @@ _SUMMARY_FORBIDDEN_MARKERS = (
     SUMMARY_CONTROL_OPEN.strip(),
     SUMMARY_CONTROL_CLOSE.strip(),
 )
-_SAFE_CONTRACT_MESSAGES = frozenset({
-    "summary response must be non-empty JSON",
-    "summary response must be exactly one JSON object",
-    "summary response contains unknown fields; use only the requested schema fields",
-    "summary entry contains unknown fields; use only the requested schema fields",
-    "summary entry must be a JSON object",
-    "summary entry type must be 'summary_entry'",
-    "summary entry source_sha256 must be lowercase sha256 hex",
-    "summary entry verbatim_evidence requires the supplied raw tail",
-    "summary data is not canonical JSON",
-    "supplied raw tail does not match the summary expectation",
-    "summary response could not be normalized",
-})
-_SAFE_CONTRACT_RULES = frozenset({
-    "must be a string",
-    "must be non-empty",
-    "must be valid UTF-8",
-    "must be a list",
-    "must be a positive integer",
-    "must be a non-negative integer",
-    "is not present in the raw tail",
-    "cannot fit the truncation marker within the byte cap",
-})
+_SAFE_CONTRACT_MESSAGES = frozenset(
+    {
+        "summary response must be non-empty JSON",
+        "summary response must be exactly one JSON object",
+        "summary response contains unknown fields; use only the requested schema fields",
+        "summary entry contains unknown fields; use only the requested schema fields",
+        "summary entry must be a JSON object",
+        "summary entry type must be 'summary_entry'",
+        "summary entry source_sha256 must be lowercase sha256 hex",
+        "summary entry verbatim_evidence requires the supplied raw tail",
+        "summary data is not canonical JSON",
+        "supplied raw tail does not match the summary expectation",
+        "summary response could not be normalized",
+    }
+)
+_SAFE_CONTRACT_RULES = frozenset(
+    {
+        "must be a string",
+        "must be non-empty",
+        "must be valid UTF-8",
+        "must be a list",
+        "must be a positive integer",
+        "must be a non-negative integer",
+        "is not present in the raw tail",
+        "cannot fit the truncation marker within the byte cap",
+    }
+)
 _FORBIDDEN_MARKER_RULES = frozenset(
     f"must not contain the reserved marker {marker!r}" for marker in _SUMMARY_FORBIDDEN_MARKERS
 )
@@ -117,9 +121,7 @@ class InvalidVerbatimEvidence(SummaryTrunkError):
 
     def __init__(self, index: int) -> None:
         self.index = index
-        super().__init__(
-            f"summary entry verbatim_evidence[{index}] is not present in the raw tail"
-        )
+        super().__init__(f"summary entry verbatim_evidence[{index}] is not present in the raw tail")
 
 
 def summary_contract_reason(error: SummaryTrunkError) -> str:
@@ -445,10 +447,12 @@ def _replace_field_item(
     entry: SummaryEntry, field: str, index: int | None, new_text: str
 ) -> SummaryEntry:
     if index is None:
-        return replace(entry, **{field: new_text})
+        changes: dict[str, Any] = {field: new_text}
+        return replace(entry, **changes)
     values = list(getattr(entry, field))
     values[index] = new_text
-    return replace(entry, **{field: tuple(values)})
+    changes = {field: tuple(values)}
+    return replace(entry, **changes)
 
 
 def _shrink_entry_text_field(entry: SummaryEntry, field: str, index: int | None) -> SummaryEntry:
@@ -646,7 +650,9 @@ def _require_summary_only_trunk(
 
 
 def partition_summary_trunk(
-    messages: Sequence[Mapping[str, Any]], *, stable_head_messages: int = 2,
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    stable_head_messages: int = 2,
 ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     """Split a context into stable head + contiguous summaries and raw tail."""
     trunk, raw_tail, _ = _partition_summary_trunk(messages, stable_head_messages)
@@ -756,7 +762,8 @@ def compile_k0_projection(entries: Sequence[SummaryEntry]) -> K0Projection:
 
 
 def k0_entry(
-    entries: Sequence[SummaryEntry], projection: K0Projection | None = None,
+    entries: Sequence[SummaryEntry],
+    projection: K0Projection | None = None,
 ) -> SummaryEntry:
     """Encode K0 with the existing bounded ``SummaryEntry`` wire shape."""
     normalized = _normalize_entries(entries, "cannot encode K0 from an empty summary trunk")
@@ -826,7 +833,9 @@ def is_k0_entry(entry: SummaryEntry) -> bool:
 
 
 def rollover_summary_trunk(
-    trunk_messages: Sequence[Mapping[str, Any]], *, stable_head_messages: int = 2,
+    trunk_messages: Sequence[Mapping[str, Any]],
+    *,
+    stable_head_messages: int = 2,
 ) -> tuple[list[dict[str, str]], K0Projection, tuple[SummaryEntry, ...]]:
     """Replace an active flat trunk with one K0 entry and preserve its head."""
     trunk, entries = _require_summary_only_trunk(
@@ -843,7 +852,9 @@ def rollover_summary_trunk(
 
 
 def semantic_summary_messages(
-    checkpoint_messages: Sequence[Mapping[str, Any]], *, stable_head_messages: int = 2,
+    checkpoint_messages: Sequence[Mapping[str, Any]],
+    *,
+    stable_head_messages: int = 2,
 ) -> list[dict[str, str]]:
     """Provider-neutral summary history from a summary-only checkpoint."""
     trunk, _ = _require_summary_only_trunk(
