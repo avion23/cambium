@@ -119,6 +119,13 @@ def _agent_model_argument(value: str) -> str:
     return value
 
 
+def _reasoning_effort_argument(value: str) -> str:
+    effort = value.strip()
+    if not effort:
+        raise argparse.ArgumentTypeError("reasoning effort must not be blank")
+    return effort
+
+
 def _task_provider_argument(explicit: str | None) -> str | None:
     """Use the task-provider environment default when the CLI flag is absent."""
     if explicit is not None:
@@ -204,6 +211,12 @@ def _add_agent_arguments(parser: argparse.ArgumentParser) -> None:
         type=_agent_model_argument,
         metavar="[PROVIDER/]MODEL",
         help="model name, optionally with a provider (PROVIDER/MODEL)",
+    )
+    parser.add_argument(
+        "--reasoning-effort",
+        type=_reasoning_effort_argument,
+        metavar="EFFORT",
+        help="override provider reasoning_effort (e.g. none, low, medium, high, max)",
     )
 
 
@@ -600,6 +613,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="model name, optionally with a provider (PROVIDER/MODEL)",
     )
     eval_cmd.add_argument(
+        "--reasoning-effort",
+        type=_reasoning_effort_argument,
+        metavar="EFFORT",
+        help="override provider reasoning_effort (e.g. none, low, medium, high, max)",
+    )
+    eval_cmd.add_argument(
         "--concurrency",
         type=_positive_int,
         default=1,
@@ -982,6 +1001,7 @@ async def _run_oneshot(args: argparse.Namespace) -> int:
             session_root=args.session_dir,
             provider=provider,
             model=model,
+            reasoning_effort=getattr(args, "reasoning_effort", None),
             max_wall_s=_budget_or_default(
                 getattr(args, "max_wall_s", None), oneshot.DEFAULT_WALL_BUDGET_S
             ),
@@ -1097,6 +1117,7 @@ async def _run_tui(args: argparse.Namespace) -> int:
         session_root=session_root,
         provider=provider,
         model=model,
+        reasoning_effort=getattr(args, "reasoning_effort", None),
         # ``None`` lets InteractiveSession resolve the throughput-aware
         # interactive deadline; an explicit CLI value remains authoritative.
         max_wall_s=args.max_wall_s,

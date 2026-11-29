@@ -102,6 +102,24 @@ __all__ = [
 _LAST_SESSION_DIR: ContextVar[Path | None] = ContextVar("_LAST_SESSION_DIR", default=None)
 
 
+def _validate_reasoning_effort(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("reasoning_effort must be a non-empty string")
+    return value.strip()
+
+
+def _with_fanout_reasoning_effort(
+    fanout_config: Mapping[str, Any] | None,
+    reasoning_effort: str | None,
+) -> dict[str, Any]:
+    updated = dict(fanout_config or {})
+    if reasoning_effort is not None:
+        updated["reasoning_effort"] = reasoning_effort
+    return updated
+
+
 @dataclass(frozen=True, slots=True)
 class OneShotConfig:
     """Configuration for one direct prompt run.
@@ -131,6 +149,7 @@ class OneShotConfig:
     session_root: str | Path | None = None
     provider: str | None = None
     model: str | None = None
+    reasoning_effort: str | None = None
     model_candidates: tuple[str, ...] = ()
     authorized_providers: tuple[str, ...] = ()
     assigned_provider: str | None = None
@@ -165,6 +184,11 @@ class OneShotConfig:
     cast_policy: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "reasoning_effort",
+            _validate_reasoning_effort(self.reasoning_effort),
+        )
         for name in ("max_transcript_chars", "rolling_compact_threshold_high"):
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value <= 0):
@@ -746,7 +770,9 @@ def _resolve_pool_provider(
         # resolution so the ledger balances the pick; the worker requires
         # a concrete (tier, model) which admission always writes before
         # spawn.
-        fanout_config=dict(config.fanout_config or {}),
+        fanout_config=_with_fanout_reasoning_effort(
+            config.fanout_config, config.reasoning_effort
+        ),
         provider_env_keys=provider_env_keys,
         model_candidates=tuple(sorted({candidate.model for candidate in authorized})),
     )
@@ -875,7 +901,7 @@ def _resolve_pinned_provider(
     # with same-tier candidates before other tiers. A sibling without its
     # credential is never handed to the worker.
     _validate_single_codex_oauth(authorized)
-    fanout_config = dict(config.fanout_config or {})
+    fanout_config = _with_fanout_reasoning_effort(config.fanout_config, config.reasoning_effort)
     fanout_config["tier"] = selected.tier.value
     fanout_config["model"] = effective_model
     environment, provider_env_keys = _collect_provider_env(authorized, store, config_path)
@@ -1032,7 +1058,9 @@ def _apply_optional_plan_fields(
     if config.model_candidates:
         spec["model_candidates"] = list(config.model_candidates)
     if config.fanout_config is not None:
-        spec["fanout_config"] = dict(config.fanout_config)
+        spec["fanout_config"] = _with_fanout_reasoning_effort(
+            config.fanout_config, config.reasoning_effort
+        )
     if config.provider_config_path is not None and config.fanout_config is not None:
         spec["provider_config_path"] = str(Path(config.provider_config_path).resolve())
     base_commit = config.base_commit

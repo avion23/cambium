@@ -1165,16 +1165,17 @@ def _resolve_provider_cache_capability(
 def _validate_provider_optional_strings(
     raw: dict[str, object], protocol: Protocol, location: str
 ) -> tuple[str | None, str | None]:
-    # Optional Responses-API reasoning effort (codex_responses providers); an
-    # absent value keeps the request body free of the reasoning field.
+    # Optional reasoning effort (supported on codex_responses and
+    # chat_completions providers); an absent value keeps the request body free
+    # of reasoning fields.
     reasoning_effort = raw.get("reasoning_effort")
     if reasoning_effort is not None:
         if not isinstance(reasoning_effort, str) or not reasoning_effort.strip():
             raise _error(f"{location}.reasoning_effort", "must be a non-empty string")
-        if protocol is not Protocol.CODEX_RESPONSES:
+        if protocol not in (Protocol.CODEX_RESPONSES, Protocol.CHAT_COMPLETIONS):
             raise _error(
                 f"{location}.reasoning_effort",
-                f"is only supported with protocol {Protocol.CODEX_RESPONSES.value!r}",
+                f"is not supported with protocol {protocol.value!r}",
             )
         reasoning_effort = reasoning_effort.strip()
 

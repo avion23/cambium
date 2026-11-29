@@ -1457,7 +1457,7 @@ def _apply_parent_provider_pin(
     if parent_spec.get("_provider_pinned") and isinstance(parent_fanout, dict):
         child_fanout = child_data.get("fanout_config")
         if isinstance(child_fanout, dict):
-            for field_name in ("model", "tier"):
+            for field_name in ("model", "tier", "reasoning_effort"):
                 pinned = parent_fanout.get(field_name)
                 requested = child_fanout.get(field_name)
                 if pinned is not None and requested is not None and requested != pinned:

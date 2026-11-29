@@ -37,6 +37,7 @@ from cambium.diffundo import (
     AllProvidersFailed,
     CredentialSource,
     Diffundo,
+    ProviderConfig,
     ProviderTier,
 )
 from cambium.fencing import read_generation, validate_worker_generation
@@ -826,6 +827,31 @@ def _router_options(
     return options
 
 
+def fanout_reasoning_effort(config: Mapping[str, Any] | None) -> str | None:
+    """Extract an optional non-empty ``reasoning_effort`` override from fanout config."""
+    if not isinstance(config, Mapping):
+        return None
+    mapping = dict(config)
+    section = fanout_section(mapping)
+    raw = fanout_value(mapping, section, "reasoning_effort")
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("fanout_config.reasoning_effort must be a non-empty string")
+    return raw.strip()
+
+
+def apply_fanout_reasoning_effort(
+    providers: list[ProviderConfig],
+    fanout_config: Mapping[str, Any] | None,
+) -> list[ProviderConfig]:
+    """Apply an explicit ``fanout_config`` reasoning_effort override across providers."""
+    effort = fanout_reasoning_effort(fanout_config)
+    if effort is None:
+        return providers
+    return [provider.with_reasoning_effort(effort) for provider in providers]
+
+
 def provider_router(
     config: dict[str, Any],
     *,
@@ -846,6 +872,7 @@ def provider_router(
     if authorized_providers:
         authorized = frozenset(authorized_providers)
         providers = [provider for provider in providers if provider.name in authorized]
+    providers = apply_fanout_reasoning_effort(providers, config)
     section = fanout_section(config)
     tier_value = fanout_value(config, section, "tier")
     model = fanout_value(config, section, "model")

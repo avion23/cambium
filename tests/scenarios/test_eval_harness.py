@@ -606,12 +606,13 @@ def test_run_eval_parallel_concurrency_preserves_order_and_forwards_model(
         budget: Any,
         provider: str | None = None,
         model: str | None = None,
+        reasoning_effort: str | None = None,
         max_turns: int = 12,
         max_wall_s: float = 300,
         max_workers: int = 3,
     ) -> dict[str, Any]:
         nonlocal call_counter
-        del policy, budget, provider, max_turns, max_wall_s, max_workers
+        del policy, budget, provider, reasoning_effort, max_turns, max_wall_s, max_workers
         seen_models.append(model)
         # First case finishes slower than second case to exercise out-of-order completion.
         if case["id"] == "bugfix-pricing":
@@ -802,4 +803,126 @@ def test_eval_pinned_provider_disables_cross_provider_fallback(tmp_path: Path) -
     )
     assert set(pooled.authorized_providers) == {"primary", "secondary"}
     assert set(pooled_env) == {primary_env, secondary_env}
+
+
+def test_cli_and_eval_reasoning_effort_override_end_to_end(
+    tmp_path: Path, monkeypatch: Any, capsys: Any
+) -> None:
+    import pytest
+
+    from cambium.auth import derived_env_name
+
+    # CLI argument parsing accepts --reasoning-effort on both `run` and `eval`
+    # and rejects blank values.
+    parser = cli._build_parser()
+    run_args = parser.parse_args(
+        ["run", "fix it", "--provider", "zai", "--model", "glm-5.4", "--reasoning-effort", " low "]
+    )
+    assert run_args.reasoning_effort == "low"
+
+    eval_args = parser.parse_args(
+        [
+            "eval",
+            "--provider",
+            "zai",
+            "--model",
+            "glm-5.4",
+            "--reasoning-effort",
+            "low",
+            "--case",
+            "bugfix-pricing",
+            "--dry-run",
+        ]
+    )
+    assert eval_args.reasoning_effort == "low"
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["eval", "--reasoning-effort", "   "])
+    capsys.readouterr()
+
+    # Dry-run JSON includes reasoning_effort.
+    assert eval_harness.run_eval(eval_args) == 0
+    dry = json.loads(capsys.readouterr().out)
+    assert dry["provider"] == "zai"
+    assert dry["model"] == "glm-5.4"
+    assert dry["reasoning_effort"] == "low"
+
+    # Non-dry run forwards reasoning_effort to run_case and records it in summary.json.
+    seen_efforts: list[str | None] = []
+    session_dir = tmp_path / "fake-session"
+    session_dir.mkdir()
+
+    def fake_run_case(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        seen_efforts.append(kwargs.get("reasoning_effort"))
+        return {
+            "passed": True,
+            "score": 1.0,
+            "elapsed_s": 1.2,
+            "calls": 1,
+            "session_dir": str(session_dir),
+        }
+
+    monkeypatch.setattr(eval_harness, "run_case", fake_run_case)
+    run_out = tmp_path / "eval-out"
+    live_args = parser.parse_args(
+        [
+            "eval",
+            "--provider",
+            "zai",
+            "--model",
+            "glm-5.4",
+            "--reasoning-effort",
+            "low",
+            "--case",
+            "bugfix-pricing",
+            "--tag",
+            "smoke",
+            "--output",
+            str(run_out),
+        ]
+    )
+    assert eval_harness.run_eval(live_args) == 0
+    assert seen_efforts == ["low"]
+    summary = json.loads((run_out / "smoke" / "summary.json").read_text(encoding="utf-8"))
+    assert summary["reasoning_effort"] == "low"
+
+    # OneShotConfig -> resolve_provider -> build_plan propagates reasoning_effort
+    # into fanout_config for both chat_completions and codex_responses providers.
+    zai_env = derived_env_name("zai")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    providers_path = tmp_path / "providers.json"
+    providers_path.write_text(
+        json.dumps(
+            {
+                "providers": [
+                    {
+                        "name": "zai",
+                        "base_url": "http://127.0.0.1:8080/v1",
+                        "model": "glm-5.3",
+                        "tier": "strong",
+                        "api_key_env": zai_env,
+                        "api_key": "k-zai",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    config = oneshot.OneShotConfig(
+        prompt="task",
+        repo=repo,
+        provider="zai",
+        model="glm-5.4",
+        reasoning_effort="  low  ",
+        provider_config_path=providers_path,
+        routing_state_path=tmp_path / "routing.json",
+    )
+    assert config.reasoning_effort == "low"
+    resolved, _env = oneshot.resolve_provider(config, repo)
+    assert resolved.fanout_config is not None
+    assert resolved.fanout_config["reasoning_effort"] == "low"
+    plan = oneshot.build_plan(resolved, repo, tmp_path / "sess")
+    assert plan["tasks"][0]["fanout_config"]["reasoning_effort"] == "low"
+
 

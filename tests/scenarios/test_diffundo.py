@@ -890,3 +890,133 @@ def test_summary_call_preserves_session_id_on_same_provider_and_mints_on_fallbac
     assert seen_calls[-1][0] == "codex-b"
     assert seen_calls[-1][1] != parent_session
     assert router._codex_session_id == parent_session
+
+
+def test_chat_completions_provider_config_accepts_and_validates_reasoning_effort(
+    tmp_path: Any,
+) -> None:
+    from cambium.provider_config import load_providers
+
+    valid_path = tmp_path / "valid.json"
+    valid_path.write_text(
+        json.dumps(
+            {
+                "providers": [
+                    {
+                        "name": "zai",
+                        "tier": "strong",
+                        "protocol": "chat_completions",
+                        "base_url": "http://127.0.0.1:8080/v1",
+                        "api_key_env": "CAMBIUM_PROVIDER_ZAI_API_KEY",
+                        "model": "glm-5.4",
+                        "reasoning_effort": "  low  ",
+                    },
+                    {
+                        "name": "codex",
+                        "tier": "strong",
+                        "auth": "codex_chatgpt",
+                        "protocol": "codex_responses",
+                        "model": "gpt-6-luna",
+                        "reasoning_effort": "max",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    providers = load_providers(valid_path)
+    by_name = {provider.name: provider for provider in providers}
+    assert by_name["zai"].protocol is Protocol.CHAT_COMPLETIONS
+    assert by_name["zai"].reasoning_effort == "low"
+    assert by_name["codex"].protocol is Protocol.CODEX_RESPONSES
+    assert by_name["codex"].reasoning_effort == "max"
+
+    for bad_effort in ("", "   ", 123, True):
+        invalid_path = tmp_path / "invalid.json"
+        invalid_path.write_text(
+            json.dumps(
+                {
+                    "providers": [
+                        {
+                            "name": "zai",
+                            "tier": "strong",
+                            "protocol": "chat_completions",
+                            "base_url": "http://127.0.0.1:8080/v1",
+                            "api_key_env": "CAMBIUM_PROVIDER_ZAI_API_KEY",
+                            "model": "glm-5.4",
+                            "reasoning_effort": bad_effort,
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        loaded_invalid = load_providers(invalid_path)
+        assert list(loaded_invalid) == []
+        quarantine_file = tmp_path / "invalid.json.quarantine"
+        assert quarantine_file.is_file()
+        assert "reasoning_effort" in quarantine_file.read_text(encoding="utf-8")
+
+
+def test_chat_completions_and_codex_reasoning_effort_wire_serialization() -> None:
+    from cambium.diffundo import _ChatCompletionsTransport
+
+    chat_default = ProviderConfig(
+        name="zai",
+        tier=ProviderTier.STRONG,
+        base_url="http://127.0.0.1:8080/v1",
+        api_key_env="KEY",
+        model="glm-5.4",
+        protocol=Protocol.CHAT_COMPLETIONS,
+    )
+    body_without_effort = _ChatCompletionsTransport._build_body(chat_default, PROMPT)
+    assert "reasoning_effort" not in body_without_effort
+    assert "reasoning" not in body_without_effort
+
+    chat_low = chat_default.with_reasoning_effort("low")
+    assert chat_default.reasoning_effort is None
+    assert chat_low.reasoning_effort == "low"
+    body_with_effort = _ChatCompletionsTransport._build_body(chat_low, PROMPT)
+    assert body_with_effort["reasoning_effort"] == "low"
+    assert "reasoning" not in body_with_effort
+
+    codex_low = ProviderConfig(
+        name="codex",
+        tier=ProviderTier.STRONG,
+        base_url="",
+        api_key_env="",
+        auth=AuthMode.CODEX_CHATGPT,
+        protocol=Protocol.CODEX_RESPONSES,
+        model="gpt-6-luna",
+        reasoning_effort="low",
+    )
+    codex_body = _codex_request_body(codex_low, PROMPT)
+    assert codex_body["reasoning"] == {"effort": "low"}
+    assert "reasoning_effort" not in codex_body
+
+
+def test_apply_fanout_reasoning_effort_overrides_provider_config() -> None:
+    from cambium.worker_config import apply_fanout_reasoning_effort
+
+    base = ProviderConfig(
+        name="zai",
+        tier=ProviderTier.STRONG,
+        base_url="http://127.0.0.1:8080/v1",
+        api_key_env="KEY",
+        model="glm-5.4",
+        protocol=Protocol.CHAT_COMPLETIONS,
+    )
+    assert apply_fanout_reasoning_effort([base], None) == [base]
+    assert apply_fanout_reasoning_effort([base], {"tier": "strong", "model": "glm-5.4"}) == [base]
+
+    overridden = apply_fanout_reasoning_effort(
+        [base],
+        {"tier": "strong", "model": "glm-5.4", "reasoning_effort": "  low  "},
+    )
+    assert len(overridden) == 1
+    assert overridden[0].reasoning_effort == "low"
+    assert base.reasoning_effort is None
+
+    with pytest.raises(ValueError, match="fanout_config.reasoning_effort"):
+        apply_fanout_reasoning_effort([base], {"reasoning_effort": "   "})
+

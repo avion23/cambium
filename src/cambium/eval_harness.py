@@ -610,6 +610,7 @@ def _execute_eval_jobs(
     budget: ExperimentBudget,
     provider: str | None,
     model: str | None,
+    reasoning_effort: str | None,
     max_turns: int,
     max_wall_s: float,
     max_workers: int,
@@ -625,6 +626,7 @@ def _execute_eval_jobs(
             budget=budget,
             provider=provider,
             model=model,
+            reasoning_effort=reasoning_effort,
             max_turns=max_turns,
             max_wall_s=max_wall_s,
             max_workers=max_workers,
@@ -714,6 +716,7 @@ def run_eval(args: Any) -> int:
         raise ValueError("--concurrency must be positive")
     provider = getattr(args, "provider", None)
     model = getattr(args, "model", None)
+    reasoning_effort = getattr(args, "reasoning_effort", None)
     output_root = Path(getattr(args, "output", None) or Path(".cambium/evals"))
     tag = getattr(args, "tag", None) or time.strftime("eval-%Y%m%d-%H%M%S")
     run_dir = output_root / tag
@@ -734,6 +737,7 @@ def run_eval(args: Any) -> int:
             "concurrency": concurrency,
             "provider": provider,
             "model": model,
+            "reasoning_effort": reasoning_effort,
             "budget": {
                 "max_calls": budget.max_calls,
                 "max_tokens": budget.max_tokens,
@@ -768,6 +772,7 @@ def run_eval(args: Any) -> int:
         budget=budget,
         provider=provider,
         model=model,
+        reasoning_effort=reasoning_effort,
         max_turns=max_turns,
         max_wall_s=max_wall_s,
         max_workers=max_workers,
@@ -781,6 +786,7 @@ def run_eval(args: Any) -> int:
         "suite": str(suite_path),
         "provider": provider,
         "model": model,
+        "reasoning_effort": reasoning_effort,
         "repeats": repeats,
         "concurrency": concurrency,
         "git_sha": git_sha,

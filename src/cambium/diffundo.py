@@ -658,7 +658,8 @@ class ProviderConfig:
     ``CODEX_CHATGPT_PROFILE`` and carries empty ``base_url``/``api_key_env``
     (the transport derives the endpoint from the profile).
     ``reasoning_effort`` is a normal (non-secret) config field emitted as the
-    Responses-API ``reasoning: {effort}`` body field on the codex path.
+    Responses-API ``reasoning: {effort}`` body field on ``codex_responses`` and
+    as top-level ``reasoning_effort`` on ``chat_completions``.
     ``requests_per_minute`` and ``max_in_flight`` are independent admission
     dimensions; ``rpm`` and ``max_concurrency`` remain accepted aliases for
     older provider files. ``tokens_per_s`` is only a configured hint—measured
@@ -697,9 +698,10 @@ class ProviderConfig:
     # boundary): 0/absent means the provider declares no capacity, so a task
     # that requires ``min_context_window`` is never assigned to it.
     context_window: int = 0
-    # Optional Responses-API reasoning effort (codex_responses providers):
-    # absent -> the request body carries no reasoning field; the pinned codex
-    # provider entry sets "max".
+    # Optional reasoning effort (supported on codex_responses and
+    # chat_completions providers): absent -> the request body carries no
+    # reasoning field; codex_responses emits reasoning={effort}, while
+    # chat_completions emits top-level reasoning_effort.
     reasoning_effort: str | None = None
     # Optional per-provider User-Agent override (config `user_agent`); None
     # means the shared USER_AGENT default.
@@ -784,6 +786,14 @@ class ProviderConfig:
             "_independent_capacity_model",
             explicit_rate or explicit_in_flight or self.max_concurrency != 1,
         )
+
+    def with_reasoning_effort(self, reasoning_effort: str | None) -> ProviderConfig:
+        """Return a copy with ``reasoning_effort`` updated, preserving capacity metadata."""
+        if self.reasoning_effort == reasoning_effort:
+            return self
+        cloned = replace(self, reasoning_effort=reasoning_effort)
+        object.__setattr__(cloned, "_independent_capacity_model", self._independent_capacity_model)
+        return cloned
 
 
 def _attempt_budget(base: float, provider: ProviderConfig) -> float:
@@ -2894,6 +2904,10 @@ class _ChatCompletionsTransport:
             # messages byte-identical while omitting native-only wire fields.
             body.pop("tools", None)
             body.pop("tool_choice", None)
+        if provider.reasoning_effort:
+            effort = provider.reasoning_effort.strip()
+            if effort:
+                body["reasoning_effort"] = effort
         return body
 
     def post_sync(

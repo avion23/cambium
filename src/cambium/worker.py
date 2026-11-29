@@ -253,6 +253,7 @@ from cambium.worker_config import (
     ChildProposalError,
     GenerationFenceError,
     TaskStatus,
+    apply_fanout_reasoning_effort,
     bounded_text,
     cap_diff,
     config_from_run,
@@ -2870,7 +2871,10 @@ async def _load_provider_boundaries(
     for _attempt in range(MAX_CONSECUTIVE_PROVIDER_BOUNDARY_DEGRADATIONS):
         try:
             configured_provider_path = provider_path()
-            configured_providers = load_providers(configured_provider_path)
+            configured_providers = apply_fanout_reasoning_effort(
+                load_providers(configured_provider_path),
+                config.fanout_config,
+            )
         except Exception as exc:
             consecutive_degradations += 1
             provider_compat = {}
