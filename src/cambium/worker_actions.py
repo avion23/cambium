@@ -208,6 +208,8 @@ def exposed_tool_schemas(config: AgentConfig) -> list[dict[str, Any]]:
 
 
 def permission_denied(name: str, args: dict[str, Any], config: AgentConfig) -> str | None:
+    if name == "run_shell" and not config.shell_permission:
+        return "permission_denied:shell"
     if name == "git_op":
         op = args.get("op")
         if isinstance(op, str) and op in _DISALLOWED_GIT_OPS:
@@ -218,8 +220,7 @@ def permission_denied(name: str, args: dict[str, Any], config: AgentConfig) -> s
 def normalize_git_op_arguments(arguments: Mapping[str, Any]) -> dict[str, Any]:
     """Default omitted ``args`` and infer obvious read-only ``op`` prefixes."""
     normalized = dict(arguments)
-    if "args" not in normalized:
-        normalized["args"] = ""
+    normalized.setdefault("args", "")
     raw_args = normalized.get("args")
     if not isinstance(raw_args, str):
         return normalized
@@ -765,34 +766,28 @@ def usage_counts(usage: dict[str, Any] | None) -> dict[str, int | float]:
     }
 
 
+def _first_usage_count(usage: dict[str, Any] | None, *keys: str) -> int | None:
+    if isinstance(usage, dict):
+        for key in keys:
+            value = usage.get(key)
+            if valid_usage_count(value):
+                return int(value)
+    return None
+
+
 def usage_prompt_tokens(usage: dict[str, Any] | None) -> int | None:
     """Return one completion's prompt-side token count, or ``None``."""
-    if not isinstance(usage, dict):
-        return None
-    for key in ("prompt_tokens", "input_tokens"):
-        value = usage.get(key)
-        if valid_usage_count(value):
-            return int(value)
-    return None
+    return _first_usage_count(usage, "prompt_tokens", "input_tokens")
 
 
 def usage_completion_tokens(usage: dict[str, Any] | None) -> int | None:
     """Return one completion's output-side token count, or ``None``."""
-    if not isinstance(usage, dict):
-        return None
-    for key in ("completion_tokens", "output_tokens"):
-        value = usage.get(key)
-        if valid_usage_count(value):
-            return int(value)
-    return None
+    return _first_usage_count(usage, "completion_tokens", "output_tokens")
 
 
 def usage_cached_tokens(usage: dict[str, Any] | None) -> int | None:
     """Return provider-reported cached prompt tokens, when available."""
-    if not isinstance(usage, dict):
-        return None
-    value = usage.get("cached_tokens")
-    return int(value) if valid_usage_count(value) else None
+    return _first_usage_count(usage, "cached_tokens")
 
 
 def usage_total(usage: dict[str, Any] | None) -> int | None:
@@ -911,7 +906,7 @@ def success_usage_event(
     if isinstance(fell_back_from, str) and fell_back_from:
         event["fell_back_from"] = fell_back_from
     if situation_provenance is not None:
-        event.update(dict(situation_provenance))
+        event.update(situation_provenance)
     usage = usage_counts(result.usage)
     if usage:
         event["usage"] = usage
@@ -920,14 +915,12 @@ def success_usage_event(
         if not math.isfinite(retry_after):
             raise ValueError("provider usage metadata contains a non-finite retry delay")
         event["retry_after_s"] = max(0.0, retry_after)
-    if result.request_rate_status is not None:
-        event["request_rate_status"] = result.request_rate_status
-    if result.account_quota_owner is not None:
-        event["account_quota_owner"] = result.account_quota_owner
-    if result.prompt_prefix_bytes is not None:
-        event["prompt_prefix_bytes"] = result.prompt_prefix_bytes
-    if result.provider_cache_hit is not None:
-        event["provider_cache_hit"] = result.provider_cache_hit
+    for field in (
+        "request_rate_status", "account_quota_owner", "prompt_prefix_bytes", "provider_cache_hit"
+    ):
+        value = getattr(result, field)
+        if value is not None:
+            event[field] = value
     quota_windows = getattr(result, "quota_windows", None)
     if quota_windows is not None:
         event["quota_windows"] = [dict(item) for item in quota_windows]
@@ -974,7 +967,7 @@ def failure_usage_event(
         **prompt_context_usage_fields(prompt, call_kind=call_kind),
     }
     if situation_provenance is not None:
-        event.update(dict(situation_provenance))
+        event.update(situation_provenance)
     if isinstance(model, str) and model:
         event["model"] = model
     provider, retry_after_s, rate_status, quota_owner, failure_reason = _provider_error_details(exc)
