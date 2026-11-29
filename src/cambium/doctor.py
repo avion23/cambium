@@ -1,10 +1,10 @@
 """``cambium doctor`` — harness diagnostics command (architecture.md §13).
 
-A health check modeled on established coding-harness doctor commands.
-It exists to surface early the drift failure mode Codex's local install
-exhibits: state rows pointing at missing or unusable files. The Cambium
-analogue checked here: worktree entries whose directory is gone and an event
-store that fails ``PRAGMA integrity_check``.
+A health check modeled on established coding-harness doctor commands. It
+surfaces early the drift failure mode Codex's local install exhibits: state
+rows pointing at missing or unusable files. The Cambium analogue checked here:
+worktree entries whose directory is gone and an event store that fails
+``PRAGMA integrity_check``.
 
 Exit status: 0 when no check fails (warnings and skips are allowed), 1 when
 any check fails.
@@ -20,7 +20,6 @@ from __future__ import annotations
 import argparse
 import enum
 import json
-import math
 import os
 import re
 import shutil
@@ -28,13 +27,12 @@ import sqlite3
 import subprocess
 import sys
 import time
-import tomllib
 import urllib.error
 import urllib.request
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping
+from contextlib import closing
 from dataclasses import dataclass
-from importlib.metadata import PackageNotFoundError, metadata
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -62,54 +60,16 @@ from .provider_config import (
     validate_provider_specs,
 )
 from .routing import DebtStore, provider_is_quarantined
-from .system_health import format_health, health
+from .stats import reported_cached, reported_input
 from .textutil import format_cache_percentage
 
-
-def _minimum_python() -> tuple[int, int]:
-    """Read the supported Python floor from project or installed metadata.
-
-    Source checkouts use the authoritative ``project.requires-python`` value
-    from the repository's ``pyproject.toml``. A wheel does not need to carry
-    that file, so installed distributions use their ``Requires-Python``
-    metadata instead. The fallback keeps the diagnostic usable from an
-    unusual stripped-down source install while matching the package contract.
-    """
-    project_path = Path(__file__).resolve().parents[2] / "pyproject.toml"
-    requires_python: object = None
-    try:
-        with project_path.open("rb") as stream:
-            requires_python = tomllib.load(stream)["project"]["requires-python"]
-    except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError):
-        try:
-            requires_python = metadata("cambium").get("Requires-Python")
-        except PackageNotFoundError:
-            requires_python = None
-
-    if isinstance(requires_python, str):
-        match = re.search(r"(?:^|,)\s*>=\s*(\d+)\.(\d+)", requires_python)
-        if match is not None:
-            return int(match.group(1)), int(match.group(2))
-
-    # Keep doctor usable even when invoked from a stripped-down source bundle.
-    # This mirrors pyproject.toml's current package declaration.
-    return (3, 12)
-
-
-MIN_PYTHON = _minimum_python()
+MIN_PYTHON = (3, 12)  # pyproject.toml ``requires-python``
 MIN_GIT = (2, 40)
 EVENTS_DB_REL = ".cambium/events.db"
 CONVERSATIONS_DB_REL = ".cambium/conversations.db"
-
-
-def _omp_models_yml() -> Path:
-    """Return the OMP model path under the effective user's home."""
-    return auth.effective_home() / ".omp" / "agent" / "models.yml"
-
-
-def _sqlite_read_only_uri(db: Path) -> str:
-    """Return a read-only SQLite URI with the filesystem path encoded safely."""
-    return f"file:{quote(str(Path(db).resolve()), safe='/:')}?mode=ro"
+_CONVERSATION_COLUMNS = frozenset(
+    {"id", "node_id", "parent_id", "turn", "role", "content", "ts", "seq", "tokens", "kind", "meta"}
+)
 
 
 class Status(enum.StrEnum):
@@ -122,6 +82,15 @@ class Status(enum.StrEnum):
     INFO = "info"
 
 
+@dataclass(frozen=True, slots=True)
+class Check:
+    """One diagnostic check with its outcome and detail."""
+
+    name: str
+    status: Status
+    detail: str
+
+
 @dataclass(slots=True)
 class CacheProviderStats:
     """Provider cache evidence accumulated from usage events."""
@@ -129,43 +98,9 @@ class CacheProviderStats:
     calls: int = 0
     cache_hits: int = 0
     cache_known: int = 0
-    cached_token_total: float = 0.0
-    input_token_total: float = 0.0
+    cached_token_total: int = 0
+    input_token_total: int = 0
     token_pairs: int = 0
-
-
-def _cache_number(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return None
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return number if math.isfinite(number) and number >= 0 else None
-
-
-def _usage_input_tokens(usage: Mapping[str, Any]) -> float | None:
-    for key in ("input_tokens", "prompt_tokens"):
-        value = _cache_number(usage.get(key))
-        if value is not None:
-            return value
-    return None
-
-
-def _usage_cached_tokens(usage: Mapping[str, Any]) -> float | None:
-    for details_key in ("input_tokens_details", "prompt_tokens_details"):
-        details = usage.get(details_key)
-        if isinstance(details, Mapping) and "cached_tokens" in details:
-            return _cache_number(details.get("cached_tokens"))
-    for key in ("cache_read_input_tokens", "cached_tokens"):
-        if key in usage:
-            return _cache_number(usage.get(key))
-    return None
-
-
-def _cache_provider_name(payload: Mapping[str, Any]) -> str:
-    provider = payload.get("provider")
-    return provider if isinstance(provider, str) and provider else "<unknown>"
 
 
 def record_cache_event(providers: dict[str, CacheProviderStats], event: Mapping[str, Any]) -> None:
@@ -174,19 +109,18 @@ def record_cache_event(providers: dict[str, CacheProviderStats], event: Mapping[
         return
     raw_payload = event.get("payload")
     payload = raw_payload if isinstance(raw_payload, Mapping) else {}
-    stats = providers.setdefault(_cache_provider_name(payload), CacheProviderStats())
+    provider = payload.get("provider")
+    name = provider if isinstance(provider, str) and provider else "<unknown>"
+    stats = providers.setdefault(name, CacheProviderStats())
     stats.calls += 1
-
     cache_hit = payload.get("provider_cache_hit")
     if type(cache_hit) is bool:
         stats.cache_known += 1
         stats.cache_hits += int(cache_hit)
-
     usage = payload.get("usage")
     if not isinstance(usage, Mapping):
         return
-    input_tokens = _usage_input_tokens(usage)
-    cached_tokens = _usage_cached_tokens(usage)
+    input_tokens, cached_tokens = reported_input(usage), reported_cached(usage)
     if input_tokens is None or cached_tokens is None:
         return
     stats.input_token_total += input_tokens
@@ -199,119 +133,68 @@ def cache_provider_status(stats: CacheProviderStats) -> Status:
     return Status.PASS if stats.cache_known == stats.calls else Status.WARN
 
 
-def _cache_token_number(value: float) -> str:
-    return f"{value:g}"
-
-
 def format_cache_provider_detail(stats: CacheProviderStats) -> str:
     """Format the operator-facing metrics for one provider."""
-    unknown = stats.calls - stats.cache_known
     hit_detail = format_cache_percentage(stats.cache_hits, stats.cache_known)
-    hit_detail += f" ({stats.cache_hits}/{stats.cache_known} known)"
+    token_detail = "n/a"
     if stats.token_pairs and stats.input_token_total > 0:
         share = format_cache_percentage(stats.cached_token_total, stats.input_token_total)
-        token_detail = (
-            f"{share} ({_cache_token_number(stats.cached_token_total)} cached/"
-            f"{_cache_token_number(stats.input_token_total)} input)"
-        )
-    else:
-        token_detail = "n/a"
+        totals = f"{stats.cached_token_total} cached/{stats.input_token_total} input"
+        token_detail = f"{share} ({totals})"
     return (
         f"total calls: {stats.calls}; cache-hit calls: {stats.cache_hits}; "
-        f"unknown cache fields: {unknown}; hit %: {hit_detail}; "
+        f"unknown cache fields: {stats.calls - stats.cache_known}; "
+        f"hit %: {hit_detail} ({stats.cache_hits}/{stats.cache_known} known); "
         f"cached-token share: {token_detail}"
     )
 
 
-@dataclass(frozen=True, slots=True)
-class Check:
-    """One numbered diagnostic check with its outcome and detail."""
+def _connect_read_only(db: Path) -> closing[sqlite3.Connection]:
+    """Open ``db`` read-only, with the filesystem path URI-encoded."""
+    uri = f"file:{quote(str(db.resolve()), safe='/:')}?mode=ro"
+    return closing(sqlite3.connect(uri, uri=True))
 
-    number: int
-    name: str
-    status: Status
-    detail: str
+
+def _git(cwd: Path | None, *args: str) -> str | None:
+    """Return one git command's stdout, or None when git is absent or the command fails."""
+    try:
+        completed = subprocess.run(
+            ["git", *args], cwd=cwd, capture_output=True, text=True, check=True, timeout=30
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return completed.stdout
 
 
 def check_python() -> tuple[Status, str]:
-    version = sys.version_info[:2]
-    required = ".".join(map(str, MIN_PYTHON))
-    status = Status.PASS if version >= MIN_PYTHON else Status.FAIL
-    return status, f"{sys.version.split()[0]} (>= {required})"
+    status = Status.PASS if sys.version_info[:2] >= MIN_PYTHON else Status.FAIL
+    return status, f"{sys.version.split()[0]} (>= {'.'.join(map(str, MIN_PYTHON))})"
 
 
 def check_uv() -> tuple[Status, str]:
     path = shutil.which("uv")
-    if path:
-        return Status.PASS, path
-    return Status.FAIL, "uv not found on PATH"
-
-
-def _git_version() -> tuple[int, int] | None:
-    try:
-        output = subprocess.run(
-            ["git", "--version"], capture_output=True, text=True, check=True, timeout=10
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return None
-    match = re.match(r"git version (\d+)\.(\d+)", output)
-    if match is None:
-        return None
-    return (int(match.group(1)), int(match.group(2)))
+    return (Status.PASS, path) if path else (Status.FAIL, "uv not found on PATH")
 
 
 def check_git() -> tuple[Status, str]:
     if shutil.which("git") is None:
         return Status.FAIL, "git not found on PATH"
-    version = _git_version()
-    if version is None:
+    match = re.match(r"git version (\d+)\.(\d+)", _git(None, "--version") or "")
+    if match is None:
         return Status.FAIL, "could not parse `git --version`"
-    found = f"{version[0]}.{version[1]}"
-    required = f"{MIN_GIT[0]}.{MIN_GIT[1]}"
+    version = (int(match[1]), int(match[2]))
     status = Status.PASS if version >= MIN_GIT else Status.FAIL
-    return status, f"{found} (>= {required})"
-
-
-def _git_toplevel(cwd: Path) -> Path | None:
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=10,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return Path(result.stdout.strip())
-
-
-def _parse_worktrees(porcelain: str) -> list[Path]:
-    paths: list[Path] = []
-    for entry in porcelain.split("\n\n"):
-        for line in entry.splitlines():
-            if line.startswith("worktree "):
-                paths.append(Path(line[len("worktree ") :]))
-    return paths
+    return status, f"{version[0]}.{version[1]} (>= {MIN_GIT[0]}.{MIN_GIT[1]})"
 
 
 def check_worktrees(cwd: Path) -> tuple[Status, str]:
     """Flag worktree entries whose directory is missing — the codex-doctor drift class."""
-    if _git_toplevel(cwd) is None:
+    if _git(cwd, "rev-parse", "--show-toplevel") is None:
         return Status.SKIP, "not inside a git repository"
-    try:
-        output = subprocess.run(
-            ["git", "worktree", "list", "--porcelain"],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=30,
-        ).stdout
-    except (OSError, subprocess.SubprocessError) as exc:
-        return Status.FAIL, f"`git worktree list --porcelain` failed: {exc}"
-    worktrees = _parse_worktrees(output)
+    output = _git(cwd, "worktree", "list", "--porcelain")
+    if output is None:
+        return Status.FAIL, "`git worktree list --porcelain` failed"
+    worktrees = [Path(line[9:]) for line in output.splitlines() if line.startswith("worktree ")]
     if not worktrees:
         return Status.PASS, "no linked worktrees"
     missing = [path for path in worktrees if not path.is_dir()]
@@ -323,77 +206,56 @@ def check_worktrees(cwd: Path) -> tuple[Status, str]:
     return Status.PASS, f"{len(worktrees)} worktree(s), all directories present"
 
 
-def _event_store(db: Path) -> tuple[int | None, list[str]]:
-    """Return (row count, integrity problems). Count is None when integrity failed."""
-    conn = sqlite3.connect(_sqlite_read_only_uri(db), uri=True)
-    try:
-        integrity = [row[0] for row in conn.execute("PRAGMA integrity_check")]
-        problems = [line for line in integrity if line != "ok"]
-        if problems:
-            return None, problems
-        count = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-        return count, []
-    finally:
-        conn.close()
-
-
-def check_event_store(session_dir: Path | None) -> tuple[Status, str]:
+def _check_session_db(
+    session_dir: Path | None,
+    relative: str,
+    inspect: Callable[[Path, sqlite3.Connection], tuple[Status, str]],
+) -> tuple[Status, str]:
+    """Integrity-check one session database read-only, then run ``inspect`` on it."""
     if session_dir is None:
         return Status.SKIP, "no --session-dir given"
-    db = session_dir / EVENTS_DB_REL
+    db = session_dir / relative
     if not db.is_file():
         return Status.SKIP, f"{db} does not exist"
     try:
-        count, problems = _event_store(db)
+        with _connect_read_only(db) as conn:
+            integrity = [row[0] for row in conn.execute("PRAGMA integrity_check")]
+            problems = [line for line in integrity if line != "ok"]
+            if problems:
+                return Status.FAIL, f"{db}: integrity_check: {problems[:3]}"
+            return inspect(db, conn)
     except sqlite3.Error as exc:
         return Status.FAIL, f"{db}: {exc}"
-    if problems:
-        return Status.FAIL, f"{db}: integrity_check: {problems[:3]}"
+
+
+def _event_count(db: Path, conn: sqlite3.Connection) -> tuple[Status, str]:
+    count = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
     return Status.PASS, f"{db}: integrity ok, {count} events"
 
 
-def _cache_report_event_dbs(session_dir: Path) -> list[Path]:
-    """Return session event stores without following event-store symlinks."""
-    databases: list[Path] = []
-    root_db = session_dir / EVENTS_DB_REL
-    if root_db.is_file() and not root_db.is_symlink():
-        databases.append(root_db)
-    databases.extend(
-        path
-        for path in sorted(session_dir.glob("turn-*/.cambium/events.db"))
-        if path.is_file() and not path.is_symlink()
-    )
-    return databases
+def _conversation_schema(db: Path, conn: sqlite3.Connection) -> tuple[Status, str]:
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(conversations)")}
+    if not columns:
+        return Status.FAIL, f"{db}: schema check: missing conversations table"
+    missing = ", ".join(sorted(_CONVERSATION_COLUMNS - columns))
+    if missing:
+        return Status.FAIL, f"{db}: schema check: missing conversations column(s): {missing}"
+    return Status.PASS, f"{db}: integrity ok"
 
 
-def _read_cache_report_db(db: Path, providers: dict[str, CacheProviderStats]) -> int:
-    """Fold usage rows from one event store, using a read-only connection."""
-    calls = 0
-    connection = sqlite3.connect(_sqlite_read_only_uri(db), uri=True)
-    try:
-        rows = connection.execute(
-            "SELECT payload FROM events WHERE kind = ? ORDER BY seq", ("usage_event",)
-        )
-        for row in rows:
-            try:
-                payload = json.loads(row[0])
-            except (TypeError, ValueError, UnicodeDecodeError) as exc:
-                raise ValueError(f"{db}: invalid usage_event payload") from exc
-            record_cache_event(
-                providers,
-                {"kind": "usage_event", "payload": payload if isinstance(payload, Mapping) else {}},
-            )
-            calls += 1
-    finally:
-        connection.close()
-    return calls
+def check_event_store(session_dir: Path | None) -> tuple[Status, str]:
+    return _check_session_db(session_dir, EVENTS_DB_REL, _event_count)
 
 
-def _scan_cache_report(
-    session_dir: Path,
-) -> tuple[Status, str, dict[str, CacheProviderStats]]:
-    """Read cache evidence from a session without modifying any artifact."""
-    databases = _cache_report_event_dbs(session_dir)
+def check_conversation_store(session_dir: Path | None) -> tuple[Status, str]:
+    return _check_session_db(session_dir, CONVERSATIONS_DB_REL, _conversation_schema)
+
+
+def _scan_cache_report(session_dir: Path) -> tuple[Status, str, dict[str, CacheProviderStats]]:
+    """Read cache evidence from a session's event stores without following symlinks."""
+    turns = sorted(session_dir.glob("turn-*/.cambium/events.db"))
+    candidates = [session_dir / EVENTS_DB_REL, *turns]
+    databases = [path for path in candidates if path.is_file() and not path.is_symlink()]
     if not databases:
         return (
             Status.SKIP,
@@ -401,39 +263,23 @@ def _scan_cache_report(
             "or turn-*/.cambium/events.db)",
             {},
         )
-
     providers: dict[str, CacheProviderStats] = {}
     calls = 0
+    query = "SELECT payload FROM events WHERE kind = 'usage_event' ORDER BY seq"
     for db in databases:
         try:
-            calls += _read_cache_report_db(db, providers)
-        except (OSError, sqlite3.Error, ValueError) as exc:
+            with _connect_read_only(db) as conn:
+                for (payload,) in conn.execute(query):
+                    event = {"kind": "usage_event", "payload": json.loads(payload)}
+                    record_cache_event(providers, event)
+                    calls += 1
+        except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
             return Status.FAIL, f"{db}: cache report unavailable: {exc}", providers
-
+    detail = f"{session_dir}: {len(databases)} event database(s)"
     if calls == 0:
-        return (
-            Status.SKIP,
-            f"{session_dir}: {len(databases)} event database(s), no usage_event rows",
-            providers,
-        )
-    status = (
-        Status.WARN
-        if any(cache_provider_status(stats) is Status.WARN for stats in providers.values())
-        else Status.PASS
-    )
-    return (
-        status,
-        f"{session_dir}: {len(databases)} event database(s), {calls} usage_event call(s)",
-        providers,
-    )
-
-
-def _provider_config_path(cwd: Path) -> tuple[Path, bool]:
-    configured = os.environ.get("CAMBIUM_PROVIDERS")
-    if configured:
-        path = Path(configured)
-        return (path if path.is_absolute() else cwd / path), True
-    return DEFAULT_PROVIDER_PATH, False
+        return Status.SKIP, f"{detail}, no usage_event rows", providers
+    warn = any(cache_provider_status(stats) is Status.WARN for stats in providers.values())
+    return Status.WARN if warn else Status.PASS, f"{detail}, {calls} usage_event call(s)", providers
 
 
 @dataclass(frozen=True, slots=True)
@@ -448,20 +294,31 @@ class _DoctorProvider:
     model: str
 
 
-def _oauth_session_present(store: OAuthStore, name: str) -> bool:
-    """Return whether the OAuth store holds a usable session for ``name``."""
-    record = store.read_provider(name)
-    if record is None or record.disabled:
-        return False
-    return record.doc.expires_at - time.time() > DEFAULT_REFRESH_MARGIN_S or bool(
-        record.doc.refresh_token
-    )
+def _provider_config_path(cwd: Path) -> tuple[Path, bool]:
+    configured = os.environ.get("CAMBIUM_PROVIDERS")
+    if configured:
+        path = Path(configured)
+        return (path if path.is_absolute() else cwd / path), True
+    return DEFAULT_PROVIDER_PATH, False
 
 
-def _doctor_providers(
-    specs: Sequence[Any], providers: Sequence[Any]
-) -> tuple[_DoctorProvider, ...]:
-    return tuple(
+def _doctor_providers(cwd: Path) -> tuple[str, tuple[_DoctorProvider, ...]]:
+    """Return (source, providers); raises OSError/ValueError on invalid configuration."""
+    path, explicit = _provider_config_path(cwd)
+    if path.exists():
+        if not path.is_file():
+            raise ValueError(f"{path}: provider config path is not a file")
+        specs, configured, source = load_provider_specs(path), load_providers(path), str(path)
+    elif explicit:
+        raise ValueError(f"{path}: configured provider file does not exist")
+    else:
+        specs = validate_provider_specs(DEFAULT_SAMPLE)
+        configured = [
+            SimpleNamespace(auth=AuthMode(item.get("auth", "api_key")))
+            for item in DEFAULT_SAMPLE["providers"]
+        ]
+        source = "default sample"
+    providers = tuple(
         _DoctorProvider(
             spec.name,
             spec.required,
@@ -470,16 +327,57 @@ def _doctor_providers(
             getattr(provider, "auth", None),
             str(getattr(provider, "model", "") or ""),
         )
-        for spec, provider in zip(specs, providers, strict=True)
+        for spec, provider in zip(specs, configured, strict=True)
     )
+    return source, providers
 
 
-def _doctor_credential_label(provider: _DoctorProvider) -> str:
-    if provider.auth is AuthMode.CODEX_CHATGPT:
-        return "oauth"
-    if provider.auth is AuthMode.NONE:
-        return "none"
-    return provider.api_key_env
+def _oauth_session_present(store: OAuthStore, name: str) -> bool:
+    """Return whether the OAuth store holds a usable session for ``name``."""
+    record = store.read_provider(name)
+    if record is None or record.disabled:
+        return False
+    remaining = record.doc.expires_at - time.time()
+    return remaining > DEFAULT_REFRESH_MARGIN_S or bool(record.doc.refresh_token)
+
+
+def _ready(
+    providers: tuple[_DoctorProvider, ...], key_ready: Callable[[_DoctorProvider], bool]
+) -> dict[str, bool]:
+    """Credential readiness per provider: an OAuth session for ``codex_chatgpt``,
+    nothing for ``none``, else ``key_ready``. Raises OAuthError on an unusable store."""
+    store = OAuthStore()
+    return {
+        p.name: _oauth_session_present(store, p.name)
+        if p.auth is AuthMode.CODEX_CHATGPT
+        else p.auth is AuthMode.NONE or key_ready(p)
+        for p in providers
+    }
+
+
+def _missing_verdict(
+    source: str, states: str, providers: tuple[_DoctorProvider, ...], ready: dict[str, bool]
+) -> tuple[Status, str] | None:
+    """FAIL for a missing required credential, WARN for a missing optional one."""
+    required = [p.name for p in providers if p.required and not ready[p.name]]
+    if required:
+        return Status.FAIL, (
+            f"{source}: {states}; required provider credential missing for {', '.join(required)}"
+        )
+    optional = [p.name for p in providers if not ready[p.name]]
+    if optional:
+        return Status.WARN, (
+            f"{source}: {states}; missing provider credential is WARN unless "
+            f"required=true ({', '.join(optional)})"
+        )
+    return None
+
+
+def _auth_names() -> set[str]:
+    try:
+        return set(AuthStore().read().provider_names())
+    except AuthError:
+        return set()  # Insecure or unreadable store metadata is the auth checks' finding.
 
 
 def check_provider_env(cwd: Path) -> tuple[Status, str]:
@@ -491,88 +389,37 @@ def check_provider_env(cwd: Path) -> tuple[Status, str]:
     credential is WARN by default; a missing required provider is FAIL.
     Invalid provider configuration always FAILs.
     """
-
-    path, explicit = _provider_config_path(cwd)
-    configured: Sequence[Any]
-    if path.exists():
-        if not path.is_file():
-            return Status.FAIL, f"{path}: provider config path is not a file"
-        try:
-            specs = load_provider_specs(path)
-            configured = load_providers(path)
-        except (OSError, ValueError) as exc:
-            return Status.FAIL, f"{path}: provider config validation failed: {exc}"
-        source = str(path)
-    elif explicit:
-        return Status.FAIL, f"{path}: configured provider file does not exist"
-    else:
-        try:
-            specs = validate_provider_specs(DEFAULT_SAMPLE)
-            configured = [
-                SimpleNamespace(auth=AuthMode(item.get("auth", "api_key")))
-                for item in DEFAULT_SAMPLE["providers"]
-            ]
-        except ValueError as exc:  # The shipped sample is still a config input.
-            return Status.FAIL, f"default provider sample validation failed: {exc}"
-        source = "default sample"
-
-    providers = _doctor_providers(specs, configured)
-    disable_reasons: dict[str, str] = {}
+    try:
+        source, providers = _doctor_providers(cwd)
+    except (OSError, ValueError) as exc:
+        return Status.FAIL, f"provider config validation failed: {exc}"
     try:
         debt_store = DebtStore()
         debt_store.load()
-        disable_reasons = {
+        debts = debt_store.as_mapping()
+        disabled = {
             name: debt.disable_reason
-            for name, debt in debt_store.as_mapping().items()
-            if debt.disable_reason is not None
-            and provider_is_quarantined(name, debt_store.as_mapping())
+            for name, debt in debts.items()
+            if debt.disable_reason is not None and provider_is_quarantined(name, debts)
         }
     except (OSError, ValueError):
-        # Advisory only: a missing/corrupt/unreadable routing ledger never
-        # fails the provider-env check; it just loses the annotation.
-        disable_reasons = {}
-    oauth_store = OAuthStore()
+        disabled = {}  # Advisory annotation only; an unreadable routing ledger never fails.
     try:
-        presence = {
-            p.name: (
-                _oauth_session_present(oauth_store, p.name)
-                if p.auth is AuthMode.CODEX_CHATGPT
-                else True
-                if p.auth is AuthMode.NONE
-                else bool(p.api_key)
-            )
-            for p in providers
-        }
+        ready = _ready(providers, lambda p: bool(p.api_key))
     except OAuthError as exc:
         return Status.FAIL, f"{source}: OAuth store unavailable: {exc}"
     states = ", ".join(
-        f"{p.name}(model={p.model})={'set' if presence[p.name] else 'missing'}"
-        + (f" (disabled: {disable_reasons[p.name]})" if p.name in disable_reasons else "")
+        f"{p.name}(model={p.model})={'set' if ready[p.name] else 'missing'}"
+        + (f" (disabled: {disabled[p.name]})" if p.name in disabled else "")
         for p in providers
     )
-    missing_required = [p.name for p in providers if p.required and not presence[p.name]]
-    missing_optional = [p.name for p in providers if not p.required and not presence[p.name]]
-    if missing_required:
-        return Status.FAIL, (
-            f"{source}: {states}; required provider credential missing for "
-            f"{', '.join(missing_required)}"
-        )
-    if missing_optional:
-        return Status.WARN, (
-            f"{source}: {states}; missing provider credential is WARN unless "
-            f"required=true ({', '.join(missing_optional)})"
-        )
-    return Status.PASS, f"{source}: {states or 'no providers'}"
+    verdict = _missing_verdict(source, states, providers, ready)
+    return verdict or (Status.PASS, f"{source}: {states or 'no providers'}")
 
 
-def _auth_path(path: Path | None) -> Path:
-    return auth.auth_store_path() if path is None else Path(path)
-
-
-def check_auth_metadata(path: Path | None = None) -> tuple[Status, str]:
+def check_auth_metadata() -> tuple[Status, str]:
     """Check fixed auth directory/file ownership, modes, type, and link count."""
-    target = _auth_path(path)
-    metadata = auth.inspect_metadata(target)
+    metadata = auth.inspect_metadata(auth.auth_store_path())
     if not metadata.directory_exists:
         return Status.WARN, "auth store is not configured"
     if metadata.issue is not None:
@@ -584,9 +431,9 @@ def check_auth_metadata(path: Path | None = None) -> tuple[Status, str]:
     return Status.PASS, "auth store directory and file metadata are secure"
 
 
-def check_auth_schema(path: Path | None = None) -> tuple[Status, str]:
+def check_auth_schema() -> tuple[Status, str]:
     """Check the exact auth schema without printing a key or a key name."""
-    target = _auth_path(path)
+    target = auth.auth_store_path()
     metadata = auth.inspect_metadata(target)
     if not metadata.directory_exists:
         return Status.WARN, "auth store schema is unavailable because the directory is absent"
@@ -603,372 +450,200 @@ def check_auth_schema(path: Path | None = None) -> tuple[Status, str]:
     return Status.PASS, f"auth store schema valid ({len(document.providers)} provider entries)"
 
 
-def _doctor_provider_specs(cwd: Path) -> tuple[str, tuple[_DoctorProvider, ...]]:
-    path, explicit = _provider_config_path(cwd)
-    configured: Sequence[Any]
-    if path.exists():
-        if not path.is_file():
-            raise ValueError("provider config path is not a file")
-        specs = load_provider_specs(path)
-        configured = load_providers(path)
-        source = str(path)
-    elif explicit:
-        raise ValueError("configured provider file does not exist")
-    else:
-        specs = validate_provider_specs(DEFAULT_SAMPLE)
-        configured = [
-            SimpleNamespace(auth=AuthMode(item.get("auth", "api_key")))
-            for item in DEFAULT_SAMPLE["providers"]
-        ]
-        source = "default sample"
-    return source, _doctor_providers(specs, configured)
-
-
-def check_auth_coverage(cwd: Path, path: Path | None = None) -> tuple[Status, str]:
+def check_auth_coverage(cwd: Path) -> tuple[Status, str]:
     """Compare configured providers with stored credentials; never use the network.
 
     API-key providers are covered when the auth store holds their entry; OAuth
     (``codex_chatgpt``) providers are covered when the OAuth store holds a
     usable session (their credential is never an auth-store entry).
     """
-    target = _auth_path(path)
     try:
-        source, providers = _doctor_provider_specs(cwd)
+        source, providers = _doctor_providers(cwd)
     except (OSError, ValueError) as exc:
         return Status.SKIP, f"auth coverage skipped: provider config validation failed: {exc}"
-
-    oauth_store = OAuthStore()
+    auth_names = _auth_names()
     try:
-        auth_names = set(AuthStore(target).read().provider_names())
-    except AuthError:
-        auth_names = set()  # Insecure or unreadable store metadata is check 9-11's finding.
-
-    try:
-        coverage = {
-            p.name: (
-                _oauth_session_present(oauth_store, p.name)
-                if p.auth is AuthMode.CODEX_CHATGPT
-                else True
-                if p.auth is AuthMode.NONE
-                else p.name in auth_names
-            )
-            for p in providers
-        }
+        ready = _ready(providers, lambda p: p.name in auth_names)
     except OAuthError as exc:
         return Status.FAIL, f"{source}: OAuth store unavailable: {exc}"
-
-    def covered(p: _DoctorProvider) -> bool:
-        return coverage[p.name]
-
-    missing_required = [p.name for p in providers if p.required and not covered(p)]
-    missing_optional = [p.name for p in providers if not p.required and not covered(p)]
-    present = [f"{p.name}={_doctor_credential_label(p)}" for p in providers if covered(p)]
-    configured_names = {p.name for p in providers}
-    extra = sorted(name for name in auth_names if name not in configured_names)
-
-    states = ", ".join(f"{p.name}={'covered' if covered(p) else 'missing'}" for p in providers)
-    if missing_required:
-        detail = (
-            f"{source}: {states}; required provider credential missing for "
-            f"{', '.join(missing_required)}"
-        )
-        if present:
-            detail += f"; covered: {', '.join(present)}"
-        return Status.FAIL, detail
-    if missing_optional:
-        detail = (
-            f"{source}: {states}; missing provider credential is WARN unless "
-            f"required=true ({', '.join(missing_optional)})"
-        )
-        if present:
-            detail += f"; covered: {', '.join(present)}"
-        return Status.WARN, detail
+    labels = {AuthMode.CODEX_CHATGPT: "oauth", AuthMode.NONE: "none"}
+    present = [f"{p.name}={labels.get(p.auth, p.api_key_env)}" for p in providers if ready[p.name]]
+    covered = f"; covered: {', '.join(present)}" if present else ""
+    states = ", ".join(f"{p.name}={'covered' if ready[p.name] else 'missing'}" for p in providers)
+    verdict = _missing_verdict(source, states, providers, ready)
+    if verdict is not None:
+        return verdict[0], verdict[1] + covered
+    extra = sorted(auth_names - {p.name for p in providers})
     if extra:
         return Status.WARN, f"{source}: unconfigured auth entries: {', '.join(extra)}"
-    if present:
-        return Status.PASS, f"{source}: auth coverage complete; covered: {', '.join(present)}"
-    return Status.PASS, f"{source}: auth coverage complete"
+    return Status.PASS, f"{source}: auth coverage complete{covered}"
 
 
-def check_provider_runnable(cwd: Path, path: Path | None = None) -> tuple[Status, str]:
+def check_provider_runnable(cwd: Path) -> tuple[Status, str]:
     """Distinguish configured providers from providers the one-shot CLI can run.
 
-    A provider is runnable when the one-shot CLI can resolve its credential
-    without reading a value: an API-key provider is runnable when its
-    file-backed ``api_key`` is set or the auth store holds the provider name;
-    ``none`` providers are always runnable; an OAuth (``codex_chatgpt``)
-    provider is runnable when the OAuth store holds a usable session. A
-    configured provider that is not runnable is WARN; the ``required`` flag
-    decides FAIL in the provider-env check. The report uses provider metadata
-    and store names only and never exposes a key value.
+    An API-key provider is runnable when its file-backed ``api_key`` is set or
+    the auth store holds the provider name; ``none`` providers always are; an
+    OAuth (``codex_chatgpt``) provider is when the OAuth store holds a usable
+    session. A configured provider that is not runnable is WARN; the
+    ``required`` flag decides FAIL in the provider-env check. Only provider
+    metadata and store names are reported, never a key value.
     """
-    target = _auth_path(path)
     try:
-        source, providers = _doctor_provider_specs(cwd)
+        source, providers = _doctor_providers(cwd)
     except (OSError, ValueError) as exc:
-        return Status.SKIP, (f"provider runnable skipped: provider config validation failed: {exc}")
+        return Status.SKIP, f"provider runnable skipped: provider config validation failed: {exc}"
     if not providers:
         return Status.PASS, f"{source}: no configured providers"
-
-    oauth_store = OAuthStore()
+    auth_names = _auth_names()
     try:
-        auth_names = set(AuthStore(target).read().provider_names())
-    except AuthError:
-        auth_names = set()  # Insecure or unreadable store metadata is check 9-11's finding.
-
-    try:
-        readiness = {
-            p.name: (
-                _oauth_session_present(oauth_store, p.name)
-                if p.auth is AuthMode.CODEX_CHATGPT
-                else True
-                if p.auth is AuthMode.NONE
-                else bool(p.api_key) or p.name in auth_names
-            )
-            for p in providers
-        }
+        ready = _ready(providers, lambda p: bool(p.api_key) or p.name in auth_names)
     except OAuthError as exc:
         return Status.FAIL, f"{source}: OAuth store unavailable: {exc}"
-
-    def runnable_for(p: _DoctorProvider) -> bool:
-        return readiness[p.name]
-
-    runnable = [p.name for p in providers if runnable_for(p)]
-    not_runnable = [p.name for p in providers if not runnable_for(p)]
+    runnable = ", ".join(p.name for p in providers if ready[p.name])
+    not_runnable = ", ".join(p.name for p in providers if not ready[p.name])
     if not_runnable:
-        detail = f"{source}: configured but not runnable: {', '.join(not_runnable)}"
-        if runnable:
-            detail += f"; runnable: {', '.join(runnable)}"
-        return Status.WARN, detail
-    return Status.PASS, f"{source}: all configured providers runnable: {', '.join(runnable)}"
+        detail = f"{source}: configured but not runnable: {not_runnable}"
+        return Status.WARN, detail + (f"; runnable: {runnable}" if runnable else "")
+    return Status.PASS, f"{source}: all configured providers runnable: {runnable}"
 
 
-def _sqlite_integrity(db: Path) -> list[str]:
-    conn = sqlite3.connect(_sqlite_read_only_uri(db), uri=True)
+def _mem_available_fraction() -> float | None:
+    """``MemAvailable / MemTotal`` from ``/proc/meminfo`` (Linux), else None."""
     try:
-        return [row[0] for row in conn.execute("PRAGMA integrity_check") if row[0] != "ok"]
-    finally:
-        conn.close()
-
-
-_CONVERSATION_REQUIRED_COLUMNS = frozenset(
-    {
-        "id",
-        "node_id",
-        "parent_id",
-        "turn",
-        "role",
-        "content",
-        "ts",
-        "seq",
-        "tokens",
-        "kind",
-        "meta",
-    }
-)
-
-
-def _conversation_schema_problems(db: Path) -> list[str]:
-    conn = sqlite3.connect(_sqlite_read_only_uri(db), uri=True)
-    try:
-        table = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversations'"
-        ).fetchone()
-        if table is None:
-            return ["missing conversations table"]
-        columns = {row[1] for row in conn.execute("PRAGMA table_info(conversations)")}
-    finally:
-        conn.close()
-    missing = sorted(_CONVERSATION_REQUIRED_COLUMNS - columns)
-    if missing:
-        return [f"missing conversations column(s): {', '.join(missing)}"]
-    return []
-
-
-def check_conversation_store(session_dir: Path | None) -> tuple[Status, str]:
-    if session_dir is None:
-        return Status.SKIP, "no --session-dir given"
-    db = session_dir / CONVERSATIONS_DB_REL
-    if not db.is_file():
-        return Status.SKIP, f"{db} does not exist"
-    try:
-        problems = _sqlite_integrity(db)
-        problems.extend(_conversation_schema_problems(db))
-    except sqlite3.Error as exc:
-        return Status.FAIL, f"{db}: {exc}"
-    if problems:
-        return Status.FAIL, f"{db}: integrity/schema check: {problems[:3]}"
-    return Status.PASS, f"{db}: integrity ok"
+        with open("/proc/meminfo", encoding="ascii") as stream:
+            fields = dict(line.split(":", 1) for line in stream if ":" in line)
+        available, total = (int(fields[name].split()[0]) for name in ("MemAvailable", "MemTotal"))
+    except (OSError, UnicodeError, KeyError, IndexError, ValueError):
+        return None
+    return min(1.0, max(0.0, available / total)) if total > 0 else None
 
 
 def check_system_health(path: Path) -> tuple[Status, str]:
-    """Return advisory host health; resource-probe failures never fail doctor."""
-
+    """Advisory point-in-time host snapshot; an unavailable probe reads n/a."""
+    memory = _mem_available_fraction()
     try:
-        return Status.INFO, format_health(health(path))
-    except Exception as exc:  # Advisory output must not change doctor exit status.
-        return Status.SKIP, f"system health unavailable: {exc}"
-
-
-def _git_tracked(repo: Path, relative: str) -> bool:
-    try:
-        inside = subprocess.run(
-            ["git", "rev-parse", "--is-inside-work-tree"],
-            cwd=repo,
-            capture_output=True,
-            timeout=10,
-        )
-        if inside.returncode != 0:
-            return False
-        listed = subprocess.run(
-            ["git", "ls-files", "--error-unmatch", relative],
-            cwd=repo,
-            capture_output=True,
-            timeout=10,
-        )
+        load = f"{os.getloadavg()[0]:.1f}"
     except OSError:
-        return False
-    return listed.returncode == 0
+        load = "n/a"
+    try:
+        disk = f"{shutil.disk_usage(path).free / 1024**3:.0f}"
+    except OSError:
+        disk = "n/a"
+    try:
+        fds = str(len(os.listdir("/proc/self/fd")))
+    except OSError:
+        fds = "n/a"
+    return Status.INFO, (
+        f"Host health: mem {'n/a' if memory is None else f'{memory:.0%}'} avail, "
+        f"load {load}/{os.cpu_count() or '?'} cores, disk {disk} GiB free, {fds} open fds"
+    )
 
 
 def check_secrets() -> tuple[Status, str]:
     """WARN (never FAIL) when ~/.omp/agent/models.yml is git-tracked."""
-    models = _omp_models_yml()
+    models = auth.effective_home() / ".omp" / "agent" / "models.yml"
     if not models.is_file():
         return Status.PASS, f"{models} not present"
-    if _git_tracked(models.parent, models.name):
+    if _git(models.parent, "ls-files", "--error-unmatch", models.name) is not None:
         return Status.WARN, (
             f"{models} is git-tracked — plaintext API keys (credential safety invariant)"
         )
     return Status.PASS, f"{models} present but not git-tracked"
 
 
-def _issuer_reachable(issuer: str, timeout_s: float) -> tuple[bool, str]:
-    """Any HTTP response proves endpoint reachability; failures are detailed."""
+def _oauth_live_probe(name: str, store: OAuthStore, client_id: str) -> tuple[str, Status]:
+    """One real refresh transaction; rotated tokens persist via the locked TokenManager."""
     try:
-        with urllib.request.urlopen(issuer, timeout=timeout_s) as response:
-            response.read(256)
-            return True, f"issuer HTTP {response.status}"
-    except urllib.error.HTTPError as exc:
-        return True, f"issuer HTTP {exc.code}"
-    except Exception as exc:  # TimeoutError, URLError, OSError
-        return False, f"issuer unreachable: {exc}"
+        doc = store.validate(name)
+    except OAuthMissingError:
+        return "no-session", Status.WARN
+    except OAuthError:
+        return "invalid-store", Status.FAIL
+    manager = TokenManager(
+        name, store, client_id=client_id, issuer=DEFAULT_ISSUER, refresh_timeout_s=10.0
+    )
+    try:
+        manager.ensure_fresh(rejected=doc.access_token)
+    except InvalidGrantError:
+        return "refresh-rejected", Status.FAIL
+    except RefreshUnavailableError:
+        return "refresh-unavailable", Status.WARN
+    except OAuthError:
+        return "refresh-failed", Status.FAIL
+    return "refreshable", Status.PASS
 
 
-def check_oauth_live(
-    cwd: Path,
-    *,
-    provider_config: Path | None = None,
-    oauth_store: OAuthStore | None = None,
-    client_id: str | None = None,
-    issuer: str | None = None,
-    timeout_s: float = 10.0,
-) -> tuple[Status, str]:
-    """OPT-IN live oauth probe for codex_chatgpt providers.
+def check_oauth_live(cwd: Path) -> tuple[Status, str]:
+    """OPT-IN (``--oauth-live``) issuer reachability plus one refresh per codex provider.
 
-    Runs only with ``cambium doctor --oauth-live``. It probes issuer
-    reachability and performs one real refresh transaction per configured
-    codex provider; any rotated tokens are saved through the same locked
-    ``TokenManager`` path production uses. It never makes a model call.
-    ``issuer``, ``oauth_store``, ``provider_config``, and ``client_id`` are
-    injectable so tests can probe a loopback fake issuer without the network
-    or a store at the real path.
+    Consumes quota on the issuer; it never makes a model call.
     """
-    if provider_config is None:
-        provider_config = _provider_config_path(cwd)[0]
     try:
-        providers = load_providers(provider_config)
+        providers = load_providers(_provider_config_path(cwd)[0])
     except (OSError, ValueError) as exc:
         return Status.SKIP, f"oauth live check skipped: provider config failed: {exc}"
-    codex = [provider for provider in providers if provider.auth is AuthMode.CODEX_CHATGPT]
+    codex = [p.name for p in providers if p.auth is AuthMode.CODEX_CHATGPT]
     if not codex:
         return Status.PASS, "no codex_chatgpt providers configured; nothing to probe live"
-
-    store = OAuthStore() if oauth_store is None else oauth_store
-    effective_issuer = DEFAULT_ISSUER if issuer is None else issuer
-    effective_client_id = resolve_codex_client_id(
-        client_id if client_id is not None else os.environ.get("CAMBIUM_CODEX_CLIENT_ID")
-    )
-    reachable, reachability = _issuer_reachable(effective_issuer, timeout_s)
-
-    details: list[str] = []
-    failed = not reachable
-    for provider in codex:
-        name = provider.name
-        try:
-            doc = store.validate(name)
-        except OAuthMissingError:
-            details.append(f"{name}=no-session")
-            continue
-        except OAuthError:
-            details.append(f"{name}=invalid-store")
-            failed = True
-            continue
-        try:
-            TokenManager(
-                name,
-                store,
-                client_id=effective_client_id,
-                issuer=effective_issuer,
-                refresh_timeout_s=timeout_s,
-            ).ensure_fresh(rejected=doc.access_token)
-            details.append(f"{name}=refreshable")
-        except InvalidGrantError:
-            details.append(f"{name}=refresh-rejected")
-            failed = True
-        except RefreshUnavailableError:
-            details.append(f"{name}=refresh-unavailable")
-        except OAuthError:
-            details.append(f"{name}=refresh-failed")
-            failed = True
-
-    detail = f"{reachability}; " + "; ".join(details) if details else reachability
-    if failed:
-        return Status.FAIL, detail
-    if any(
-        "no-session" in item or "refresh-skipped" in item or "refresh-unavailable" in item
-        for item in details
-    ):
-        return Status.WARN, detail
-    if not reachable:
-        return Status.FAIL, detail
-    return Status.PASS, detail
+    store = OAuthStore()
+    client_id = resolve_codex_client_id(os.environ.get("CAMBIUM_CODEX_CLIENT_ID"))
+    statuses = [Status.PASS]
+    try:  # Any HTTP response proves endpoint reachability.
+        with urllib.request.urlopen(DEFAULT_ISSUER, timeout=10.0) as response:
+            response.read(256)
+            reachability = f"issuer HTTP {response.status}"
+    except urllib.error.HTTPError as exc:
+        reachability = f"issuer HTTP {exc.code}"
+    except Exception as exc:  # TimeoutError, URLError, OSError, http.client errors
+        reachability, statuses = f"issuer unreachable: {exc}", [Status.FAIL]
+    details = [reachability]
+    for name in codex:
+        state, status = _oauth_live_probe(name, store, client_id)
+        details.append(f"{name}={state}")
+        statuses.append(status)
+    worst = next(s for s in (Status.FAIL, Status.WARN, Status.PASS) if s in statuses)
+    return worst, "; ".join(details)
 
 
 def run_checks(session_dir: Path | None, cwd: Path, *, oauth_live: bool = False) -> list[Check]:
     checks = [
-        ("Python version", check_python()),
-        ("uv", check_uv()),
-        ("git", check_git()),
-        ("Worktree hygiene", check_worktrees(cwd)),
-        ("Event store integrity", check_event_store(session_dir)),
-        ("Secrets hygiene", check_secrets()),
-        ("Provider env", check_provider_env(cwd)),
-        ("Auth metadata", check_auth_metadata()),
-        ("Auth schema", check_auth_schema()),
-        ("Auth coverage", check_auth_coverage(cwd)),
-        ("Provider runnable", check_provider_runnable(cwd)),
-        ("Conversation store", check_conversation_store(session_dir)),
-        ("System health", check_system_health(cwd)),
+        Check("Python version", *check_python()),
+        Check("uv", *check_uv()),
+        Check("git", *check_git()),
+        Check("Worktree hygiene", *check_worktrees(cwd)),
+        Check("Event store integrity", *check_event_store(session_dir)),
+        Check("Secrets hygiene", *check_secrets()),
+        Check("Provider env", *check_provider_env(cwd)),
+        Check("Auth metadata", *check_auth_metadata()),
+        Check("Auth schema", *check_auth_schema()),
+        Check("Auth coverage", *check_auth_coverage(cwd)),
+        Check("Provider runnable", *check_provider_runnable(cwd)),
+        Check("Conversation store", *check_conversation_store(session_dir)),
+        Check("System health", *check_system_health(cwd)),
     ]
     if oauth_live:
-        checks.append(("OAuth live", check_oauth_live(cwd)))
-    return [
-        Check(number, name, *result) for number, (name, result) in enumerate(checks, start=1)
-    ]
+        checks.append(Check("OAuth live", *check_oauth_live(cwd)))
+    return checks
 
 
 def format_report(
     checks: list[Check], *, title: str = "cambium doctor — Cambium harness diagnostics"
 ) -> str:
+    """Number the checks in order and redact every secret-bearing environment value."""
+    environment = dict(os.environ)
+    safe_environment = auth.scrub_environment(environment)
+    secrets = sorted(
+        {value for name, value in environment.items() if name not in safe_environment and value},
+        key=lambda value: (-len(value), value),
+    )
     lines = [title]
-    ordered_checks = sorted(checks, key=lambda check: check.number)
-    for check in ordered_checks:
-        lines.append(
-            f"  {check.number:>2}. {check.name:<22} "
-            f"{check.status.value.upper():<5} {_redact_report_detail(check.detail)}"
-        )
-    counts = Counter(check.status for check in ordered_checks)
+    for number, check in enumerate(checks, start=1):
+        detail = check.detail
+        for value in secrets:
+            detail = detail.replace(value, "***")
+        lines.append(f"  {number:>2}. {check.name:<22} {check.status.value.upper():<5} {detail}")
+    counts = Counter(check.status for check in checks)
     lines.append(
         f"Summary: {counts[Status.PASS]} pass · {counts[Status.WARN]} warn · "
         f"{counts[Status.SKIP]} skip · {counts[Status.INFO]} info · "
@@ -977,39 +652,24 @@ def format_report(
     return "\n".join(lines)
 
 
-def format_cache_report(
-    session_dir: Path,
-    status: Status,
-    detail: str,
-    providers: Mapping[str, CacheProviderStats],
-) -> str:
-    """Format a cache report using the standard doctor status lines."""
-    checks = [Check(1, "Cache report", status, detail)]
-    checks.extend(
-        Check(
-            index, f"Provider cache ({provider})",
-            cache_provider_status(stats), format_cache_provider_detail(stats),
+def run(args: argparse.Namespace) -> int:
+    """Run doctor for parsed ``session_dir``, ``cache_report``, and ``oauth_live``."""
+    if args.cache_report is not None:
+        status, detail, providers = _scan_cache_report(args.cache_report)
+        checks = [Check("Cache report", status, detail)]
+        checks.extend(
+            Check(
+                f"Provider cache ({provider})",
+                cache_provider_status(stats),
+                format_cache_provider_detail(stats),
+            )
+            for provider, stats in sorted(providers.items())
         )
-        for index, (provider, stats) in enumerate(sorted(providers.items()), start=2)
-    )
-    del session_dir
-    return format_report(checks, title="cambium doctor — provider cache report")
-
-
-def _redact_report_detail(detail: str) -> str:
-    environment = dict(os.environ)
-    safe_environment = auth.scrub_environment(environment)
-    secret_values = sorted(
-        {value for name, value in environment.items() if name not in safe_environment and value},
-        key=lambda value: (-len(value), value),
-    )
-    for value in secret_values:
-        detail = detail.replace(value, "***")
-    return detail
-
-
-def exit_code(checks: list[Check]) -> int:
-    return 1 if any(check.status == Status.FAIL for check in checks) else 0
+        print(format_report(checks, title="cambium doctor — provider cache report"))
+        return 1 if status is Status.FAIL else 0
+    checks = run_checks(args.session_dir, Path.cwd(), oauth_live=args.oauth_live)
+    print(format_report(checks))
+    return 1 if any(check.status is Status.FAIL for check in checks) else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1038,14 +698,7 @@ def main(argv: list[str] | None = None) -> int:
         help="opt-in live oauth probe for codex_chatgpt providers (consumes "
         "quota; never makes a model call)",
     )
-    args = parser.parse_args(argv)
-    if args.cache_report is not None:
-        status, detail, providers = _scan_cache_report(args.cache_report)
-        print(format_cache_report(args.cache_report, status, detail, providers))
-        return 1 if status is Status.FAIL else 0
-    checks = run_checks(args.session_dir, Path.cwd(), oauth_live=args.oauth_live)
-    print(format_report(checks))
-    return exit_code(checks)
+    return run(parser.parse_args(argv))
 
 
 if __name__ == "__main__":

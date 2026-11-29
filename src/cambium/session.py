@@ -9,13 +9,9 @@ the durable event log at ``.cambium/events.db`` (written by
 session view.
 
 Sessions for one repository live in ``<repo>/.cambium/sessions/``
-(:func:`session_root`).  :func:`list_sessions` returns the completed sessions
-there in deterministic order; :func:`latest_session` returns the newest one;
-:func:`show_session` reads one session's current result record into a
-renderer-friendly :class:`SessionView`.
-
-This module is read-only: it never creates or opens for writing the artifacts
-it inspects.
+(:func:`session_root`). This module never creates or writes the artifacts it
+inspects. The durable event log is not part of the result view; readers that
+need it stream it through ``cambium.supervisor.read_events``.
 """
 
 from __future__ import annotations
@@ -27,93 +23,93 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+_TURN_DIR_RE = re.compile(r"turn-(\d{4,})")
+
+
+@dataclass(frozen=True, slots=True)
+class SessionView:
+    """One completed session's root result record, or its newest turn's."""
+
+    path: Path
+    result: dict[str, Any]
+
 
 def session_root(repo: Path) -> Path:
     """Return the directory that holds the sessions for ``repo``."""
     return Path(repo).resolve() / ".cambium" / "sessions"
 
 
-class InvalidSessionError(ValueError):
-    """One or more session directories have an unreadable or invalid result.
+def _result_paths(path: Path) -> list[Path]:
+    """The root result file, else completed interactive turn results oldest first.
 
-    Raised by :func:`list_sessions` (strict listing) so a corrupt session is
-    not silently hidden. The ``entries`` attribute carries the typed
-    :class:`SessionEntry` records; callers that want partial results use
-    :func:`list_session_entries` directly.
+    Empty when ``path`` holds neither, i.e. it is not a completed session.
+    Turn directories must be canonical (``turn-NNNN``) and not symlinks.
     """
-
-    def __init__(self, entries: list[SessionEntry]) -> None:
-        self.entries = entries
-        described = ", ".join(str(entry.path) for entry in entries[:3])
-        super().__init__(f"{len(entries)} invalid session(s) under the session root: {described}")
-
-
-@dataclass(frozen=True, slots=True)
-class SessionEntry:
-    """One session-directory listing record.
-
-    ``valid`` is True for a completed session whose ``.cambium/result.json``
-    parses to a JSON object (``record`` then holds it), or for an interactive
-    root whose newest completed ``turn-NNNN/.cambium/result.json`` parses to a
-    JSON object. A directory that looks like a session but cannot be read or
-    parsed is ``valid=False`` with a ``reason``; such entries are surfaced,
-    never silently dropped. A directory without a result file (root or turn)
-    is not a session at all and produces no entry.
-    """
-
-    path: Path
-    valid: bool
-    record: dict[str, Any] | None = None
-    reason: str | None = None
-
-
-_TURN_DIR_RE = re.compile(r"turn-(\d+)")
-
-
-def list_session_entries(root: Path) -> list[SessionEntry]:
-    """Return typed listing records for every session under ``root``.
-
-    A child directory without a root result or a completed interactive turn
-    result contributes no entry. A result file that exists but cannot be read
-    or parsed becomes an invalid entry with a ``reason``; invalid sessions are
-    surfaced rather than hidden. Valid entries are ordered by ascending
-    ``(ended_at, started_at, name)``; invalid entries follow, ordered by name.
-    """
-    sessions_root = Path(root).resolve()
-    if not sessions_root.is_dir():
+    root_result = path / ".cambium" / "result.json"
+    if root_result.is_file():
+        return [root_result]
+    try:
+        children = tuple(path.iterdir())
+    except OSError:
         return []
-    valid: list[tuple[dict[str, Any], SessionEntry]] = []
-    invalid: list[SessionEntry] = []
-    for child in sessions_root.iterdir():
-        entry = _session_entry(child)
-        if entry is None:
+    turns: list[tuple[int, Path]] = []
+    for child in children:
+        match = _TURN_DIR_RE.fullmatch(child.name)
+        if match is None or child.name != f"turn-{int(match[1]):04d}":
             continue
-        if entry.valid and entry.record is not None:
-            valid.append((entry.record, entry))
-        else:
-            invalid.append(entry)
-    valid.sort(key=lambda item: _sort_key(item[0], item[1].path))
-    invalid.sort(key=lambda item: item.path.name)
-    return [entry for _record, entry in valid] + invalid
+        result = child / ".cambium" / "result.json"
+        if not child.is_symlink() and child.is_dir() and result.is_file():
+            turns.append((int(match[1]), result))
+    return [result for _number, result in sorted(turns)]
+
+
+def _read_result(path: Path) -> dict[str, Any]:
+    """Read one result record, preserving its path in errors."""
+    with open(path, encoding="utf-8") as stream:
+        record = json.load(stream)
+    if not isinstance(record, dict):
+        raise ValueError(f"session result is not a JSON object: {path}")
+    return record
+
+
+def _timestamp(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return float("-inf")
+    try:
+        number = float(value)
+    except OverflowError:
+        return float("-inf")
+    return number if math.isfinite(number) else float("-inf")
 
 
 def list_sessions(root: Path) -> list[Path]:
     """Return completed sessions under ``root``, oldest first.
 
-    A directory is a completed session when its root result, or the newest
-    completed interactive turn result, parses to a JSON object. Ordering is
-    deterministic: ascending ``(ended_at, started_at, name)`` read from each
-    selected result record.
-
-    Strict: a session directory whose result file exists but cannot be read
-    or parsed raises :class:`InvalidSessionError` instead of being hidden;
-    use :func:`list_session_entries` for the typed partial listing.
+    Ordering is ascending ``(ended_at, started_at, name)`` from each session's
+    current result. Strict: every result of a session (each turn of an
+    interactive root) must parse to a JSON object; otherwise a ValueError
+    names the invalid sessions instead of hiding them.
     """
-    entries = list_session_entries(root)
-    invalid = [entry for entry in entries if not entry.valid]
+    sessions_root = Path(root).resolve()
+    if not sessions_root.is_dir():
+        return []
+    valid: list[tuple[tuple[float, float, str], Path]] = []
+    invalid: list[Path] = []
+    for child in sessions_root.iterdir():
+        paths = _result_paths(child) if child.is_dir() else []
+        if not paths:
+            continue
+        try:
+            record = [_read_result(path) for path in paths][-1]
+        except (OSError, ValueError):
+            invalid.append(child)
+            continue
+        key = (_timestamp(record.get("ended_at")), _timestamp(record.get("started_at")), child.name)
+        valid.append((key, child))
     if invalid:
-        raise InvalidSessionError(invalid)
-    return [entry.path for entry in entries]
+        shown = ", ".join(str(path) for path in sorted(invalid, key=lambda path: path.name)[:3])
+        raise ValueError(f"{len(invalid)} invalid session(s) under the session root: {shown}")
+    return [path for _key, path in sorted(valid)]
 
 
 def latest_session(root: Path) -> Path | None:
@@ -123,173 +119,15 @@ def latest_session(root: Path) -> Path | None:
 
 
 def show_session(path: Path) -> SessionView:
-    """Read one session's current result record into a view.
+    """Read one session's current result: the root result, else the newest turn's.
 
-    The session result (``.cambium/result.json``), or the newest completed
-    interactive turn result, is the only artifact this view surfaces. The
-    durable event log is not part of the result view; readers that need the
-    durable log stream it through ``cambium.supervisor.read_events``. For
-    interactive roots that function merges the immutable ``turn-NNNN`` stores
-    without changing the result's session-root event-log reference.
+    Only the displayed result is read; a missing session raises the ordinary
+    missing-root-result ``FileNotFoundError``.
     """
     session_path = Path(path)
-    result_path = _result_path(session_path)
-    if result_path.is_file():
-        record = _read_result_record(result_path)
-    else:
-        interactive = _interactive_result_record(session_path)
-        if interactive is None:
-            # Preserve the ordinary missing-root-result error and avoid
-            # treating an incomplete interactive allocation as a session.
-            with open(result_path, encoding="utf-8") as stream:
-                record = json.load(stream)
-            if not isinstance(record, dict):
-                raise ValueError(f"session result is not a JSON object: {result_path}")
-        else:
-            _turn_path, record = interactive
-    return SessionView(path=session_path.resolve(), result=record)
+    paths = _result_paths(session_path)
+    result = paths[-1] if paths else session_path / ".cambium" / "result.json"
+    return SessionView(path=session_path.resolve(), result=_read_result(result))
 
 
-@dataclass(frozen=True, slots=True)
-class SessionView:
-    """Renderer-friendly snapshot of one completed session's result record.
-
-    ``result`` is the parsed root ``.cambium/result.json`` record, or the
-    newest completed turn result for an interactive root. The durable event
-    log is intentionally not materialized here; readers that need events
-    stream them through ``cambium.supervisor.read_events``.
-    """
-
-    path: Path
-    result: dict[str, Any]
-
-
-def _result_path(path: Path) -> Path:
-    return path / ".cambium" / "result.json"
-
-
-def _read_result_record(result_path: Path) -> dict[str, Any]:
-    """Read one canonical result record, preserving its path in errors."""
-    with open(result_path, encoding="utf-8") as stream:
-        record = json.load(stream)
-    if not isinstance(record, dict):
-        raise ValueError(f"session result is not a JSON object: {result_path}")
-    return record
-
-
-def _interactive_turn_result_paths(path: Path) -> list[tuple[int, Path]]:
-    """Return canonical turn result files under an interactive root."""
-    try:
-        children = tuple(path.iterdir())
-    except OSError:
-        return []
-    turns: list[tuple[int, Path]] = []
-    for child in children:
-        if child.is_symlink() or not child.is_dir():
-            continue
-        match = _TURN_DIR_RE.fullmatch(child.name)
-        if match is None:
-            continue
-        number = int(match.group(1))
-        if child.name != f"turn-{number:04d}":
-            continue
-        result_path = _result_path(child)
-        if result_path.is_file():
-            turns.append((number, result_path))
-    turns.sort(key=lambda item: item[0])
-    return turns
-
-
-def _interactive_result_record(path: Path) -> tuple[Path, dict[str, Any]] | None:
-    """Read the newest completed turn result for an interactive root.
-
-    The newest turn is authoritative.  If an older turn is corrupt, listing
-    still surfaces that corruption through :func:`_session_entry`; ``show``
-    reads only the turn it is asked to display.
-    """
-    turns = _interactive_turn_result_paths(path)
-    if not turns:
-        return None
-    _number, result_path = turns[-1]
-    return result_path, _read_result_record(result_path)
-
-
-def _session_entry(path: Path) -> SessionEntry | None:
-    """Return the typed listing record for ``path``, or None when not a session."""
-    result_path = _result_path(path)
-    try:
-        is_dir = path.is_dir()
-    except OSError:
-        return None
-    if not is_dir:
-        return None
-    if not result_path.is_file():
-        return _interactive_session_entry(path)
-    try:
-        with open(result_path, encoding="utf-8") as stream:
-            record = json.load(stream)
-    except OSError as exc:
-        return SessionEntry(path=path, valid=False, reason=f"unreadable: {exc}")
-    except ValueError as exc:
-        return SessionEntry(path=path, valid=False, reason=f"invalid JSON: {exc}")
-    if not isinstance(record, dict):
-        return SessionEntry(
-            path=path, valid=False, reason=f"not a JSON object: {type(record).__name__}"
-        )
-    return SessionEntry(path=path, valid=True, record=record)
-
-
-def _interactive_session_entry(path: Path) -> SessionEntry | None:
-    """Return one listing record for a root whose results live in turns."""
-    turns = _interactive_turn_result_paths(path)
-    if not turns:
-        return None
-    invalid: list[str] = []
-    valid: list[tuple[int, dict[str, Any]]] = []
-    for number, result_path in turns:
-        try:
-            valid.append((number, _read_result_record(result_path)))
-        except OSError as exc:
-            invalid.append(f"turn-{number:04d} unreadable: {exc}")
-        except ValueError as exc:
-            invalid.append(f"turn-{number:04d} invalid: {exc}")
-    if invalid:
-        return SessionEntry(
-            path=path,
-            valid=False,
-            reason="; ".join(invalid),
-        )
-    if not valid:
-        return None
-    _number, record = valid[-1]
-    return SessionEntry(path=path, valid=True, record=record)
-
-
-def _timestamp(value: Any) -> float:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return float("-inf")
-    try:
-        number = float(value)
-    except (OverflowError, ValueError):
-        return float("-inf")
-    return number if math.isfinite(number) else float("-inf")
-
-
-def _sort_key(record: dict[str, Any], path: Path) -> tuple[float, float, str]:
-    return (
-        _timestamp(record.get("ended_at")),
-        _timestamp(record.get("started_at")),
-        path.name,
-    )
-
-
-__all__ = [
-    "InvalidSessionError",
-    "SessionEntry",
-    "SessionView",
-    "latest_session",
-    "list_session_entries",
-    "list_sessions",
-    "session_root",
-    "show_session",
-]
+__all__ = ["SessionView", "latest_session", "list_sessions", "session_root", "show_session"]

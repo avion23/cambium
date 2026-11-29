@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import os
 import time
-from collections.abc import Iterable
+from collections.abc import Sequence
+from datetime import UTC, datetime
 from enum import IntEnum
 from pathlib import Path
-from typing import Any, NoReturn, TypeVar, cast, overload
+from typing import Any, NoReturn
 
-from .auth import AuthSchemaError, validate_provider_id
-from .oauth import OAuthStore
+from .auth import validate_provider_id
 
 
 class ExitCode(IntEnum):
@@ -25,44 +24,15 @@ class ExitCode(IntEnum):
     INTERRUPTED = 130
 
 
-_NamespaceT = TypeVar("_NamespaceT")
-
-
 class SafeArgumentParser(argparse.ArgumentParser):
     """Do not echo arbitrary rejected tokens, which may be credentials."""
 
-    @overload
     def parse_known_args(
-        self,
-        args: Iterable[str] | None = None,
-        namespace: None = None,
-    ) -> tuple[argparse.Namespace, list[str]]: ...
-
-    @overload
-    def parse_known_args(
-        self,
-        args: Iterable[str] | None,
-        namespace: _NamespaceT,
-    ) -> tuple[_NamespaceT, list[str]]: ...
-
-    @overload
-    def parse_known_args(
-        self,
-        *,
-        namespace: _NamespaceT,
-    ) -> tuple[_NamespaceT, list[str]]: ...
-
-    def parse_known_args(
-        self,
-        args: Iterable[str] | None = None,
-        namespace: _NamespaceT | None = None,
-    ) -> tuple[argparse.Namespace | _NamespaceT, list[str]]:
+        self, args: Sequence[str] | None = None, namespace: Any = None
+    ) -> tuple[Any, list[str]]:
         if args is not None and "--" in args and self.prog.endswith(" run"):
             self.error("invalid command arguments")
-        return cast(
-            tuple[argparse.Namespace | _NamespaceT, list[str]],
-            super().parse_known_args(args, namespace),
-        )
+        return super().parse_known_args(args, namespace)
 
     def error(self, message: str) -> NoReturn:
         if "unrecognized arguments" in message or "invalid choice" in message:
@@ -70,83 +40,58 @@ class SafeArgumentParser(argparse.ArgumentParser):
         super().error(message)
 
 
-_SafeArgumentParser = SafeArgumentParser
+def _split(value: str, separator: str, message: str) -> tuple[str, str | None]:
+    """Split ``HEAD[<separator>TAIL]``; neither part may be empty."""
+    head, found, tail = value.partition(separator)
+    if not head or (found and not tail):
+        raise ValueError(message)
+    return head, tail if found else None
+
+
+def split_provider_model(provider: str | None, model: str | None) -> tuple[str | None, str | None]:
+    """Resolve combined ``--provider NAME:MODEL`` / ``--model PROVIDER/MODEL`` forms.
+
+    A model named through either form wins; naming conflicting models or
+    providers across both forms is an error.
+    """
+    provider_name = provider_model = model_provider = model_name = None
+    if provider is not None:
+        message = "--provider must be NAME or NAME:MODEL"
+        provider_name, provider_model = _split(provider, ":", message)
+    if model is not None:
+        head, tail = _split(model, "/", "--model must be MODEL or PROVIDER/MODEL")
+        model_provider, model_name = (None, head) if tail is None else (head, tail)
+    if provider_model is not None and model_name is not None and provider_model != model_name:
+        raise ValueError("--provider and --model specify conflicting models")
+    if provider_name is not None and model_provider is not None and provider_name != model_provider:
+        raise ValueError("--provider and --model specify conflicting providers")
+    return provider_name or model_provider, provider_model or model_name
 
 
 def provider_argument(value: str) -> str:
     try:
         return validate_provider_id(value)
-    except AuthSchemaError as exc:
+    except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
-
-
-def split_provider_model(provider: str | None, model: str | None) -> tuple[str | None, str | None]:
-    """Resolve combined ``--provider NAME:MODEL`` / ``--model NAME/MODEL`` CLI
-    forms into separate provider and model values.
-
-    A model named through either form wins; naming conflicting models or
-    providers across both forms is an error.
-    """
-    provider_name: str | None = None
-    provider_model: str | None = None
-    if provider is not None:
-        if ":" in provider:
-            provider_name, provider_model = provider.split(":", 1)
-            if not provider_name or not provider_model:
-                raise ValueError("--provider must be NAME or NAME:MODEL")
-        else:
-            provider_name = provider
-            if not provider_name:
-                raise ValueError("--provider must be NAME or NAME:MODEL")
-    model_provider: str | None = None
-    model_name: str | None = None
-    if model is not None:
-        if "/" in model:
-            model_provider, model_name = model.split("/", 1)
-            if not model_provider or not model_name:
-                raise ValueError("--model must be MODEL or PROVIDER/MODEL")
-        else:
-            model_name = model
-            if not model_name:
-                raise ValueError("--model must be MODEL or PROVIDER/MODEL")
-    if provider_model is not None and model_name is not None and provider_model != model_name:
-        raise ValueError("--provider and --model specify conflicting models")
-    if provider_name is not None and model_provider is not None and provider_name != model_provider:
-        raise ValueError("--provider and --model specify conflicting providers")
-    return (
-        provider_name if provider_name is not None else model_provider,
-        provider_model if provider_model is not None else model_name,
-    )
 
 
 def agent_provider_argument(value: str) -> str:
-    """``--provider`` accepts ``NAME`` or ``NAME:MODEL`` (returns the raw value;
-    the handler splits it via :func:`split_provider_model`)."""
+    """``--provider NAME[:MODEL]``; returns the raw value for :func:`split_provider_model`."""
     try:
-        provider, _ = split_provider_model(value, None)
+        validate_provider_id(split_provider_model(value, None)[0])
     except ValueError as exc:
-        raise argparse.ArgumentTypeError(str(exc)) from exc
-    try:
-        validate_provider_id(provider)
-    except AuthSchemaError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
     return value
 
 
 def agent_model_argument(value: str) -> str:
-    """``--model`` accepts ``MODEL`` or ``PROVIDER/MODEL`` (returns the raw
-    value; the handler splits it via :func:`split_provider_model`)."""
+    """``--model [PROVIDER/]MODEL``; returns the raw value for :func:`split_provider_model`."""
     try:
-        provider, model = split_provider_model(None, value)
+        provider, _model = split_provider_model(None, value)
+        if provider is not None:
+            validate_provider_id(provider)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
-    if not model:
-        raise argparse.ArgumentTypeError("model name is invalid")
-    if provider is not None:
-        try:
-            validate_provider_id(provider)
-        except AuthSchemaError as exc:
-            raise argparse.ArgumentTypeError(str(exc)) from exc
     return value
 
 
@@ -188,36 +133,6 @@ def positive_float(value: str) -> float:
     return parsed
 
 
-def oauth_fingerprint(account_id: str | None) -> str:
-    """A stable account fingerprint (first 8 hex of SHA-256), never the id."""
-    if not account_id:
-        return "unknown"
-    return hashlib.sha256(account_id.encode("utf-8")).hexdigest()[:8]
-
-
-def oauth_status_text(store: OAuthStore, provider: str) -> str:
-    """Local-only status: usability, expiry and account fingerprint; no secrets."""
-    record = store.read_provider(provider)
-    if record is None:
-        return f"provider {provider}: no oauth session stored"
-    doc = record.doc
-    if record.disabled:
-        state = "disabled; re-login required"
-    else:
-        remaining = doc.expires_at - time.time()
-        state = "expired" if remaining <= 0 else f"{remaining:.0f}s remaining"
-    return (
-        f"provider {provider}: oauth session {state}; "
-        f"account fingerprint {oauth_fingerprint(doc.account_id)}"
-    )
-
-
-def prompt_text(value: str | list[str]) -> str:
-    if isinstance(value, str):
-        return value
-    return " ".join(value)
-
-
 def budget_or_default(value: float | int | None, default: float | int) -> float | int:
     return default if value is None else value
 
@@ -225,6 +140,8 @@ def budget_or_default(value: float | int | None, default: float | int) -> float 
 def session_target_path(root: Path, session_id: str) -> Path:
     candidate = Path(session_id).expanduser()
     return candidate if candidate.is_absolute() else root / candidate
+
+
 def failure_reason(primary: Any, session_dir: Path | None) -> str | None:
     """Why a run failed: the primary task result's reason, else ``result.json``."""
     for name in ("reason", "failure_reason"):
@@ -237,10 +154,52 @@ def failure_reason(primary: Any, session_dir: Path | None) -> str | None:
         record = json.loads((session_dir / ".cambium" / "result.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if not isinstance(record, dict):
-        return None
-    for name in ("failure_reason", "reason"):
+    for name in ("failure_reason", "reason") if isinstance(record, dict) else ():
         value = record.get(name)
         if isinstance(value, str) and value:
             return value
     return None
+
+
+def run_quota(args: argparse.Namespace) -> int:
+    """``cambium quota observe|status`` over content-free provider quota windows."""
+    from .provider_scheduler import QuotaLedger, quota_snapshot_json, read_quota_snapshots
+
+    if args.quota_command == "observe":
+        if args.reset_in_s <= 0:
+            raise ValueError("--reset-in-s must be positive")
+        QuotaLedger(args.db).observe(
+            args.provider,
+            args.window,
+            reset_at=time.time() + args.reset_in_s,
+            allowance_tokens=args.allowance_tokens,
+            remaining_tokens=args.remaining_tokens,
+            allowance_requests=args.allowance_requests,
+            remaining_requests=args.remaining_requests,
+            reserve_fraction=args.reserve_fraction,
+        )
+        return ExitCode.SUCCESS
+    snapshots = read_quota_snapshots(args.db, args.provider)
+    if args.json:
+        print(json.dumps([quota_snapshot_json(item) for item in snapshots], sort_keys=True))
+        return ExitCode.SUCCESS
+    if not snapshots:
+        print("no provider quota observations")
+    now = time.time()
+    for item in snapshots:
+        tokens = (
+            "tokens unknown"
+            if item.remaining_tokens is None
+            else f"{item.remaining_tokens}/{item.allowance_tokens} tokens"
+        )
+        requests = (
+            "requests unknown"
+            if item.remaining_requests is None
+            else f"{item.remaining_requests}/{item.allowance_requests} requests"
+        )
+        reset = datetime.fromtimestamp(item.reset_at, UTC).isoformat().replace("+00:00", "Z")
+        print(
+            f"{item.provider}/{item.name}: {tokens}, {requests}, "
+            f"reset={reset} ({max(0, int(item.reset_at - now))}s)"
+        )
+    return ExitCode.SUCCESS
