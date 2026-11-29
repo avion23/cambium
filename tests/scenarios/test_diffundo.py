@@ -11,7 +11,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, cast
@@ -19,6 +19,7 @@ from typing import Any, cast
 import pytest
 from diffundo_helpers import PROMPT, FakeServer, _config, _ok_payload
 
+from cambium import diffundo_runtime
 from cambium.diffundo import (
     AllProvidersFailed,
     CredentialSource,
@@ -26,7 +27,9 @@ from cambium.diffundo import (
     HealthState,
     ProviderConfig,
     ProviderError,
+    ProviderLease,
     ProviderOutcome,
+    ProviderStatus,
     ProviderTier,
     RouterConfigSnapshot,
     _chat_stream_progress,
@@ -39,6 +42,23 @@ from cambium.diffundo import (
     _structured_error_outcome,
     summary_reasoning_effort,
     tool_call_arguments,
+)
+from cambium.diffundo_runtime import (
+    LanePins,
+    PauseTracker,
+    ProviderRuntime,
+    SharedQuota,
+    TierPauses,
+    TokenBucket,
+    credential_fingerprint,
+    failure_cooldown_s,
+    finite_retry_after,
+    model_lane_filter,
+    order_by_quality,
+    order_pinned_model,
+    pin_lane_filter,
+    recovery_lane_matches,
+    terminal_pin_origin,
 )
 from cambium.lm import _CambiumLMMixin
 from cambium.provider_config import AuthMode, Protocol
@@ -1254,7 +1274,10 @@ _DIFFUNDO_LAYERS = {
     "diffundo_types": frozenset(),
     "diffundo_errors": frozenset({"diffundo_types"}),
     "diffundo_wire": frozenset({"diffundo_types", "diffundo_errors"}),
-    "diffundo": frozenset({"diffundo_types", "diffundo_errors", "diffundo_wire"}),
+    "diffundo_runtime": frozenset({"diffundo_types", "diffundo_errors"}),
+    "diffundo": frozenset(
+        {"diffundo_types", "diffundo_errors", "diffundo_wire", "diffundo_runtime"}
+    ),
     "lm": frozenset({"diffundo"}),
 }
 
@@ -1332,3 +1355,269 @@ def test_default_pause_timeout_waits_out_shared_transient_429_cooldown(
         assert len(server.calls) == 1
     finally:
         server.close()
+
+
+# --------------------------------------------------------------------------- #
+# diffundo_runtime primitives
+# --------------------------------------------------------------------------- #
+
+
+def _lane(name: str, *, model: str = "m", priority: int = 0, **overrides: Any) -> ProviderConfig:
+    return ProviderConfig(
+        name=name,
+        tier=overrides.pop("tier", ProviderTier.FAST),
+        base_url="http://127.0.0.1:9",
+        api_key_env=f"KEY_{name.upper()}",
+        api_key=f"sk-{name}",
+        model=model,
+        priority=priority,
+        **overrides,
+    )
+
+
+def _pins(**overrides: Any) -> LanePins:
+    values: dict[str, Any] = dict(
+        lease=None,
+        pinned_provider=None,
+        strict_pin=False,
+        fallback_origin=None,
+        terminal_deaths=frozenset(),
+    )
+    values.update(overrides)
+    return LanePins(**values)
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_dead_router_methods_are_removed() -> None:
+    for name in ("_is_available", "clear_provider_lease", "_pause_for", "_recovery_monitor"):
+        assert not hasattr(Diffundo, name), name
+
+
+def test_token_bucket_drains_and_refills_at_rpm(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = _Clock()
+    monkeypatch.setattr(diffundo_runtime.time, "monotonic", clock)
+    bucket = TokenBucket(rpm=60)
+    assert bucket.capacity == 60
+    assert all(bucket.try_take() for _ in range(60))
+    assert not bucket.has_token()
+    assert not bucket.try_take()
+    assert bucket.seconds_until_token() == pytest.approx(1.0)
+    clock.now += 0.5
+    assert bucket.seconds_until_token() == pytest.approx(0.5)
+    clock.now += 0.5
+    assert bucket.try_take()
+    clock.now += 3600.0
+    assert bucket.seconds_until_token() == 0.0
+    assert sum(bucket.try_take() for _ in range(100)) == 60  # refill caps at capacity
+
+
+def test_provider_runtime_probe_failure_trips_open_then_half_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _Clock()
+    monkeypatch.setattr(diffundo_runtime.time, "monotonic", clock)
+    runtime = ProviderRuntime(_lane("p"), window_size=20)
+    no_shared = lambda: False  # noqa: E731
+    assert runtime.status(None, no_shared) is ProviderStatus.AVAILABLE
+
+    runtime.record_failure(10.0, open_backoff_base=2.0, breaker_threshold=0.5)
+    assert runtime.health is HealthState.COOLDOWN
+    assert runtime.status(None, no_shared) is ProviderStatus.COOLDOWN
+    assert not runtime.admit(clock.now, None)
+    assert runtime.recovery_wait(clock.now, 0.0, None, None) == pytest.approx(10.0)
+
+    clock.now += 10.0  # cooldown elapsed: exactly one probe is admitted
+    assert runtime.status(None, no_shared) is ProviderStatus.AVAILABLE
+    assert runtime.status(None, lambda: True) is ProviderStatus.COOLDOWN
+    assert runtime.admit(clock.now, None)
+    runtime.probe_in_flight = True
+    assert not runtime.admit(clock.now, None)
+    runtime.probe_in_flight = False
+
+    runtime.record_failure(10.0, open_backoff_base=2.0, breaker_threshold=0.5)
+    assert runtime.health is HealthState.OPEN
+    assert runtime.open_until == pytest.approx(clock.now + 20.0)
+    assert runtime.failure_retry_after(None) == pytest.approx(20.0)
+    assert runtime.exported_retry_after(ProviderOutcome.QUOTA, None) == pytest.approx(20.0)
+    assert runtime.exported_retry_after(ProviderOutcome.TIMEOUT, None) is None
+
+    clock.now += 20.0
+    assert runtime.status(None, no_shared) is ProviderStatus.HALF_OPEN
+    assert runtime.admit(clock.now, None)
+    assert runtime.health is HealthState.HALF_OPEN
+    runtime.record_success()
+    assert runtime.health is HealthState.HEALTHY
+
+
+def test_provider_runtime_auth_quarantine_releases_only_for_new_credential() -> None:
+    provider = replace(_lane("codex", model="gpt"), protocol=Protocol.CODEX_RESPONSES)
+    old = CredentialSource(access_token="old-token", account_id="acct")
+    runtime = ProviderRuntime(provider, window_size=4)
+    runtime.health = HealthState.DISABLED
+    runtime.auth_quarantine_fingerprint = credential_fingerprint(provider, old)
+    assert runtime.disabled(old)
+    assert runtime.status(old, lambda: False) is ProviderStatus.DISABLED
+    new = CredentialSource(access_token="new-token", account_id="acct")
+    assert not runtime.disabled(new)
+    assert runtime.health is HealthState.UNKNOWN
+    assert runtime.auth_quarantine_fingerprint is None
+
+
+def test_failure_cooldown_honors_retry_after_by_outcome() -> None:
+    provider = _lane("p", rpm=30, cooldown_s=60.0)
+
+    def cooldown(outcome: ProviderOutcome, retry_after: float | None) -> float:
+        return failure_cooldown_s(
+            provider, outcome, retry_after, fallback_delay_s=None, retry_base_delay_s=1.0
+        )
+
+    assert cooldown(ProviderOutcome.RATE_LIMITED, 2.0) == 2.0
+    assert cooldown(ProviderOutcome.RATE_LIMITED, None) == 2.0  # max(2 * base, 60 / rpm)
+    assert cooldown(ProviderOutcome.QUOTA, 5.0) == 60.0
+    assert cooldown(ProviderOutcome.QUOTA, 600.0) == 600.0
+    assert cooldown(ProviderOutcome.ERROR, 3.0) == 3.0
+    assert cooldown(ProviderOutcome.TIMEOUT, None) == 60.0
+    assert finite_retry_after(float("inf")) is None
+    assert finite_retry_after(-1.0) is None
+    assert finite_retry_after(0.0) == 0.0
+
+
+def test_pause_tracker_wakes_waiter_before_its_window() -> None:
+    async def scenario() -> tuple[float, float]:
+        tracker = PauseTracker()
+        ready = False
+
+        async def recover() -> None:
+            nonlocal ready
+            await asyncio.sleep(0.05)
+            ready = True
+            tracker.wake()
+
+        waker = asyncio.create_task(recover())
+        paused = await tracker.wait(5.0, ready=lambda: ready, next_delay=lambda: 60.0)
+        await waker
+        exhausted = await tracker.wait(0.05, ready=lambda: False, next_delay=lambda: None)
+        assert tracker.current().waiters == 0
+        return paused, exhausted
+
+    paused, exhausted = asyncio.run(scenario())
+    assert 0.04 <= paused < 1.0
+    assert 0.04 <= exhausted < 1.0
+    TierPauses().wake(ProviderTier.FAST)  # no running loop: a no-op, never an error
+
+
+def test_pause_tracker_await_ready_stops_at_pause_timeout() -> None:
+    lane = _lane("p")
+    calls = {"select": 0}
+
+    def select() -> list[ProviderConfig]:
+        calls["select"] += 1
+        return [lane] if calls["select"] >= 3 else []
+
+    async def scenario(pause_timeout_s: float) -> list[ProviderConfig]:
+        return await PauseTracker().await_ready(
+            select,
+            pause_timeout_s=pause_timeout_s,
+            deadline=time.monotonic() + 5.0,
+            admission_deadline=None,
+            next_delay=lambda: 0.01,
+        )
+
+    assert asyncio.run(scenario(1.0)) == [lane]
+    calls["select"] = -1000
+    started = time.monotonic()
+    assert asyncio.run(scenario(0.05)) == []
+    assert time.monotonic() - started < 1.0
+
+
+def test_shared_quota_publishes_and_clears_cross_process_cooldown(tmp_path: Path) -> None:
+    from cambium.provider_scheduler import QuotaLedger
+
+    async def scenario() -> tuple[bool, bool, bool]:
+        quota = SharedQuota(QuotaLedger(tmp_path / "quota.db"))
+        await quota.record_cooldown("zai", delay_s=30.0, reason="rate_limited")
+        await quota.record_cooldown("zai", delay_s=0.0, reason="ignored")
+        active = quota.cooldown_active("zai") and "zai" in quota.active_cooldowns()
+        sibling_clear = not quota.cooldown_active("other")
+        await quota.clear_cooldown("zai", as_of=time.time() + 1.0)
+        return active, sibling_clear, quota.cooldown_active("zai")
+
+    assert asyncio.run(scenario()) == (True, True, False)
+    unledgered = SharedQuota(None)
+    assert unledgered.active_cooldowns() == {}
+    assert not unledgered.cooldown_active("zai")
+
+
+def test_candidate_ranking_orders_strict_model_lanes_before_fallbacks() -> None:
+    strict_b = _lane("strict-b", model="m", priority=1)
+    strict_a = _lane("strict-a", model="m", priority=0)
+    sibling = _lane("sibling", model="other", priority=0)
+    dead = _lane("dead", model="m", priority=0)
+
+    def order(items: list[ProviderConfig]) -> list[ProviderConfig]:
+        return order_by_quality(items, debt=None, incumbent=None, rotation_offset=0)
+
+    assert order([strict_b, strict_a]) == [strict_a, strict_b]
+    ranked = order_pinned_model(
+        [sibling, strict_b, dead, strict_a],
+        "m",
+        None,
+        True,
+        terminal_deaths=frozenset({"dead"}),
+        order=order,
+    )
+    assert ranked == [strict_a, strict_b, sibling]
+    # Only dead strict lanes: the declared model yields fallbacks, an undeclared one nothing.
+    only_dead = [sibling, dead]
+    kwargs: dict[str, Any] = dict(terminal_deaths=frozenset({"dead"}), order=order)
+    assert order_pinned_model(only_dead, "m", None, True, **kwargs) == [sibling]
+    assert order_pinned_model(only_dead, "m", None, False, **kwargs) == []
+
+
+def test_lane_filters_respect_lease_pin_and_model_substitution() -> None:
+    pinned = _lane("pinned", model="m")
+    sibling = _lane("sibling", model="other", allow_model_substitution=True)
+    lanes = [pinned, sibling]
+    never_waiting = lambda: False  # noqa: E731
+
+    assert pin_lane_filter(lanes, _pins(pinned_provider="pinned"), never_waiting) == [pinned]
+    assert pin_lane_filter([sibling], _pins(pinned_provider="pinned"), lambda: True) == []
+    strict = _pins(pinned_provider="pinned", strict_pin=True)
+    assert pin_lane_filter([sibling], strict, never_waiting) == []
+    assert pin_lane_filter(lanes, _pins(fallback_origin="pinned"), never_waiting) == [sibling]
+    lease = ProviderLease("sibling", "other", "task")
+    assert pin_lane_filter(lanes, _pins(lease=lease), never_waiting) == [sibling]
+
+    def by_model(candidates: list[ProviderConfig], *, allow: bool, **pins: Any) -> list[str]:
+        return [
+            item.name
+            for item in model_lane_filter(
+                candidates,
+                "m",
+                tier=ProviderTier.FAST,
+                allow_model_substitution=allow,
+                pins=_pins(**pins),
+                providers=lanes,
+            )
+        ]
+
+    assert by_model(lanes, allow=True) == ["pinned"]
+    # The exact lane is declared but softly unavailable: wait, never substitute.
+    assert by_model([sibling], allow=True) == []
+    # Once the exact lane is terminally dead, an authorized substitute serves.
+    assert by_model([sibling], allow=True, terminal_deaths=frozenset({"pinned"})) == ["sibling"]
+    assert by_model([sibling], allow=False, terminal_deaths=frozenset({"pinned"})) == []
+    assert recovery_lane_matches(sibling, "m", True, _pins(), never_waiting)
+    assert not recovery_lane_matches(sibling, "m", False, _pins(), never_waiting)
+
+    dead_pins = _pins(pinned_provider="pinned", terminal_deaths=frozenset({"pinned"}))
+    origin = terminal_pin_origin(lanes, ProviderTier.FAST, "m", dead_pins, lambda _: True)
+    assert origin == "pinned"
+    assert terminal_pin_origin(lanes, ProviderTier.FAST, "m", _pins(), lambda _: True) is None
