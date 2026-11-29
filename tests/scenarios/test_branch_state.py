@@ -7,11 +7,14 @@ import json
 import pytest
 
 from cambium.branch_state import (
+    BranchState,
     FailureSource,
     Lifecycle,
     from_json,
     inspect_state,
+    reduce,
 )
+from cambium.store import CRITICAL_KINDS
 
 
 def _event(seq: int, kind: str, task_id: str, **payload: object) -> dict[str, object]:
@@ -83,3 +86,88 @@ def test_published_metadata_is_deeply_immutable() -> None:
     assert metadata["empty_map"] == {}
     assert metadata["empty_list"] == []
     assert from_json(document) == state
+
+
+def test_critical_kinds_and_suspension_lifecycle_keep_unknown_events_zero() -> None:
+    state = BranchState()
+    for seq, kind in enumerate(sorted(CRITICAL_KINDS), start=1):
+        state = reduce(state, _event(seq, kind, "root", generation=1))
+    assert state.unknown_events == 0
+    assert state.unknown_event_kinds == ()
+
+    paused = inspect_state(
+        [
+            _event(1, "run_task", "root", generation=1),
+            _event(2, "compaction_deferred", "root", generation=1),
+            _event(3, "response_chunk", "root", generation=1, index=0, text="hi", final=True),
+            _event(4, "tool_output_artifact", "root", generation=1, sha256="abc"),
+            _event(5, "compaction_paused", "root", generation=1),
+        ]
+    )
+    assert paused.unknown_events == 0
+    assert paused.lifecycle is Lifecycle.SUSPENDED
+
+    suspended = inspect_state(
+        [
+            _event(1, "run_task", "root", generation=1),
+            _event(2, "task_suspended", "root", generation=1, reason="turn_limit"),
+        ]
+    )
+    assert suspended.unknown_events == 0
+    assert suspended.lifecycle is Lifecycle.SUSPENDED
+
+
+def test_usage_event_cached_tokens_none_falls_back_cleanly() -> None:
+    from_prompt_details = inspect_state(
+        [
+            _event(
+                1,
+                "usage_event",
+                "root",
+                generation=1,
+                usage={
+                    "input_tokens": 100,
+                    "output_tokens": 10,
+                    "input_tokens_details": {"cached_tokens": None},
+                    "prompt_tokens_details": {"cached_tokens": 17},
+                },
+            )
+        ]
+    )
+    assert from_prompt_details.usage.cached_tokens == 17
+
+    from_top_level = inspect_state(
+        [
+            _event(
+                1,
+                "usage_event",
+                "root",
+                generation=1,
+                usage={
+                    "input_tokens": 100,
+                    "output_tokens": 10,
+                    "input_tokens_details": {"cached_tokens": None},
+                    "cache_read_input_tokens": 29,
+                },
+            )
+        ]
+    )
+    assert from_top_level.usage.cached_tokens == 29
+
+    explicit_zero = inspect_state(
+        [
+            _event(
+                1,
+                "usage_event",
+                "root",
+                generation=1,
+                usage={
+                    "input_tokens": 100,
+                    "output_tokens": 10,
+                    "input_tokens_details": {"cached_tokens": 0},
+                    "cache_read_input_tokens": 29,
+                },
+            )
+        ]
+    )
+    assert explicit_zero.usage.cached_tokens == 0

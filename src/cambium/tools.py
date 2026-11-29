@@ -1265,14 +1265,6 @@ def _batch_failure_results(batch_size: int, reason: str) -> tuple[ToolResult, ..
     return tuple(ToolResult(ok=False, error=reason) for _ in range(batch_size))
 
 
-def _read_batch_limit_errors(batch_size: int) -> tuple[str, ...]:
-    if batch_size <= READ_BATCH_MAX_FILES:
-        return ()
-    return (
-        f"read_batch batch rejected atomically: maximum {READ_BATCH_MAX_FILES} files per batch",
-    )
-
-
 async def _emit_read_batch_event(
     ctx: ToolContext, batch_index: int, batch_size: int, result: ToolResult
 ) -> None:

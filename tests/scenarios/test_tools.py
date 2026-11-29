@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from cambium.schemas import _validate_value, validate_tool_call
 from cambium.tools import (
     ToolContext,
     ToolPermissionPolicy,
@@ -184,3 +185,25 @@ def test_mutating_tools_stay_inside_normal_worktree_files(
     assert "mutation path must stay inside the assigned worktree" in (result.error or "")
     assert outside.read_text(encoding="utf-8") == "one\n"
     assert not (tmp_path / ".git/config").exists()
+
+
+@pytest.mark.parametrize("bad_number", [float("nan"), float("inf"), float("-inf")])
+def test_schema_numeric_validation_rejects_non_finite_floats(bad_number: float) -> None:
+    schema = {
+        "name": "sample",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "number", "minimum": 0, "maximum": 10},
+            },
+            "required": ["limit"],
+            "additionalProperties": False,
+        },
+    }
+    num_schema = {"type": "number", "minimum": 0, "maximum": 10}
+    assert _validate_value(num_schema, bad_number, "limit") == [
+        "validation failed: 'limit' must be finite"
+    ]
+    assert validate_tool_call(schema, {"name": "sample", "arguments": {"limit": bad_number}}) == [
+        "validation failed: 'limit' must be finite"
+    ]

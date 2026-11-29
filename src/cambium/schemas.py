@@ -7,6 +7,7 @@ plain dictionaries so they can be passed directly to an LLM client, while
 
 from __future__ import annotations
 
+import math
 import re
 import types
 from dataclasses import MISSING, fields, is_dataclass
@@ -534,6 +535,9 @@ def _validate_value(schema: dict[str, Any], value: Any, label: str) -> list[str]
 
     if type(value) in (int, float):
         numeric_value = cast(int | float, value)
+        if not math.isfinite(numeric_value):
+            errors.append(f"validation failed: '{label}' must be finite")
+            return errors
         minimum = schema.get("minimum")
         if isinstance(minimum, int | float) and not isinstance(minimum, bool):
             if numeric_value < minimum:

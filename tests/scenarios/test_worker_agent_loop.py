@@ -6,6 +6,7 @@ import asyncio
 import json
 import subprocess
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -1108,4 +1109,96 @@ def test_token_budget_pause_after_write_resumes_with_fresh_window(tmp_path: Path
         message.get("type") == "tool_event" and message.get("tool") == "write_file"
         for message in resumed_writer.messages()
     )
+
+
+def test_resumed_exhausted_window_hard_deadline_fails_without_typeerror(tmp_path: Path) -> None:
+    worktree = _make_worktree(tmp_path / "repo")
+    (worktree / "a.txt").write_text("alpha\n", encoding="utf-8")
+    checkpoint_root = tmp_path / "session" / ".cambium" / "checkpoints"
+    budget_window = {"id": "win-1", "turn_limit": 1}
+    action = json.dumps(
+        {"type": "tool_call", "name": "read_batch", "arguments": {"paths": ["a.txt"]}}
+    )
+    paused = asyncio.run(
+        _drive_loop(
+            _agent_config(
+                worktree,
+                max_turns=1,
+                context_reuse=True,
+                checkpoint_root=checkpoint_root,
+                budget_window=budget_window,
+            ),
+            worktree,
+            _ScriptedRouter([action]),
+            _FakeWriter(),
+        )
+    )
+    assert paused["status"] == "suspended"
+
+    expired = time.time() - 1.0
+    resumed = asyncio.run(
+        _drive_loop(
+            _agent_config(
+                worktree,
+                max_turns=1,
+                wall_admission_deadline=expired,
+                wall_hard_deadline=expired,
+                context_reuse=True,
+                checkpoint_root=checkpoint_root,
+                budget_window=budget_window,
+                resume={
+                    "checkpoint_ref": paused["checkpoint_ref"],
+                    "epoch": paused["epoch"],
+                    "child_ids": [],
+                    "child_usage": [],
+                    "child_results": [],
+                    "child_results_truncated": False,
+                    "workspace_changed": False,
+                    "rejection_feedback": None,
+                },
+            ),
+            worktree,
+            _ScriptedRouter([]),
+            _FakeWriter(),
+        )
+    )
+    assert resumed["status"] == "failed"
+    assert resumed["failure_reason"] == worker._phase_failure(
+        "wall hard deadline exceeded", final_synthesis=False
+    )
+
+
+def test_tool_call_items_tolerate_harmless_type_and_id_metadata() -> None:
+    calls = worker._normalize_tool_calls(
+        {
+            "type": "tool_call",
+            "calls": [
+                {
+                    "type": "tool_call",
+                    "id": "call_1",
+                    "name": "write_file",
+                    "arguments": {"path": "a.txt", "content": "hi"},
+                },
+                {
+                    "type": "function",
+                    "id": "call_2",
+                    "name": "read_batch",
+                    "arguments": {"paths": ["a.txt"]},
+                },
+            ],
+        }
+    )
+    assert calls == [
+        {"name": "write_file", "arguments": {"path": "a.txt", "content": "hi"}},
+        {"name": "read_batch", "arguments": {"paths": ["a.txt"]}},
+    ]
+
+    for bad_call in (
+        {"type": "tool_call", "id": "call_1", "arguments": {"paths": ["a.txt"]}},
+        {"type": "finish", "name": "read_batch", "arguments": {"paths": ["a.txt"]}},
+        {"id": 123, "name": "read_batch", "arguments": {"paths": ["a.txt"]}},
+        {"extra": "bogus", "name": "read_batch", "arguments": {"paths": ["a.txt"]}},
+    ):
+        with pytest.raises(ValueError, match="must carry exactly name/arguments"):
+            worker._normalize_tool_calls({"type": "tool_call", "calls": [bad_call]})
 # ---------------------------------------------------------------------------

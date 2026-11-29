@@ -76,7 +76,7 @@ def _git(path, *args):
 def _resume_fixture(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
-    _git(repo, "init", "-q")
+    _git(repo, "init", "-q", "-b", "main")
     _git(repo, "config", "user.name", "FP-4 Test")
     _git(repo, "config", "user.email", "fp4@example.invalid")
     (repo / "tracked.txt").write_text("base\n")
@@ -251,6 +251,7 @@ def _rebased_publication_worktree(tmp_path):
     source_head = _git(worktree, "rev-parse", "HEAD")
 
     main_worktree = session / "main"
+    _git(repo, "checkout", "-q", "--detach")
     _git(repo, "worktree", "add", str(main_worktree), "main")
     (main_worktree / "main-only.txt").write_bytes(b"disjoint main work\n")
     _git(main_worktree, "add", "main-only.txt")
@@ -269,6 +270,7 @@ def _rebased_publication_worktree(tmp_path):
     assert not_ancestor.returncode == 1
     _git(repo, "worktree", "remove", str(staging))
     _git(repo, "worktree", "remove", str(main_worktree))
+    _git(repo, "checkout", "-q", "main")
 
     store = EventStore(session / ".cambium" / "events.db")
     runtime = _Runtime(session, store)
@@ -360,7 +362,7 @@ def test_prune_uses_exact_durable_rebased_publication_evidence(
 def _dirty_worktree(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
-    _git(repo, "init", "-q")
+    _git(repo, "init", "-q", "-b", "main")
     _git(repo, "config", "user.name", "Salvage Test")
     _git(repo, "config", "user.email", "salvage@example.invalid")
     (repo / ".git" / "info" / "exclude").write_text(".cambium/\n")
@@ -369,7 +371,6 @@ def _dirty_worktree(tmp_path):
     _git(repo, "add", "tracked.py", "tracked.bin")
     _git(repo, "commit", "-m", "base")
     base_commit = _git(repo, "rev-parse", "HEAD")
-    _git(repo, "branch", "-f", "main", base_commit)
 
     session = tmp_path / "session"
     session.mkdir()
@@ -706,7 +707,7 @@ def test_recovery_preserves_unignored_generation_fence(tmp_path, monkeypatch):
 def test_ensure_preserves_unregistered_binary_directory_inside_repo(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
-    _git(repo, "init", "-q")
+    _git(repo, "init", "-q", "-b", "main")
     _git(repo, "config", "user.name", "Salvage Test")
     _git(repo, "config", "user.email", "salvage@example.invalid")
     (repo / ".git" / "info" / "exclude").write_text(".cambium/\n")

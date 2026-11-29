@@ -2390,6 +2390,21 @@ def _complete_delegates(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return calls
 
 
+def _has_only_call_keys(raw_call: Mapping[str, Any]) -> bool:
+    """Allow required name/arguments plus harmless provider metadata (type/id)."""
+    keys = set(raw_call)
+    if not {"name", "arguments"}.issubset(keys):
+        return False
+    extra = keys - {"name", "arguments"}
+    if not extra <= {"type", "id"}:
+        return False
+    if "type" in extra and raw_call["type"] not in {"tool_call", "function"}:
+        return False
+    if "id" in extra and not isinstance(raw_call["id"], str):
+        return False
+    return True
+
+
 def _normalize_tool_calls(action: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Validate a tool action's call shape and return calls in input order."""
     if "calls" in action:
@@ -2409,7 +2424,7 @@ def _normalize_tool_calls(action: Mapping[str, Any]) -> list[dict[str, Any]]:
             if not isinstance(raw_call, dict):
                 errors.append(f"tool_call calls[{index}] must be an object")
                 continue
-            if set(raw_call) != {"name", "arguments"}:
+            if not _has_only_call_keys(raw_call):
                 name = raw_call.get("name")
                 if (
                     "arguments" not in raw_call
@@ -2419,10 +2434,15 @@ def _normalize_tool_calls(action: Mapping[str, Any]) -> list[dict[str, Any]]:
                         or (name == "git_op" and raw_call.get("op") in INSPECTION_GIT_OPS)
                     )
                 ):
+                    ignored = {"name"}
+                    if raw_call.get("type") in {"tool_call", "function"}:
+                        ignored.add("type")
+                    if isinstance(raw_call.get("id"), str):
+                        ignored.add("id")
                     raw_call = {
                         "name": name,
                         "arguments": {
-                            key: value for key, value in raw_call.items() if key != "name"
+                            key: value for key, value in raw_call.items() if key not in ignored
                         },
                     }
                 else:
@@ -7824,7 +7844,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 return _loop_result(
                     outcome,
                     "failed",
-                    _phase_failure("wall hard deadline exceeded"),
+                    _phase_failure("wall hard deadline exceeded", final_synthesis=False),
                     last_turn_checkpoint,
                     cumulative_usage,
                     transcript,
@@ -9426,7 +9446,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                                 cumulative_usage,
                                 transcript,
                             )
-                        batch_checkpoint_was_emitted = batch_checkpoint is not None
+                        batch_checkpoint_was_emitted = True
                     if batch_checkpoint is None:
                         epoch_count += 1
                         if base_messages is None:

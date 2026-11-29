@@ -1903,8 +1903,10 @@ def _usage_counts(value: Any) -> tuple[int, int, int, int]:
     for details_key in ("input_tokens_details", "prompt_tokens_details"):
         details = usage.get(details_key)
         if isinstance(details, Mapping) and "cached_tokens" in details:
-            cached_tokens = _nonnegative_int(details.get("cached_tokens")) or 0
-            break
+            parsed_cached = _nonnegative_int(details.get("cached_tokens"))
+            if parsed_cached is not None:
+                cached_tokens = parsed_cached
+                break
     else:
         cached_tokens = first_count("cache_read_input_tokens", "cached_tokens")
     total_tokens = first_count("total_tokens")
@@ -2584,6 +2586,9 @@ def _reduce_generic_lifecycle(state: BranchState, values: Mapping[str, Any]) -> 
         "checkpoint": Lifecycle.ACTIVE,
         "provider_boundary_degraded": Lifecycle.ACTIVE,
         "compaction_failed": Lifecycle.ACTIVE,
+        "compaction_deferred": Lifecycle.ACTIVE,
+        "compaction_paused": Lifecycle.SUSPENDED,
+        "task_suspended": Lifecycle.SUSPENDED,
         "context_resume": Lifecycle.ACTIVE,
         "context_checkpoint": Lifecycle.ACTIVE,
         "context_epoch_advanced": Lifecycle.ACTIVE,
@@ -2611,7 +2616,7 @@ def _reduce_generic_lifecycle(state: BranchState, values: Mapping[str, Any]) -> 
         restart=kind in {"restart_scheduled", "recover"},
         terminal_authoritative=terminal_failure,
     )
-    if terminal_failure is True:
+    if terminal_failure is True and desired is not None:
         state = _record_terminal_failure(
             state,
             values,
@@ -2668,6 +2673,7 @@ _GLOSSARY_KINDS = frozenset(
         "tool_started",
         "tool_finished",
         "tool_output_delta",
+        "tool_output_artifact",
         "usage_event",
         "provider_boundary_degraded",
         "checkpoint",
@@ -2679,6 +2685,8 @@ _GLOSSARY_KINDS = frozenset(
         "context_resume_failed",
         "compaction_failed",
         "compaction_deferred",
+        "compaction_paused",
+        "task_suspended",
         "worktree_salvaged",
         "worktree_pruned",
         "worktree_cleanup_deferred",
@@ -2703,6 +2711,7 @@ _GLOSSARY_KINDS = frozenset(
         "resolver_failed",
         "resolver_cleanup_failed",
         "result",
+        "response_chunk",
         "exit",
         "worker_failed",
         "restart_scheduled",
@@ -2745,7 +2754,7 @@ def _handler_for(kind: str) -> Callable[[BranchState, Mapping[str, Any]], Branch
         return _reduce_usage
     if kind == "tool_event":
         return _reduce_tool
-    if kind in {"tool_started", "tool_finished"}:
+    if kind in {"tool_started", "tool_finished", "response_chunk", "tool_output_artifact"}:
         return _reduce_noop
     if kind == "tool_output_delta":
         return _reduce_tool_output
@@ -2799,6 +2808,8 @@ def _handler_for(kind: str) -> Callable[[BranchState, Mapping[str, Any]], Branch
         "cancelled",
         "task_cancelled",
         "compaction_deferred",
+        "compaction_paused",
+        "task_suspended",
     }:
         return _reduce_generic_lifecycle
     return _reduce_noop

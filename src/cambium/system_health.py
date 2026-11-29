@@ -224,12 +224,7 @@ def decide_heavy_work(
         reasons.append("load1 unavailable")
     elif not load_is_valid:
         reasons.append("load1 invalid")
-    if not (
-        not isinstance(cpu_count, int)
-        or isinstance(cpu_count, bool)
-        or cpu_count <= 0
-        or not _is_finite_number(cpu_count)
-    ):
+    if isinstance(cpu_count, int) and not isinstance(cpu_count, bool) and cpu_count > 0:
         cpu_is_valid = True
     else:
         cpu_is_valid = False

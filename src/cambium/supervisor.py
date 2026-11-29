@@ -41,21 +41,14 @@ that same strict key set and reaches only its parent. Top-level flat fan-out
 is unchanged; plan tasks without an explicit ``kind`` default to the session
 kind for tree validation only.
 
-Decision port and conversation persistence (implementation-plan step 2,
-items 23-24): ``run_plan`` accepts an optional ``architectus`` decision core
-(an ``ArchitectusCore`` or a small adapter port exposing ``aggregate``/``step``)
-and an optional ``conversations`` flag that opens ``ConversationStore`` at
-``<session_dir>/.cambium/conversations.db`` with the same session lifecycle
-as the event store. When the port is configured it is the ONLY provider-side
-channel whose response can become a child proposal: each admitted parent's
-terminal envelope is fed to ``core.aggregate``/``core.step`` and the resulting
-typed proposals are routed through the existing ``_admit_child`` validation —
-a provider response never mutates the live session tree directly. Every
-admitted/rejected revision is also appended to the conversation store (one
-row per revision, ``node_id`` = child task id, parent task in ``meta``); a
-store open failure raises and a store append failure is never silent. With
-neither backend configured, ``run_plan`` is byte-for-byte the historical
-behavior.
+Conversation persistence (implementation-plan step 2, item 24): ``run_plan``
+accepts an optional ``conversations`` flag that opens ``ConversationStore`` at
+``<session_dir>/.cambium/conversations.db`` with the same session lifecycle as
+the event store. Every admitted/rejected revision is also appended to the
+conversation store (one row per revision, ``node_id`` = child task id, parent
+task in ``meta``); a store open failure raises and a store append failure is
+never silent. With conversations disabled, ``run_plan`` is byte-for-byte the
+historical behavior.
 """
 
 from __future__ import annotations
@@ -101,9 +94,7 @@ from cambium.provider_config import (
     AuthMode,
     load_providers,
 )
-from cambium.system_health import heavy_work_decision
 
-from .architectus import ActionKind, ArchitectusCore
 from .auth import MIN_API_KEY_BYTES, AuthStore, oauth_env_suffix, scrub_environment
 from .branch_state import BranchState, Identity, reduce
 from .conversations import ConversationStore, ConversationStoreError
@@ -3304,56 +3295,6 @@ class SessionAlreadyRunningError(RuntimeError):
     """Another supervisor already owns the requested session."""
 
 
-class ArchitectusAdmissionPort:
-    """Adapt an ``ArchitectusCore`` decision model to the ``propose_child`` wire shape.
-
-    ``aggregate`` records an admitted parent's terminal envelope in the core;
-    ``step`` runs one decision wave and maps the core's accepted ``spawn``
-    actions into ``propose_child``-shaped proposals ({request_id,
-    parent_task_id, child_task_id, kind, spec}) whose ``kind`` and ``spec``
-    are recovered from the core's frozen tree node. The supervisor routes
-    every returned proposal through the existing ``_admit_child`` revision
-    validation, so a provider response never mutates the live session tree
-    directly.
-    """
-
-    def __init__(self, core: ArchitectusCore) -> None:
-        if not isinstance(core, ArchitectusCore):
-            raise TypeError("architectus core must be a cambium.architectus.ArchitectusCore")
-        self._core = core
-        self._nodes = {node.task_id: node for node in core.tree.nodes}
-        self._seq = 0
-
-    def aggregate(self, task_id: str, envelope: dict[str, Any]) -> None:
-        """Accept one admitted parent's strict-key envelope into the core."""
-        self._core.aggregate(task_id, envelope)
-
-    async def step(self, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Run one decision wave; return the typed proposals for the runtime."""
-        actions = await self._core.step(events)
-        proposals: list[dict[str, Any]] = []
-        for action in actions:
-            if not isinstance(action, dict) or action.get("action") != ActionKind.SPAWN.value:
-                continue
-            task_id = action.get("task_id")
-            if not isinstance(task_id, str) or task_id not in self._nodes:
-                raise ValueError(
-                    f"decision port spawn action references unknown task_id {task_id!r}"
-                )
-            node = self._nodes[task_id]
-            self._seq += 1
-            proposals.append(
-                {
-                    "request_id": make_sequenced_request_id(self._seq),
-                    "parent_task_id": node.parent_task_id,
-                    "child_task_id": task_id,
-                    "kind": node.kind.value,
-                    "spec": copy.deepcopy(node.spec),
-                }
-            )
-        return proposals
-
-
 class _SessionAdmission:
     """Process-wide and cross-process ownership of one session directory.
 
@@ -3546,12 +3487,10 @@ class _Runtime:
         store: Any,
         on_event: EventSink | None = None,
         *,
-        resource_thresholds: dict[str, Any] | None = None,
         provider_environment: Mapping[str, str] | None = None,
         max_concurrent_tasks: int | None = 0,
         debt_store: DebtStore | None = None,
         oauth_store: OAuthStore | None = None,
-        architectus: Any = None,
         conversations: Any = None,
         warm_pool_size: int = 0,
         context_reuse: bool = True,
@@ -3562,9 +3501,6 @@ class _Runtime:
         self._session_dir = Path(session_dir)
         self._store = store
         self._on_event = on_event
-        self._resource_thresholds = (
-            None if resource_thresholds is None else dict(resource_thresholds)
-        )
         self._provider_environment = (
             None if provider_environment is None else dict(provider_environment)
         )
@@ -3604,10 +3540,6 @@ class _Runtime:
         # this runtime (shutdown kills every pooled process).
         self._warm_pool_size = warm_pool_size
         self._pool: list[_PooledWorker] = []
-        # Decision port and revision conversation persistence (step 2 items
-        # 23-24): both optional; None keeps the historical byte-for-byte path.
-        self._admission_port = self._make_admission_port(architectus)
-        self._admission_port_lock = asyncio.Lock()
         self._conversations = conversations
         self._orphan_owner_pid = orphan_owner_pid
         # Cache-first context reuse (step 2): session-level flag; per-parent
@@ -3661,22 +3593,6 @@ class _Runtime:
         # provider ingress cap in a single generation.
         self._response_session_bytes = 0
         self._response_session_durable_bytes = 0
-
-    @staticmethod
-    def _make_admission_port(architectus: Any) -> Any:
-        """Normalize the optional decision port to an ``aggregate``/``step`` seam.
-
-        An ``ArchitectusCore`` is adapted to the ``propose_child`` wire shape;
-        any object already exposing ``aggregate``/``step`` is used directly as
-        a caller-provided port. ``None`` disables provider-side admission.
-        """
-        if architectus is None:
-            return None
-        if isinstance(architectus, ArchitectusCore):
-            return ArchitectusAdmissionPort(architectus)
-        if hasattr(architectus, "aggregate") and hasattr(architectus, "step"):
-            return architectus
-        raise TypeError("architectus must be an ArchitectusCore or a port with aggregate()/step()")
 
     @property
     def last_envelope(self) -> dict[str, Any] | None:
@@ -6709,68 +6625,6 @@ class _Runtime:
         except (ConversationStoreError, RuntimeError) as exc:
             raise ConversationAppendError("conversation store append failed") from exc
 
-    async def _admit_port_proposals(
-        self,
-        parent_spec: dict[str, Any],
-        parent_envelope: dict[str, Any],
-        *,
-        failure_reason: str | None = None,
-        admit_proposals: bool = True,
-    ) -> list[str]:
-        """Feed one admitted parent's envelope to the decision port and admit its proposals.
-
-        The port is the only provider-side channel whose response can become a
-        child proposal: its aggregate/step output is routed through the
-        existing ``_admit_child`` revision validation — never the live tree
-        directly. A malformed or mismatched proposal is durably rejected with
-        ``child_rejected`` and spawns nothing. A finished task outside the
-        port's decision domain (unknown to its tree) yields no wave: the port
-        has nothing to propose for it. Returns the admitted child task ids.
-        ``failure_reason`` is decision-only metadata and never widens the
-        strict envelope passed to ``aggregate``. Failure observations set
-        ``admit_proposals`` false so they cannot spawn after a failed parent.
-        """
-        parent_task_id = parent_spec["task_id"]
-        malformed: str | None = None
-        proposals: list[dict[str, Any]] = []
-        async with self._admission_port_lock:
-            try:
-                self._admission_port.aggregate(parent_task_id, parent_envelope)
-            except ValueError:
-                return []
-            decision_payload = dict(parent_envelope)
-            if failure_reason is not None:
-                decision_payload["failure_reason"] = failure_reason
-            try:
-                proposals = await self._admission_port.step(
-                    [
-                        {
-                            "kind": "child_result",
-                            "task_id": parent_task_id,
-                            "payload": decision_payload,
-                        }
-                    ]
-                )
-            except (TypeError, ValueError) as exc:
-                malformed = repr(exc)
-        if malformed is not None:
-            await self.emit(
-                "child_rejected",
-                task_id=parent_task_id,
-                parent_task_id=parent_task_id,
-                child_task_id=None,
-                child_kind=None,
-                reason="MalformedProposal",
-                message=f"decision port error: {malformed}"[:512],
-            )
-            return []
-        if not admit_proposals:
-            return []
-        admitted: list[str] = []
-        for proposal in proposals:
-            admitted.extend(await self._admit_port_proposal(parent_spec, parent_envelope, proposal))
-        return admitted
-
     def _take_generation_proposals(
         self, task_id: str, generation: int
     ) -> tuple[dict[str, Any], ...]:
@@ -6827,8 +6681,6 @@ class _Runtime:
         parent_envelope: dict[str, Any],
         proposals: Sequence[dict[str, Any]],
         *,
-        include_port: bool,
-        failure_reason: str | None = None,
         private_integration_base: str | None = None,
     ) -> tuple[list[str], list[tuple[str, str]]]:
         """Admit proposals after the permitted parent lifecycle verdict.
@@ -6848,96 +6700,7 @@ class _Runtime:
                     rejections=rejections,
                 )
             )
-        if include_port and self._admission_port is not None:
-            admitted.extend(
-                await self._admit_port_proposals(
-                    parent_spec,
-                    parent_envelope,
-                    failure_reason=failure_reason,
-                )
-            )
         return admitted, rejections
-
-    async def _admit_port_proposal(
-        self,
-        parent_spec: dict[str, Any],
-        parent_envelope: dict[str, Any],
-        proposal: Any,
-    ) -> list[str]:
-        """Route one decision-port proposal through the revision boundary."""
-        parent_task_id = parent_spec["task_id"]
-        if not isinstance(proposal, dict):
-            await self.emit(
-                "child_rejected",
-                task_id=parent_task_id,
-                parent_task_id=parent_task_id,
-                child_task_id=None,
-                child_kind=None,
-                reason="MalformedProposal",
-                message="decision port returned a non-object proposal",
-            )
-            return []
-        invalid_fields = _invalid_propose_child_fields(proposal)
-        if invalid_fields:
-            proposal = {**proposal, "request_id": self._next_rid()}
-            await self.emit(
-                "child_rejected",
-                task_id=parent_task_id,
-                request_id=_wire_str(proposal.get("request_id")),
-                parent_task_id=parent_task_id,
-                child_task_id=_wire_str(proposal.get("child_task_id")),
-                child_kind=_wire_str(proposal.get("kind")),
-                reason="MalformedProposal",
-                message=f"decision port proposal rejected: invalid field(s) {invalid_fields}",
-            )
-            await self._record_port_rejection(
-                parent_task_id,
-                proposal,
-                "MalformedProposal",
-                f"invalid field(s) {invalid_fields}",
-            )
-            return []
-        if proposal.get("parent_task_id") != parent_task_id:
-            proposal = {**proposal, "request_id": self._next_rid()}
-            await self.emit(
-                "child_rejected",
-                task_id=parent_task_id,
-                request_id=_wire_str(proposal.get("request_id")),
-                parent_task_id=parent_task_id,
-                child_task_id=proposal["child_task_id"],
-                child_kind=proposal["kind"],
-                reason="ParentTaskIdMismatch",
-                message="decision port proposal parent_task_id does not match the finished task",
-            )
-            await self._record_port_rejection(
-                parent_task_id,
-                proposal,
-                "ParentTaskIdMismatch",
-                "parent_task_id does not match the finished task",
-            )
-            return []
-        return await self._admit_child(parent_spec, proposal, parent_envelope)
-
-    async def _record_port_rejection(
-        self,
-        parent_task_id: str,
-        proposal: dict[str, Any],
-        reason: str,
-        message: str,
-    ) -> None:
-        """Persist a conversation row when a rejected port proposal has identity."""
-        child_task_id = proposal.get("child_task_id")
-        if not isinstance(child_task_id, str) or not child_task_id:
-            return
-        await self._record_revision_conversation(
-            outcome="rejected",
-            parent_task_id=parent_task_id,
-            child_task_id=child_task_id,
-            child_kind=_wire_str(proposal.get("kind")),
-            request_id=_wire_str(proposal.get("request_id")),
-            reason=f"{reason}: {message}"[:512],
-            proposal=proposal,
-        )
 
     # -- per-task supervision ------------------------------------------------
 
@@ -7420,28 +7183,6 @@ class _Runtime:
         spec["base_commit"] = resolved_base
         configured_turns = int(spec.get("max_turns", DEFAULT_MAX_TURNS))
 
-        thresholds = (
-            spec["resource_thresholds"]
-            if "resource_thresholds" in spec
-            else self._resource_thresholds
-        )
-        if thresholds is not None:
-            allowed, reasons = await asyncio.to_thread(heavy_work_decision, thresholds)
-            if not allowed:
-                await self.emit(
-                    "resource_denied",
-                    task_id=task_id,
-                    resource_denied=True,
-                    reasons=reasons,
-                )
-                await self._emit_provider_infeasible(spec)
-                self._results[task_id] = TaskResult(
-                    task_id=task_id,
-                    status="failed",
-                    exit_code=126,
-                    reason="resource_denied",
-                )
-                return
         # Only a durable typed pause record authorizes explicit replay. The
         # event, checkpoint, current task plan, exact branch, generation and
         # workspace hash must all agree before advancing the generation fence.
@@ -8003,7 +7744,6 @@ class _Runtime:
                             spec,
                             parent_envelope,
                             outcome.proposals,
-                            include_port=False,
                             private_integration_base=snapshot_head,
                         )
                         # Per-batch reflection: when every proposal of this
@@ -8085,13 +7825,6 @@ class _Runtime:
                             or _envelope_text(sanitized_envelope, "failure_reason")
                             or "worker_verdict_failed"
                         )
-                        if self._admission_port is not None:
-                            await self._admit_port_proposals(
-                                spec,
-                                parent_envelope,
-                                failure_reason=decision_failure_reason or failure_reason,
-                                admit_proposals=False,
-                            )
                         await self._reject_child_proposals(
                             task_id,
                             outcome.proposals,
@@ -8210,8 +7943,6 @@ class _Runtime:
                             spec,
                             parent_envelope,
                             outcome.proposals,
-                            include_port=True,
-                            failure_reason=decision_failure_reason,
                         )
                         if spec.get("parent_task_id") is not None:
                             self._capture_child_result(
@@ -8248,8 +7979,6 @@ class _Runtime:
                             spec,
                             parent_envelope,
                             outcome.proposals,
-                            include_port=True,
-                            failure_reason=decision_failure_reason,
                         )
                         if spec.get("parent_task_id") is not None:
                             self._capture_child_result(
@@ -13113,14 +12842,12 @@ async def run_plan(
     plan: dict[str, Any] | list[dict[str, Any]],
     on_event: EventSink | None = None,
     *,
-    resource_thresholds: dict[str, Any] | None = None,
     provider_environment: Mapping[str, str] | None = None,
     max_width: int | None = None,
     max_concurrent_tasks: int | None = 0,
     routing_state_path: str | Path | None = None,
     reject_reused_session: bool = False,
     oauth_store: OAuthStore | None = None,
-    architectus: Any = None,
     conversations: bool | None = None,
     warm_pool_size: int = 0,
     context_reuse: bool = True,
@@ -13152,10 +12879,7 @@ async def run_plan(
     The supervisor's own reconciliation path (re-running a session) keeps the
     default ``False``.
 
-    ``architectus`` is an optional decision port (an ``ArchitectusCore`` or an
-    ``aggregate``/``step`` adapter); when set, each admitted parent's envelope
-    feeds the port and the resulting typed proposals are routed through the
-    existing ``_admit_child`` revision validation. ``conversations=True`` opens
+    ``conversations=True`` opens
     ``ConversationStore`` at ``<session_dir>/.cambium/conversations.db`` for the
     session (closed on shutdown) and appends one row per admitted/rejected
     revision. Conversations and the warm pool default off; context reuse
@@ -13261,12 +12985,10 @@ async def run_plan(
             session_dir,
             store,
             on_event=on_event,
-            resource_thresholds=resource_thresholds,
             provider_environment=provider_environment,
             max_concurrent_tasks=max_concurrent_tasks,
             debt_store=debt_store,
             oauth_store=oauth_store,
-            architectus=architectus,
             conversations=conversations_store,
             warm_pool_size=warm_pool_size,
             context_reuse=context_reuse,
