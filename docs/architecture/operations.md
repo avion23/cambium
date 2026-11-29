@@ -39,7 +39,7 @@ credentials. Admission filters hard constraints first, then applies provider
 capacity/quota/debt preferences. Pin `--provider` or `--model` only when the
 operator wants to override the normal pool. Both `run` and `tui` accept
 `--model MODEL` or `--model PROVIDER/MODEL` (`--provider PROVIDER[:MODEL]`
-also works). Use `cambium run --json PROMPT` for a structured one-shot result.
+also works) and `--reasoning-effort EFFORT`. Use `cambium run --json PROMPT` for a structured one-shot result.
 
 An explicit empty provider allowlist is deny-all. Missing credential-feasible
 providers fail before useful worker execution where possible. Provider

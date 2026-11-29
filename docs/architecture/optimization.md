@@ -11,14 +11,14 @@ Before editing prompts or runtime policies, inspect real execution traces and me
 cambium inspect-run <session_dir> [--turns] [--json]
 
 # 2. Run a repeatable benchmark suite with paired repetitions
-cambium eval [--suite PATH] [--model [PROVIDER/]MODEL] [--repeats N] [--concurrency N] [--tag NAME]
+cambium eval [--suite PATH] [--model [PROVIDER/]MODEL] [--reasoning-effort EFFORT] [--repeats N] [--concurrency N] [--tag NAME]
 
 # 3. Statistically compare baseline vs. candidate evaluation artifacts
 cambium compare <baseline> <candidate> [--json]
 ```
 
 - **`inspect-run`** reduces durable `events.db` and checkpoints into per-attempt and optional per-turn usage, call kinds (action vs. summary), CAST folds/rollovers, provider-reported cache hits (`UNKNOWN` when absent), tool failures, and terminal outcomes.
-- **`eval`** executes the 16-case bundled `benchmarks/eval_suite.jsonl` by default (or `--suite PATH`), with `--repeats N` trials per case and `--concurrency N` simultaneous rollouts (default 1). `--case` / `--category` select subsets; `--model MODEL` or `--model PROVIDER/MODEL` pins the model. Rollouts use real providers and isolated worktrees, saving structured summaries for comparison. `--dry-run` previews cases and budgets without running.
+- **`eval`** executes the 16-case bundled `benchmarks/eval_suite.jsonl` by default (or `--suite PATH`), with `--repeats N` trials per case and `--concurrency N` simultaneous rollouts (default 1). `--case` / `--category` select subsets; `--model MODEL` or `--model PROVIDER/MODEL` pins the model, and `--reasoning-effort EFFORT` overrides provider reasoning effort. Rollouts use real providers and isolated worktrees, saving structured summaries for comparison. `--dry-run` previews cases and budgets without running.
 - **`compare`** diffs two `eval` outputs on pass rate, wall time, requests, and cache-adjusted token usage with medians and confidence intervals.
 
 ## Statistical measurement rules

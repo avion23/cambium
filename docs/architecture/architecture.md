@@ -54,8 +54,8 @@ The supervisor owns these transitions and their ordering.
 | `checkpoints.py` | Shared immutable checkpoint I/O, hashing, chunking and provider compatibility |
 | `event_replay.py` | Durable event replay, interactive cursor paging and status projection |
 | `summary_trunk.py`, `context_policy.py` | Immutable summary entries, deterministic K0 rollover, and trunk bounds |
-| `branch_state.py`, `situation.py`, `state_view.py` | Shared replay-derived state and bounded `SituationFrame` for model, CLI and TUI inspection |
-| `branch_history.py` | Read-only historical tool/transcript retrieval |
+| `branch_model.py`, `branch_state.py`, `situation.py`, `state_view.py` | Canonical branch values, replay-derived state and bounded `SituationFrame` for model, CLI and TUI inspection |
+| `branch_history.py`, `branch_refs.py`, `branch_evidence.py` | Read-only historical tool/transcript retrieval, stable references and evidence validation |
 | `code_index.py`, `lsp_query.py` | Bounded source scans and optional configured LSP queries |
 | `textutil.py`, `render.py` | Pure text sanitization/formatting and headless CLI result/event rendering |
 | `observability.py` | Incremental event reduction and display counters |
