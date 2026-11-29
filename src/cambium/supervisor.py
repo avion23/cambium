@@ -55,8 +55,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import copy
-import hashlib
 import importlib.util
 import json
 import math
@@ -69,13 +67,13 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import Any, cast
 
-from cambium.child_policy import ChildPolicyError, parse_child_policy
 from cambium.fencing import (
     read_generation,
 )
@@ -84,18 +82,21 @@ from cambium.provider_config import (
 )
 
 from .auth import scrub_environment
-from .branch_state import BranchState, Identity, reduce
 from .checkpoints import (
+    MAX_ENVELOPE_ITEMS,
+    MAX_RESPONSE_CHUNKS,
+    MAX_RESPONSE_DURABLE_CHUNKS,
+    MAX_RESPONSE_DURABLE_TOTAL_BYTES,
+    MAX_RESPONSE_TOTAL_BYTES,
     SHA256_HEX_RE,
     ContextForkError,
     cap_utf8,
     load_turn_checkpoint,
     safe_task_id,
     split_response_chunks,
-    validate_epoch_checkpoint_data,
     workspace_hash,
 )
-from .conversations import ConversationStore, ConversationStoreError
+from .conversations import ConversationStore
 from .event_replay import (
     EventCursor as EventCursor,
 )
@@ -112,36 +113,57 @@ from .event_replay import (
     snapshot_event_positions as snapshot_event_positions,
 )
 from .ipc import MAX_LINE_BYTES, encode_message, write_frame
-from .merge import MergeConflictError, MergeSequencer
 from .oauth import (
     OAuthStore,
 )
 from .results import EXIT_CODES, write_result
 from .routing import (
     DebtStore,
-    LaneCapacityExhausted,
     LaneState,
 )
 from .store import CRITICAL_KINDS, EventStore, StoreError
-from .summary_trunk import semantic_summary_messages
+from .supervisor_children import (
+    ChildAdmissionHost,
+    admit_generation_children,
+    apply_spread,
+    await_assignment,
+    await_reacquire_lane,
+    await_suspend_children,
+    cancel_running_children,
+    capture_child_result,
+    child_results_for_resume,
+    complete_child,
+    emit_provider_infeasible,
+    record_context_checkpoint_conversation,
+    reject_child_proposals,
+    strict_envelope,
+    take_generation_proposals,
+)
+from .supervisor_merge import (
+    MergeHost,
+    accept_parent_suspension_snapshot,
+    assert_parent_join_invariant,
+    merge_task,
+    prepare_resolver_worktree,
+    reconcile,
+    resolve_merge_conflict,
+)
 from .supervisor_plan import (
     MAX_SALVAGE_BYTES as MAX_SALVAGE_BYTES,
 )
 from .supervisor_plan import (
-    ConversationAppendError,
+    DuplicateTaskIDError as DuplicateTaskIDError,
+)
+from .supervisor_plan import (
     InvalidBaseCommitError,
     NoCredentialFeasibleProvidersError,
     PlanResult,
-    ResolverJoinInvariantError,
     SessionAdmission,
     SliceResult,
     TaskResult,
     WorktreeRecoveryError,
     build_child_spec,
     build_session_result,
-    declared_child_policy,
-    ensure_lanes,
-    fork_cache_compatible_supervisor,
     plan_tasks,
     pool_env_key,
     preassign_lanes,
@@ -151,7 +173,6 @@ from .supervisor_plan import (
     reject_duplicate_task_ownership,
     release_lane,
     resolve_hierarchy,
-    resolve_model_candidates,
     slice_to_plan_task,
     strict_parent_envelope,
     strip_sensitive_env,
@@ -161,9 +182,6 @@ from .supervisor_plan import (
     validate_task_repositories,
     worker_environment,
     write_plan,
-)
-from .supervisor_plan import (
-    DuplicateTaskIDError as DuplicateTaskIDError,
 )
 from .supervisor_plan import (
     SessionAlreadyRunningError as SessionAlreadyRunningError,
@@ -187,8 +205,6 @@ from .supervisor_wire import (
     USAGE_EVENT_FORWARD_FIELDS,
     batch_rejection_feedback,
     bounded_result_string,
-    bounded_resume_envelope,
-    bounded_strict_envelope,
     cfg_float,
     claimed_identity_mismatch,
     ensure_response_state,
@@ -204,8 +220,6 @@ from .supervisor_wire import (
     invalid_tool_lifecycle_fields,
     invalid_tool_output_delta_fields,
     invalid_usage_event_fields,
-    load_epoch_checkpoint_data,
-    load_epoch_checkpoint_messages,
     make_sequenced_request_id,
     prepare_child_budget,
     proposal_parent_budget,
@@ -218,7 +232,6 @@ from .supervisor_wire import (
     terminal_action_for_event,
     tool_lifecycle_recovery_reason,
     validate_advanced_epoch_checkpoint,
-    wire_str,
     worker_failure_reason,
 )
 from .supervisor_wire import (
@@ -226,12 +239,10 @@ from .supervisor_wire import (
 )
 from .supervisor_worktree import (
     WorktreeHost,
-    defer_worktree_salvage,
     ensure_worktree,
     git_sync,
     kill_worker,
     kill_worktree_process_groups,
-    probe_worktree_status,
     prune_worktree,
     reclaim_orphaned_worktrees,
     recover_worktree,
@@ -244,21 +255,13 @@ from .supervisor_worktree import (
     worktree_history_guard,
 )
 from .tasktree import (
-    ENVELOPE_KEYS,
     TaskKind,
     TaskTree,
-    TaskTreeError,
-    build_tree,
     ready_tasks,
 )
 from .textutil import sanitize_terminal_text
-from .worker import (
+from .worker_config import (
     MAX_ENVELOPE_FIELD_CHARS,
-    MAX_ENVELOPE_ITEMS,
-    MAX_RESPONSE_CHUNKS,
-    MAX_RESPONSE_DURABLE_CHUNKS,
-    MAX_RESPONSE_DURABLE_TOTAL_BYTES,
-    MAX_RESPONSE_TOTAL_BYTES,
     WALL_STOP_GRACE_S,
     AgentConfig,
 )
@@ -269,12 +272,6 @@ WORKER_STDOUT_QUEUE_MAXSIZE = max(1, MAX_LINE_BYTES // (256 * 1024))
 OUTBOUND_MESSAGE_TOO_LONG = "outbound_message_too_long"
 STDIN_WRITE_TIMEOUT_S = 5.0
 PONG_DEADLINE_S = 10.0
-DURABLE_EVENT_TIMEOUT_S = 5.0
-
-# Index status pairs that porcelain v1 reports for unmerged (conflicted) paths.
-# Kept local to the supervisor because resolver staging uses a normal merge
-# worktree rather than the merge sequencer's rebase worktree.
-_RESOLVER_UNMERGED_PAIRS = frozenset({"DD", "AU", "UD", "UA", "DU", "AA", "UU"})
 
 EventSink = Callable[[dict[str, Any]], None | Awaitable[None]]
 
@@ -304,18 +301,6 @@ def _stdin_write_timeout_s() -> float:
     except ValueError:
         return STDIN_WRITE_TIMEOUT_S
     return max(0.0, timeout)
-
-
-def _durable_event_timeout_s() -> float:
-    """Return the bounded wait for a durable terminal emit (env-configurable)."""
-    value = os.environ.get("CAMBIUM_DURABLE_EVENT_TIMEOUT_S")
-    if value is None:
-        return DURABLE_EVENT_TIMEOUT_S
-    try:
-        timeout = float(value)
-    except ValueError:
-        return DURABLE_EVENT_TIMEOUT_S
-    return timeout if timeout > 0 else DURABLE_EVENT_TIMEOUT_S
 
 
 def _stdin_deadline(wall_deadline: float) -> float:
@@ -759,6 +744,71 @@ class _Runtime:
             kill_worker_fn=_kill_worker,
             kill_process_groups_fn=_kill_worktree_process_groups,
         )
+
+    def _child_host(self) -> ChildAdmissionHost:
+        return ChildAdmissionHost(
+            session_dir=self._session_dir,
+            store=self._store,
+            conversations=self._conversations,
+            debt_store=self._debt_store,
+            oauth_store=self._oauth_store,
+            provider_environment=self._provider_environment,
+            context_reuse=self._context_reuse,
+            session_tasks=self._session_tasks,
+            pending_children=self._pending_children,
+            child_envelopes=self._child_envelopes,
+            task_epochs=self._task_epochs,
+            child_tasks=self._child_tasks,
+            child_runners=self._child_runners,
+            child_completion=self._child_completion,
+            child_parent=self._child_parent,
+            admitted_children=self._admitted_children,
+            child_result_by_task=self._child_result_by_task,
+            child_result_meta=self._child_result_meta,
+            child_result_by_generation=self._child_result_by_generation,
+            child_result_emitted=self._child_result_emitted,
+            results=self._results,
+            lanes=self._lanes,
+            lane_changed=self._lane_changed,
+            task_group=self._task_group,
+            next_rid=self._next_rid,
+            emit=self.emit,
+            supervise_task=self.supervise_task,
+        )
+
+    def _merge_host(self) -> MergeHost:
+        return MergeHost(
+            session_dir=self._session_dir,
+            store=self._store,
+            results=self._results,
+            handles=self._handles,
+            session_tasks=self._session_tasks,
+            task_envelopes=self._task_envelopes,
+            accepted_integration_heads=self._accepted_integration_heads,
+            merge_conflicts=self._merge_conflicts,
+            resolver_failures=self._resolver_failures,
+            cleanup_attempted=self._cleanup_attempted,
+            merge_lock=self._merge_lock,
+            resolver_child_enabled=self._resolver_child_enabled,
+            resolver_max_attempts=self._resolver_max_attempts,
+            task_group=self._task_group,
+            worktree_host=self._worktree_host(),
+            emit=self.emit,
+            notify_deferred_observers=self._notify_deferred_observers,
+            record_accepted_envelope=self._record_accepted_envelope,
+            git=self._git,
+            git_stdout=self._git_stdout,
+            worker_success_integrity=self._worker_success_integrity,
+            worktree_history_guard=self._worktree_history_guard,
+            snapshot_primary_worktree=self._snapshot_primary_worktree,
+            resync_primary_worktree=self._resync_primary_worktree,
+            prune_worktree=self._prune_worktree,
+            supervise_task=self.supervise_task,
+        )
+
+    def _record_accepted_envelope(self, task_id: str, envelope: dict[str, Any]) -> None:
+        self._last_envelope = envelope
+        self._task_envelopes[task_id] = envelope
 
     async def reclaim_orphaned_worktrees(self, specs: list[dict[str, Any]]) -> None:
         """Reclaim worktrees left by a supervisor that died without cleanup."""
@@ -1349,305 +1399,6 @@ class _Runtime:
             for spec in specs
         ]
 
-    def _strict_envelope(self, spec: dict[str, Any], msg: dict[str, Any]) -> dict[str, Any]:
-        """The strict upward envelope for a worker result (I2.7 key set).
-
-        Exactly the nine ``tasktree.upward_result`` keys — parent_task_id,
-        unified_diff, diff_truncated, summary, metric_score,
-        metric_breakdown, commits, files_changed, status. There is no
-        transcript/scratchpad field to send, so a parent can never receive
-        one. Used both for the parent envelope admitted into a child's
-        context and for a dynamic child's own upward result.
-        """
-        values = bounded_strict_envelope(
-            {
-                "parent_task_id": spec.get("parent_task_id"),
-                "unified_diff": msg.get("diff", ""),
-                "diff_truncated": msg.get("diff_truncated", False),
-                "summary": msg.get("summary", ""),
-                "metric_score": msg.get("metric_score"),
-                "metric_breakdown": msg.get("metric_breakdown", {}),
-                "commits": msg.get("commits", []),
-                "files_changed": msg.get("files_changed", []),
-                "status": msg.get("status", "failed"),
-            }
-        )
-        return {key: values[key] for key in ENVELOPE_KEYS}
-
-    async def _reject_child_proposal(
-        self,
-        *,
-        parent_task_id: str,
-        child_task_id: str,
-        kind: str,
-        request_id: str,
-        reason: str,
-        message: str,
-        proposal: dict[str, Any],
-        rejections: list[tuple[str, str]] | None,
-    ) -> list[str]:
-        if rejections is not None:
-            rejections.append((reason, message))
-        await self.emit(
-            "child_rejected",
-            task_id=parent_task_id,
-            request_id=request_id,
-            parent_task_id=parent_task_id,
-            child_task_id=child_task_id,
-            child_kind=kind,
-            reason=reason,
-            message=message[:512],
-        )
-        await self._record_revision_conversation(
-            outcome="rejected",
-            parent_task_id=parent_task_id,
-            child_task_id=child_task_id,
-            child_kind=kind,
-            request_id=request_id,
-            reason=reason,
-            proposal=proposal,
-        )
-        return []
-
-    def _validate_child_admission(
-        self,
-        parent_spec: dict[str, Any],
-        proposal: dict[str, Any],
-        parent_envelope: dict[str, Any],
-        *,
-        private_integration_base: str | None,
-    ) -> tuple[
-        tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None] | None,
-        tuple[str, str, dict[str, Any]] | None,
-    ]:
-        parent_task_id = parent_spec["task_id"]
-        child_task_id = proposal["child_task_id"]
-        kind = proposal["kind"]
-        original_proposal = proposal
-        try:
-            proposal, budget_decision = _prepare_child_budget(parent_spec, proposal)
-            parse_child_policy(proposal.get("spec", {}))
-        except (ValueError, ChildPolicyError) as exc:
-            return None, (exc.__class__.__name__, str(exc), original_proposal)
-        candidate = {
-            "task_id": child_task_id,
-            "kind": kind,
-            "depends_on": [parent_task_id],
-            "spec": proposal.get("spec", {}),
-        }
-        try:
-            build_tree({"tasks": [*self._session_tasks, candidate]})
-            child_spec = build_child_spec(self._session_dir, parent_spec, proposal, parent_envelope)
-            if private_integration_base is not None:
-                if Path(child_spec["repo"]).resolve() != Path(parent_spec["repo"]).resolve():
-                    raise ValueError("a suspended parent and its child must share one repository")
-                child_spec["base_commit"] = private_integration_base
-                child_spec["_private_parent_integration"] = True
-            reject_duplicate_task_ownership(
-                [*(task["spec"] for task in self._session_tasks), child_spec]
-            )
-        except (TaskTreeError, KeyError, TypeError, ValueError) as exc:
-            return None, (exc.__class__.__name__, str(exc), proposal)
-        if self._task_group is None:
-            return None, ("NoActiveTaskGroup", "no active task group", proposal)
-        return (child_spec, proposal, budget_decision), None
-
-    async def _admit_child(
-        self,
-        parent_spec: dict[str, Any],
-        proposal: dict[str, Any],
-        parent_envelope: dict[str, Any],
-        *,
-        private_integration_base: str | None = None,
-        rejections: list[tuple[str, str]] | None = None,
-    ) -> list[str]:
-        """Validate one child revision, record it durably, then spawn it.
-
-        Returns the admitted child task ids in admission order (one per
-        proposal). A compatible cached-epoch child is pinned to the epoch's
-        (provider, model) and carries the ``context_fork`` descriptor; an
-        incompatible one runs the legacy summary-passing path.
-
-        When ``rejections`` is a list, every rejection appends one bounded
-        ``(reason, message)`` pair so the caller can reflect the batch outcome
-        to the parent; admission verdicts themselves are never changed.
-
-        The revision is validated with ``tasktree.build_tree`` over the
-        accumulated session tasks plus the proposed child. A duplicate,
-        cyclic, multi-parent, over-depth, or over-width revision (or an
-        invalid child spec) is durably rejected with ``child_rejected`` and
-        spawns nothing. A valid revision is appended to the session tree,
-        durably recorded as ``child_admitted`` through the existing
-        EventStore path (redacted), and spawned as a new session task with
-        context limited to its own spec plus the parent's envelope — never
-        sibling context or a parent transcript.
-        """
-        # The worker's run request identifies the whole model turn, so several
-        # delegate calls can legitimately carry the same wire id.  Admission
-        # is the durable identity boundary: allocate one supervisor id for
-        # every proposal that crosses it, including rejected revisions.
-        proposal = {**proposal, "request_id": self._next_rid()}
-        request_id = proposal["request_id"]
-        parent_task_id = parent_spec["task_id"]
-        child_task_id = proposal["child_task_id"]
-        kind = proposal["kind"]
-        original_proposal = proposal
-        validated, rejection = self._validate_child_admission(
-            parent_spec,
-            proposal,
-            parent_envelope,
-            private_integration_base=private_integration_base,
-        )
-        if rejection is not None:
-            reason, message, rejected_proposal = rejection
-            return await self._reject_child_proposal(
-                parent_task_id=parent_task_id,
-                child_task_id=child_task_id,
-                kind=kind,
-                request_id=request_id,
-                reason=reason,
-                message=message,
-                proposal=rejected_proposal,
-                rejections=rejections,
-            )
-        assert validated is not None
-        child_spec, proposal, budget_decision = validated
-
-        # Append synchronously before the first await so concurrent proposals
-        # observe this child and duplicate detection stays exact.  Everything
-        # below has a rollback path until the durable admission event and the
-        # task creation both succeed.
-        self._session_tasks.append(
-            {
-                "task_id": child_task_id,
-                "kind": kind,
-                "depends_on": [parent_task_id],
-                "spec": child_spec,
-            }
-        )
-        try:
-            await self._pin_fork_child(child_spec, parent_task_id, child_task_id, kind)
-            await self._record_revision_conversation(
-                outcome="admitted",
-                parent_task_id=parent_task_id,
-                child_task_id=child_task_id,
-                child_kind=kind,
-                request_id=request_id,
-                proposal=original_proposal,
-            )
-            # This is the durable-before-spawn barrier.  A child is not an
-            # admitted runtime object until this critical event succeeds.
-            admitted_payload: dict[str, Any] = {
-                "task_id": parent_task_id,
-                "request_id": request_id,
-                "parent_task_id": parent_task_id,
-                "child_task_id": child_task_id,
-                "child_kind": kind,
-                "branch": child_spec.get("branch"),
-            }
-            if budget_decision is not None:
-                admitted_payload["budget"] = budget_decision
-            await self.emit("child_admitted", **admitted_payload)
-        except ChildPolicyError as admission_error:
-            self._rollback_child_admission(parent_task_id, child_task_id, child_spec)
-            return await self._reject_child_proposal(
-                parent_task_id=parent_task_id,
-                child_task_id=child_task_id,
-                kind=kind,
-                request_id=request_id,
-                reason=admission_error.__class__.__name__,
-                message=str(admission_error),
-                proposal=proposal,
-                rejections=rejections,
-            )
-        except BaseException as admission_error:
-            self._rollback_child_admission(parent_task_id, child_task_id, child_spec)
-            if rejections is not None:
-                rejections.append(("AdmissionPersistenceFailed", str(admission_error)))
-            try:
-                await self._reject_child_proposal(
-                    parent_task_id=parent_task_id,
-                    child_task_id=child_task_id,
-                    kind=kind,
-                    request_id=request_id,
-                    reason="AdmissionPersistenceFailed",
-                    message=str(admission_error),
-                    proposal=proposal,
-                    rejections=None,
-                )
-            except BaseException:
-                pass
-            raise
-
-        # Register the completion future synchronously immediately before the
-        # create_task call.  The future is the parent-facing terminality
-        # signal; supervise_task resolves it exactly once in its finally.
-        loop = asyncio.get_running_loop()
-        completion = loop.create_future()
-        self._child_tasks.setdefault(parent_task_id, []).append(completion)
-        self._child_completion[child_task_id] = completion
-        self._child_parent[child_task_id] = parent_task_id
-        child_coroutine = self.supervise_task(child_spec)
-        try:
-            self._child_runners[child_task_id] = self._task_group.create_task(child_coroutine)
-        except BaseException as create_error:
-            child_coroutine.close()
-            reason = str(create_error)[:512]
-            if rejections is not None:
-                rejections.append(("ChildSpawnFailed", str(create_error)))
-            try:
-                # Admission is already durable. Close it with a durability-critical
-                # child terminal event before removing in-memory state so replay
-                # never leaves a failed spawn looking queued.
-                await self.emit(
-                    "child_failed",
-                    task_id=child_task_id,
-                    request_id=request_id,
-                    parent_task_id=parent_task_id,
-                    child_task_id=child_task_id,
-                    child_kind=kind,
-                    reason="ChildSpawnFailed",
-                    message=reason,
-                )
-                await self._record_revision_conversation(
-                    outcome="failed",
-                    parent_task_id=parent_task_id,
-                    child_task_id=child_task_id,
-                    child_kind=kind,
-                    request_id=request_id,
-                    reason="ChildSpawnFailed",
-                    proposal=proposal,
-                )
-            finally:
-                self._rollback_child_admission(parent_task_id, child_task_id, child_spec)
-            return []
-        self._admitted_children.setdefault(parent_task_id, []).append(child_task_id)
-        return [child_task_id]
-
-    def _rollback_child_admission(
-        self, parent_task_id: str, child_task_id: str, child_spec: dict[str, Any]
-    ) -> None:
-        """Remove every in-memory child admission artifact before spawn."""
-        self._session_tasks[:] = [
-            task for task in self._session_tasks if task.get("spec") is not child_spec
-        ]
-        admitted = self._admitted_children.get(parent_task_id)
-        if admitted is not None:
-            self._admitted_children[parent_task_id] = [
-                task_id for task_id in admitted if task_id != child_task_id
-            ]
-        completion = self._child_completion.pop(child_task_id, None)
-        self._child_parent.pop(child_task_id, None)
-        if completion is not None and not completion.done():
-            completion.cancel()
-        futures = self._child_tasks.get(parent_task_id)
-        if futures is not None and completion is not None:
-            self._child_tasks[parent_task_id] = [
-                future for future in futures if future is not completion
-            ]
-        release_lane(self._lanes, child_spec)
-        self._lane_changed.set()
-
     def _child_results_for_resume(
         self,
         parent_task_id: str,
@@ -1657,821 +1408,21 @@ class _Runtime:
         epoch: Any,
         rejection_feedback: str | None = None,
     ) -> dict[str, Any]:
-        """One bounded resume payload: every admitted child's strict envelope.
-
-        Children are ordered by admission (deterministic); ``child_ids``
-        carries those admitted identities parallel to ``child_results`` (same
-        order, same truncation) so the worker attributes each envelope by
-        admission, never by proposal order. ``child_usage`` carries recorded
-        reducer snapshots in that same order, not envelope accounting claims.
-        A child with no
-        terminal envelope yet synthesizes a bounded failure envelope so the
-        resume never blocks on a missing result. Every envelope is normalized
-        to the strict parent-envelope caps (the worker re-validates each
-        child result as a strict envelope), and the list is capped at
-        ``MAX_ENVELOPE_ITEMS`` with ``child_results_truncated`` set when
-        dropped. ``rejection_feedback`` carries the one bounded per-batch
-        correction for a fully-rejected delegate batch (None otherwise).
-        """
-        # Replay the existing durable owner; worker result usage is not the
-        # accounting source and may omit summary or failed attempts.
-        recorded = BranchState(identity=Identity(branch_id=parent_task_id))
-        admitted_ids = set(child_ids)
-        if self._store is not None and admitted_ids:
-            for event in self._store.events_after(0):
-                if (
-                    event.get("kind") == "child_admitted" and event.get("task_id") == parent_task_id
-                ) or (event.get("kind") == "usage_event" and event.get("task_id") in admitted_ids):
-                    recorded = reduce(recorded, event)
-        usage_by_child = {child.branch_id: child.usage for child in recorded.children}
-        child_results: list[dict[str, Any]] = []
-        child_usage: list[dict[str, Any] | None] = []
-        emitted_child_ids: list[str] = []
-        truncated = False
-        workspace_changed = False
-        for child_id in child_ids:
-            child_spec = self._session_spec(child_id)
-            result = self._results.get(child_id)
-            if (
-                child_spec is not None
-                and child_spec.get("_private_parent_integration") is True
-                and result is not None
-                and result.status == "succeeded"
-                and result.merge_sha is not None
-            ):
-                workspace_changed = True
-            envelope = self._child_result_by_task.get(child_id)
-            if envelope is None:
-                result = self._results.get(child_id)
-                summary = result.reason if result is not None else "child result missing"
-                envelope = {
-                    "parent_task_id": parent_task_id,
-                    "unified_diff": "",
-                    "diff_truncated": False,
-                    "summary": cap_utf8(cast(str, summary), MAX_ENVELOPE_FIELD_CHARS),
-                    "metric_score": None,
-                    "metric_breakdown": {},
-                    "commits": [],
-                    "files_changed": [],
-                    "status": (
-                        "cancelled"
-                        if result is not None and result.reason == "cancelled"
-                        else "failed"
-                    ),
-                }
-            if len(child_results) >= MAX_ENVELOPE_ITEMS:
-                truncated = True
-                continue
-            child_results.append(bounded_resume_envelope(envelope))
-            emitted_child_ids.append(child_id)
-            usage = usage_by_child.get(child_id)
-            snapshot = usage.to_dict() if usage is not None and usage.calls else None
-            if snapshot is not None and len(json.dumps(snapshot).encode("utf-8")) > 2048:
-                raise ValueError("recorded child usage exceeds resume byte cap")
-            child_usage.append(snapshot)
-        return {
-            "checkpoint_ref": checkpoint_ref,
-            "epoch": epoch,
-            "child_ids": emitted_child_ids,
-            "child_usage": child_usage,
-            "child_results": child_results,
-            "child_results_truncated": truncated,
-            "workspace_changed": workspace_changed,
-            "rejection_feedback": rejection_feedback,
-        }
-
-    async def _await_suspend_children(self, parent_task_id: str, remaining: float) -> None:
-        """Wait within the parent budget; its terminal path owns cancellation."""
-        pending = [
-            future
-            for future in self._child_tasks.get(parent_task_id, ())
-            if future is not None and not future.done()
-        ]
-        if pending:
-            await asyncio.wait(pending, timeout=max(0.0, remaining))
-
-    async def _cancel_running_children(self, parent_task_id: str) -> None:
-        children = [
-            task
-            for task_id, task in self._child_runners.items()
-            if self._child_parent.get(task_id) == parent_task_id and not task.done()
-        ]
-        for task in children:
-            task.cancel()
-        if children:
-            await asyncio.gather(*children, return_exceptions=True)
-
-    def _validate_semantic_checkpoint(self, parent_task_id: str, checkpoint_ref: Any) -> str:
-        if not isinstance(checkpoint_ref, str) or not checkpoint_ref:
-            raise ChildPolicyError(
-                "child context_mode=semantic requires a persisted summary-only "
-                "parent checkpoint: parent checkpoint reference is missing"
-            )
-        try:
-            checkpoint_data = load_epoch_checkpoint_data(
-                self._session_dir, parent_task_id, checkpoint_ref
-            )
-            checkpoint = validate_epoch_checkpoint_data(
-                checkpoint_data,
-                checkpoint_ref,
-                expected_task_id=parent_task_id,
-            )
-            semantic_summary_messages(checkpoint.full_messages)
-        except (OSError, TypeError, ValueError) as exc:
-            detail = str(exc) or exc.__class__.__name__
-            raise ChildPolicyError(
-                "child context_mode=semantic requires a persisted summary-only "
-                f"parent checkpoint: {detail}"
-            ) from exc
-        return checkpoint_ref
-
-    def _apply_child_placement(
-        self,
-        child_spec: dict[str, Any],
-        placement: str,
-        parent_provider: Any,
-        cache_key: Any,
-        *,
-        inherit_provider: bool,
-    ) -> None:
-        if placement == "spread":
-            self._apply_spread(child_spec, parent_provider)
-        elif inherit_provider:
-            self._pin_parent_provider(child_spec, parent_provider, cache_key)
-
-    async def _pin_declared_child(
-        self,
-        child_spec: dict[str, Any],
-        parent_task_id: str,
-        child_task_id: str,
-        kind: str | None,
-        declared: tuple[str, str],
-        epoch: dict[str, Any] | None,
-        cache_key: Any,
-    ) -> None:
-        context_mode, placement = declared
-        parent_provider = cache_key.get("provider") if isinstance(cache_key, dict) else None
-        if context_mode == "trunk":
-            if not self._pin_exact_fork(child_spec, epoch, parent_task_id, child_task_id, kind):
-                raise ChildPolicyError(
-                    "child context_mode=trunk requires an exact compatible "
-                    "parent checkpoint (unredacted required); use semantic or fresh instead "
-                    "(semantic needs a persisted summary-only checkpoint; fresh needs none)"
-                )
-            compatible, semantic_reuse, inherit_provider = True, False, False
-        elif context_mode == "semantic":
-            checkpoint_ref = epoch.get("checkpoint_ref") if isinstance(epoch, dict) else None
-            child_spec["summary_trunk_ref"] = self._validate_semantic_checkpoint(
-                parent_task_id, checkpoint_ref
-            )
-            compatible, semantic_reuse, inherit_provider = False, True, True
-        else:
-            # context_mode == "fresh": remove all parent context.
-            child_spec.pop("summary_trunk_ref", None)
-            child_spec.pop("context_fork", None)
-            child_spec.pop("parent_envelope", None)
-            compatible, semantic_reuse, inherit_provider = False, False, True
-        child_spec["_required_context_mode"] = context_mode
-        self._apply_child_placement(
-            child_spec,
-            placement,
-            parent_provider,
-            cache_key,
-            inherit_provider=inherit_provider,
-        )
-        await self._emit_child_fork_event(
+        """One bounded resume payload: every admitted child's strict envelope."""
+        return child_results_for_resume(
+            self._child_host(),
             parent_task_id,
-            child_task_id,
-            kind,
-            epoch,
-            compatible=compatible,
-            semantic_reuse=semantic_reuse,
-            context_mode=context_mode,
-            placement=placement,
-            spread_from_provider=(parent_provider if placement == "spread" else None),
+            child_ids,
+            checkpoint_ref=checkpoint_ref,
+            epoch=epoch,
+            rejection_feedback=rejection_feedback,
         )
-
-    async def _pin_fork_child(
-        self,
-        child_spec: dict[str, Any],
-        parent_task_id: str,
-        child_task_id: str,
-        kind: str | None,
-    ) -> None:
-        """Resolve one child's context representation and placement.
-
-        When the child declares ``context_mode``/``placement``, that policy is
-        authoritative (owner spec): trunk requires an exact compatible parent
-        checkpoint and is REJECTED (raised) when impossible; semantic imports
-        only the immutable summary trunk; fresh removes all parent context.
-        ``placement=spread`` prefers another feasible provider lane and falls
-        back to the full feasible set; ``inherit`` keeps the parent
-        provider/model. An undeclared child keeps the automatic
-        compatibility resolution (exact fork when legal, otherwise semantic).
-        """
-        declared = declared_child_policy(child_spec)
-        if not self._context_reuse:
-            if declared is not None and declared[0] in {"trunk", "semantic"}:
-                raise ChildPolicyError(
-                    f"child context_mode={declared[0]} requires context reuse to be enabled"
-                )
-            if declared is not None:
-                if declared[0] == "fresh":
-                    child_spec.pop("summary_trunk_ref", None)
-                    child_spec.pop("context_fork", None)
-                    child_spec.pop("parent_envelope", None)
-                child_spec["_required_context_mode"] = declared[0]
-            return
-        epoch = self._task_epochs.get(parent_task_id)
-        cache_key = epoch.get("cache_key") if isinstance(epoch, dict) else None
-        if declared is not None:
-            await self._pin_declared_child(
-                child_spec, parent_task_id, child_task_id, kind, declared, epoch, cache_key
-            )
-            return
-
-        # Undeclared: automatic compatibility resolution (legacy path).
-        if not isinstance(epoch, dict):
-            return
-        authorized = frozenset(child_spec.get("authorized_providers") or ())
-        compatible, reason = fork_cache_compatible_supervisor(child_spec, epoch, authorized)
-        semantic_reuse = (
-            not compatible
-            and isinstance(cache_key, dict)
-            and type(cache_key.get("redacted")) is bool
-            and isinstance(epoch.get("checkpoint_ref"), str)
-            and bool(epoch.get("checkpoint_ref"))
-        )
-        fork_payload: dict[str, Any] = {
-            "parent_task_id": parent_task_id,
-            "child_task_id": child_task_id,
-            "child_kind": kind,
-            "epoch": epoch.get("epoch"),
-            "compatible": compatible,
-            "semantic_reuse": semantic_reuse,
-        }
-        if reason is not None:
-            fork_payload["reason"] = reason
-        await self.emit(
-            "context_fork",
-            task_id=parent_task_id,
-            **fork_payload,
-        )
-        if semantic_reuse:
-            # Cold semantic children choose an independent provider lane. Only
-            # exact cache-compatible forks inherit the parent provider/model.
-            child_spec.pop("assigned_provider", None)
-            fanout = child_spec.get("fanout_config")
-            if isinstance(fanout, dict):
-                fanout.pop("provider", None)
-                fanout.pop("assigned_provider", None)
-            child_spec["summary_trunk_ref"] = epoch["checkpoint_ref"]
-            return
-        if not compatible or not isinstance(cache_key, dict):
-            await self.emit(
-                "context_fork_skipped",
-                task_id=parent_task_id,
-                parent_task_id=parent_task_id,
-                child_task_id=child_task_id,
-                epoch=epoch.get("epoch"),
-                reason=reason or "incompatible epoch",
-            )
-            return
-        self._apply_exact_fork(child_spec, epoch, parent_task_id, child_task_id, kind, cache_key)
-
-    def _pin_exact_fork(
-        self,
-        child_spec: dict[str, Any],
-        epoch: dict[str, Any] | None,
-        parent_task_id: str,
-        child_task_id: str,
-        kind: str | None,
-    ) -> bool:
-        """Pin an exact cache-compatible fork; return False when impossible."""
-        if not isinstance(epoch, dict):
-            return False
-        cache_key = epoch.get("cache_key")
-        if not isinstance(cache_key, dict):
-            return False
-        authorized = frozenset(child_spec.get("authorized_providers") or ())
-        compatible, _reason = fork_cache_compatible_supervisor(child_spec, epoch, authorized)
-        if not compatible:
-            return False
-        self._apply_exact_fork(child_spec, epoch, parent_task_id, child_task_id, kind, cache_key)
-        return True
-
-    def _apply_exact_fork(
-        self,
-        child_spec: dict[str, Any],
-        epoch: dict[str, Any],
-        parent_task_id: str,
-        child_task_id: str,
-        kind: str | None,
-        cache_key: dict[str, Any],
-    ) -> None:
-        """Pin the child to the epoch's provider/model with a context fork."""
-        provider = cache_key.get("provider")
-        if not isinstance(provider, str):
-            return
-        boundary = cache_key.get("provider_boundary")
-        if not isinstance(boundary, dict):
-            return
-        descriptor = {
-            "checkpoint_ref": epoch["checkpoint_ref"],
-            "provider": provider,
-            "model": cache_key["model"],
-            "cache_identity": cache_key["cache_identity"],
-            "system_sha256": cache_key["system_sha256"],
-            "tools_sha256": cache_key["tools_sha256"],
-            "prefix_sha256": cache_key["prefix_sha256"],
-            "suffix_sha256": cache_key["suffix_sha256"],
-            "full_sha256": cache_key["full_sha256"],
-            "prefix_bytes": cache_key["prefix_bytes"],
-            "provider_boundary": boundary,
-        }
-        fanout = child_spec.get("fanout_config")
-        if not isinstance(fanout, dict):
-            fanout = child_spec["fanout_config"] = {}
-        fanout["model"] = descriptor["model"]
-        child_spec["assigned_provider"] = provider
-        child_spec["context_fork"] = descriptor
-        # The exact-fork provider pin is supervisor-owned. Admission must
-        # still pass through the provider lane; pinning context compatibility
-        # is not permission to exceed concurrent or request-slot capacity.
-        child_spec["_supervisor_pinned_lane"] = True
-
-    def _pin_parent_provider(
-        self,
-        child_spec: dict[str, Any],
-        parent_provider: Any,
-        cache_key: dict[str, Any] | None,
-    ) -> None:
-        """Pin the parent provider/model (semantic/fresh + inherit)."""
-        if not isinstance(parent_provider, str) or not isinstance(cache_key, dict):
-            return
-        model = cache_key.get("model")
-        if not isinstance(model, str):
-            return
-        child_spec["assigned_provider"] = parent_provider
-        child_spec["_supervisor_pinned_lane"] = True
-        fanout = child_spec.get("fanout_config")
-        if not isinstance(fanout, dict):
-            fanout = child_spec["fanout_config"] = {}
-        fanout["model"] = model
 
     def _apply_spread(self, child_spec: dict[str, Any], parent_provider: Any) -> None:
         """Prefer another feasible provider; parent remains the fallback."""
-        if child_spec.get("_provider_pinned"):
-            return
-        child_spec.pop("assigned_provider", None)
-        fanout = child_spec.get("fanout_config")
-        if isinstance(fanout, dict):
-            fanout.pop("provider", None)
-            fanout.pop("assigned_provider", None)
-        if isinstance(parent_provider, str):
-            child_spec["spread_from_provider"] = parent_provider
-
-    async def _emit_child_fork_event(
-        self,
-        parent_task_id: str,
-        child_task_id: str,
-        kind: str | None,
-        epoch: dict[str, Any] | None,
-        *,
-        compatible: bool,
-        semantic_reuse: bool,
-        context_mode: str,
-        placement: str,
-        spread_from_provider: str | None,
-        resolved_context_mode: str | None = None,
-        reason: str | None = None,
-    ) -> None:
-        """Emit one context_fork event with requested and resolved policy."""
-        payload: dict[str, Any] = {
-            "task_id": parent_task_id,
-            "parent_task_id": parent_task_id,
-            "child_task_id": child_task_id,
-            "child_kind": kind,
-            "epoch": epoch.get("epoch") if isinstance(epoch, dict) else None,
-            "compatible": compatible,
-            "semantic_reuse": semantic_reuse,
-            "context_mode": context_mode,
-            "placement": placement,
-            "resolved_context_mode": resolved_context_mode or context_mode,
-            "resolved_placement": placement,
-            "spread_from_provider": spread_from_provider,
-        }
-        if reason is not None:
-            payload["reason"] = reason
-        await self.emit(
-            "context_fork",
-            **payload,
-        )
-
-    async def _record_revision_conversation(
-        self,
-        *,
-        outcome: str,
-        parent_task_id: str,
-        child_task_id: str,
-        child_kind: str | None,
-        request_id: str | None,
-        reason: str | None = None,
-        proposal: dict[str, Any],
-    ) -> None:
-        """Durably append one conversation row per admitted/rejected revision.
-
-        One ``kind="system"`` row per revision, keyed by ``node_id`` = child
-        task id; the parent task is recorded in ``meta`` (the schema's
-        ``parent_id`` column is a row id, not a task id). A
-        store failure raises — the boundary never silently succeeds.
-        """
-        if self._conversations is None:
-            return
-        record: dict[str, Any] = {
-            "outcome": outcome,
-            "parent_task_id": parent_task_id,
-            "child_task_id": child_task_id,
-            "child_kind": child_kind,
-            "request_id": request_id,
-        }
-        if reason is not None:
-            record["reason"] = reason
-        record["proposal"] = dict(proposal)
-        try:
-            await asyncio.to_thread(
-                self._conversations.append,
-                child_task_id,
-                "system",
-                json.dumps(record, sort_keys=True, default=str),
-                kind="system",
-                meta={"parent_task_id": parent_task_id},
-            )
-        except (ConversationStoreError, RuntimeError) as exc:
-            raise ConversationAppendError("conversation store append failed") from exc
-
-    def _take_generation_proposals(
-        self, task_id: str, generation: int
-    ) -> tuple[dict[str, Any], ...]:
-        """Detach only one generation's buffered child proposals."""
-        entries = self._pending_children.pop(task_id, [])
-        selected: list[dict[str, Any]] = []
-        remaining: list[tuple[int, dict[str, Any]]] = []
-        for entry_generation, proposal in entries:
-            if entry_generation == generation:
-                selected.append(proposal)
-            else:
-                remaining.append((entry_generation, proposal))
-        if remaining:
-            self._pending_children[task_id] = remaining
-        return tuple(selected)
-
-    async def _reject_child_proposals(
-        self,
-        parent_task_id: str,
-        proposals: Sequence[dict[str, Any]],
-        *,
-        reason: str,
-        message: str,
-    ) -> None:
-        """Durably reject proposals that cannot cross a terminal boundary."""
-        for proposal in proposals:
-            proposal = {**proposal, "request_id": self._next_rid()}
-            child_task_id = wire_str(proposal.get("child_task_id"))
-            child_kind = wire_str(proposal.get("kind"))
-            await self.emit(
-                "child_rejected",
-                task_id=parent_task_id,
-                request_id=wire_str(proposal.get("request_id")),
-                parent_task_id=parent_task_id,
-                child_task_id=child_task_id,
-                child_kind=child_kind,
-                reason=reason,
-                message=message,
-            )
-            if child_task_id is not None:
-                await self._record_revision_conversation(
-                    outcome="rejected",
-                    parent_task_id=parent_task_id,
-                    child_task_id=child_task_id,
-                    child_kind=child_kind,
-                    request_id=wire_str(proposal.get("request_id")),
-                    reason=reason,
-                    proposal=proposal,
-                )
-
-    async def _admit_generation_children(
-        self,
-        parent_spec: dict[str, Any],
-        parent_envelope: dict[str, Any],
-        proposals: Sequence[dict[str, Any]],
-        *,
-        private_integration_base: str | None = None,
-    ) -> tuple[list[str], list[tuple[str, str]]]:
-        """Admit proposals after the permitted parent lifecycle verdict.
-
-        Returns the admitted child ids plus the batch's bounded rejection
-        ``(reason, message)`` pairs (feedback only; verdicts are unchanged).
-        """
-        admitted: list[str] = []
-        rejections: list[tuple[str, str]] = []
-        for proposal in proposals:
-            admitted.extend(
-                await self._admit_child(
-                    parent_spec,
-                    proposal,
-                    parent_envelope,
-                    private_integration_base=private_integration_base,
-                    rejections=rejections,
-                )
-            )
-        return admitted, rejections
+        apply_spread(child_spec, parent_provider)
 
     # -- per-task supervision ------------------------------------------------
-
-    async def _emit_provider_infeasible(self, spec: Mapping[str, Any]) -> None:
-        """Persist each credential-infeasible provider once for this task."""
-        records = spec.get("_provider_infeasible", ())
-        if not isinstance(records, list | tuple):
-            return
-        if isinstance(spec, dict):
-            spec.pop("_provider_infeasible", None)
-        for record in records:
-            if not isinstance(record, tuple) or len(record) != 2:
-                continue
-            provider, reason = record
-            if isinstance(provider, str) and isinstance(reason, str):
-                await self.emit(
-                    "provider_infeasible",
-                    task_id=spec.get("task_id"),
-                    provider=provider,
-                    reason=reason,
-                )
-
-    def _reserve_assigned_lane(self, spec: dict[str, Any]) -> None:
-        """Reserve the task's already-selected provider lane or raise temporary capacity."""
-        if spec.get("_lane_reserved"):
-            return
-        provider_name = spec.get("assigned_provider")
-        if not isinstance(provider_name, str) or not provider_name:
-            raise ValueError("assigned provider lane reservation requires a provider")
-        lane = self._lanes.get(provider_name)
-        if lane is None:
-            providers = load_providers(provider_config_path(os.environ, spec))
-            configured = next(
-                (provider for provider in providers if provider.name == provider_name),
-                None,
-            )
-            if configured is None:
-                # Custom/external workers can carry provider identities that
-                # are intentionally outside Cambium's configured lane set.
-                # There is no supervisor-owned capacity contract to enforce
-                # for those identities, so preserve that compatibility path
-                # instead of inventing a lane from incomplete information.
-                spec.pop("_supervisor_pinned_lane", None)
-                return
-            ensure_lanes(self._lanes, [configured])
-            lane = self._lanes[provider_name]
-        retry_after_count = 0
-        if self._debt_store is not None:
-            current = self._debt_store.as_mapping().get(provider_name)
-            if current is not None:
-                retry_after_count = current.retry_after_count
-        if lane.reserve(retry_after_count):
-            spec["_lane_reserved"] = True
-            return
-        retry_at: float | None = None
-        lane.has_request_slot(retry_after_count)
-        if (
-            lane.request_slots is not None
-            and lane.requests_per_minute is not None
-            and lane.requests_per_minute > 0
-            and lane.request_slots < 1.0
-        ):
-            retry_at = time.time() + (1.0 - lane.request_slots) * 60.0 / lane.requests_per_minute
-        raise LaneCapacityExhausted(
-            f"waiting for assigned provider lane {provider_name!r}",
-            retry_at=retry_at,
-        )
-
-    async def _await_reacquire_lane(self, spec: dict[str, Any], deadline: float) -> None:
-        """Reacquire a lane released by a suspended parent without exceeding capacity."""
-        while True:
-            self._lane_changed.clear()
-            try:
-                self._reserve_assigned_lane(spec)
-                return
-            except LaneCapacityExhausted as exc:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("provider capacity wait exceeded task wall budget") from exc
-                delay = remaining
-                if exc.retry_at is not None:
-                    delay = min(delay, max(0.001, exc.retry_at - time.time()))
-                try:
-                    await asyncio.wait_for(self._lane_changed.wait(), timeout=delay)
-                except TimeoutError:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(
-                            "provider capacity wait exceeded task wall budget"
-                        ) from exc
-
-    def _resolve_assignment(self, spec: dict[str, Any]) -> None:
-        """Admission-time (provider, model) selection for un-pinned tasks.
-
-        Mutates ``spec`` when it declares ``model_candidates`` and its
-        fanout_config has no pinned model (solution C), and books the chosen
-        provider's lane +1 in_flight (H1). Supervisor-owned exact/inherit pins
-        reserve their already-selected provider through the same lane before
-        worker admission. Tasks pre-assigned by ``preassign_lanes`` already
-        hold their lane reservation.
-        """
-        if spec.get("_supervisor_pinned_lane"):
-            self._reserve_assigned_lane(spec)
-            return
-        if self._debt_store is None:
-            return
-        if resolve_model_candidates(
-            spec,
-            self._debt_store.as_mapping(),
-            self._lanes,
-            provider_environment=self._provider_environment,
-            oauth_store=self._oauth_store,
-        ):
-            self._lanes[spec["assigned_provider"]].in_flight += 1
-            spec["_lane_reserved"] = True
-
-    async def _await_assignment(self, spec: dict[str, Any], deadline: float) -> None:
-        """Queue on actual capacity; wake on release, usage, or a known reset."""
-        queued = False
-        while True:
-            self._lane_changed.clear()
-            try:
-                self._resolve_assignment(spec)
-                return
-            except LaneCapacityExhausted as exc:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("provider capacity wait exceeded task wall budget") from exc
-                if not queued:
-                    await self.emit("task_queued", task_id=spec["task_id"], reason=str(exc))
-                    queued = True
-                delay = remaining
-                if exc.retry_at is not None:
-                    delay = min(delay, max(0.001, exc.retry_at - time.time()))
-                try:
-                    await asyncio.wait_for(self._lane_changed.wait(), timeout=delay)
-                except TimeoutError:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(
-                            "provider capacity wait exceeded task wall budget"
-                        ) from exc
-
-    async def _record_context_checkpoint_conversation(
-        self, task_id: str, checkpoint_ref: str, epoch: int
-    ) -> None:
-        """Append one redacted raw row for every message in an epoch checkpoint."""
-        if self._conversations is None:
-            return
-        try:
-            checkpoint = await asyncio.to_thread(
-                load_epoch_checkpoint_messages,
-                self._session_dir,
-                task_id,
-                checkpoint_ref,
-            )
-        except (OSError, ValueError) as exc:
-            raise ConversationAppendError("conversation checkpoint load failed") from exc
-
-        meta = {"checkpoint_ref": checkpoint_ref, "epoch": epoch}
-        for message in (
-            *checkpoint["provider_messages"],
-            *checkpoint["continuation_suffix"],
-        ):
-            try:
-                await asyncio.to_thread(
-                    self._conversations.append,
-                    task_id,
-                    message["role"],
-                    message["content"],
-                    kind="turn",
-                    meta=meta,
-                )
-            except (ConversationStoreError, RuntimeError) as exc:
-                raise ConversationAppendError("conversation store append failed") from exc
-
-    def _capture_child_result(
-        self,
-        spec: dict[str, Any],
-        msg: Mapping[str, Any],
-        *,
-        request_id: str | None = None,
-        generation: int | None = None,
-    ) -> None:
-        """Capture the latest terminal-generation envelope for one child.
-
-        A worker may emit a correlated envelope and then crash, causing a
-        restart. The envelope is provisional until the supervisor accepts that
-        generation's integrity/merge verdict, so never use a first-envelope
-        rule here. Keep the generation-indexed record as an audit/debug seam
-        and expose only the greatest terminal generation to the parent.
-        """
-        task_id = spec["task_id"]
-        parent_task_id = self._child_parent.get(task_id)
-        if parent_task_id is None:
-            return
-        terminal_generation = generation if isinstance(generation, int) else 0
-        envelope = self._strict_envelope(spec, dict(msg))
-        by_generation = self._child_result_by_generation.setdefault(task_id, {})
-        by_generation[terminal_generation] = (envelope, (request_id, generation))
-        latest_generation = max(by_generation)
-        latest_envelope, latest_meta = by_generation[latest_generation]
-        previous = self._child_result_by_task.get(task_id)
-        self._child_result_by_task[task_id] = latest_envelope
-        self._child_result_meta[task_id] = latest_meta
-        siblings = self._child_envelopes.setdefault(parent_task_id, [])
-        if previous is not None:
-            siblings[:] = [item for item in siblings if item is not previous]
-        if latest_envelope not in siblings:
-            siblings.append(latest_envelope)
-
-    def _synthetic_child_result(
-        self, spec: dict[str, Any], *, cancelled: bool = False
-    ) -> dict[str, Any]:
-        """Build a bounded terminal envelope when a child has no wire result."""
-        task_id = spec["task_id"]
-        parent_task_id = self._child_parent.get(task_id, spec.get("parent_task_id"))
-        result = self._results.get(task_id)
-        if cancelled:
-            status = "cancelled"
-            reason = "child cancelled"
-        elif result is None:
-            status = "failed"
-            reason = "child supervision ended without a result"
-        else:
-            status = "failed" if result.status != "succeeded" else "succeeded"
-            reason = result.reason or "child failed"
-        return bounded_strict_envelope(
-            {
-                "parent_task_id": parent_task_id,
-                "unified_diff": "",
-                "diff_truncated": False,
-                "summary": reason,
-                "metric_score": None,
-                "metric_breakdown": {},
-                "commits": [],
-                "files_changed": [],
-                "status": status,
-            }
-        )
-
-    async def _publish_child_result(self, task_id: str, envelope: dict[str, Any]) -> None:
-        """Publish one correlated child result event, first result wins."""
-        if task_id in self._child_result_emitted:
-            return
-        parent_task_id = self._child_parent.get(task_id)
-        if parent_task_id is None:
-            return
-        self._child_result_emitted.add(task_id)
-        request_id, generation = self._child_result_meta.get(task_id, (None, None))
-        await self.emit(
-            "child_result",
-            task_id=task_id,
-            request_id=request_id,
-            generation=generation,
-            **bounded_resume_envelope(envelope),
-        )
-
-    async def _complete_child(self, spec: dict[str, Any], *, cancelled: bool) -> None:
-        """Resolve an admitted child's completion future exactly once."""
-        task_id = spec["task_id"]
-        if task_id not in self._child_parent:
-            return
-        result = self._results.get(task_id)
-        envelope = self._child_result_by_task.get(task_id)
-        # A worker can report success and then fail supervisor-owned integrity
-        # or merge checks.  The upward result follows the final supervisor
-        # verdict, not the provisional wire status.
-        if envelope is None or (
-            result is not None
-            and result.status != "succeeded"
-            and envelope.get("status") == "succeeded"
-        ):
-            previous = envelope
-            envelope = self._synthetic_child_result(spec, cancelled=cancelled)
-            self._child_result_by_task[task_id] = envelope
-            parent_task_id = self._child_parent[task_id]
-            self._child_envelopes[parent_task_id] = [
-                item
-                for item in self._child_envelopes.get(parent_task_id, ())
-                if item is not previous
-            ]
-            self._child_envelopes[parent_task_id].append(envelope)
-            self._child_result_meta.setdefault(task_id, (None, None))
-        await self._publish_child_result(task_id, envelope)
-        future = self._child_completion.get(task_id)
-        if future is not None and not future.done():
-            future.set_result(envelope)
 
     async def supervise_task(self, spec: dict[str, Any]) -> None:
         task_id = spec["task_id"]
@@ -2483,21 +1434,21 @@ class _Runtime:
                 await self._supervise(spec)
             except NoCredentialFeasibleProvidersError:
                 reason = "no credential-feasible providers"
-                await self._emit_provider_infeasible(spec)
+                await emit_provider_infeasible(self._child_host(), spec)
                 await self.emit("worker_failed", task_id=task_id, reason=reason)
                 self._results[task_id] = TaskResult(
                     task_id=task_id, status="failed", exit_code=1, reason=reason
                 )
             except InvalidBaseCommitError:
                 reason = "invalid_base_commit"
-                await self._emit_provider_infeasible(spec)
+                await emit_provider_infeasible(self._child_host(), spec)
                 await self.emit("worker_failed", task_id=task_id, reason=reason)
                 self._results[task_id] = TaskResult(
                     task_id=task_id, status="failed", exit_code=1, reason=reason
                 )
             except WorktreeRecoveryError:
                 reason = "worktree_recovery_failed"
-                await self._emit_provider_infeasible(spec)
+                await emit_provider_infeasible(self._child_host(), spec)
                 await self.emit("worker_failed", task_id=task_id, reason=reason)
                 self._results[task_id] = TaskResult(
                     task_id=task_id, status="failed", exit_code=1, reason=reason
@@ -2521,7 +1472,7 @@ class _Runtime:
                 # coroutine and have TaskGroup cancel unrelated siblings.
                 detail = str(exc).strip().replace("\n", " ")[:512]
                 reason = f"{exc.__class__.__name__}: {detail}" if detail else exc.__class__.__name__
-                await self._emit_provider_infeasible(spec)
+                await emit_provider_infeasible(self._child_host(), spec)
                 await self.emit("worker_failed", task_id=task_id, reason=reason, internal=True)
                 self._results[task_id] = TaskResult(
                     task_id=task_id, status="failed", exit_code=1, reason=reason
@@ -2548,7 +1499,7 @@ class _Runtime:
                 self._lane_changed.set()
                 result = self._results.get(task_id)
                 if cancelled or (result is not None and result.status != "succeeded"):
-                    await self._cancel_running_children(task_id)
+                    await cancel_running_children(self._child_host(), task_id)
                 self._child_runners.pop(task_id, None)
                 retain_resolver_worktree = spec.get("_retain_worktree") is True
                 if result is not None and not retain_resolver_worktree:
@@ -2590,7 +1541,8 @@ class _Runtime:
                 pending = self._pending_children.pop(task_id, [])
                 pending_proposals = tuple(proposal for _generation, proposal in pending)
                 if pending_proposals:
-                    await self._reject_child_proposals(
+                    await reject_child_proposals(
+                        self._child_host(),
                         task_id,
                         pending_proposals,
                         reason="ParentTerminatedWithoutResult",
@@ -2613,7 +1565,7 @@ class _Runtime:
                 # This is deliberately the last lifecycle step: parent
                 # suspension can proceed only after the final result (or a
                 # synthesized failure/cancellation envelope) is published.
-                await self._complete_child(spec, cancelled=cancelled)
+                await complete_child(self._child_host(), spec, cancelled=cancelled)
 
     async def _resolve_task_base_commit(self, spec: dict[str, Any], repo: Path) -> None:
         task_id = spec["task_id"]
@@ -2996,7 +1948,8 @@ class _Runtime:
                 summary=worker_summary,
             )
             return
-        await self._reject_child_proposals(
+        await reject_child_proposals(
+            self._child_host(),
             task_id,
             outcome.proposals,
             reason=f"{suspension_reason.title()}Suspended",
@@ -3083,13 +2036,14 @@ class _Runtime:
         # integrate privately; only the resumed and verified parent may publish
         # to main.
         task_id = spec["task_id"]
-        snapshot_head, snapshot_error = await self._accept_parent_suspension_snapshot(
-            spec, worktree, generation
+        snapshot_head, snapshot_error = await accept_parent_suspension_snapshot(
+            self._merge_host(), spec, worktree, generation
         )
         if snapshot_error is not None or snapshot_head is None:
             reason = snapshot_error or "parent_snapshot_failed"
             await self.emit("worker_failed", task_id=task_id, generation=generation, reason=reason)
-            await self._reject_child_proposals(
+            await reject_child_proposals(
+                self._child_host(),
                 task_id,
                 outcome.proposals,
                 reason="ParentSnapshotFailed",
@@ -3109,7 +2063,8 @@ class _Runtime:
         )
         release_lane(self._lanes, spec)
         self._lane_changed.set()
-        child_ids, batch_rejections = await self._admit_generation_children(
+        child_ids, batch_rejections = await admit_generation_children(
+            self._child_host(),
             spec,
             parent_envelope,
             outcome.proposals,
@@ -3124,7 +2079,7 @@ class _Runtime:
         )
         remaining = deadline - time.monotonic()
         if remaining > 0:
-            await self._await_suspend_children(task_id, remaining)
+            await await_suspend_children(self._child_host(), task_id, remaining)
             remaining = deadline - time.monotonic()
         if remaining <= 0:
             detail = _wall_timeout_detail(wall_budget, admission_deadline, restarts)
@@ -3143,8 +2098,9 @@ class _Runtime:
                 detail=detail,
             )
             return False
-        if not await self._assert_parent_join_invariant(spec, child_ids, generation):
-            await self._reject_child_proposals(
+        if not await assert_parent_join_invariant(self._merge_host(), spec, child_ids, generation):
+            await reject_child_proposals(
+                self._child_host(),
                 task_id,
                 outcome.proposals,
                 reason="ParentJoinInvariantFailed",
@@ -3180,7 +2136,7 @@ class _Runtime:
             workspace_changed=resume_payload["workspace_changed"],
         )
         if leased_lane is not None:
-            await self._await_reacquire_lane(spec, deadline)
+            await await_reacquire_lane(self._child_host(), spec, deadline)
         spec["resume"] = resume_payload
         spec.pop("context_fork", None)
         return True
@@ -3219,7 +2175,8 @@ class _Runtime:
             await self.emit(
                 "worker_failed", task_id=task_id, generation=generation, reason=integrity
             )
-            await self._reject_child_proposals(
+            await reject_child_proposals(
+                self._child_host(),
                 task_id,
                 outcome.proposals,
                 reason="ParentIntegrityFailed",
@@ -3239,7 +2196,8 @@ class _Runtime:
             # this clean, committed branch alive until _resolve_merge_conflict
             # has checked the join invariant immediately before publishing it.
             spec["_retain_worktree"] = True
-            await self._reject_child_proposals(
+            await reject_child_proposals(
+                self._child_host(),
                 task_id,
                 outcome.proposals,
                 reason="ResolverResultRejected",
@@ -3270,8 +2228,13 @@ class _Runtime:
         if merged is None:
             conflict = self._merge_conflicts.get(task_id)
             if conflict is not None:
-                merged = await self._resolve_merge_conflict(
-                    spec, handle, conflict, sanitized_envelope, sanitized_envelope
+                merged = await resolve_merge_conflict(
+                    self._merge_host(),
+                    spec,
+                    handle,
+                    conflict,
+                    sanitized_envelope,
+                    sanitized_envelope,
                 )
         if merged is not None:
             spec["base_commit"] = merged
@@ -3286,7 +2249,8 @@ class _Runtime:
                 worker_summary=worker_summary,
             )
             return
-        await self._reject_child_proposals(
+        await reject_child_proposals(
+            self._child_host(),
             task_id,
             outcome.proposals,
             reason="ParentMergeFailed",
@@ -3314,9 +2278,12 @@ class _Runtime:
         worker_summary: str | None,
     ) -> None:
         task_id = spec["task_id"]
-        await self._admit_generation_children(spec, parent_envelope, outcome.proposals)
+        await admit_generation_children(
+            self._child_host(), spec, parent_envelope, outcome.proposals
+        )
         if spec.get("parent_task_id") is not None:
-            self._capture_child_result(
+            capture_child_result(
+                self._child_host(),
                 spec,
                 outcome.envelope or {},
                 request_id=(outcome.envelope or {}).get("request_id"),
@@ -3350,7 +2317,7 @@ class _Runtime:
         task_id = spec["task_id"]
         envelope_status = outcome.envelope.get("status") if outcome.envelope is not None else None
         parent_envelope = (
-            dict(self._strict_envelope(spec, cast(dict[str, Any], outcome.envelope)))
+            dict(strict_envelope(spec, cast(dict[str, Any], outcome.envelope)))
             if outcome.envelope is not None
             else {}
         )
@@ -3376,7 +2343,8 @@ class _Runtime:
         if envelope_status == "suspended" and not self._context_reuse:
             # Fail closed: without the flag a suspended verdict is an
             # unsupported status, never a resume loop.
-            await self._reject_child_proposals(
+            await reject_child_proposals(
+                self._child_host(),
                 task_id,
                 outcome.proposals,
                 reason="UnsupportedSuspension",
@@ -3402,7 +2370,8 @@ class _Runtime:
                 or envelope_text(sanitized_envelope, "failure_reason")
                 or "worker_verdict_failed"
             )
-            await self._reject_child_proposals(
+            await reject_child_proposals(
+                self._child_host(),
                 task_id,
                 outcome.proposals,
                 reason="ParentResultRejected",
@@ -3454,7 +2423,8 @@ class _Runtime:
     ) -> tuple[bool, int, int]:
         task_id = spec["task_id"]
         if outcome.fatal:
-            await self._reject_child_proposals(
+            await reject_child_proposals(
+                self._child_host(),
                 task_id,
                 outcome.proposals,
                 reason="ParentResultRejected",
@@ -3525,7 +2495,8 @@ class _Runtime:
                 max_restarts=max_restarts,
                 reason=reason,
             )
-            await self._reject_child_proposals(
+            await reject_child_proposals(
+                self._child_host(),
                 task_id,
                 outcome.proposals,
                 reason="ParentResultRejected",
@@ -3579,7 +2550,8 @@ class _Runtime:
             await self.emit(
                 "worker_failed", task_id=task_id, generation=generation, reason=lifecycle_reason
             )
-            await self._reject_child_proposals(
+            await reject_child_proposals(
+                self._child_host(),
                 task_id,
                 outcome.proposals,
                 reason="EffectfulToolRecoveryBlocked",
@@ -3639,7 +2611,7 @@ class _Runtime:
                 spec.pop("resume", None)
             generation = await self._recover_worktree(spec, generation + 1)
         if spec.get("_resolver_child"):
-            await self._prepare_resolver_worktree(spec)
+            await prepare_resolver_worktree(self._merge_host(), spec)
         return True, generation, restarts
 
     async def _drive_with_admission_slot(
@@ -3721,14 +2693,14 @@ class _Runtime:
             spec["_budget_window"] = {"id": uuid.uuid4().hex, "turn_limit": configured_turns}
             generation = await self._ensure_worktree(spec)
         if spec.get("_resolver_child"):
-            await self._prepare_resolver_worktree(spec)
+            await prepare_resolver_worktree(self._merge_host(), spec)
 
         # Provider reservations and worker-process slots are separate. Wait
         # without holding a process slot, then reuse the assignment across
         # generations. Admission waiting is bounded too; the execution window
         # still starts with the first worker generation.
-        await self._await_assignment(spec, time.monotonic() + wall_budget)
-        await self._emit_provider_infeasible(spec)
+        await await_assignment(self._child_host(), spec, time.monotonic() + wall_budget)
+        await emit_provider_infeasible(self._child_host(), spec)
         await self._emit_task_assigned(spec, repo, worktree)
         restarts = 0
         worker_summary: str | None = None
@@ -5004,7 +3976,8 @@ class _Runtime:
             )
             return
         self._task_epochs[state.task_id] = dict(msg)
-        await self._record_context_checkpoint_conversation(
+        await record_context_checkpoint_conversation(
+            self._child_host(),
             state.task_id,
             msg["checkpoint_ref"],
             msg["epoch"],
@@ -5702,7 +4675,9 @@ class _Runtime:
             pass
 
     async def _finalize_generation(self, state: _GenerationState) -> _GenOutcome:
-        generation_proposals = self._take_generation_proposals(state.task_id, state.generation)
+        generation_proposals = take_generation_proposals(
+            self._child_host(), state.task_id, state.generation
+        )
         terminal_verdict = (
             state.envelope is not None
             and state.correlated
@@ -5865,1277 +4840,54 @@ class _Runtime:
 
     # -- merge ---------------------------------------------------------------
 
-    def _make_sequencer(
-        self,
-        task_id: str,
-        deferred_observers: list[tuple[dict[str, Any], bool]] | None = None,
-    ) -> MergeSequencer:
-        loop = asyncio.get_running_loop()
-
-        def persist_terminal(kind: str, payload: dict[str, Any]) -> None:
-            event_payload = dict(payload)
-            event_task_id = event_payload.pop("task", task_id)
-            future = asyncio.run_coroutine_threadsafe(
-                self.emit(
-                    kind,
-                    task_id=event_task_id,
-                    _observer_failure_is_fatal=False,
-                    _deferred_observers=deferred_observers,
-                    **event_payload,
-                ),
-                loop,
-            )
-            timeout_s = _durable_event_timeout_s()
-            try:
-                future.result(timeout=timeout_s)
-            except TimeoutError as exc:
-                # The emit keeps running on the loop and still appends the
-                # event; only the wait is bounded, so a saturated pool cannot
-                # circularly deadlock every merge thread. Fail the merge
-                # closed rather than silently dropping the terminal event.
-                raise RuntimeError(
-                    f"durable terminal event {kind!r} not persisted within {timeout_s}s"
-                ) from exc
-
-        return MergeSequencer(
-            task_id=task_id, session_dir=self._session_dir, durable_event=persist_terminal
-        )
-
-    async def _flush_sequencer_events(
-        self,
-        seq: Any,
-        task_keys: dict[str, str] | None = None,
-        deferred_observers: list[tuple[dict[str, Any], bool]] | None = None,
-    ) -> set[str]:
-        if not hasattr(seq, "drain_events"):
-            return set()
-        prior = {
-            (event["kind"], event["payload"].get("quarantine_id"))
-            for event in await asyncio.to_thread(self._store.events_after, 0)
-            if event["kind"] in ("merge_staging_quarantined", "merge_staging_pruned")
-            and event["payload"].get("quarantine_id") is not None
-        }
-        emitted: set[str] = set()
-        for kind, payload in seq.drain_events():
-            artifact = (kind, payload.get("quarantine_id"))
-            if artifact in prior:
-                continue
-            task_id = payload.pop("task", None)
-            if task_id is None and task_keys is not None:
-                quarantine_id = payload.get("quarantine_id", "")
-                match = re.match(r"merge/task-([0-9a-f]{16})/", quarantine_id)
-                if match:
-                    task_id = task_keys.get(match.group(1))
-            await self.emit(
-                kind, task_id=task_id, _deferred_observers=deferred_observers, **payload
-            )
-            recovered = kind == "merge_committed" and payload.get("reason") == (
-                "recovered-ref-advance"
-            )
-            if (kind == "merge_reconciled" or recovered) and task_id is not None:
-                self._results[task_id] = TaskResult(
-                    task_id=task_id,
-                    status="succeeded",
-                    exit_code=0,
-                    reason=None,
-                    merge_sha=payload.get("new"),
-                )
-            emitted.add(kind)
-        return emitted
-
     async def reconcile(self, specs: list[dict[str, Any]]) -> None:
         """Reconcile staging moves and the git-ref/event publish gap on startup."""
-        scanned_repos: set[Path] = set()
-        durable_quarantines_by_id: dict[str, dict[str, Any]] = {}
-        for event in await asyncio.to_thread(self._store.events_after, 0):
-            quarantine_id = event["payload"].get("quarantine_id")
-            if not isinstance(quarantine_id, str):
-                continue
-            if event["kind"] == "merge_staging_quarantined":
-                durable_quarantines_by_id[quarantine_id] = event["payload"]
-            elif event["kind"] == "merge_staging_pruned":
-                durable_quarantines_by_id.pop(quarantine_id, None)
-        durable_quarantines = list(durable_quarantines_by_id.values())
-        task_keys = {
-            hashlib.sha256(spec["task_id"].encode()).hexdigest()[:16]: spec["task_id"]
-            for spec in specs
-        }
-        for spec in specs:
-            repo = Path(spec["repo"])
-            task_id = spec["task_id"]
-            task_key = hashlib.sha256(task_id.encode()).hexdigest()[:16]
-            throwaway = self._session_dir / ".cambium" / "merge-wt" / f"task-{task_key}"
-            seq = self._make_sequencer(task_id)
-            current = await asyncio.to_thread(
-                seq.reconcile,
-                repo,
-                throwaway,
-                scan_quarantine=repo not in scanned_repos,
-                quarantine_events=durable_quarantines,
-            )
-            scanned_repos.add(repo)
-            emitted = await self._flush_sequencer_events(seq, task_keys)
-            if "merge_committed" in emitted and getattr(seq, "staging_ref", None) is not None:
-                await asyncio.to_thread(seq.cleanup_staging, repo)
-                await self._flush_sequencer_events(seq, task_keys)
-            if current is None:
-                continue
-            events = await asyncio.to_thread(self._store.events_after, 0)
-            terminal = next(
-                (
-                    event
-                    for event in reversed(events)
-                    if event["kind"] in ("merge_committed", "merge_reconciled")
-                    and event["payload"].get("new") == current
-                    and event.get("task_id") == task_id
-                ),
-                None,
-            )
-            if terminal is not None:
-                self._results[task_id] = TaskResult(
-                    task_id=task_id,
-                    status="succeeded",
-                    exit_code=0,
-                    reason=None,
-                    merge_sha=current,
-                )
-                continue
-            refs = (
-                await self._git_stdout(
-                    repo,
-                    "for-each-ref",
-                    "--format=%(refname:strip=3) %(objectname)",
-                    "refs/cambium/staging",
-                    check=False,
-                )
-                or ""
-            )
-            owner: str | None = None
-            for line in refs.splitlines():
-                suffix, _, tip = line.partition(" ")
-                key = suffix.split("-", 1)[0]
-                if tip == current and key in task_keys:
-                    owner = task_keys[key]
-                    break
-            if owner is not None:
-                await self.emit(
-                    "merge_reconciled",
-                    task_id=owner,
-                    new=current,
-                    repo=str(repo),
-                    reason="ref-advanced-before-event",
-                )
-                self._results[owner] = TaskResult(
-                    task_id=owner,
-                    status="succeeded",
-                    exit_code=0,
-                    reason=None,
-                    merge_sha=current,
-                )
-
-    def _session_spec(self, task_id: str) -> dict[str, Any] | None:
-        """Return an admitted task spec by id, if it is still in the session."""
-        for entry in self._session_tasks:
-            if entry.get("task_id") == task_id and isinstance(entry.get("spec"), dict):
-                return cast(dict[str, Any], entry["spec"])
-        return None
-
-    async def _advance_parent_worktree(
-        self,
-        child_spec: dict[str, Any],
-        accepted_head: str,
-        expected_old: str,
-    ) -> None:
-        """Fast-forward a clean suspended parent to a child integration head.
-
-        Publication advances ``refs/heads/main`` without touching any
-        worktree.  A suspended parent is the one deliberate exception: when
-        its branch is still at the publication's expected old head and its
-        tree is clean, fast-forwarding that branch makes the accepted child
-        artifact visible to the next parent generation.  If the precondition
-        is not true, leave the tree untouched; the join barrier below reports
-        the mismatch instead of destroying parent-owned state.
-        """
-        parent_task_id = child_spec.get("parent_task_id")
-        if not isinstance(parent_task_id, str):
-            return
-        parent_spec = self._session_spec(parent_task_id)
-        if parent_spec is None:
-            return
-        worktree = Path(parent_spec["worktree_path"])
-        try:
-            parent_head = await self._git_stdout(
-                worktree, "rev-parse", "--verify", "HEAD^{commit}", check=False
-            )
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-            return
-        if parent_head is None or parent_head == accepted_head or parent_head != expected_old:
-            return
-        try:
-            status = await self._git(
-                worktree,
-                "status",
-                "--porcelain=v1",
-                "--untracked-files=all",
-                check=False,
-            )
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-            return
-        if status.returncode != 0 or any(
-            not status_line_is_fence(line) for line in status.stdout.splitlines()
-        ):
-            return
-        try:
-            await self._git(worktree, "merge", "--ff-only", "--no-edit", accepted_head, check=False)
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-            return
-
-    async def _accept_parent_suspension_snapshot(
-        self,
-        spec: dict[str, Any],
-        worktree: Path,
-        generation: int,
-    ) -> tuple[str | None, str | None]:
-        """Accept one worker-owned suspension commit as a private base.
-
-        The worker has already exited and fenced every dirty file into at most
-        one commit.  The supervisor verifies a clean attached branch, records
-        the transition durably, and only then allows children to branch from
-        that immutable snapshot.  The snapshot is not considered published.
-        """
-        integrity = await self._worker_success_integrity(spec, worktree)
-        if integrity is not None:
-            return None, integrity
-        head = await self._git_stdout(
-            worktree, "rev-parse", "--verify", "HEAD^{commit}", check=False
-        )
-        if head is None:
-            return None, "worker_head_failed"
-        prior_base = str(spec["base_commit"])
-        base_was_published = bool(spec.get("_base_is_published", True))
-        base_is_published = base_was_published and head == prior_base
-        await self.emit(
-            "parent_snapshot",
-            task_id=spec["task_id"],
-            generation=generation,
-            old=prior_base,
-            new=head,
-            changed=head != prior_base,
-            base_is_published=base_is_published,
-            branch=spec["branch"],
-            repo=spec["repo"],
-        )
-        spec["base_commit"] = head
-        spec["_base_is_published"] = base_is_published
-        return head, None
-
-    async def _assert_parent_join_invariant(
-        self,
-        parent_spec: dict[str, Any],
-        child_ids: list[str],
-        generation: int,
-        *,
-        consume: bool = True,
-    ) -> bool:
-        """Require the parent worktree to be at the accepted child head.
-
-        Resolver publication performs a non-consuming check immediately
-        before its ref update, then consumes the newly accepted head after the
-        update.  Existing suspend/resume callers retain the consuming default.
-        """
-        parent_task_id = parent_spec["task_id"]
-        integration_head = self._accepted_integration_heads.get(parent_task_id)
-        if integration_head is None:
-            return True
-        worktree = Path(parent_spec["worktree_path"])
-        parent_head = await self._git_stdout(
-            worktree, "rev-parse", "--verify", "HEAD^{commit}", check=False
-        )
-        if parent_head == integration_head:
-            integrity = await self._worker_success_integrity(parent_spec, worktree)
-            if integrity is None:
-                if consume:
-                    self._accepted_integration_heads.pop(parent_task_id, None)
-                return True
-        summary = "parent worktree HEAD does not match accepted integration head"
-        await self.emit(
-            "join_invariant_failed",
-            task_id=parent_task_id,
-            parent_task_id=parent_task_id,
-            generation=generation,
-            status="join_invariant_failed",
-            reason="parent_worktree_head_mismatch",
-            summary=summary,
-            integration_head=integration_head,
-            accepted_integration_head=integration_head,
-            parent_head=parent_head,
-            expected_head=integration_head,
-            child_task_ids=child_ids[:MAX_ENVELOPE_ITEMS],
-        )
-        return False
-
-    def _resolver_enabled_for(self, spec: Mapping[str, Any]) -> bool:
-        """Return whether this task may admit an automatic resolver child."""
-        if spec.get("_resolver_child"):
-            return False
-        configured = spec.get("resolver_child_enabled")
-        if configured is None:
-            return self._resolver_child_enabled
-        if type(configured) is not bool:
-            raise ValueError("resolver_child_enabled must be a boolean")
-        return configured
-
-    def _resolver_attempt_limit(self, spec: Mapping[str, Any]) -> int:
-        """Resolve the bounded resolver-attempt budget for one task."""
-        configured = spec.get("resolver_max_attempts")
-        if configured is None:
-            configured = spec.get("resolver_attempts", self._resolver_max_attempts)
-        if type(configured) is not int or configured < 0:
-            raise ValueError("resolver_max_attempts must be a non-negative int")
-        return configured
-
-    def _resolver_intent_summaries(
-        self,
-        spec: Mapping[str, Any],
-        envelope: Mapping[str, Any] | None,
-        integration_head: str,
-    ) -> dict[str, str]:
-        """Build bounded intent summaries for both sides of a conflict."""
-        worker_intent = envelope_text(envelope, "summary")
-        if worker_intent is None:
-            worker_intent = spec.get("task") if isinstance(spec.get("task"), str) else None
-        if worker_intent is None:
-            worker_intent = f"worker branch {spec.get('branch', '<unknown>')}"
-
-        parent_task_id = spec.get("parent_task_id")
-        parent_spec = (
-            self._session_spec(parent_task_id) if isinstance(parent_task_id, str) else None
-        )
-        integration_intent = (
-            parent_spec.get("task")
-            if parent_spec is not None and isinstance(parent_spec.get("task"), str)
-            else None
-        )
-        if integration_intent is None:
-            integration_intent = f"integrate onto refs/heads/main at {integration_head}"
-        return {
-            "worker": cap_utf8(worker_intent, MAX_ENVELOPE_FIELD_CHARS),
-            "integration": cap_utf8(integration_intent, MAX_ENVELOPE_FIELD_CHARS),
-        }
-
-    def _build_resolver_spec(
-        self,
-        spec: dict[str, Any],
-        conflict: Mapping[str, Any],
-        envelope: Mapping[str, Any] | None,
-        *,
-        attempt: int,
-        max_attempts: int,
-    ) -> dict[str, Any]:
-        """Create a fresh, write-authorized child spec for one conflict attempt."""
-        repo = Path(spec["repo"]).resolve()
-        integration_head = conflict.get("integration_head")
-        if not isinstance(integration_head, str) or not integration_head:
-            raise ValueError("merge conflict has no integration head")
-        raw_files = conflict.get("conflicted_files")
-        conflicted_files = (
-            [
-                cap_utf8(path, MAX_ENVELOPE_FIELD_CHARS)
-                for path in raw_files[:MAX_ENVELOPE_ITEMS]
-                if isinstance(path, str)
-            ]
-            if isinstance(raw_files, list)
-            else []
-        )
-        raw_evidence = conflict.get("diff_evidence", "")
-        diff_evidence = (
-            cap_utf8(raw_evidence, MAX_ENVELOPE_FIELD_CHARS)
-            if isinstance(raw_evidence, str)
-            else ""
-        )
-        task_id = spec["task_id"]
-        digest = hashlib.sha256(f"{task_id}:{attempt}:{time.time_ns()}".encode()).hexdigest()[:16]
-        resolver_task_id = f"{task_id}-resolver-{attempt}-{digest}"
-        resolver_branch = f"cambium-resolver/{digest}-{attempt}"
-        resolver_worktree = (
-            self._session_dir / ".cambium" / "resolver-wt" / f"task-{digest}-{attempt}"
-        )
-        parent_task_id = spec.get("parent_task_id")
-        parent_task_id = parent_task_id if isinstance(parent_task_id, str) else None
-        parent_envelope = self._strict_envelope(
-            spec, dict(envelope) if envelope is not None else {}
-        )
-        resolver_worker = spec.get("resolver_worker", spec.get("worker", "cambium.worker"))
-        if not isinstance(resolver_worker, str) or not resolver_worker:
-            resolver_worker = "cambium.worker"
-        intent_summaries = self._resolver_intent_summaries(spec, envelope, integration_head)
-
-        resolver_spec = copy.deepcopy(spec)
-        for field in (
-            "proposed_children",
-            "resume",
-            "context_fork",
-            "summary_trunk_ref",
-            "_required_context_mode",
-        ):
-            resolver_spec.pop(field, None)
-        resolver_spec.update(
-            {
-                "task_id": resolver_task_id,
-                "kind": "resolver",
-                "task": (
-                    "Resolve the merge conflict in "
-                    f"{', '.join(conflicted_files) or 'the staged files'}; "
-                    "produce a committed merged result or report an explicit unresolvable verdict."
-                ),
-                "repo": str(repo),
-                "worktree_path": str(resolver_worktree.resolve()),
-                "branch": resolver_branch,
-                "base_commit": integration_head,
-                "worker": resolver_worker,
-                "parent_task_id": parent_task_id,
-                "parent_envelope": parent_envelope,
-                "resolver_child_enabled": False,
-                "resolver_max_attempts": 0,
-                "resolver_attempt": attempt,
-                "resolver_integration_head": integration_head,
-                "resolver_conflict_task_id": task_id,
-                "resolver_write_authority": True,
-                "conflicted_files": conflicted_files,
-                "diff_evidence": diff_evidence,
-                "diff_truncated": bool(conflict.get("diff_truncated", False)),
-                "parent_intent_summaries": intent_summaries,
-                "_resolver_child": True,
-                "_resolver_source_branch": spec["branch"],
-                "_resolver_prepared": False,
-                "_resolver_join_invariant_failed": False,
-                "_retain_worktree": False,
-            }
-        )
-        # A resolver is not a provider-scheduling escape hatch: it inherits
-        # the parent's authorization and any already-assigned provider.
-        resolver_spec["resolver_max_attempts"] = max_attempts
-        return validate_plan_task(self._session_dir, resolver_spec)
-
-    async def _prepare_resolver_worktree(self, spec: dict[str, Any]) -> None:
-        """Seed a fresh resolver branch with the unresolved two-parent merge."""
-        if spec.get("_resolver_prepared"):
-            return
-        repo = Path(spec["repo"])
-        worktree = Path(spec["worktree_path"])
-        source_branch = spec.get("_resolver_source_branch")
-        if not isinstance(source_branch, str) or not source_branch:
-            raise ValueError("resolver source branch is missing")
-        async with self._merge_lock:
-            integration_head = await self._git_stdout(
-                repo, "rev-parse", "refs/heads/main", check=False
-            )
-            if not integration_head:
-                raise RuntimeError("no refs/heads/main to seed resolver staging")
-            spec["base_commit"] = integration_head
-            salvage_generation = read_generation(worktree) or 1
-            host = self._worktree_host()
-            identity_verified, status_known, dirty = await probe_worktree_status(host, spec)
-            history_reason = await self._worktree_history_guard(
-                repo,
-                worktree,
-                spec["branch"],
-                spec["base_commit"],
-                base_is_published=bool(spec.get("_base_is_published", True)),
-            )
-            if history_reason:
-                status_known = False
-                dirty = False
-            if not status_known or dirty:
-                reason = history_reason or ("dirty" if status_known else "status_unknown")
-                await defer_worktree_salvage(
-                    host,
-                    spec,
-                    salvage_generation=salvage_generation,
-                    reason=reason,
-                    attempt_salvage=identity_verified,
-                )
-                raise WorktreeRecoveryError(
-                    f"resolver worktree reseed deferred ({reason}); changes left in {worktree}"
-                )
-
-            reset = await self._git(worktree, "reset", "--hard", integration_head, check=False)
-            if reset.returncode != 0:
-                raise RuntimeError(
-                    f"resolver worktree reset failed: {(reset.stderr + reset.stdout).strip()[:512]}"
-                )
-            history_reason = await self._worktree_history_guard(
-                repo, worktree, spec["branch"], spec["base_commit"],
-                base_is_published=bool(spec.get("_base_is_published", True)),
-            )
-            if history_reason:
-                raise WorktreeRecoveryError(
-                    f"resolver worktree reseed deferred ({history_reason}); "
-                    f"changes left in {worktree}"
-                )
-            clean = await self._git(worktree, "clean", "-fd", "-e", ".cambium/", check=False)
-            if clean.returncode != 0:
-                raise RuntimeError(
-                    f"resolver worktree clean failed: {(clean.stderr + clean.stdout).strip()[:512]}"
-                )
-            merge = await self._git(
-                worktree,
-                "merge",
-                "--no-commit",
-                "--no-ff",
-                "--no-edit",
-                source_branch,
-                check=False,
-            )
-            status = await self._git(
-                worktree,
-                "status",
-                "--porcelain=v1",
-                "--untracked-files=no",
-                "-z",
-                check=False,
-            )
-            if status.returncode != 0:
-                raise RuntimeError("cannot inspect resolver staging worktree")
-            conflicted = [
-                record[3:]
-                for record in status.stdout.split("\0")
-                if len(record) >= 4 and record[:2] in _RESOLVER_UNMERGED_PAIRS and record[3:]
-            ]
-            if merge.returncode != 0 and not conflicted:
-                raise RuntimeError(
-                    f"resolver seed merge failed: {(merge.stderr + merge.stdout).strip()[:512]}"
-                )
-            diff = await self._git(
-                worktree, "diff", "--no-ext-diff", "--no-color", "--binary", "--", check=False
-            )
-            if conflicted:
-                bounded_conflicted = [
-                    cap_utf8(path, MAX_ENVELOPE_FIELD_CHARS) for path in conflicted
-                ]
-                spec["conflicted_files"] = list(
-                    dict.fromkeys([*spec.get("conflicted_files", ()), *bounded_conflicted])
-                )[:MAX_ENVELOPE_ITEMS]
-            if diff.returncode == 0 and diff.stdout:
-                spec["diff_evidence"] = cap_utf8(diff.stdout, MAX_ENVELOPE_FIELD_CHARS)
-            spec["resolver_integration_head"] = integration_head
-            spec["_resolver_prepared"] = True
-        await self.emit(
-            "resolver_staging_prepared",
-            task_id=spec["task_id"],
-            parent_task_id=spec.get("parent_task_id"),
-            source_branch=source_branch,
-            integration_head=spec.get("resolver_integration_head"),
-            conflicted_files=spec.get("conflicted_files", ()),
-            write_authority=True,
-        )
-
-    async def _cleanup_resolver_worktree(self, spec: dict[str, Any]) -> None:
-        """Remove a resolver's private worktree and branch after its attempt."""
-        try:
-            await self._prune_worktree(spec, force=True)
-        except (OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as exc:
-            await self.emit(
-                "resolver_cleanup_failed",
-                task_id=spec["task_id"],
-                reason=exc.__class__.__name__,
-            )
-        finally:
-            self._cleanup_attempted.add(spec["task_id"])
-
-    async def _fail_resolver_join_invariant(
-        self,
-        spec: dict[str, Any],
-        resolver_spec: dict[str, Any],
-        resolver_result: TaskResult,
-        *,
-        parent_task_id: Any,
-        attempt: int,
-        max_attempts: int,
-        extra_payload: dict[str, Any] | None = None,
-    ) -> None:
-        resolver_task_id = resolver_spec["task_id"]
-        reason = "join_invariant_failed"
-        self._results[resolver_task_id] = replace(
-            resolver_result,
-            status="failed",
-            exit_code=1,
-            reason=reason,
-        )
-        await self.emit(
-            "resolver_failed",
-            task_id=spec["task_id"],
-            parent_task_id=parent_task_id,
-            resolver_task_id=resolver_task_id,
-            attempt=attempt,
-            max_attempts=max_attempts,
-            status=reason,
-            reason=reason,
-            **(extra_payload or {}),
-        )
-        await self._cleanup_resolver_worktree(resolver_spec)
-        self._resolver_failures[spec["task_id"]] = reason
-
-    async def _try_publish_resolver_attempt(
-        self,
-        spec: dict[str, Any],
-        resolver_spec: dict[str, Any],
-        resolver_result: TaskResult,
-        handle: WorkerHandle,
-        parent_spec: dict[str, Any] | None,
-        sanitized_envelope: dict[str, Any] | None,
-        *,
-        parent_task_id: Any,
-        attempt: int,
-        max_attempts: int,
-    ) -> tuple[str | None, bool]:
-        resolver_task_id = resolver_spec["task_id"]
-        if parent_spec is not None and not await self._assert_parent_join_invariant(
-            parent_spec,
-            [spec["task_id"], resolver_task_id],
-            handle.generation,
-            consume=False,
-        ):
-            await self._fail_resolver_join_invariant(
-                spec,
-                resolver_spec,
-                resolver_result,
-                parent_task_id=parent_task_id,
-                attempt=attempt,
-                max_attempts=max_attempts,
-                extra_payload={
-                    "conflicted_files": resolver_spec["conflicted_files"],
-                    "diff_evidence": resolver_spec["diff_evidence"],
-                },
-            )
-            return None, True
-        resolver_handle = self._handles.get(resolver_task_id)
-        merged = (
-            await self._merge_task(resolver_spec, resolver_handle)
-            if resolver_handle is not None
-            else None
-        )
-        if merged is not None:
-            if parent_spec is not None and not await self._assert_parent_join_invariant(
-                parent_spec, [spec["task_id"], resolver_task_id], handle.generation
-            ):
-                await self._fail_resolver_join_invariant(
-                    spec,
-                    resolver_spec,
-                    resolver_result,
-                    parent_task_id=parent_task_id,
-                    attempt=attempt,
-                    max_attempts=max_attempts,
-                    extra_payload={"merge_sha": merged},
-                )
-                return None, True
-            self._results[resolver_task_id] = replace(resolver_result, merge_sha=merged)
-            await self.emit(
-                "resolver_succeeded",
-                task_id=spec["task_id"],
-                parent_task_id=parent_task_id,
-                resolver_task_id=resolver_task_id,
-                attempt=attempt,
-                max_attempts=max_attempts,
-                status="succeeded",
-                merge_sha=merged,
-                generation=handle.generation,
-            )
-            if sanitized_envelope is not None:
-                self._last_envelope = sanitized_envelope
-                self._task_envelopes[spec["task_id"]] = sanitized_envelope
-            await self._cleanup_resolver_worktree(resolver_spec)
-            return merged, True
-        if resolver_spec.get("_resolver_join_invariant_failed"):
-            await self._fail_resolver_join_invariant(
-                spec,
-                resolver_spec,
-                resolver_result,
-                parent_task_id=parent_task_id,
-                attempt=attempt,
-                max_attempts=max_attempts,
-            )
-            return None, True
-        return None, False
-
-    async def _resolve_merge_conflict(
-        self,
-        spec: dict[str, Any],
-        handle: WorkerHandle,
-        conflict: dict[str, Any],
-        envelope: Mapping[str, Any] | None,
-        sanitized_envelope: dict[str, Any] | None,
-    ) -> str | None:
-        """Run bounded resolver children and publish only after the join check."""
-        if not self._resolver_enabled_for(spec):
-            return None
-        max_attempts = self._resolver_attempt_limit(spec)
-        parent_task_id = spec.get("parent_task_id")
-        parent_spec = (
-            self._session_spec(parent_task_id) if isinstance(parent_task_id, str) else None
-        )
-        integration_head = conflict.get("integration_head")
-        if not isinstance(integration_head, str) or not integration_head:
-            integration_head = await self._git_stdout(
-                Path(spec["repo"]), "rev-parse", "refs/heads/main", check=False
-            )
-        if not integration_head:
-            self._resolver_failures[spec["task_id"]] = "resolver_missing_integration_head"
-            return None
-        # A conflict itself establishes the head against which the suspended
-        # parent must be joined.  Keep a pre-existing accepted head if another
-        # child won the merge race before this resolver was admitted.
-        if isinstance(parent_task_id, str):
-            self._accepted_integration_heads.setdefault(parent_task_id, integration_head)
-        if max_attempts == 0:
-            self._resolver_failures[spec["task_id"]] = "resolver_attempts_exhausted"
-            await self.emit(
-                "resolver_failed",
-                task_id=spec["task_id"],
-                parent_task_id=parent_task_id,
-                status="attempts_exhausted",
-                reason="resolver_attempts_exhausted",
-                conflicted_files=conflict.get("conflicted_files", ()),
-                diff_evidence=conflict.get("diff_evidence", ""),
-                attempts=0,
-                max_attempts=max_attempts,
-            )
-            return None
-
-        for attempt in range(1, max_attempts + 1):
-            resolver_spec = self._build_resolver_spec(
-                spec, conflict, envelope, attempt=attempt, max_attempts=max_attempts
-            )
-            resolver_task_id = resolver_spec["task_id"]
-            self._session_tasks.append(
-                {
-                    "task_id": resolver_task_id,
-                    "kind": "resolver",
-                    "depends_on": [spec["task_id"]],
-                    "spec": resolver_spec,
-                }
-            )
-            try:
-                await self.emit(
-                    "resolver_child_admitted",
-                    task_id=spec["task_id"],
-                    parent_task_id=parent_task_id,
-                    resolver_task_id=resolver_task_id,
-                    attempt=attempt,
-                    max_attempts=max_attempts,
-                    conflicted_files=resolver_spec["conflicted_files"],
-                    diff_evidence=resolver_spec["diff_evidence"],
-                    diff_truncated=resolver_spec["diff_truncated"],
-                    parent_intent_summaries=resolver_spec["parent_intent_summaries"],
-                    source_branch=resolver_spec["_resolver_source_branch"],
-                    staging_branch=resolver_spec["branch"],
-                    write_authority=True,
-                )
-                coroutine = self.supervise_task(resolver_spec)
-                if self._task_group is None:
-                    await coroutine
-                else:
-                    await self._task_group.create_task(coroutine)
-            except asyncio.CancelledError:
-                await self._cleanup_resolver_worktree(resolver_spec)
-                raise
-
-            resolver_result = self._results.get(resolver_task_id)
-            resolver_envelope = self._task_envelopes.get(resolver_task_id)
-            explicit_unresolvable = bool(
-                resolver_envelope is not None
-                and (
-                    resolver_envelope.get("status") == "unresolvable"
-                    or str(resolver_envelope.get("failure_reason", "")).lower()
-                    in {"unresolvable", "resolver_unresolvable", "unresolvable_verdict"}
-                )
-            )
-            if resolver_result is not None and resolver_result.status == "succeeded":
-                merged, done = await self._try_publish_resolver_attempt(
-                    spec,
-                    resolver_spec,
-                    resolver_result,
-                    handle,
-                    parent_spec,
-                    sanitized_envelope,
-                    parent_task_id=parent_task_id,
-                    attempt=attempt,
-                    max_attempts=max_attempts,
-                )
-                if done:
-                    return merged
-                last_reason = "resolver_merge_failed"
-            else:
-                last_reason = (
-                    envelope_text(resolver_envelope, "failure_reason")
-                    if resolver_envelope is not None
-                    else None
-                ) or (
-                    resolver_result.reason
-                    if resolver_result is not None and resolver_result.reason
-                    else "resolver_failed"
-                )
-            last_status = "unresolvable" if explicit_unresolvable else "failed"
-            await self.emit(
-                "resolver_failed",
-                task_id=spec["task_id"],
-                parent_task_id=parent_task_id,
-                resolver_task_id=resolver_task_id,
-                attempt=attempt,
-                max_attempts=max_attempts,
-                status=last_status,
-                reason=last_reason,
-                summary=envelope_text(resolver_envelope, "summary"),
-                conflicted_files=resolver_spec["conflicted_files"],
-                diff_evidence=resolver_spec["diff_evidence"],
-            )
-            if resolver_result is None or resolver_result.status == "succeeded":
-                self._results[resolver_task_id] = TaskResult(
-                    task_id=resolver_task_id,
-                    status="failed",
-                    exit_code=1,
-                    reason=last_reason,
-                )
-            await self._cleanup_resolver_worktree(resolver_spec)
-            if explicit_unresolvable:
-                self._resolver_failures[spec["task_id"]] = "resolver_unresolvable"
-            elif attempt == max_attempts:
-                self._resolver_failures[spec["task_id"]] = "resolver_attempts_exhausted"
-        return None
-
-    async def _cleanup_merge_staging(
-        self,
-        seq: Any,
-        repo: Path,
-        *,
-        task_id: str,
-        staging_tip: str | None,
-        retain_staging: bool,
-        committed: bool,
-        deferred: list[tuple[dict[str, Any], bool]],
-    ) -> bool:
-        try:
-            if hasattr(seq, "cleanup_staging") and not retain_staging:
-                await asyncio.to_thread(seq.cleanup_staging, repo)
-        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-            emitted = await self._flush_sequencer_events(seq, deferred_observers=deferred)
-            if committed and "merge_staging_cleanup_failed" not in emitted:
-                await self.emit(
-                    "merge_staging_cleanup_failed",
-                    task_id=task_id,
-                    staging_sha=staging_tip,
-                    reason=exc.__class__.__name__,
-                )
-            return True
-        await self._flush_sequencer_events(seq, deferred_observers=deferred)
-        return False
-
-    async def _emit_merge_failure(
-        self,
-        exc: Exception,
-        *,
-        task_id: str,
-        generation: int,
-        fallback_head: str | None,
-        record_conflict: bool = False,
-        handle_non_fast_forward: bool = False,
-    ) -> None:
-        error_type = exc.__class__.__name__
-        if isinstance(exc, ResolverJoinInvariantError):
-            await self.emit(
-                "merge_failed",
-                task_id=task_id,
-                merge_error=error_type,
-                status="join_invariant_failed",
-                reason="parent_worktree_head_mismatch",
-                message=str(exc)[:512],
-                generation=generation,
-            )
-            return
-        if isinstance(exc, MergeConflictError):
-            summary = str(exc)[:512]
-            diff_evidence = exc.diff_evidence
-            conflict_payload: dict[str, Any] = {
-                # Keep the old event kind and fields so renderers and operators
-                # consuming merge_failed remain compatible.
-                "merge_error": error_type,
-                "message": summary,
-                "status": "merge_conflict",
-                "conflicted_files": exc.conflicted_files,
-                "summary": summary,
-                "diff_evidence": diff_evidence,
-                "evidence": diff_evidence,
-                "diff": diff_evidence,
-                "unified_diff": diff_evidence,
-                "diff_truncated": exc.diff_truncated,
-                "integration_head": exc.integration_head or fallback_head,
-                "generation": generation,
-            }
-            if record_conflict:
-                self._merge_conflicts[task_id] = dict(conflict_payload)
-            await self.emit("merge_failed", task_id=task_id, **conflict_payload)
-            return
-        extra: dict[str, Any] = {}
-        if not (handle_non_fast_forward and error_type == "NonFastForwardError"):
-            extra["internal"] = True
-        await self.emit(
-            "merge_failed",
-            task_id=task_id,
-            merge_error=error_type,
-            message=str(exc)[:512],
-            generation=generation,
-            **extra,
-        )
-
-    async def _ff_and_verify_parent_worktree(
-        self,
-        parent_spec: dict[str, Any],
-        parent_worktree: Path,
-        repo: Path,
-        branch_ref: str,
-        source_head: str,
-        staging_tip: str,
-    ) -> None:
-        advanced = await self._git(
-            parent_worktree, "merge", "--ff-only", "--no-edit", staging_tip, check=False
-        )
-        if advanced.returncode != 0:
-            raise RuntimeError("parent private integration fast-forward failed")
-        accepted = await self._git_stdout(
-            parent_worktree, "rev-parse", "--verify", "HEAD^{commit}", check=False
-        )
-        if accepted != staging_tip:
-            raise RuntimeError("parent private integration head mismatch")
-        integrity = await self._worker_success_integrity(parent_spec, parent_worktree)
-        if integrity is not None:
-            raise RuntimeError(f"parent integration postcondition failed: {integrity}")
-        current_source_head = await self._git_stdout(
-            repo, "rev-parse", "--verify", f"{branch_ref}^{{commit}}", check=False
-        )
-        if current_source_head != source_head:
-            raise RuntimeError("child source branch changed before integration was accepted")
-
-    async def _integrate_child_into_suspended_parent(
-        self, spec: dict[str, Any], handle: WorkerHandle
-    ) -> str | None:
-        """Integrate a child into its suspended parent without publishing main.
-
-        ``prepare_staging`` rebases the child onto the parent's current private
-        base.  A critical prepared event is the write-ahead record; then one
-        fast-forward updates the clean parent branch and worktree; finally a
-        critical committed event makes the new private base visible to resume.
-        The staging ref is retained when the second barrier is not reached.
-        """
-        task_id = spec["task_id"]
-        parent_task_id = spec.get("parent_task_id")
-        parent_spec = (
-            self._session_spec(parent_task_id) if isinstance(parent_task_id, str) else None
-        )
-        repo = Path(spec["repo"])
-        if parent_spec is None or repo.resolve() != Path(parent_spec["repo"]).resolve():
-            return None
-        assert isinstance(parent_task_id, str)
-        branch = spec["branch"]
-        parent_worktree = Path(parent_spec["worktree_path"])
-        await self.emit(
-            "merge_started",
-            task_id=task_id,
-            branch=branch,
-            generation=handle.generation,
-            target="suspended_parent",
-            parent_task_id=parent_task_id,
-        )
-        task_key = hashlib.sha256(task_id.encode()).hexdigest()[:16]
-        throwaway = self._session_dir / ".cambium" / "merge-wt" / f"task-{task_key}"
-        deferred: list[tuple[dict[str, Any], bool]] = []
-        seq = self._make_sequencer(task_id, deferred)
-        prepared_persisted = False
-        integrated_persisted = False
-        merge_failed = False
-        staging_tip: str | None = None
-        parent_head: str | None = None
-        branch_ref = branch if branch.startswith("refs/") else f"refs/heads/{branch}"
-        try:
-            async with self._merge_lock:
-                integrity = await self._worker_success_integrity(parent_spec, parent_worktree)
-                if integrity is not None:
-                    raise RuntimeError(f"parent integration precondition failed: {integrity}")
-                source_head = await self._git_stdout(
-                    repo, "rev-parse", "--verify", f"{branch_ref}^{{commit}}", check=False
-                )
-                if source_head is None:
-                    raise RuntimeError("child source branch has no commit to integrate")
-                parent_head = await self._git_stdout(
-                    parent_worktree, "rev-parse", "--verify", "HEAD^{commit}", check=False
-                )
-                if parent_head is None or parent_head != parent_spec.get("base_commit"):
-                    raise RuntimeError("parent private base changed before child integration")
-                staging_tip = await asyncio.to_thread(
-                    seq.prepare_staging, repo, throwaway, branch, parent_head
-                )
-                await self._flush_sequencer_events(seq, deferred_observers=deferred)
-                if hasattr(seq, "ensure_staging_clean"):
-                    await asyncio.to_thread(seq.ensure_staging_clean, repo)
-                    await self._flush_sequencer_events(seq, deferred_observers=deferred)
-                current_source_head = await self._git_stdout(
-                    repo, "rev-parse", "--verify", f"{branch_ref}^{{commit}}", check=False
-                )
-                if current_source_head != source_head:
-                    raise RuntimeError("child source branch changed during integration staging")
-                await self.emit(
-                    "child_integration_prepared",
-                    task_id=task_id,
-                    parent_task_id=parent_task_id,
-                    old=parent_head,
-                    new=staging_tip,
-                    repo=str(repo),
-                    parent_branch=parent_spec["branch"],
-                    child_branch=branch,
-                    staging_ref=seq.staging_ref,
-                    staging_branch=seq.staging_branch,
-                    staging_worktree=str(throwaway),
-                    generation=handle.generation,
-                    _deferred_observers=deferred,
-                )
-                prepared_persisted = True
-                await self._ff_and_verify_parent_worktree(
-                    parent_spec, parent_worktree, repo, branch_ref, source_head, staging_tip
-                )
-                await self.emit(
-                    "child_integrated",
-                    task_id=task_id,
-                    parent_task_id=parent_task_id,
-                    old=parent_head,
-                    new=staging_tip,
-                    repo=str(repo),
-                    parent_branch=parent_spec["branch"],
-                    child_branch=branch,
-                    source_head=source_head,
-                    generation=handle.generation,
-                    recovered=False,
-                    _deferred_observers=deferred,
-                )
-                integrated_persisted = True
-                parent_spec["base_commit"] = staging_tip
-                parent_spec["_base_is_published"] = False
-                self._accepted_integration_heads[parent_task_id] = staging_tip
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-            merge_failed = True
-            await self._emit_merge_failure(
-                exc, task_id=task_id, generation=handle.generation, fallback_head=parent_head
-            )
-        finally:
-            cleanup_failed = await self._cleanup_merge_staging(
-                seq,
-                repo,
-                task_id=task_id,
-                staging_tip=staging_tip,
-                retain_staging=prepared_persisted and not integrated_persisted,
-                committed=integrated_persisted,
-                deferred=deferred,
-            )
-        try:
-            await self._notify_deferred_observers(deferred)
-        except (
-            OSError,
-            RuntimeError,
-            TypeError,
-            ValueError,
-            subprocess.SubprocessError,
-        ) as exc:
-            merge_failure_payload: dict[str, Any] = {
-                "merge_error": exc.__class__.__name__,
-                "message": str(exc)[:512],
-                "generation": handle.generation,
-                "internal": True,
-            }
-            if integrated_persisted:
-                # The private integration already advanced the parent's durable
-                # head. A deferred observer failure is diagnostic, not a
-                # rejection of the successful task result.
-                merge_failure_payload["recoverable"] = True
-            await self.emit("merge_failed", task_id=task_id, **merge_failure_payload)
-            if not integrated_persisted:
-                return None
-        if merge_failed or (cleanup_failed and not integrated_persisted):
-            return None
-        return staging_tip
-
-    async def _prepare_publish_staging_tip(
-        self,
-        spec: dict[str, Any],
-        handle: WorkerHandle,
-        seq: Any,
-        repo: Path,
-        throwaway: Path,
-        branch: str,
-        current_main: str,
-    ) -> str:
-        task_id = spec["task_id"]
-        if not spec.get("_resolver_child"):
-            return await asyncio.to_thread(
-                seq.prepare_staging, repo, throwaway, branch, current_main
-            )
-        parent_task_id = spec.get("parent_task_id")
-        parent_spec = (
-            self._session_spec(parent_task_id) if isinstance(parent_task_id, str) else None
-        )
-        if parent_spec is not None and not await self._assert_parent_join_invariant(
-            parent_spec,
-            [str(spec.get("resolver_conflict_task_id", task_id)), task_id],
-            handle.generation,
-            consume=False,
-        ):
-            spec["_resolver_join_invariant_failed"] = True
-            raise ResolverJoinInvariantError(
-                "parent worktree was not at the accepted head before resolver publish"
-            )
-        # A resolver commits the already-resolved two-parent merge in its fresh
-        # staging worktree. Rebasing that merge commit would replay the source
-        # parent and recreate the conflict, so publish its verified tip directly
-        # through the same atomic fast-forward primitive.
-        staging_tip = await self._git_stdout(
-            repo, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}", check=False
-        )
-        if not staging_tip:
-            raise RuntimeError("resolver branch has no commit to publish")
-        return staging_tip
+        await reconcile(self._merge_host(), specs)
 
     async def _merge_task(self, spec: dict[str, Any], handle: WorkerHandle) -> str | None:
-        """Stage and atomically publish the worker branch onto refs/heads/main.
+        """Stage and atomically publish the worker branch onto refs/heads/main."""
+        return await merge_task(self._merge_host(), spec, handle)
 
-        On a non-fast-forward refusal a backward-compatible ``merge_failed``
-        event is appended.  A conflict uses that same event kind but carries a
-        structured ``status=merge_conflict`` envelope.  The envelope is kept
-        in ``_merge_conflicts`` so the task supervisor can optionally admit a
-        dedicated resolver child without changing this method's ``None``
-        return contract.
-        """
-        if spec.get("_private_parent_integration") is True:
-            return await self._integrate_child_into_suspended_parent(spec, handle)
-        task_id = spec["task_id"]
-        repo = Path(spec["repo"])
-        branch = spec["branch"]
-        await self.emit(
-            "merge_started", task_id=task_id, branch=branch, generation=handle.generation
-        )
-        task_key = hashlib.sha256(task_id.encode()).hexdigest()[:16]
-        throwaway = self._session_dir / ".cambium" / "merge-wt" / f"task-{task_key}"
-        deferred: list[tuple[dict[str, Any], bool]] = []
-        seq = self._make_sequencer(task_id, deferred)
-        ref_published = False
-        committed_persisted = False
-        merge_failed = False
-        staging_tip: str | None = None
-        current_main: str | None = None
-        branch_ref = branch if branch.startswith("refs/") else f"refs/heads/{branch}"
-        self._merge_conflicts.pop(task_id, None)
+    # -- dispatch surface ----------------------------------------------------
+
+    @contextmanager
+    def task_group_scope(self, tg: asyncio.TaskGroup) -> Iterator[asyncio.TaskGroup]:
+        """Expose ``tg`` to dynamic child and resolver admission for one dispatch."""
+        self._task_group = tg
         try:
-            async with self._merge_lock:  # Unio single-writer: serialized merges
-                current_main = await self._git_stdout(
-                    repo, "rev-parse", "refs/heads/main", check=False
-                )
-                if not current_main:
-                    raise RuntimeError("no refs/heads/main to publish onto")
-                source_head = await self._git_stdout(
-                    repo, "rev-parse", "--verify", f"{branch_ref}^{{commit}}", check=False
-                )
-                if source_head is None:
-                    raise RuntimeError("task source branch has no commit to publish")
-                staging_tip = await self._prepare_publish_staging_tip(
-                    spec, handle, seq, repo, throwaway, branch, current_main
-                )
-                # publish_merge is ref-only by contract. If this repository's
-                # primary worktree has ``main`` checked out, advancing the ref
-                # leaves its files and index at the old commit; git status can
-                # therefore report a staged delta even though this operation
-                # did not mutate the main working tree. Do not reset or
-                # checkout here: that would violate ref-only publication and
-                # could destroy caller-owned edits.
-                await self._flush_sequencer_events(seq, deferred_observers=deferred)
-                if hasattr(seq, "ensure_staging_clean") and not spec.get("_resolver_child"):
-                    await asyncio.to_thread(seq.ensure_staging_clean, repo)
-                    await self._flush_sequencer_events(seq, deferred_observers=deferred)
-                source_head_before_publish = await self._git_stdout(
-                    repo, "rev-parse", "--verify", f"{branch_ref}^{{commit}}", check=False
-                )
-                if source_head_before_publish != source_head:
-                    raise RuntimeError("task source branch changed during publication staging")
-                primary_snapshot = await self._snapshot_primary_worktree(repo)
-                await asyncio.to_thread(seq.publish_merge, repo, staging_tip, current_main)
-                ref_published = True
-                source_head_after_publish = await self._git_stdout(
-                    repo, "rev-parse", "--verify", f"{branch_ref}^{{commit}}", check=False
-                )
-                if source_head_after_publish != source_head:
-                    raise RuntimeError("task source branch changed before publication was accepted")
-                await self.emit(
-                    "merge_committed",
-                    task_id=task_id,
-                    old=current_main,
-                    new=staging_tip,
-                    repo=str(repo),
-                    branch=branch,
-                    source_head=source_head,
-                    generation=handle.generation,
-                    _deferred_observers=deferred,
-                )
-                committed_persisted = True
-                await self._resync_primary_worktree(
-                    repo,
-                    current_main,
-                    staging_tip,
-                    snapshot=primary_snapshot,
-                    task_id=task_id,
-                    generation=handle.generation,
-                    deferred_observers=deferred,
-                )
-                parent_task_id = spec.get("parent_task_id")
-                if isinstance(parent_task_id, str) and staging_tip is not None:
-                    self._accepted_integration_heads[parent_task_id] = staging_tip
-                    await self._advance_parent_worktree(spec, staging_tip, current_main)
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-            merge_failed = True
-            await self._emit_merge_failure(
-                exc,
-                task_id=task_id,
-                generation=handle.generation,
-                fallback_head=current_main,
-                record_conflict=True,
-                handle_non_fast_forward=True,
-            )
+            yield tg
         finally:
-            cleanup_failed = await self._cleanup_merge_staging(
-                seq,
-                repo,
-                task_id=task_id,
-                staging_tip=staging_tip,
-                retain_staging=ref_published and not committed_persisted,
-                committed=committed_persisted,
-                deferred=deferred,
-            )
-        try:
-            await self._notify_deferred_observers(deferred)
-        except (
-            OSError,
-            RuntimeError,
-            TypeError,
-            ValueError,
-            subprocess.SubprocessError,
-        ) as exc:
-            await self.emit(
-                "merge_failed",
-                task_id=task_id,
-                merge_error=exc.__class__.__name__,
-                message=str(exc)[:512],
-                generation=handle.generation,
-                internal=True,
-            )
-            return None
-        # Cleanup cannot revoke a published, durably recorded artifact.
-        if merge_failed or (cleanup_failed and not committed_persisted):
-            return None
-        return staging_tip
+            self._task_group = None
+
+    @property
+    def results(self) -> Mapping[str, TaskResult]:
+        return self._results
+
+    def record_dependency_failed(self, task_id: str, failed_dependency_id: str) -> None:
+        """Fail a never-spawned task whose ancestor did not succeed."""
+        self._results[task_id] = TaskResult(
+            task_id=task_id,
+            status="failed",
+            exit_code=1,
+            reason=f"dependency_failed:{failed_dependency_id}",
+        )
+
+    def preassign_plan_lanes(
+        self,
+        specs: Sequence[dict[str, Any]],
+        debt: Mapping[str, Any],
+        *,
+        provider_environment: Mapping[str, str] | None,
+        oauth_store: OAuthStore | None,
+    ) -> None:
+        """Batch-assign provider lanes for every spec without a recorded result."""
+        preassign_lanes(
+            [spec for spec in specs if spec["task_id"] not in self._results],
+            debt,
+            self._lanes,
+            provider_environment=provider_environment,
+            oauth_store=oauth_store,
+        )
 
 
 async def _run_wave_bounded(
@@ -7148,13 +4900,11 @@ async def _run_wave_bounded(
     frees, and the semaphore is released when the wave completes.
     """
     if width_limit is None or width_limit >= len(specs):
-        try:
-            async with asyncio.TaskGroup() as tg:
-                runtime._task_group = tg
+        tg = asyncio.TaskGroup()
+        with runtime.task_group_scope(tg):
+            async with tg:
                 for spec in specs:
                     tg.create_task(runtime.supervise_task(spec))
-        finally:
-            runtime._task_group = None
         return
     semaphore = asyncio.Semaphore(width_limit)
 
@@ -7162,13 +4912,11 @@ async def _run_wave_bounded(
         async with semaphore:
             await runtime.supervise_task(spec)
 
-    try:
-        async with asyncio.TaskGroup() as tg:
-            runtime._task_group = tg
+    tg = asyncio.TaskGroup()
+    with runtime.task_group_scope(tg):
+        async with tg:
             for spec in specs:
                 tg.create_task(bounded(spec))
-    finally:
-        runtime._task_group = None
 
 
 async def _dispatch_static_waves(
@@ -7189,8 +4937,8 @@ async def _dispatch_static_waves(
     for parent, child in tree.edges:
         children[parent].append(child)
 
-    succeeded = {tid for tid, result in runtime._results.items() if result.status == "succeeded"}
-    terminal = set(runtime._results.keys())
+    succeeded = {tid for tid, result in runtime.results.items() if result.status == "succeeded"}
+    terminal = set(runtime.results)
 
     def cascade_skip(failed_tid: str) -> None:
         """Mark every transitive descendant of ``failed_tid`` failed, unspawned."""
@@ -7200,12 +4948,7 @@ async def _dispatch_static_waves(
             if descendant in terminal:
                 continue
             terminal.add(descendant)
-            runtime._results[descendant] = TaskResult(
-                task_id=descendant,
-                status="failed",
-                exit_code=1,
-                reason=f"dependency_failed:{failed_tid}",
-            )
+            runtime.record_dependency_failed(descendant, failed_tid)
             stack.extend(children.get(descendant, []))
 
     for tid in list(terminal):
@@ -7222,7 +4965,7 @@ async def _dispatch_static_waves(
         for node in ready_nodes:
             spec = dict(node.spec)
             parent_id = node.parent_task_id
-            envelope = runtime._task_envelopes.get(parent_id) if parent_id else None
+            envelope = runtime.task_envelopes.get(parent_id) if parent_id else None
             spec["parent_envelope"] = strict_parent_envelope(envelope, parent_id)
             wave_specs.append(spec)
 
@@ -7231,7 +4974,7 @@ async def _dispatch_static_waves(
         for node in ready_nodes:
             tid = node.task_id
             terminal.add(tid)
-            result = runtime._results.get(tid)
+            result = runtime.results.get(tid)
             if result is not None and result.status == "succeeded":
                 succeeded.add(tid)
             else:
@@ -7319,22 +5062,19 @@ async def _dispatch_plan_runtime(
     # plus the lanes, so concurrent admissions in this wave spread across
     # providers. Tree-path waves resolve at admission against the live ledger
     # instead.
-    preassign_lanes(
-        [spec for spec in specs if spec["task_id"] not in runtime._results],
+    runtime.preassign_plan_lanes(
+        specs,
         debt_store.as_mapping(),
-        runtime._lanes,
         provider_environment=provider_environment,
         oauth_store=oauth_store,
     )
-    try:
-        async with asyncio.TaskGroup() as tg:
-            # Dynamic child admission spawns into the active group; the flat
-            # fan-out path owns this group for the session.
-            runtime._task_group = tg
+    # Dynamic child admission spawns into the active group; the flat fan-out
+    # path owns this group for the session.
+    tg = asyncio.TaskGroup()
+    with runtime.task_group_scope(tg):
+        async with tg:
             for spec in specs:
                 tg.create_task(runtime.supervise_task(spec))
-    finally:
-        runtime._task_group = None
 
 
 async def _shutdown_plan_runtime(

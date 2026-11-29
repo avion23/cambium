@@ -2,22 +2,50 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import os
 import subprocess
 import sys
+from dataclasses import fields, replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+import cambium.supervisor as supervisor_module
 from cambium.event_replay import (
     EventCursor,
     read_events_with_cursor,
     read_status_events,
     snapshot_event_positions,
 )
+from cambium.routing import LaneState
 from cambium.store import EventStore
 from cambium.supervisor import _Runtime, reject_reused_session, run_plan
+from cambium.supervisor_children import (
+    ChildAdmissionHost,
+    admit_child,
+    apply_spread,
+    capture_child_result,
+    child_results_for_resume,
+    complete_child,
+    rollback_child_admission,
+    session_spec,
+    strict_envelope,
+    take_generation_proposals,
+    validate_child_admission,
+)
+from cambium.supervisor_merge import (
+    MergeHost,
+    assert_parent_join_invariant,
+    build_resolver_spec,
+    prepare_resolver_worktree,
+    reconcile,
+    resolver_attempt_limit,
+    resolver_enabled_for,
+    resolver_intent_summaries,
+)
 from cambium.supervisor_plan import (
     PlanResult,
     TaskResult,
@@ -33,6 +61,7 @@ from cambium.supervisor_wire import (
     reconstruct_response,
 )
 from cambium.supervisor_worktree import (
+    WorktreeHost,
     bounded_salvage_diff,
     porcelain_path,
     registered_worktree_paths,
@@ -278,3 +307,594 @@ def test_supervisor_plan_and_worktree_pure_helpers(tmp_path: Path) -> None:
     clipped, truncated = bounded_salvage_diff(b"a" * 10)
     assert clipped == b"a" * 10 and truncated is False
     assert registered_worktree_paths(f"worktree {session}\0HEAD abc\0") == {session.resolve()}
+
+
+# ---------------------------------------------------------------------------
+# Layering invariants across src/cambium/supervisor*.py
+# ---------------------------------------------------------------------------
+
+_SRC_DIR = Path(supervisor_module.__file__).resolve().parent
+# Lower layers first: a module may import only from layers listed before it.
+_LAYERS = (
+    "supervisor_plan",
+    "supervisor_wire",
+    "supervisor_worktree",
+    "supervisor_children",
+    "supervisor_merge",
+    "supervisor",
+)
+
+
+def _supervisor_sources() -> list[Path]:
+    return sorted(_SRC_DIR.glob("supervisor*.py"))
+
+
+def _imports(path: Path) -> list[tuple[str, str | None]]:
+    """Every (absolute module, imported name) in a file, at any nesting depth."""
+    found: list[tuple[str, str | None]] = []
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            found.extend((alias.name, None) for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level <= 1, f"{path.name}:{node.lineno}: unexpected parent-relative import"
+            module = node.module or ""
+            if node.level:
+                module = ".".join(part for part in ("cambium", module) if part)
+            found.extend((module, alias.name) for alias in node.names)
+    return found
+
+
+def test_supervisor_modules_form_an_acyclic_layered_dag() -> None:
+    sources = _supervisor_sources()
+    assert {path.stem for path in sources} == set(_LAYERS)
+    for path in sources:
+        rank = _LAYERS.index(path.stem)
+        for module, name in _imports(path):
+            where = f"{path.name}: from {module} import {name}"
+            targets = {module} if name is None else {module, f"{module}.{name}"}
+            assert "cambium.worker" not in targets, where
+            assert not any(
+                target == "cambium.ui" or target.startswith("cambium.ui.") for target in targets
+            ), where
+            for target in targets:
+                layer = target.removeprefix("cambium.")
+                if layer in _LAYERS:
+                    assert _LAYERS.index(layer) < rank, f"upward or cyclic import: {where}"
+            if name is not None and module.removeprefix("cambium.") in _LAYERS:
+                assert not name.startswith("_"), f"cross-module private import: {where}"
+
+
+def test_supervisor_dispatch_uses_only_the_public_runtime_surface() -> None:
+    tree = ast.parse((_SRC_DIR / "supervisor.py").read_text(encoding="utf-8"))
+    private = [
+        f"{node.lineno}: runtime.{node.attr}"
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "runtime"
+        and node.attr.startswith("_")
+    ]
+    assert private == []
+    for path in _supervisor_sources():
+        assert "noqa: C901" not in path.read_text(encoding="utf-8"), path.name
+
+
+# ---------------------------------------------------------------------------
+# Host wiring: every host field aliases the runtime's own state
+# ---------------------------------------------------------------------------
+
+
+def _root_spec(session: Path, repo: Path, **extra: Any) -> dict[str, Any]:
+    session.mkdir(parents=True, exist_ok=True)
+    repo.mkdir(parents=True, exist_ok=True)
+    return validate_plan_task(
+        session,
+        {
+            "task_id": "root",
+            "task": "implement feature",
+            "repo": str(repo),
+            "worktree_path": str(session / "wt-root"),
+            "branch": "task/root",
+            **extra,
+        },
+    )
+
+
+def _proposal(child_task_id: str = "c1") -> dict[str, Any]:
+    return {
+        "request_id": "wire-1",
+        "parent_task_id": "root",
+        "child_task_id": child_task_id,
+        "kind": "feature",
+        "spec": {"task": "subtask"},
+    }
+
+
+def test_runtime_hosts_alias_runtime_state_and_callbacks(tmp_path: Path) -> None:
+    runtime = _Runtime(tmp_path, None, resolver_child_enabled=True, resolver_max_attempts=2)
+    runtime.set_session_tasks([{"task_id": "root"}])
+    callbacks = {
+        "emit": runtime.emit,
+        "supervise_task": runtime.supervise_task,
+        "next_rid": runtime._next_rid,
+        "record_accepted_envelope": runtime._record_accepted_envelope,
+    }
+    for host in (runtime._child_host(), runtime._merge_host()):
+        assert isinstance(host, ChildAdmissionHost | MergeHost)
+        for field in fields(host):
+            value = getattr(host, field.name)
+            if field.name == "worktree_host":
+                assert isinstance(value, WorktreeHost)
+                assert value.session_tasks is runtime._session_tasks
+                continue
+            expected = callbacks.get(field.name, getattr(runtime, f"_{field.name}", None))
+            assert value == expected, field.name
+            if isinstance(value, dict | list | set):
+                assert value is expected, field.name
+
+    # The merge layer cannot assign the runtime's scalar; the callback does.
+    envelope = {"status": "succeeded"}
+    runtime._merge_host().record_accepted_envelope("root", envelope)
+    assert runtime.last_envelope is envelope
+    assert runtime.task_envelopes["root"] is envelope
+
+
+# ---------------------------------------------------------------------------
+# supervisor_children
+# ---------------------------------------------------------------------------
+
+
+def test_strict_envelope_and_apply_spread_are_pure() -> None:
+    envelope = strict_envelope(
+        {"parent_task_id": "root"},
+        {
+            "diff": "d" * 5000,
+            "summary": "done",
+            "commits": ["abc"],
+            "files_changed": ["a.py", 7],
+            "transcript": "must never travel upward",
+        },
+    )
+    assert tuple(envelope) == (
+        "parent_task_id",
+        "unified_diff",
+        "diff_truncated",
+        "summary",
+        "metric_score",
+        "metric_breakdown",
+        "commits",
+        "files_changed",
+        "status",
+    )
+    assert envelope["parent_task_id"] == "root"
+    assert envelope["status"] == "failed"
+    assert envelope["diff_truncated"] is True
+    assert len(envelope["unified_diff"].encode("utf-8")) < 5000
+    assert envelope["files_changed"] == ["a.py"]
+
+    pinned = {"_provider_pinned": True, "assigned_provider": "codex"}
+    apply_spread(pinned, "codex")
+    assert pinned == {"_provider_pinned": True, "assigned_provider": "codex"}
+
+    child = {
+        "assigned_provider": "codex",
+        "fanout_config": {"provider": "codex", "assigned_provider": "codex", "tier": "strong"},
+    }
+    apply_spread(child, "codex")
+    assert child == {"fanout_config": {"tier": "strong"}, "spread_from_provider": "codex"}
+
+    # The _Runtime delegator stays usable without any runtime state.
+    unbound = {"assigned_provider": "zai"}
+    object.__new__(_Runtime)._apply_spread(unbound, None)
+    assert unbound == {}
+
+
+def test_child_admission_validation_rejects_and_fences_private_base(tmp_path: Path) -> None:
+    session, repo = tmp_path / "session", tmp_path / "repo"
+    root = _root_spec(session, repo)
+    runtime = _Runtime(session, None)
+    runtime.set_session_tasks([root])
+    host = runtime._child_host()
+    assert session_spec(host.session_tasks, "root") is root
+    assert session_spec(host.session_tasks, "missing") is None
+
+    validated, rejection = validate_child_admission(
+        host, root, _proposal(), {}, private_integration_base=None
+    )
+    assert validated is None
+    assert rejection is not None and rejection[0] == "NoActiveTaskGroup"
+
+    active = replace(host, task_group=asyncio.TaskGroup())
+    validated, rejection = validate_child_admission(
+        active, root, _proposal("root"), {}, private_integration_base=None
+    )
+    assert validated is None
+    assert rejection is not None and rejection[0] == "DuplicateTaskError"
+
+    validated, rejection = validate_child_admission(
+        active, root, _proposal(), {}, private_integration_base="a" * 40
+    )
+    assert rejection is None and validated is not None
+    child_spec, _prepared, budget_decision = validated
+    assert budget_decision is None
+    assert child_spec["task_id"] == "c1"
+    assert child_spec["parent_task_id"] == "root"
+    assert child_spec["base_commit"] == "a" * 40
+    assert child_spec["_private_parent_integration"] is True
+    # Validation alone admits nothing.
+    assert [task["task_id"] for task in host.session_tasks] == ["root"]
+
+
+def test_child_admission_rolls_back_when_the_durable_event_fails(tmp_path: Path) -> None:
+    session, repo = tmp_path / "session", tmp_path / "repo"
+    root = _root_spec(session, repo)
+    runtime = _Runtime(session, None, context_reuse=False)
+    runtime.set_session_tasks([root])
+    emitted: list[str] = []
+
+    async def failing_emit(kind: str, **payload: Any) -> None:
+        emitted.append(kind)
+        if kind == "child_admitted":
+            raise RuntimeError("event store unavailable")
+
+    async def never_supervised(spec: dict[str, Any]) -> None:
+        raise AssertionError("a child must not spawn before its durable admission")
+
+    async def scenario() -> list[tuple[str, str]]:
+        host = replace(
+            runtime._child_host(),
+            task_group=asyncio.TaskGroup(),
+            emit=failing_emit,
+            supervise_task=never_supervised,
+        )
+        rejections: list[tuple[str, str]] = []
+        with pytest.raises(RuntimeError, match="event store unavailable"):
+            await admit_child(host, root, _proposal(), {}, rejections=rejections)
+        return rejections
+
+    rejections = asyncio.run(scenario())
+    assert rejections == [("AdmissionPersistenceFailed", "event store unavailable")]
+    assert emitted == ["child_admitted", "child_rejected"]
+    assert [task["task_id"] for task in runtime._session_tasks] == ["root"]
+    assert not runtime._child_completion and not runtime._child_parent
+    assert not runtime._admitted_children.get("root")
+    assert runtime._lane_changed.is_set()
+
+
+def test_rollback_child_admission_clears_registration_and_releases_lane(tmp_path: Path) -> None:
+    runtime = _Runtime(tmp_path, None)
+    child_spec = {"task_id": "c1", "assigned_provider": "codex", "_lane_reserved": True}
+    runtime.set_session_tasks([{"task_id": "root"}])
+    runtime._session_tasks.append(
+        {"task_id": "c1", "kind": "feature", "depends_on": ["root"], "spec": child_spec}
+    )
+    runtime._lanes["codex"] = LaneState(in_flight=1)
+
+    async def scenario() -> asyncio.Future[dict[str, Any]]:
+        completion: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        runtime._child_tasks["root"] = [completion]
+        runtime._child_completion["c1"] = completion
+        runtime._child_parent["c1"] = "root"
+        runtime._admitted_children["root"] = ["c0", "c1"]
+        rollback_child_admission(runtime._child_host(), "root", "c1", child_spec)
+        return completion
+
+    completion = asyncio.run(scenario())
+    assert completion.cancelled()
+    assert [task["task_id"] for task in runtime._session_tasks] == ["root"]
+    assert runtime._child_tasks["root"] == []
+    assert runtime._admitted_children["root"] == ["c0"]
+    assert "c1" not in runtime._child_completion and "c1" not in runtime._child_parent
+    assert runtime._lanes["codex"].in_flight == 0
+    assert child_spec["_lane_reserved"] is False
+    assert runtime._lane_changed.is_set()
+
+
+def test_admitted_child_result_is_captured_published_and_resumed(tmp_path: Path) -> None:
+    session, repo = tmp_path / "session", tmp_path / "repo"
+    root = _root_spec(session, repo)
+    events: list[dict[str, Any]] = []
+    runtime = _Runtime(session, None, on_event=events.append, context_reuse=False)
+    runtime.set_session_tasks([root])
+    supervised: list[dict[str, Any]] = []
+
+    async def record_supervised(spec: dict[str, Any]) -> None:
+        supervised.append(spec)
+
+    async def scenario() -> tuple[list[str], dict[str, Any]]:
+        async with asyncio.TaskGroup() as tg:
+            host = replace(runtime._child_host(), task_group=tg, supervise_task=record_supervised)
+            admitted = await admit_child(host, root, _proposal(), {"summary": "parent"})
+        child_spec = supervised[0]
+        # A restarted generation supersedes the earlier provisional envelope.
+        capture_child_result(host, child_spec, {"status": "failed"}, generation=1)
+        capture_child_result(
+            host,
+            child_spec,
+            {"status": "succeeded", "summary": "child done"},
+            request_id="req-2",
+            generation=2,
+        )
+        capture_child_result(host, root, {"status": "succeeded"}, generation=1)
+        await complete_child(host, child_spec, cancelled=False)
+        await complete_child(host, child_spec, cancelled=False)
+        return admitted, await runtime._child_completion["c1"]
+
+    admitted, resolved = asyncio.run(scenario())
+    assert admitted == ["c1"]
+    assert runtime._admitted_children == {"root": ["c1"]}
+    assert resolved["status"] == "succeeded" and resolved["summary"] == "child done"
+    assert runtime._child_envelopes == {"root": [resolved]}
+    assert "root" not in runtime._child_result_by_task
+    kinds = [event["kind"] for event in events]
+    assert kinds == ["child_admitted", "child_result"]
+    assert events[0]["request_id"] != "wire-1"
+    assert events[1]["request_id"] == "req-2" and events[1]["generation"] == 2
+
+    payload = child_results_for_resume(
+        runtime._child_host(), "root", ["c1", "never-ran"], checkpoint_ref="ref", epoch=3
+    )
+    assert payload == runtime._child_results_for_resume(
+        "root", ["c1", "never-ran"], checkpoint_ref="ref", epoch=3
+    )
+    assert payload["child_ids"] == ["c1", "never-ran"]
+    assert [result["status"] for result in payload["child_results"]] == ["succeeded", "failed"]
+    assert payload["child_results"][1]["summary"] == "child result missing"
+    assert payload["child_usage"] == [None, None]
+    assert payload["epoch"] == 3 and payload["workspace_changed"] is False
+
+
+def test_take_generation_proposals_never_crosses_a_restart(tmp_path: Path) -> None:
+    runtime = _Runtime(tmp_path, None)
+    first, second = {"child_task_id": "a"}, {"child_task_id": "b"}
+    runtime._pending_children["root"] = [(1, first), (2, second)]
+    host = runtime._child_host()
+    assert take_generation_proposals(host, "root", 1) == (first,)
+    assert runtime._pending_children == {"root": [(2, second)]}
+    assert take_generation_proposals(host, "root", 2) == (second,)
+    assert runtime._pending_children == {}
+
+
+# ---------------------------------------------------------------------------
+# supervisor_merge
+# ---------------------------------------------------------------------------
+
+
+def test_resolver_policy_intent_and_spec_builder(tmp_path: Path) -> None:
+    session, repo = tmp_path / "session", tmp_path / "repo"
+    parent = _root_spec(session, repo)
+    runtime = _Runtime(session, None, resolver_child_enabled=True, resolver_max_attempts=2)
+    runtime.set_session_tasks([parent])
+    host = runtime._merge_host()
+    spec = {
+        **parent,
+        "task_id": "child",
+        "task": "edit the parser",
+        "branch": "task/child",
+        "worktree_path": str(session / "wt-child"),
+        "parent_task_id": "root",
+        "resume": {"epoch": 1},
+        "context_fork": {"checkpoint_ref": "ref"},
+    }
+
+    assert resolver_enabled_for(host, spec) is True
+    assert resolver_enabled_for(host, {**spec, "resolver_child_enabled": False}) is False
+    assert resolver_enabled_for(host, {**spec, "_resolver_child": True}) is False
+    assert resolver_enabled_for(replace(host, resolver_child_enabled=False), spec) is False
+    with pytest.raises(ValueError, match="resolver_child_enabled must be a boolean"):
+        resolver_enabled_for(host, {**spec, "resolver_child_enabled": 1})
+    assert resolver_attempt_limit(host, spec) == 2
+    assert resolver_attempt_limit(host, {**spec, "resolver_max_attempts": 0}) == 0
+    assert resolver_attempt_limit(host, {**spec, "resolver_attempts": 5}) == 5
+    with pytest.raises(ValueError, match="resolver_max_attempts must be a non-negative int"):
+        resolver_attempt_limit(host, {**spec, "resolver_max_attempts": -1})
+
+    assert resolver_intent_summaries(host, spec, {"summary": "rewrote parser"}, "abc") == {
+        "worker": "rewrote parser",
+        "integration": "implement feature",
+    }
+    assert resolver_intent_summaries(host, {"branch": "task/x"}, None, "abc") == {
+        "worker": "worker branch task/x",
+        "integration": "integrate onto refs/heads/main at abc",
+    }
+
+    conflict = {
+        "integration_head": "b" * 40,
+        "conflicted_files": ["src/parser.py", 3],
+        "diff_evidence": "<<<<<<< ours",
+        "diff_truncated": True,
+    }
+    resolver = build_resolver_spec(
+        host, spec, conflict, {"summary": "rewrote parser"}, attempt=1, max_attempts=2
+    )
+    assert resolver["task_id"].startswith("child-resolver-1-")
+    assert resolver["kind"] == "resolver"
+    assert resolver["base_commit"] == "b" * 40
+    assert resolver["branch"].startswith("cambium-resolver/")
+    assert Path(resolver["worktree_path"]).is_relative_to(
+        (session / ".cambium" / "resolver-wt").resolve()
+    )
+    assert resolver["conflicted_files"] == ["src/parser.py"]
+    assert resolver["diff_evidence"] == "<<<<<<< ours" and resolver["diff_truncated"] is True
+    assert resolver["parent_task_id"] == "root"
+    assert resolver["parent_envelope"]["summary"] == "rewrote parser"
+    assert resolver["parent_intent_summaries"]["integration"] == "implement feature"
+    assert resolver["_resolver_child"] is True
+    assert resolver["_resolver_source_branch"] == "task/child"
+    assert resolver["resolver_child_enabled"] is False
+    assert resolver["resolver_max_attempts"] == 2
+    assert "resume" not in resolver and "context_fork" not in resolver
+    assert spec["resume"] == {"epoch": 1}
+
+    with pytest.raises(ValueError, match="merge conflict has no integration head"):
+        build_resolver_spec(host, spec, {}, None, attempt=1, max_attempts=2)
+
+
+def test_prepare_resolver_worktree_seeds_two_parent_conflict(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base_head = _init_git_repo(repo, {"shared.txt": "base\n"})
+    subprocess.run(
+        ["git", "-C", str(repo), "checkout", "-b", "task/child", base_head],
+        check=True,
+        capture_output=True,
+    )
+    (repo / "shared.txt").write_text("worker side\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-am", "worker"], check=True, capture_output=True
+    )
+    subprocess.run(["git", "-C", str(repo), "checkout", "main"], check=True, capture_output=True)
+    (repo / "shared.txt").write_text("main side\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-am", "main"], check=True, capture_output=True
+    )
+    main_head = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "refs/heads/main"], text=True
+    ).strip()
+
+    session = tmp_path / "session"
+    events: list[dict[str, Any]] = []
+    runtime = _Runtime(session, None, on_event=events.append, resolver_child_enabled=True)
+    child_spec = validate_plan_task(
+        session,
+        {
+            "task_id": "child",
+            "task": "update shared.txt",
+            "repo": str(repo),
+            "worktree_path": str(session / "wt-child"),
+            "branch": "task/child",
+        },
+    )
+    resolver_spec = build_resolver_spec(
+        runtime._merge_host(),
+        child_spec,
+        {"integration_head": main_head, "conflicted_files": []},
+        {"summary": "worker edit"},
+        attempt=1,
+        max_attempts=1,
+    )
+
+    async def scenario() -> None:
+        await runtime._ensure_worktree(resolver_spec)
+        await prepare_resolver_worktree(runtime._merge_host(), resolver_spec)
+
+    asyncio.run(scenario())
+    assert resolver_spec["_resolver_prepared"] is True
+    assert resolver_spec["resolver_integration_head"] == main_head
+    assert resolver_spec["conflicted_files"] == ["shared.txt"]
+    assert "worker side" in resolver_spec["diff_evidence"]
+    assert [event["kind"] for event in events if event["kind"] == "resolver_staging_prepared"] == [
+        "resolver_staging_prepared"
+    ]
+
+
+def test_reconcile_recovers_a_durably_committed_publication(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    head = _init_git_repo(repo)
+    session = tmp_path / "session"
+    session.mkdir()
+    store = EventStore(session / ".cambium" / "events.db")
+    try:
+        runtime = _Runtime(session, store)
+        specs = [
+            {"task_id": task_id, "repo": str(repo), "branch": f"task/{task_id}"}
+            for task_id in ("published", "pending")
+        ]
+
+        async def scenario() -> None:
+            await runtime.emit(
+                "merge_committed", task_id="published", old="0" * 40, new=head, repo=str(repo)
+            )
+            await reconcile(runtime._merge_host(), specs)
+
+        asyncio.run(scenario())
+        assert runtime.results == {
+            "published": TaskResult(
+                task_id="published", status="succeeded", exit_code=0, merge_sha=head
+            )
+        }
+        # The _Runtime delegator is idempotent over the same durable evidence.
+        asyncio.run(runtime.reconcile(specs))
+        assert set(runtime.results) == {"published"}
+        kinds = [event["kind"] for event in store.events_after(0)]
+        assert kinds == ["merge_committed"]
+    finally:
+        store.close()
+
+
+def test_parent_join_invariant_checks_and_consumes_the_accepted_head(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    head = _init_git_repo(repo)
+    events: list[dict[str, Any]] = []
+    runtime = _Runtime(tmp_path / "session", None, on_event=events.append)
+    parent = {"task_id": "root", "worktree_path": str(repo), "branch": "main"}
+
+    async def scenario() -> list[bool]:
+        host = runtime._merge_host()
+        verdicts = [await assert_parent_join_invariant(host, parent, ["c1"], 1)]
+        runtime._accepted_integration_heads["root"] = head
+        verdicts.append(await assert_parent_join_invariant(host, parent, ["c1"], 1, consume=False))
+        assert runtime._accepted_integration_heads == {"root": head}
+        verdicts.append(await assert_parent_join_invariant(host, parent, ["c1"], 1))
+        assert runtime._accepted_integration_heads == {}
+        runtime._accepted_integration_heads["root"] = "f" * 40
+        verdicts.append(await assert_parent_join_invariant(host, parent, ["c1", "c2"], 4))
+        return verdicts
+
+    assert asyncio.run(scenario()) == [True, True, True, False]
+    assert runtime._accepted_integration_heads == {"root": "f" * 40}
+    assert [event["kind"] for event in events] == ["join_invariant_failed"]
+    failure = events[0]
+    assert failure["task_id"] == "root" and failure["generation"] == 4
+    assert failure["payload"]["reason"] == "parent_worktree_head_mismatch"
+    assert failure["payload"]["parent_head"] == head
+    assert failure["payload"]["expected_head"] == "f" * 40
+    assert failure["payload"]["child_task_ids"] == ["c1", "c2"]
+
+
+# ---------------------------------------------------------------------------
+# _Runtime public dispatch surface
+# ---------------------------------------------------------------------------
+
+
+def test_runtime_public_dispatch_surface(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = _Runtime(tmp_path, None)
+
+    async def scoped() -> None:
+        tg = asyncio.TaskGroup()
+        with runtime.task_group_scope(tg) as active:
+            assert active is tg
+            assert runtime._child_host().task_group is tg
+            assert runtime._merge_host().task_group is tg
+        assert runtime._child_host().task_group is None
+        with pytest.raises(RuntimeError, match="boom"), runtime.task_group_scope(tg):
+            raise RuntimeError("boom")
+        assert runtime._merge_host().task_group is None
+
+    asyncio.run(scoped())
+
+    assert runtime.results == {}
+    runtime.record_dependency_failed("leaf", "root")
+    assert runtime.results["leaf"] == TaskResult(
+        task_id="leaf", status="failed", exit_code=1, reason="dependency_failed:root"
+    )
+    assert runtime.results is runtime._results
+
+    calls: list[tuple[Any, ...]] = []
+
+    def record_preassign(specs: Any, debt: Any, lanes: Any, **options: Any) -> None:
+        calls.append((specs, debt, lanes, options))
+
+    monkeypatch.setattr(supervisor_module, "preassign_lanes", record_preassign)
+    debt: dict[str, Any] = {}
+    pending = {"task_id": "pending"}
+    runtime.preassign_plan_lanes(
+        [{"task_id": "leaf"}, pending],
+        debt,
+        provider_environment={"KEY": "value"},
+        oauth_store=None,
+    )
+    assert len(calls) == 1
+    specs, seen_debt, lanes, options = calls[0]
+    assert specs == [pending] and specs[0] is pending
+    assert seen_debt is debt and lanes is runtime._lanes
+    assert options == {"provider_environment": {"KEY": "value"}, "oauth_store": None}
