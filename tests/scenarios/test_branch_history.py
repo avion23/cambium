@@ -5,6 +5,8 @@ import hashlib
 import json
 from pathlib import Path
 
+import pytest
+
 from cambium import branch_history
 from cambium.tools import ToolContext, run_tool
 
@@ -43,6 +45,31 @@ def test_paged_artifact_returns_cut_provenance_without_another_query(tmp_path, m
     assert result.ok and counts == {"_events": 1, "_regular_json": 1, "_artifact_page": 1}
     assert secret[4:11] in result.output
     assert spill.read_bytes() == artifact
+
+
+@pytest.mark.parametrize(
+    ("observation", "error"),
+    [
+        ("tool read_batch ok=True\nparser evidence", None),
+        ("tool read_batch ok=false\n", "disagrees with the tool event"),
+        ("tool write_file ok=true\n", "does not match the tool event"),
+        ("tool read_batch\n", "missing its exact header"),
+    ],
+)
+def test_tool_replay_validates_recorded_observation_header(tmp_path, observation, error):
+    session = _write_session(tmp_path)
+    checkpoint = session / ".cambium/checkpoints/child/turn-002.json"
+    document = json.loads(checkpoint.read_text(encoding="utf-8"))
+    document["transcript"][-1]["content"] = observation
+    checkpoint.write_text(json.dumps(document), encoding="utf-8")
+    query = {"action": "tool", "ref": "tool:child:1:2:0"}
+    if error is None:
+        assert "tool_observation:\n" + observation in branch_history.query_branch_history(
+            session, query
+        )
+        return
+    with pytest.raises(branch_history.BranchHistoryError, match=error):
+        branch_history.query_branch_history(session, query)
 
 
 def _write_session(
