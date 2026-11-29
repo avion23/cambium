@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 import cambium.summary_trunk as summary_trunk
 from cambium.summary_trunk import (
+    SummaryTrunkError,
     append_summary_entry,
     build_summary_request,
     parse_summary_response,
@@ -61,3 +64,39 @@ def test_corrections_and_closed_work_survive_folds_and_k0() -> None:
     assert [m["content"] for m in trunk[2:]] == history
     assert len(sources) == 3
     assert summary_trunk.compile_k0_projection(summary_entries(rolled)) == state
+
+
+def test_identical_raw_tail_across_distinct_turns_folds_and_rolls_over() -> None:
+    """Repeating an identical read/check at a later turn must not fail as duplicate."""
+    trunk = list(HEAD)
+    repeated_raw = [
+        {
+            "role": "assistant",
+            "content": (
+                '{"type":"tool_call","calls":[{"name":"read_batch",'
+                '"arguments":{"paths":["a.txt"]}}]}'
+            ),
+        },
+        {"role": "user", "content": "tool read_batch ok=True\n--- a.txt ---\nhello\n"},
+    ]
+    for turn in (2, 4):
+        _, expected = build_summary_request(trunk, repeated_raw, through_turn=turn)
+        entry = parse_summary_response(
+            json.dumps({"objective": "inspect a.txt", "outcome": f"read at turn {turn}"}),
+            expected,
+            raw_tail=repeated_raw,
+        )
+        trunk = append_summary_entry(trunk, entry)
+
+    entries = summary_entries(trunk)
+    assert len(entries) == 2
+    assert entries[0].source_sha256 == entries[1].source_sha256
+    assert [e.through_turn for e in entries] == [2, 4]
+
+    # Non-increasing through_turn remains rejected.
+    with pytest.raises(SummaryTrunkError, match="through_turn must increase monotonically"):
+        build_summary_request(trunk, repeated_raw, through_turn=4)
+
+    rolled, _state, sources = summary_trunk.rollover_summary_trunk(trunk)
+    assert len(sources) == 2
+    assert len(summary_entries(rolled)) == 1

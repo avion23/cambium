@@ -336,6 +336,43 @@ def validate_file_stat(value: os.stat_result) -> None:
         raise AuthStoreError("auth store file has an invalid link count")
 
 
+def _open_child_directory(
+    parent_fd: int, name: str, flags: int, *, create: bool
+) -> int | None:
+    if create:
+        try:
+            os.mkdir(name, AUTH_DIRECTORY_MODE, dir_fd=parent_fd)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise AuthStoreError("could not create the auth store directory") from exc
+    try:
+        return os.open(name, flags, dir_fd=parent_fd)
+    except FileNotFoundError:
+        if not create:
+            return None
+        raise AuthStoreError("could not open the auth store directory") from None
+    except OSError as exc:
+        if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+            raise AuthStoreError(
+                "auth store directory path must not contain a symlink "
+                "or non-directory component"
+            ) from exc
+        raise AuthStoreError("could not open the auth store directory") from exc
+
+
+def _verify_directory_links(links: list[tuple[int, str, int]]) -> None:
+    for ancestor_fd, name, child_fd in links:
+        current = os.stat(name, dir_fd=ancestor_fd, follow_symlinks=False)
+        opened_stat = os.fstat(child_fd)
+        if (
+            not stat.S_ISDIR(current.st_mode)
+            or current.st_dev != opened_stat.st_dev
+            or current.st_ino != opened_stat.st_ino
+        ):
+            raise AuthStoreError("auth store directory path changed during validation")
+
+
 def open_directory(path: Path, *, create: bool) -> int | None:
     """Open ``path`` without resolving or releasing an intermediate component."""
     target = Path(path)
@@ -352,41 +389,15 @@ def open_directory(path: Path, *, create: bool) -> int | None:
         parent_fd = os.open(target.anchor, flags)
         opened.append(parent_fd)
         for name in names:
-            if create:
-                try:
-                    os.mkdir(name, AUTH_DIRECTORY_MODE, dir_fd=parent_fd)
-                except FileExistsError:
-                    pass
-                except OSError as exc:
-                    raise AuthStoreError("could not create the auth store directory") from exc
-            try:
-                child_fd = os.open(name, flags, dir_fd=parent_fd)
-            except FileNotFoundError:
-                if not create:
-                    return None
-                raise AuthStoreError("could not open the auth store directory") from None
-            except OSError as exc:
-                if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
-                    raise AuthStoreError(
-                        "auth store directory path must not contain a symlink "
-                        "or non-directory component"
-                    ) from exc
-                raise AuthStoreError("could not open the auth store directory") from exc
+            child_fd = _open_child_directory(parent_fd, name, flags, create=create)
+            if child_fd is None:
+                return None
             opened.append(child_fd)
             links.append((parent_fd, name, child_fd))
             parent_fd = child_fd
 
         _validate_directory_stat(os.fstat(parent_fd))
-        for ancestor_fd, name, child_fd in links:
-            current = os.stat(name, dir_fd=ancestor_fd, follow_symlinks=False)
-            opened_stat = os.fstat(child_fd)
-            if (
-                not stat.S_ISDIR(current.st_mode)
-                or current.st_dev != opened_stat.st_dev
-                or current.st_ino != opened_stat.st_ino
-            ):
-                raise AuthStoreError("auth store directory path changed during validation")
-
+        _verify_directory_links(links)
         opened.pop()
         return parent_fd
     except AuthError:

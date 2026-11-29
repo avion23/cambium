@@ -172,55 +172,36 @@ class ProviderDebt:
     disable_at: float | None = None
     retry_at: float | None = None
 
-    def record(self, event: Mapping[str, Any], *, now: float | None = None) -> None:
-        """Fold one usage_event payload into this provider's debt."""
-        timestamp = time.time() if now is None else now
-        self.requests += 1
-        if self.tokens_per_s_count <= 0 and self.tokens_per_s > 0:
-            # A hand-built or older ledger entry may carry only the public
-            # average. Treat it as one prior sample before adding new usage so
-            # the first live event does not erase the existing evidence.
-            self.tokens_per_s_total = self.tokens_per_s
-            self.tokens_per_s_count = 1
-        usage = event.get("usage")
-        output_tokens: float | None = None
-        if isinstance(usage, Mapping):
-            parsed_total = _finite_non_negative(usage.get("total_tokens"))
-            valid_total = parsed_total is not None
-            if parsed_total is not None:
-                self.tokens += int(parsed_total)
-            if not valid_total:
-                parsed_inputs = _finite_non_negative(
-                    usage.get("input_tokens", usage.get("prompt_tokens"))
-                )
-                parsed_outputs = _finite_non_negative(
-                    usage.get("output_tokens", usage.get("completion_tokens"))
-                )
-                if parsed_inputs is not None and parsed_outputs is not None:
-                    self.tokens += int(parsed_inputs) + int(parsed_outputs)
-            # Total tokens include the prompt, not just generated output.
-            # Missing output counts are unknown throughput, not a fast lane.
-            for key in ("output_tokens", "completion_tokens"):
-                parsed = _finite_non_negative(usage.get(key))
-                if parsed is not None:
-                    output_tokens = parsed
-                    break
-        parsed_cost = _finite_non_negative(event.get("estimated_cost_usd"))
-        if parsed_cost is not None:
-            self.cost += parsed_cost
+    def _record_usage_tokens(self, usage: Any) -> float | None:
+        if not isinstance(usage, Mapping):
+            return None
+        parsed_total = _finite_non_negative(usage.get("total_tokens"))
+        if parsed_total is not None:
+            self.tokens += int(parsed_total)
+        else:
+            parsed_inputs = _finite_non_negative(
+                usage.get("input_tokens", usage.get("prompt_tokens"))
+            )
+            parsed_outputs = _finite_non_negative(
+                usage.get("output_tokens", usage.get("completion_tokens"))
+            )
+            if parsed_inputs is not None and parsed_outputs is not None:
+                self.tokens += int(parsed_inputs) + int(parsed_outputs)
+        for key in ("output_tokens", "completion_tokens"):
+            parsed = _finite_non_negative(usage.get(key))
+            if parsed is not None:
+                return parsed
+        return None
+
+    def _record_failure_and_retry(self, event: Mapping[str, Any], timestamp: float) -> None:
         failure_reason = event.get("failure_reason")
         failure_present = isinstance(failure_reason, str) and bool(failure_reason)
         if failure_present:
             self.failed_requests += 1
-            if failure_reason.startswith("config_error:") or failure_reason.startswith(
-                "auth_error:"
-            ):
-                # A quarantine-class failure: record the durable disable reason.
+            if failure_reason.startswith(("config_error:", "auth_error:")):
                 self.disable_reason = failure_reason
                 self.disable_at = timestamp
         else:
-            # A success event clears any durable quarantine record; transient
-            # failure classifications leave it untouched.
             self.disable_reason = None
             self.disable_at = None
         retry_after = event.get("retry_after_s")
@@ -242,95 +223,90 @@ class ProviderDebt:
                 )
         elif not failure_present:
             self.retry_at = None
+
+    def _record_latency(self, latency: Any, output_tokens: float | None) -> None:
+        parsed_latency = _parse_finite_float(latency)
+        if parsed_latency is None or parsed_latency < 0:
+            return
+        self.latency_total_s += parsed_latency
+        self.latency_count += 1
+        if output_tokens is not None and parsed_latency > 0:
+            rate = output_tokens / parsed_latency
+            if math.isfinite(rate):
+                self.tokens_per_s_total += rate
+                self.tokens_per_s_count += 1
+                self.tokens_per_s = self.tokens_per_s_total / self.tokens_per_s_count
+
+    def record(self, event: Mapping[str, Any], *, now: float | None = None) -> None:
+        """Fold one usage_event payload into this provider's debt."""
+        timestamp = time.time() if now is None else now
+        self.requests += 1
+        if self.tokens_per_s_count <= 0 and self.tokens_per_s > 0:
+            self.tokens_per_s_total = self.tokens_per_s
+            self.tokens_per_s_count = 1
+        output_tokens = self._record_usage_tokens(event.get("usage"))
+        parsed_cost = _finite_non_negative(event.get("estimated_cost_usd"))
+        if parsed_cost is not None:
+            self.cost += parsed_cost
+        self._record_failure_and_retry(event, timestamp)
         provider_cache_hit = event.get("provider_cache_hit")
         if type(provider_cache_hit) is bool:
             self.cache_report_count += 1
         if provider_cache_hit is True:
             self.cache_hit_count += 1
-        latency = event.get("latency_s")
-        if isinstance(latency, int | float) and not isinstance(latency, bool):
-            try:
-                parsed_latency = float(latency)
-            except (OverflowError, ValueError):
-                parsed_latency = -1.0
-        else:
-            parsed_latency = -1.0
-        if math.isfinite(parsed_latency) and parsed_latency >= 0:
-            self.latency_total_s += parsed_latency
-            self.latency_count += 1
-            if output_tokens is not None and parsed_latency > 0:
-                rate = output_tokens / parsed_latency
-                if math.isfinite(rate):
-                    self.tokens_per_s_total += rate
-                    self.tokens_per_s_count += 1
-                    self.tokens_per_s = self.tokens_per_s_total / self.tokens_per_s_count
+        self._record_latency(event.get("latency_s"), output_tokens)
         self.last_seen = timestamp
+
+
+def _parse_finite_float(value: Any, *, non_negative: bool = False) -> float | None:
+    if not isinstance(value, int | float) or isinstance(value, bool):
+        return None
+    if non_negative and value < 0:
+        return None
+    try:
+        parsed = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
 
 
 def _debt_from_mapping(entry: Mapping[str, Any]) -> ProviderDebt:
     """Parse one ledger entry, ignoring malformed fields (tolerate corruption)."""
     debt = ProviderDebt()
-    for field_name, converter in (
-        ("tokens", int),
-        ("requests", int),
-        ("failed_requests", int),
-        ("retry_after_count", int),
-        ("cache_hit_count", int),
-        ("cache_report_count", int),
-        ("latency_count", int),
-        ("tokens_per_s_count", int),
+    for field_name in (
+        "tokens",
+        "requests",
+        "failed_requests",
+        "retry_after_count",
+        "cache_hit_count",
+        "cache_report_count",
+        "latency_count",
+        "tokens_per_s_count",
     ):
         value = entry.get(field_name)
         if isinstance(value, int | float) and not isinstance(value, bool) and value >= 0:
-            setattr(debt, field_name, converter(value))
-    cost = entry.get("cost")
-    if isinstance(cost, int | float) and not isinstance(cost, bool) and cost >= 0:
-        debt.cost = float(cost)
-    latency_total_s = entry.get("latency_total_s")
-    if (
-        isinstance(latency_total_s, int | float)
-        and not isinstance(latency_total_s, bool)
-        and latency_total_s >= 0
-    ):
-        debt.latency_total_s = float(latency_total_s)
-    for field_name in ("tokens_per_s", "tokens_per_s_total"):
-        value = entry.get(field_name)
-        if isinstance(value, int | float) and not isinstance(value, bool) and value >= 0:
-            try:
-                parsed = float(value)
-            except (OverflowError, ValueError):
-                continue
-            if math.isfinite(parsed):
-                setattr(debt, field_name, parsed)
+            setattr(debt, field_name, int(value))
+    for field_name in ("cost", "latency_total_s", "tokens_per_s", "tokens_per_s_total"):
+        parsed = _parse_finite_float(entry.get(field_name), non_negative=True)
+        if parsed is not None:
+            setattr(debt, field_name, parsed)
     if debt.tokens_per_s_count > 0 and debt.tokens_per_s_total >= 0:
         debt.tokens_per_s = debt.tokens_per_s_total / debt.tokens_per_s_count
     elif debt.tokens_per_s > 0:
         debt.tokens_per_s_total = debt.tokens_per_s
         debt.tokens_per_s_count = 1
-    retry_at = entry.get("retry_at")
-    if type(retry_at) in (int, float) and math.isfinite(retry_at) and retry_at >= 0:
-        debt.retry_at = float(retry_at)
-    last_seen = entry.get("last_seen")
-    if isinstance(last_seen, int | float) and not isinstance(last_seen, bool):
-        try:
-            parsed_last_seen = float(last_seen)
-        except (OverflowError, ValueError):
-            pass
-        else:
-            if math.isfinite(parsed_last_seen):
-                debt.last_seen = parsed_last_seen
+    retry_at = _parse_finite_float(entry.get("retry_at"), non_negative=True)
+    if retry_at is not None:
+        debt.retry_at = retry_at
+    last_seen = _parse_finite_float(entry.get("last_seen"))
+    if last_seen is not None:
+        debt.last_seen = last_seen
     disable_reason = entry.get("disable_reason")
     if isinstance(disable_reason, str) and disable_reason:
         debt.disable_reason = disable_reason
-    disable_at = entry.get("disable_at")
-    if isinstance(disable_at, int | float) and not isinstance(disable_at, bool) and disable_at >= 0:
-        try:
-            parsed_disable_at = float(disable_at)
-        except (OverflowError, ValueError):
-            pass
-        else:
-            if math.isfinite(parsed_disable_at):
-                debt.disable_at = parsed_disable_at
+    disable_at = _parse_finite_float(entry.get("disable_at"), non_negative=True)
+    if disable_at is not None:
+        debt.disable_at = disable_at
     return debt
 
 

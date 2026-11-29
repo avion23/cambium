@@ -174,6 +174,96 @@ def _language_id(path: Path) -> str:
     }.get(path.suffix.lower(), "plaintext")
 
 
+def _lsp_initialize_and_open(
+    stdin: Any,
+    reader: _Reader,
+    deadline: float,
+    worktree: Path,
+    target: Path,
+    text: str,
+) -> str:
+    root_uri = worktree.as_uri()
+    _write_message(
+        stdin,
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "processId": None,
+                "rootUri": root_uri,
+                "workspaceFolders": [{"uri": root_uri, "name": worktree.name}],
+                "capabilities": {},
+            },
+        },
+    )
+    while True:
+        message = reader.message(deadline)
+        if message.get("id") == 1:
+            if "error" in message:
+                raise LspQueryError(f"language server initialize failed: {message['error']!r}")
+            break
+    _write_message(stdin, {"jsonrpc": "2.0", "method": "initialized", "params": {}})
+    uri = target.as_uri()
+    _write_message(
+        stdin,
+        {
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": _language_id(target),
+                    "version": 1,
+                    "text": text,
+                }
+            },
+        },
+    )
+    return uri
+
+
+def _lsp_read_query_result(
+    reader: _Reader,
+    deadline: float,
+    uri: str,
+    diagnostics: list[Any],
+    published_flag: list[bool],
+) -> Any:
+    while True:
+        message = reader.message(deadline)
+        if message.get("method") == "textDocument/publishDiagnostics":
+            params_value = message.get("params")
+            if isinstance(params_value, dict) and params_value.get("uri") == uri:
+                value = params_value.get("diagnostics")
+                if isinstance(value, list):
+                    diagnostics[:] = value
+                    published_flag[0] = True
+            continue
+        if message.get("id") != 2:
+            continue
+        if "error" in message:
+            raise LspQueryError(f"language server query failed: {message['error']!r}")
+        return message.get("result")
+
+
+def _lsp_shutdown(stdin: Any, reader: _Reader, deadline: float) -> None:
+    shutdown_complete = False
+    try:
+        _write_message(stdin, {"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": {}})
+        while True:
+            if reader.message(deadline).get("id") == 3:
+                shutdown_complete = True
+                break
+    except (BrokenPipeError, OSError, ValueError, LspQueryError, TimeoutError):
+        pass
+    if shutdown_complete:
+        try:
+            _write_message(stdin, {"jsonrpc": "2.0", "method": "exit", "params": {}})
+        except (BrokenPipeError, OSError, ValueError, LspQueryError):
+            pass
+
+
 def query_lsp(
     root: str | Path,
     *,
@@ -216,49 +306,9 @@ def query_lsp(
     reader = _Reader(process.stdout.fileno())
     deadline = time.monotonic() + timeout_s
     diagnostics: list[Any] = []
-    published_diagnostics = False
+    published_flag = [False]
     try:
-        root_uri = worktree.as_uri()
-        _write_message(
-            process.stdin,
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "processId": None,
-                    "rootUri": root_uri,
-                    "workspaceFolders": [{"uri": root_uri, "name": worktree.name}],
-                    "capabilities": {},
-                },
-            },
-        )
-        while True:
-            message = reader.message(deadline)
-            if message.get("id") == 1:
-                if "error" in message:
-                    raise LspQueryError(f"language server initialize failed: {message['error']!r}")
-                break
-        _write_message(
-            process.stdin,
-            {"jsonrpc": "2.0", "method": "initialized", "params": {}},
-        )
-        uri = target.as_uri()
-        _write_message(
-            process.stdin,
-            {
-                "jsonrpc": "2.0",
-                "method": "textDocument/didOpen",
-                "params": {
-                    "textDocument": {
-                        "uri": uri,
-                        "languageId": _language_id(target),
-                        "version": 1,
-                        "text": text,
-                    }
-                },
-            },
-        )
+        uri = _lsp_initialize_and_open(process.stdin, reader, deadline, worktree, target, text)
         params: dict[str, Any] = {"textDocument": {"uri": uri}}
         if method not in {"document_symbols", "diagnostics"}:
             params["position"] = {"line": line - 1, "character": column - 1}
@@ -273,23 +323,7 @@ def query_lsp(
                 "params": params,
             },
         )
-        result: Any = None
-        while True:
-            message = reader.message(deadline)
-            if message.get("method") == "textDocument/publishDiagnostics":
-                params_value = message.get("params")
-                if isinstance(params_value, dict) and params_value.get("uri") == uri:
-                    value = params_value.get("diagnostics")
-                    if isinstance(value, list):
-                        diagnostics = value
-                        published_diagnostics = True
-                continue
-            if message.get("id") != 2:
-                continue
-            if "error" in message:
-                raise LspQueryError(f"language server query failed: {message['error']!r}")
-            result = message.get("result")
-            break
+        result = _lsp_read_query_result(reader, deadline, uri, diagnostics, published_flag)
         return {
             "method": method,
             "path": str(target.relative_to(worktree)),
@@ -297,7 +331,7 @@ def query_lsp(
             "published_diagnostics": diagnostics,
         }
     except TimeoutError as exc:
-        if method == "diagnostics" and published_diagnostics:
+        if method == "diagnostics" and published_flag[0]:
             return {
                 "method": method,
                 "path": str(target.relative_to(worktree)),
@@ -306,26 +340,7 @@ def query_lsp(
             }
         raise LspQueryError("language server query timed out") from exc
     finally:
-        shutdown_complete = False
-        try:
-            _write_message(
-                process.stdin,
-                {"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": {}},
-            )
-            while True:
-                if reader.message(deadline).get("id") == 3:
-                    shutdown_complete = True
-                    break
-        except (BrokenPipeError, OSError, ValueError, LspQueryError, TimeoutError):
-            pass
-        if shutdown_complete:
-            try:
-                _write_message(
-                    process.stdin,
-                    {"jsonrpc": "2.0", "method": "exit", "params": {}},
-                )
-            except (BrokenPipeError, OSError, ValueError, LspQueryError):
-                pass
+        _lsp_shutdown(process.stdin, reader, deadline)
         reader.close()
         _terminate(process)
 

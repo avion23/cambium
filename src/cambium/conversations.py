@@ -479,7 +479,9 @@ class ConversationStore:
             raise ConversationStoreError("conversation writer completed without a row id")
         return pending.result
 
-    def _writer_loop(self) -> None:
+    def _open_writer_connection(
+        self,
+    ) -> tuple[sqlite3.Connection, int, int] | None:
         conn: sqlite3.Connection | None = None
         db_fd: int | None = None
         wal_fd: int | None = None
@@ -498,11 +500,7 @@ class ConversationStore:
             self._validate_database(conn)
 
             db_fd = os.open(self._path, os.O_RDWR)
-            wal_fd = os.open(
-                f"{self._path}-wal",
-                os.O_RDWR | os.O_CREAT,
-                0o600,
-            )
+            wal_fd = os.open(f"{self._path}-wal", os.O_RDWR | os.O_CREAT, 0o600)
             self._conn = conn
             self._db_fd = db_fd
             self._wal_fd = wal_fd
@@ -510,18 +508,51 @@ class ConversationStore:
                 "SELECT COALESCE(MAX(seq), 0) + 1 FROM conversations"
             ).fetchone()[0]
             self._started.set()
+            return conn, db_fd, wal_fd
         except Exception as exc:
             with self._lock:
                 self._dead = exc
                 self._started.set()
-            if wal_fd is not None:
-                os.close(wal_fd)
-            if db_fd is not None:
-                os.close(db_fd)
+            for fd in (wal_fd, db_fd):
+                if fd is not None:
+                    os.close(fd)
             if conn is not None:
                 conn.close()
-            return
+            return None
 
+    def _process_writer_item(self, conn: sqlite3.Connection, item: Any) -> bool:
+        node_id, role, content, parent_id, tokens, kind, meta, pending = item
+        if not pending.claim():
+            pending.event.set()
+            return False
+        next_seq = self._next_seq
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row_id = self._insert_row(
+                conn, node_id, role, content, parent_id, tokens, kind, meta
+            )
+            if not pending.commit_if_active(conn, row_id):
+                self._next_seq = next_seq
+                return False
+            return True
+        except ValueError as exc:
+            if conn.in_transaction:
+                conn.rollback()
+            self._next_seq = next_seq
+            pending.fail(exc)
+            return False
+        except Exception as exc:
+            if conn.in_transaction:
+                conn.rollback()
+            self._next_seq = next_seq
+            pending.fail(exc)
+            raise
+
+    def _writer_loop(self) -> None:
+        opened = self._open_writer_connection()
+        if opened is None:
+            return
+        conn, db_fd, wal_fd = opened
         dirty = False
         next_fsync = time.monotonic() + self._fsync_interval_s
         try:
@@ -539,33 +570,8 @@ class ConversationStore:
 
                 if item is _SENTINEL:
                     break
-
-                node_id, role, content, parent_id, tokens, kind, meta, pending = item
-                if not pending.claim():
-                    pending.event.set()
+                if not self._process_writer_item(conn, item):
                     continue
-                next_seq = self._next_seq
-                try:
-                    conn.execute("BEGIN IMMEDIATE")
-                    row_id = self._insert_row(
-                        conn, node_id, role, content, parent_id, tokens, kind, meta
-                    )
-                    if not pending.commit_if_active(conn, row_id):
-                        self._next_seq = next_seq
-                        continue
-                except ValueError as exc:
-                    if conn.in_transaction:
-                        conn.rollback()
-                    self._next_seq = next_seq
-                    pending.fail(exc)
-                    continue
-                except Exception as exc:
-                    if conn.in_transaction:
-                        conn.rollback()
-                    self._next_seq = next_seq
-                    pending.fail(exc)
-                    raise
-
                 dirty = True
                 if self._fsync_interval_s == 0 or time.monotonic() >= next_fsync:
                     self._fsync_now()
@@ -583,12 +589,9 @@ class ConversationStore:
                     with self._lock:
                         self._dead = exc
                     self._fail_pending(exc)
-            if wal_fd is not None:
-                os.close(wal_fd)
-            if db_fd is not None:
-                os.close(db_fd)
-            if conn is not None:
-                conn.close()
+            os.close(wal_fd)
+            os.close(db_fd)
+            conn.close()
 
     def _insert_row(
         self,

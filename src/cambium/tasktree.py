@@ -243,42 +243,9 @@ def _assign_layout(
     return depth, width_idx
 
 
-def build_tree(
-    plan: dict[str, Any],
-    *,
-    max_depth: int = MAX_DEPTH,
-    max_width: int = MAX_WIDTH,
-) -> TaskTree:
-    """Build and validate a :class:`TaskTree` from a planner payload.
-
-    ``plan`` is ``{"tasks": [{"task_id", "kind", "depends_on", "spec"?}, ...]}``
-    matching the ``task_decomposed``/``submitted`` payloads (event-schema-draft
-    §3.1/§3.10). ``depends_on`` is the parent link; a task with one dependency
-    is that dependency's child. Validates, in order:
-
-    1. unique ``task_id`` values,
-    2. every ``depends_on`` reference exists,
-    3. exactly one root (I2.1),
-    4. no multi-parent (I2.2),
-    5. ``depth <= max_depth`` (before cycle analysis),
-    6. no cycles (I2.2) — raises :class:`CycleError` naming the cycle,
-    7. per-parent fan-out ``<= max_width``.
-
-    Both bounds in (5) and (7) are build-time structural checks. The session-wide
-    ``max_width`` parallel-worker cap named in architecture §3.7 I2.3
-    ("``max_width`` (per-session parallel worker cap, config) are enforced by
-    the supervisor at dispatch") is the supervisor's job, not this module's.
-
-    Raises :class:`TaskTreeError` (a subclass) on any violation.
-    """
-    if not isinstance(plan, dict) or not isinstance(plan.get("tasks"), list):
-        raise TaskPlanError("plan must be a dict with a 'tasks' list")
-    if not isinstance(max_depth, int) or isinstance(max_depth, bool):
-        raise TaskPlanError("max_depth must be an integer")
-    if not isinstance(max_width, int) or isinstance(max_width, bool):
-        raise TaskPlanError("max_width must be an integer")
-    tasks = plan["tasks"]
-
+def _parse_plan_tasks(
+    tasks: list[Any],
+) -> tuple[list[str], dict[str, TaskKind], dict[str, dict[str, Any]], dict[str, list[str]]]:
     order: list[str] = []
     kinds: dict[str, TaskKind] = {}
     specs: dict[str, dict[str, Any]] = {}
@@ -308,55 +275,73 @@ def build_tree(
             specs[task_id] = copy.deepcopy(spec)
         except RecursionError as exc:
             raise TaskPlanError(f"task {task_id!r} spec is too deeply nested") from exc
+    return order, kinds, specs, deps
 
+
+def _validate_tree_structure(
+    order: list[str],
+    deps: dict[str, list[str]],
+    *,
+    max_depth: int,
+    max_width: int,
+) -> tuple[list[tuple[str, str]], dict[str, int], dict[str, int]]:
     known = set(order)
     for tid, task_deps in deps.items():
         for dep in task_deps:
             if dep not in known:
                 raise MissingDependencyError(f"task {tid!r} depends on unknown task {dep!r}")
-
     roots = [tid for tid in order if not deps[tid]]
     if len(roots) != 1:
         raise NoRootError(
             f"expected exactly one root task, found {len(roots)}: {roots or '(none)'}"
         )
     root = roots[0]
-
     for tid, task_deps in deps.items():
         if len(task_deps) > 1:
             raise MultiParentError(
                 f"task {tid!r} depends on {task_deps!r}; v2 forbids multi-parent "
                 "(I2.2): a task-tree node has exactly one parent"
             )
-
     children: dict[str, list[str]] = {tid: [] for tid in order}
     edges: list[tuple[str, str]] = []
     for tid, task_deps in deps.items():
         for dep in task_deps:
             children[dep].append(tid)
             edges.append((dep, tid))
-
     depth, width_idx = _assign_layout(children, root)
-    # The rooted traversal is iterative. Check its depth before cycle analysis
-    # so an oversized valid tree raises the documented bound error directly.
     for tid in order:
-        if tid not in depth:
-            continue
-        task_depth = depth[tid]
-        if task_depth > max_depth:
+        if tid in depth and depth[tid] > max_depth:
             raise DepthBoundError(
-                f"task {tid!r} has depth {task_depth}, exceeding max_depth {max_depth}"
+                f"task {tid!r} has depth {depth[tid]}, exceeding max_depth {max_depth}"
             )
-
     cycle = _find_cycle(order, edges)
     if cycle is not None:
         raise CycleError(f"cycle in task DAG: {' -> '.join(cycle)}")
-
     for parent, kids in children.items():
         if len(kids) > max_width:
             raise WidthBoundError(
                 f"task {parent!r} fans out to {len(kids)} children, exceeding max_width {max_width}"
             )
+    return edges, depth, width_idx
+
+
+def build_tree(
+    plan: dict[str, Any],
+    *,
+    max_depth: int = MAX_DEPTH,
+    max_width: int = MAX_WIDTH,
+) -> TaskTree:
+    """Build and validate a :class:`TaskTree` from a planner payload."""
+    if not isinstance(plan, dict) or not isinstance(plan.get("tasks"), list):
+        raise TaskPlanError("plan must be a dict with a 'tasks' list")
+    if not isinstance(max_depth, int) or isinstance(max_depth, bool):
+        raise TaskPlanError("max_depth must be an integer")
+    if not isinstance(max_width, int) or isinstance(max_width, bool):
+        raise TaskPlanError("max_width must be an integer")
+    order, kinds, specs, deps = _parse_plan_tasks(plan["tasks"])
+    edges, depth, width_idx = _validate_tree_structure(
+        order, deps, max_depth=max_depth, max_width=max_width
+    )
 
     nodes = tuple(
         TaskNode(
