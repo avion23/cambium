@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
+from ..provider_scheduler import QuotaWindowSnapshot
 from ..textutil import (
     clip_terminal_text,
     format_human_count,
@@ -14,7 +15,7 @@ from ..textutil import (
     terminal_display_width,
 )
 from .event_kinds import CACHE_STATUS_RE, CACHE_STATUS_STYLES, STATUS_PHASE_RE, STATUS_PHASE_STYLES
-from .formatting import clip, safe_rendered, single_line, status_paint, usage_float
+from .formatting import clip, format_duration, safe_rendered, single_line, status_paint, usage_float
 from .transcript import Transcript, is_private_runtime_text, safe_bounded_text
 
 
@@ -22,11 +23,6 @@ def _side_clean(value: Any) -> str:
     """Return one terminal-safe, single-line field value."""
     clean = sanitize_terminal_text(value).replace("\n", " ")
     return "" if is_private_runtime_text(clean) else clean
-
-
-def _quota_row(kind: str, text: Any, width: int) -> tuple[str, str]:
-    """Build one width-safe quota row."""
-    return kind, clip_terminal_text(_side_clean(text), max(1, width))
 
 
 def _usage_int(value: Any, default: int = 0) -> int:
@@ -52,93 +48,39 @@ def _usage_int(value: Any, default: int = 0) -> int:
     return max(0, int(number * multiplier)) if math.isfinite(number) else default
 
 
-def _quota_field(window: Any, key: str, default: Any = None) -> Any:
-    if isinstance(window, Mapping):
-        return window.get(key, default)
-    return getattr(window, key, default)
-
-
-def _quota_windows(snapshot: Any) -> tuple[Any, ...]:
-    windows = getattr(snapshot, "quota_windows", None)
-    if windows is None:
-        windows = getattr(snapshot, "quota_snapshots", None)
-    if windows is None:
-        windows = tuple(
-            window
-            for agent in getattr(snapshot, "agents", ())
-            for window in (getattr(agent, "quota_windows", ()) or ())
-        )
-    if isinstance(windows, Mapping):
-        if "provider" in windows and "name" in windows:
-            return (windows,)
-        windows = windows.values()
-    try:
-        return tuple(windows)
-    except TypeError:
-        return ()
-
-
-def _quota_rows(snapshot: Any, width: int) -> list[tuple[str, str]]:
+def render_quota_rows(windows: Iterable[QuotaWindowSnapshot], width: int = 44) -> list[str]:
     """Render known provider windows without clipping quota field labels."""
-    panel_width = max(1, width)
-    rows: list[tuple[str, str]] = []
+    width = max(1, width)
+    rows: list[str] = []
     seen: set[tuple[str, str]] = set()
-    for window in _quota_windows(snapshot):
-        provider = _side_clean(_quota_field(window, "provider", "")).strip()
-        name = _side_clean(_quota_field(window, "name", "")).strip()
+    for window in windows:
+        provider = _side_clean(window.provider).strip()
+        name = _side_clean(window.name).strip()
         if not provider or not name or (provider, name) in seen:
             continue
         seen.add((provider, name))
-
-        token_allowance = _usage_int(
-            _quota_field(
-                window,
-                "allowance_tokens",
-                _quota_field(window, "token_allowance", 0),
+        fields = [
+            f"{remaining}/{allowance} {label}"
+            for remaining, allowance, label in (
+                (window.remaining_tokens, window.allowance_tokens, "tokens"),
+                (window.remaining_requests, window.allowance_requests, "requests"),
             )
-        )
-        request_allowance = _usage_int(
-            _quota_field(
-                window,
-                "allowance_requests",
-                _quota_field(window, "request_allowance", 0),
-            )
-        )
-        fields: list[str] = []
-        if token_allowance:
-            remaining = _quota_field(window, "remaining_tokens")
-            if remaining is None:
-                used = _usage_int(_quota_field(window, "used_tokens"))
-                remaining = max(0, token_allowance - used)
-            fields.append(f"{_usage_int(remaining)}/{token_allowance} tokens")
-        if request_allowance:
-            remaining = _quota_field(window, "remaining_requests")
-            if remaining is None:
-                used = _usage_int(_quota_field(window, "used_requests"))
-                remaining = max(0, request_allowance - used)
-            fields.append(f"{_usage_int(remaining)}/{request_allowance} requests")
+            if allowance > 0
+        ]
         if not fields:
             continue
-
-        subject = f"{provider}/{name}"
-        full = f" {subject}: {', '.join(fields)}"
-        compact_fields = [
-            field.replace(" tokens", " tok").replace(" requests", " req") for field in fields
-        ]
-        compact = f" {subject}: {', '.join(compact_fields)}"
-        if terminal_display_width(full) <= panel_width:
-            rows.append(_quota_row("normal", full, panel_width))
-        elif terminal_display_width(compact) <= panel_width:
-            rows.append(_quota_row("normal", compact, panel_width))
+        subject = f" {provider}/{name}"
+        full = f"{subject}: {', '.join(fields)}"
+        compact = full.replace(" tokens", " tok").replace(" requests", " req")
+        if terminal_display_width(full) <= width:
+            rows.append(full)
+        elif terminal_display_width(compact) <= width:
+            rows.append(compact)
         else:
-            rows.append(_quota_row("normal", f" {subject}", panel_width))
-            rows.extend(_quota_row("dim", f"   {field}", panel_width) for field in fields)
+            rows.extend(clip_terminal_text(row, width) for row in (
+                subject, *(f"   {field}" for field in fields)
+            ))
     return rows
-
-
-def render_quota_rows(snapshot: Any, width: int = 44) -> list[str]:
-    """Return width-safe quota rows for explicit timeline inspection."""
-    return [text for _, text in _quota_rows(snapshot, width)]
 
 
 _STATUS_KEYS = frozenset(
@@ -162,14 +104,14 @@ _STATUS_KEYS = frozenset(
 )
 
 
-def _active_agent(snapshot: Any, task_id: str | None = None) -> Any | None:
+def _active_agent(snapshot: Any, task_id: str | None, selected: str | None) -> Any | None:
     """Select the lane that owns the latest event, then the active main lane."""
     agents = tuple(getattr(snapshot, "agents", ()))
     if task_id:
         for agent in agents:
             if _side_clean(getattr(agent, "task_id", "")).strip() == task_id:
                 return agent
-    selected = getattr(snapshot, "selected_task_id", None)
+    selected = selected or getattr(snapshot, "selected_task_id", None)
     if isinstance(selected, str):
         for agent in agents:
             if getattr(agent, "task_id", None) == selected:
@@ -233,13 +175,14 @@ def _status_fields(
     branch_line: str,
     cumulative_line: str,
     transcript: Transcript | None = None,
+    selected_task_id: str | None = None,
 ) -> dict[str, str]:
     """Collect bounded status facts from snapshots and safe event metadata."""
     fields: dict[str, str] = {}
     _merge_status_text_fields(fields, (session_description, branch_line, cumulative_line))
 
     task_id = transcript.status_task_id if transcript is not None else None
-    lane = _active_agent(snapshot, task_id)
+    lane = _active_agent(snapshot, task_id, selected_task_id)
     if lane is not None:
         _merge_lane_status_fields(fields, snapshot, lane)
     context = getattr(snapshot, "context", None)
@@ -312,24 +255,6 @@ def _compact_checkpoint(value: str) -> str:
     return hashes[0][:8] if hashes else filename
 
 
-def _status_seconds(value: Any) -> str | None:
-    if isinstance(value, bool):
-        return None
-    try:
-        seconds = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if not math.isfinite(seconds) or seconds < 0:
-        return None
-    if seconds >= 60:
-        minutes, remainder = divmod(int(seconds), 60)
-        if minutes >= 60:
-            hours, minutes = divmod(minutes, 60)
-            return f"{hours}h{minutes:02d}m"
-        return f"{minutes}m{remainder:02d}s"
-    return f"{seconds:.1f}".rstrip("0").rstrip(".") + "s"
-
-
 def _append_status_detail_parts(
     parts: list[str], snapshot: Any, fields: Mapping[str, str], *, color: bool | int
 ) -> None:
@@ -351,7 +276,7 @@ def _append_status_detail_parts(
             )
         )
         for label, value in detail_timings:
-            rendered = _status_seconds(value)
+            rendered = format_duration(value, precision=1)
             if rendered is not None:
                 parts.append(f"{label}={rendered}")
     agent_count = len(getattr(snapshot, "agents", ()))
@@ -396,6 +321,7 @@ def status_line(
     show_detail: bool = False,
     color: bool | int = False,
     prefix: bool = False,
+    selected_task_id: str | None = None,
 ) -> str:
     fields = _status_fields(
         snapshot,
@@ -403,6 +329,7 @@ def status_line(
         branch_line=branch_line,
         cumulative_line=cumulative_line,
         transcript=transcript,
+        selected_task_id=selected_task_id,
     )
     activity_source = _activity_status(snapshot, activity_line)
     parts = [_status_activity(activity_source, color)]

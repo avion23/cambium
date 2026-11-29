@@ -107,22 +107,12 @@ class ActivityState:
         self._heartbeat_tool = None
 
     def complete(self, *, succeeded: bool = True) -> None:
-        """Record a terminal state before the final status redraw."""
         self._state = "DONE" if succeeded else "ERROR"
-        self._active = False
-        self._finished = True
-        self._responding = False
-        self._tools.clear()
-        self._heartbeat_tool = None
+        self.stop()
 
     def cancel(self) -> None:
-        """Record a cancelled turn as idle rather than as a provider error."""
         self._state = "IDLE"
-        self._active = False
-        self._finished = True
-        self._responding = False
-        self._tools.clear()
-        self._heartbeat_tool = None
+        self.stop()
 
     def status_line(self) -> str:
         """Return a final status label suitable for the bottom status pane."""
@@ -204,30 +194,24 @@ class ActivityState:
     def _finish_tool(self, data: Mapping[str, Any], now: float) -> None:
         tool_id = self._tool_id(data)
         if tool_id is not None:
-            key = f"id:{tool_id}"
-            if key in self._tools:
-                del self._tools[key]
-                self._heartbeat_tool = None
-                self._responding = False
-                if not self._tools:
-                    self._state = "WAITING"
-                self._mark_progress(("tool-finished", tool_id), now)
+            key, label = f"id:{tool_id}", tool_id
+        else:
+            label = data.get("tool") or data.get("tool_name") or data.get("name")
+            if not isinstance(label, str):
                 return
+            key = next(
+                (k for k in reversed(self._tools)
+                 if self._tools[k][0] == label and not k.startswith("id:")),
+                "",
+            )
+        if key not in self._tools:
             return
-
-        tool_name = data.get("tool") or data.get("tool_name") or data.get("name")
-        if not isinstance(tool_name, str):
-            return
-        for key in reversed(self._tools):
-            if self._tools[key][0] != tool_name or key.startswith("id:"):
-                continue
-            del self._tools[key]
-            self._heartbeat_tool = None
-            self._responding = False
-            if not self._tools:
-                self._state = "WAITING"
-            self._mark_progress(("tool-finished", tool_name), now)
-            return
+        del self._tools[key]
+        self._heartbeat_tool = None
+        self._responding = False
+        if not self._tools:
+            self._state = "WAITING"
+        self._mark_progress(("tool-finished", label), now)
 
     def _render_multiple_tools(self, current: float, quiet_for: float) -> str:
         tools = tuple(reversed(self._tools.values()))
@@ -246,20 +230,12 @@ class ActivityState:
 
     @staticmethod
     def _number(data: Mapping[str, Any], *keys: str) -> float | None:
-        for key in keys:
-            value = data.get(key)
-            if isinstance(value, bool) or not isinstance(value, int | float):
-                continue
-            try:
-                number = float(value)
-            except (OverflowError, ValueError):
-                continue
-            if math.isfinite(number) and number >= 0:
-                return number
         usage = data.get("usage")
-        if isinstance(usage, Mapping):
+        for source in (data, usage):
+            if not isinstance(source, Mapping):
+                continue
             for key in keys:
-                value = usage.get(key)
+                value = source.get(key)
                 if isinstance(value, bool) or not isinstance(value, int | float):
                     continue
                 try:
@@ -295,7 +271,7 @@ class ActivityState:
                 safe_bounded_text(provider, 96),
                 retry_after,
             )
-        elif normalized not in COOLDOWN_STATUSES:
+        else:
             self._cooldown = None
 
     def _observe_stream_rate(
@@ -321,7 +297,6 @@ class ActivityState:
     def _observe_heartbeat(self, data: Mapping[str, Any], event_now: float) -> bool:
         phase = data.get("phase")
         tool = data.get("tool")
-        self._observe_provider(data)
         if phase == "waiting" and type(data.get("provider_cache_hit")) is not bool:
             # A new provider attempt has no cache result yet. Do not carry the
             # previous request's HIT/MISS into this one.
@@ -332,14 +307,7 @@ class ActivityState:
                 self._heartbeat_tool = (tool_name, event_now)
         else:
             self._heartbeat_tool = None
-        if not isinstance(phase, str):
-            self._heartbeat_phase = None
-            self._heartbeat_tail = ""
-            self._mark_progress(("heartbeat", None, self._heartbeat_tool), event_now)
-            self._state = "RUNNING" if self._heartbeat_tool is not None else "WAITING"
-            self._responding = False
-            return True
-        phase = phase.casefold().replace("_", "-")
+        phase = phase.casefold().replace("_", "-") if isinstance(phase, str) else None
         if phase not in ACTIVITY_PHASE_GLYPHS:
             self._heartbeat_phase = None
             self._heartbeat_tail = ""
@@ -374,32 +342,19 @@ class ActivityState:
         self._observe_provider(data)
         self._observe_cooldown(data)
 
-        if (
-            kind in TURN_ERROR_KINDS
-            or kind in FAILURE_EVENT_KINDS
-            or data.get("status") in FAILURE_STATUSES
+        if kind in TURN_ERROR_KINDS or kind in FAILURE_EVENT_KINDS or (
+            data.get("status") in FAILURE_STATUSES
         ):
-            self._state = "ERROR"
-            self._active = False
-            self._finished = True
-            self._responding = False
-            self._tools.clear()
+            self.complete(succeeded=False)
             return
         if kind in TURN_DONE_KINDS:
-            status = data.get("status")
-            if status == "suspended":
+            if data.get("status") == "suspended":
                 self._state = "SUSPENDED"
-                self._active = True
-                self._finished = False
                 self._responding = False
                 self._cooldown = None
                 self._tools.clear()
-                return
-            self._state = "ERROR" if status in FAILURE_STATUSES else "DONE"
-            self._active = False
-            self._finished = True
-            self._responding = False
-            self._tools.clear()
+            else:
+                self.complete()
             return
 
         if kind == "heartbeat" and self._observe_heartbeat(data, event_now):

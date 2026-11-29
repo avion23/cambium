@@ -20,6 +20,7 @@ from ..interactive import (
     InteractiveSession,
     InteractiveSessionBusyError,
     InteractiveSessionError,
+    InteractiveTurn,
 )
 from ..observability import ObservabilityState, SessionSnapshot
 from ..provider_scheduler import QuotaLedgerError, read_quota_snapshots
@@ -27,18 +28,18 @@ from ..render import render_agent_lines
 from ..store import StoreError
 from ..textutil import sanitize_terminal_text
 from .activity import ActivityState
-from .history import restore_history
-from .render_markdown import render_markdown_if_tty
-from .session_view import (
+from .history import (
     Cumulative,
     branch_line,
     context_line,
     provider_billing_labels,
     response_markdown,
+    restore_history,
     timing_line,
 )
+from .render_markdown import render_markdown_if_tty
 from .status import render_quota_rows
-from .terminal import SynchronizedOutput, terminal_capabilities
+from .terminal import SynchronizedOutput, is_tty, terminal_capabilities
 from .transcript import Transcript
 from .tui_screen import LinearTimeline
 
@@ -120,13 +121,6 @@ Multiline input:
 """
 
 
-def _is_tty(stream: Any) -> bool:
-    try:
-        return bool(getattr(stream, "isatty", lambda: False)())
-    except (AttributeError, OSError, ValueError):
-        return False
-
-
 def _safe_output(value: Any) -> str:
     """Keep renderer-owned ANSI while making a write UTF-8 encodable."""
     return str(value).encode("utf-8", errors="backslashreplace").decode("utf-8")
@@ -172,7 +166,7 @@ def _safe_live_draw(
 @contextmanager
 def _bracketed_paste_mode(source: TextIO, out: TextIO) -> Iterator[None]:
     """Enable terminal bracketed paste only for interactive input reads."""
-    if not (_is_tty(source) and _is_tty(out) and terminal_capabilities(out).cursor_controls):
+    if not (is_tty(source) and is_tty(out) and terminal_capabilities(out).cursor_controls):
         yield
         return
     started = False
@@ -207,7 +201,7 @@ def _strip_bracketed_paste_markers(value: str) -> str:
 
 def _unframe_bracketed_paste(value: str, source: TextIO) -> str:
     """Remove terminal paste framing while retaining newlines in the payload."""
-    if not _is_tty(source):
+    if not is_tty(source):
         return sanitize_terminal_text(value).rstrip("\r\n")
 
     accumulated = value
@@ -261,7 +255,7 @@ def _input_line(source: TextIO, out: TextIO, prompt: str, *, native: bool) -> st
             # GNU input() records the line itself; keep cross-session history
             # fresh on the manual path.  Best effort only.
             add_history = getattr(_readline, "add_history", None)
-            if _is_tty(source) and callable(add_history):
+            if is_tty(source) and callable(add_history):
                 try:
                     add_history(value)
                 except Exception:
@@ -372,10 +366,6 @@ def _save_history(path: Path) -> None:
         os.chmod(path, 0o600)
     except (OSError, ValueError):
         pass
-
-
-def _queued_prompt_notice(prompt: str) -> str | None:
-    return f"queued: {prompt}" if prompt.strip() else None
 
 
 def _write_result(out: TextIO, render: Any, response: Any) -> None:
@@ -509,12 +499,12 @@ def _cmd_inspect(
         return f"state unavailable: {exc}"
 
 
-def _cmd_quota(snapshot: SessionSnapshot) -> str:
+def _cmd_quota() -> str:
     try:
         windows = read_quota_snapshots()
     except (OSError, QuotaLedgerError) as exc:
         return f"quota: unavailable ({exc})"
-    rows = render_quota_rows(replace(snapshot, quota_windows=windows))
+    rows = render_quota_rows(windows)
     if not rows:
         return "quota: no provider quota observations"
     return "\n".join(("quota:", *rows))
@@ -623,7 +613,7 @@ def _command_output(
         "/agents": lambda: "\n".join(render_agent_lines(snapshot)),
         "/context": lambda: context_line(snapshot),
         "/session": session.describe,
-        "/quota": lambda: _cmd_quota(snapshot),
+        "/quota": lambda: _cmd_quota(),
         "/branches": lambda: _cmd_branches(session),
         "/compact": session.compact,
         "/detail": lambda: (
@@ -713,7 +703,7 @@ class _InteractiveTuiRunner:
         self.input_eof = False
         self.input_closing = False
         self.turn_active = False
-        self.active_turn: Any | None = None
+        self.active_turn: InteractiveTurn | None = None
         self.active_activity: ActivityState | None = None
         self.editor: Any = None
         self.response_seen = False
@@ -744,15 +734,21 @@ class _InteractiveTuiRunner:
             pass
 
     def _draw_timeline(
-        self, snapshot: Any, transcript_value: Transcript, **kwargs: Any
+        self, snapshot: SessionSnapshot, *, active: bool = False,
+        activity_line: str = "", force: bool = False, include_usage: bool | None = None,
     ) -> None:
-        if isinstance(snapshot, SessionSnapshot):
-            snapshot = replace(
-                snapshot,
-                selected_task_id=getattr(self.timeline, "selected_task_id", None),
-            )
         with self.timeline_stream.frame():
-            self.timeline.draw(snapshot, transcript_value, **kwargs)
+            self.timeline.draw(
+                snapshot, self.transcript,
+                session_description=self.session.describe(),
+                branch_line=branch_line(self.session),
+                cumulative_line=self.cumulative.line(
+                    snapshot=snapshot, active=active if include_usage is None else include_usage,
+                ),
+                activity_line=activity_line,
+                turn_active=active,
+                force=force,
+            )
 
     def _draw_timeline_activity(self, activity_line: str) -> None:
         with self.timeline_stream.frame():
@@ -768,15 +764,7 @@ class _InteractiveTuiRunner:
     def _draw_final(self, snapshot: SessionSnapshot, *, activity_line: str = "") -> None:
         if not self.live_render_enabled:
             return
-        self._draw_timeline(
-            snapshot,
-            self.transcript,
-            session_description=self.session.describe(),
-            branch_line=branch_line(self.session),
-            cumulative_line=self.cumulative.line(snapshot=snapshot),
-            activity_line=activity_line,
-            force=True,
-        )
+        self._draw_timeline(snapshot, activity_line=activity_line, force=True)
 
     def _redraw_for_resize(self) -> None:
         """Repaint the complete current frame after SIGWINCH."""
@@ -797,15 +785,7 @@ class _InteractiveTuiRunner:
                 activity_line = ""
                 running = False
             self._draw_timeline(
-                snapshot,
-                self.transcript,
-                session_description=self.session.describe(),
-                branch_line=branch_line(self.session),
-                cumulative_line=self.cumulative.line(snapshot=snapshot, active=running),
-                input_label=self.timeline.input_prompt_label,
-                activity_line=activity_line,
-                turn_active=running,
-                force=True,
+                snapshot, active=running, activity_line=activity_line, force=True,
             )
 
         self.live_render_enabled = _safe_live_draw(
@@ -934,35 +914,21 @@ class _InteractiveTuiRunner:
             return True
         return False
 
-    def _begin_turn_state(
-        self, prompt: str
-    ) -> tuple[Any, tuple[Any, ...], dict[str, Any]]:
+    def _begin_turn_state(self, prompt: str) -> InteractiveTurn:
         self.transcript.user(prompt)
-        turns = (self.session.prepare_turn(prompt),)
-        turn = turns[0]
+        turn = self.session.prepare_turn(prompt)
         self.state = ObservabilityState(recent_limit=16)
         self.state.seed_context(self.last_snapshot.context)
-        self.sequence = 0
-        task_ids = [
-            getattr(getattr(item, "config", None), "task_id", None)
-            or ("interactive-main" if index == 0 else f"interactive-task-{index}")
-            for index, item in enumerate(turns)
-        ]
-        turns_by_task = dict(zip(task_ids, turns, strict=True))
-        for task_id, item in zip(task_ids, turns, strict=True):
-            self.sequence += 1
-            self.state.apply(
-                {
-                    "seq": self.sequence,
-                    "kind": "interactive_turn_started",
-                    "task_id": task_id,
-                    "payload": {
-                        "turn": item.number,
-                        "task": getattr(getattr(item, "config", None), "prompt", prompt),
-                    },
-                }
-            )
-        return turn, turns, turns_by_task
+        self.sequence = 1
+        self.state.apply(
+            {
+                "seq": self.sequence,
+                "kind": "interactive_turn_started",
+                "task_id": turn.config.task_id or "interactive-main",
+                "payload": {"turn": turn.number, "task": turn.config.prompt},
+            }
+        )
+        return turn
 
     async def _activity_ticks(self, activity: ActivityState) -> None:
         try:
@@ -986,30 +952,20 @@ class _InteractiveTuiRunner:
         record: dict[str, Any],
         *,
         activity: ActivityState,
-        turn: Any,
-        turns_by_task: dict[str, Any],
-        turns: tuple[Any, ...],
+        turn: InteractiveTurn,
     ) -> None:
-        self.session.observe_event(turns_by_task.get(record.get("task_id"), turns[0]), record)
+        self.session.observe_event(turn, record)
         self.transcript.observe_event(record)
         if record.get("kind") == "response_chunk":
             self.response_seen = True
         activity.observe_event(record)
         self.sequence += 1
-        normalized = dict(record)
-        normalized["seq"] = self.sequence
-        self.state.apply(normalized)
-        live_snapshot = self.state.snapshot(session_dir=turn.session_dir)
+        self.state.apply({**record, "seq": self.sequence})
         if self.live_render_enabled:
+            live_snapshot = self.state.snapshot(session_dir=turn.session_dir)
             self.live_render_enabled = _safe_live_draw(
                 lambda: self._draw_timeline(
-                    live_snapshot,
-                    self.transcript,
-                    session_description=self.session.describe(),
-                    branch_line=branch_line(self.session),
-                    cumulative_line=self.cumulative.line(snapshot=live_snapshot, active=True),
-                    activity_line=activity.render(),
-                    turn_active=True,
+                    live_snapshot, active=True, activity_line=activity.render(),
                 ),
                 error=self.err,
                 disable=self._disable_live_render,
@@ -1041,7 +997,7 @@ class _InteractiveTuiRunner:
             if command and command.split(maxsplit=1)[0] in _LIVE_COMMANDS
             else None
         )
-        notice = inspection or _queued_prompt_notice(queued_prompt)
+        notice = inspection or (f"queued: {queued_prompt}" if command else None)
         if notice is None:
             return
         if inspection is None:
@@ -1052,17 +1008,8 @@ class _InteractiveTuiRunner:
         if not self.live_render_enabled:
             return
         queued_snapshot = self.state.snapshot(session_dir=turn.session_dir)
-        queued_cumulative_line = self.cumulative.line(snapshot=queued_snapshot, active=True)
         self.live_render_enabled = _safe_live_draw(
-            lambda: self._draw_timeline(
-                queued_snapshot,
-                self.transcript,
-                session_description=self.session.describe(),
-                branch_line=branch_line(self.session),
-                cumulative_line=queued_cumulative_line,
-                turn_active=True,
-                force=True,
-            ),
+            lambda: self._draw_timeline(queued_snapshot, active=True, force=True),
             error=self.err,
             disable=self._disable_live_render,
         )
@@ -1091,12 +1038,16 @@ class _InteractiveTuiRunner:
             if turn_task in done:
                 return await turn_task
 
-    def _record_turn_cancelled(self, turn: Any, activity: ActivityState) -> None:
-        self.session.complete_turn(turn, succeeded=False)
-        activity.cancel()
+    def _accumulate_turn(self, turn: InteractiveTurn) -> SessionSnapshot:
         snapshot = self.state.snapshot(session_dir=turn.session_dir)
         self.last_snapshot = snapshot
         self.cumulative.add(snapshot)
+        return snapshot
+
+    def _record_turn_cancelled(self, turn: Any, activity: ActivityState) -> None:
+        self.session.complete_turn(turn, succeeded=False)
+        activity.cancel()
+        snapshot = self._accumulate_turn(turn)
         self.transcript.finish_stream()
         self.transcript.system(
             "turn cancelled; the previous successful checkpoint remains the branch head."
@@ -1113,9 +1064,7 @@ class _InteractiveTuiRunner:
         self.transcript.error(str(exc))
         self.transcript.finish_stream()
         _write_line(self.err, sanitize_terminal_text(f"cambium tui: {exc}", single_line=True))
-        snapshot = self.state.snapshot(session_dir=turn.session_dir)
-        self.last_snapshot = snapshot
-        self.cumulative.add(snapshot)
+        snapshot = self._accumulate_turn(turn)
         self._draw_final(snapshot, activity_line=activity.status_line())
 
     async def _cleanup_turn_run(
@@ -1142,8 +1091,7 @@ class _InteractiveTuiRunner:
         from cambium.cli_support import ExitCode
         from cambium.supervisor import SessionAlreadyRunningError
 
-        turn, turns, turns_by_task = self._begin_turn_state(prompt)
-        dispatch = turn
+        turn = self._begin_turn_state(prompt)
         completed = False
         cancel_requested = False
         self.response_seen = False
@@ -1153,13 +1101,7 @@ class _InteractiveTuiRunner:
         self.active_activity = activity
         initial_snapshot = self.state.snapshot(session_dir=turn.session_dir)
         self._draw_timeline(
-            initial_snapshot,
-            self.transcript,
-            session_description=self.session.describe(),
-            branch_line=branch_line(self.session),
-            cumulative_line=self.cumulative.line(snapshot=initial_snapshot),
-            activity_line=activity.render(),
-            turn_active=True,
+            initial_snapshot, active=True, activity_line=activity.render(), include_usage=False,
         )
         activity_task = self.loop.create_task(self._activity_ticks(activity))
 
@@ -1170,13 +1112,11 @@ class _InteractiveTuiRunner:
                 record,
                 activity=activity,
                 turn=turn,
-                turns_by_task=turns_by_task,
-                turns=turns,
             )
         }
         if self.max_workers:
             run_kwargs["max_concurrent_tasks"] = self.max_workers
-        turn_task = self.loop.create_task(self.session.run_turn(dispatch, **run_kwargs))
+        turn_task = self.loop.create_task(self.session.run_turn(turn, **run_kwargs))
 
         def request_cancel() -> None:
             nonlocal cancel_requested
@@ -1208,9 +1148,9 @@ class _InteractiveTuiRunner:
                     except asyncio.CancelledError:
                         pass
 
-            self.session.observe_result(dispatch, response)
+            self.session.observe_result(turn, response)
             succeeded = response.exit_code == 0
-            self.session.complete_turn(dispatch, succeeded=succeeded)
+            self.session.complete_turn(turn, succeeded=succeeded)
             activity.complete(succeeded=succeeded)
             completed = True
             if not succeeded:
@@ -1235,9 +1175,7 @@ class _InteractiveTuiRunner:
         finally:
             await self._cleanup_turn_run(activity, activity_task, signal_installed, previous_sigint)
 
-        snapshot = self.state.snapshot(session_dir=turn.session_dir)
-        self.last_snapshot = snapshot
-        self.cumulative.add(snapshot)
+        snapshot = self._accumulate_turn(turn)
         self.transcript.finish_stream(
             None if self.response_seen else response_markdown(render, response)
         )
@@ -1258,7 +1196,7 @@ class _InteractiveTuiRunner:
         )
         try:
             if self.native_input and os.name == "posix":
-                from .terminal_input import TerminalInput
+                from .terminal import TerminalInput
 
                 self.editor = TerminalInput(
                     self.source.fileno(),
@@ -1269,13 +1207,7 @@ class _InteractiveTuiRunner:
                 )
             with self.timeline:
                 while True:
-                    self._draw_timeline(
-                        self.last_snapshot,
-                        self.transcript,
-                        session_description=self.session.describe(),
-                        branch_line=branch_line(self.session),
-                        cumulative_line=self.cumulative.line(snapshot=self.last_snapshot),
-                    )
+                    self._draw_timeline(self.last_snapshot)
                     prompt = await self._next_prompt()
                     if prompt is None or _is_quit_prompt(prompt):
                         return ExitCode.FAILURE if self.failed else ExitCode.SUCCESS
@@ -1373,7 +1305,7 @@ async def run_tui(
     err = sys.stderr if error_stream is None else error_stream
     capabilities = terminal_capabilities(out)
     cursor_safe = capabilities.cursor_controls
-    if _is_tty(source) and _is_tty(out) and cursor_safe and not quiet:
+    if is_tty(source) and is_tty(out) and cursor_safe and not quiet:
         return await _run_interactive(
             config,
             source=source,

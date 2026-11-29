@@ -187,12 +187,11 @@ def render_markdown(text: str, *, width: int | None = None, color_depth: int = 2
 
 def render_markdown_if_tty(text: str, stream: TextIO) -> str:
     """Render on an interactive color terminal; otherwise return sanitized plain text."""
-    clean = sanitize_terminal_text(text)
     capabilities = terminal_capabilities(stream)
     if capabilities.color_depth == 0:
-        return clean
+        return sanitize_terminal_text(text)
     return render_markdown(
-        clean,
+        text,
         width=shutil.get_terminal_size((100, 40)).columns,
         color_depth=capabilities.color_depth,
     )

@@ -88,7 +88,6 @@ def _dumps(value: Any) -> str:
 _RESET = "\x1b[0m"
 _OK_GREEN = "\x1b[32m"
 _FAIL_RED = "\x1b[31m"
-_DIM = "\x1b[2m"
 
 
 def should_color(stream: Any = None) -> bool:
@@ -147,7 +146,7 @@ def _result_record(result: Any) -> dict[str, Any]:
     elif is_dataclass(result) and not isinstance(result, type):
         record = asdict(result)
     elif isinstance(result, Mapping):
-        record = dict(result)
+        record = result
         root_markers = {"session_id", "event_log_ref", "started_at", "ended_at"}
         if root_markers.intersection(record):
             if set(record) != set(ROOT_RESULT_KEYS):
@@ -282,41 +281,29 @@ def _append_plan_results(
         return _sanitize_field(str(value))
 
     parts.append(f"plan=tasks:{len(results)}")
-    statuses = ", ".join(
-        safe(entry.get("status")) for entry in results if isinstance(entry, Mapping)
-    )
-    if statuses:
-        parts.append(f"plan_status={{{statuses}}}")
-    failures = [
-        f"{safe(entry.get('task_id') or index)}:{_sanitize_field(entry['reason'])!r}"
-        for index, entry in enumerate(results)
-        if isinstance(entry, Mapping)
-        and entry.get("status") != "succeeded"
-        and isinstance(entry.get("reason"), str)
-        and entry["reason"]
-    ]
-    if failures:
-        parts.append(f"plan_failures={{{', '.join(failures)}}}")
-    summaries = [
-        f"{safe(entry.get('task_id') or index)}:{_sanitize_field(entry['summary'])!r}"
-        for index, entry in enumerate(results)
-        if isinstance(entry, Mapping)
-        and isinstance(entry.get("summary"), str)
-        and entry["summary"]
-    ]
-    if summaries:
-        parts.append(f"plan_summaries={{{', '.join(summaries)}}}")
-    salvage_sections: list[str] = []
+    statuses, failures, summaries = [], [], []
+    recovery_sections, salvage_sections = [], []
     for index, entry in enumerate(results):
         if not isinstance(entry, Mapping):
             continue
         task = safe(entry.get("task_id") or index)
-        recovery_text = _render_plan_entry_recovery(entry, task)
-        if recovery_text is not None:
-            parts.append(recovery_text)
-        salvage_section = _render_plan_entry_salvage(entry, task)
-        if salvage_section is not None:
+        status = entry.get("status")
+        statuses.append(safe(status))
+        reason, summary = entry.get("reason"), entry.get("summary")
+        if status != "succeeded" and isinstance(reason, str) and reason:
+            failures.append(f"{task}:{_sanitize_field(reason)!r}")
+        if isinstance(summary, str) and summary:
+            summaries.append(f"{task}:{_sanitize_field(summary)!r}")
+        if recovery_text := _render_plan_entry_recovery(entry, task):
+            recovery_sections.append(recovery_text)
+        if salvage_section := _render_plan_entry_salvage(entry, task):
             salvage_sections.append(salvage_section)
+    for label, values in (
+        ("plan_status", statuses), ("plan_failures", failures), ("plan_summaries", summaries)
+    ):
+        if values:
+            parts.append(f"{label}={{{', '.join(values)}}}")
+    parts.extend(recovery_sections)
     return salvage_sections
 
 
@@ -402,11 +389,11 @@ def _short_worktree(worktree: str) -> str:
     return "…/" + "/".join(parts[-2:])
 
 
-def _coerce_usage_mapping(stats: Any) -> dict[str, Any]:
+def _coerce_usage_mapping(stats: Any) -> Mapping[str, Any]:
     if is_dataclass(stats) and not isinstance(stats, type):
         return asdict(stats)
     if isinstance(stats, Mapping):
-        return dict(stats)
+        return stats
     raise TypeError(
         "render_usage_stats_line requires a cambium.stats.UsageStats "
         "dataclass or a JSON-like mapping"
@@ -505,11 +492,9 @@ def _usage_breakdown_parts(breakdown: Any) -> tuple[Any, Any, Any]:
             getattr(breakdown, "by_provider", ()),
         )
     if isinstance(breakdown, Mapping):
-        raw = dict(breakdown)
         return (
-            raw.get("total"),
-            list(raw.get("by_task") or ()),
-            list(raw.get("by_provider") or ()),
+            breakdown.get("total"), breakdown.get("by_task") or (),
+            breakdown.get("by_provider") or (),
         )
     raise TypeError(
         "render_usage_breakdown requires a cambium.stats.UsageBreakdown "
@@ -553,11 +538,6 @@ def _sanitize_field(text: str) -> str:
     escape sequences nor break the line.
     """
     return sanitize_terminal_text(text, single_line=True)
-
-
-def _display_width(text: str) -> int:
-    """Return the sanitized terminal-cell width of ``text``."""
-    return terminal_display_width(text)
 
 
 def _scalar(value: Any) -> str:
@@ -767,7 +747,7 @@ def render_event_line(event: Mapping[str, Any], *, stream: Any = None) -> str:
     if not body:
         return ""
     clean_kind = _sanitize_field(kind)
-    prefix = f"{' ' * max(0, 16 - _display_width(clean_kind))}{clean_kind}"
+    prefix = f"{' ' * max(0, 16 - terminal_display_width(clean_kind))}{clean_kind}"
     seq = event.get("seq")
     if isinstance(seq, int) and not isinstance(seq, bool):
         prefix = f"{seq:>6} {prefix}"
@@ -777,7 +757,7 @@ def render_event_line(event: Mapping[str, Any], *, stream: Any = None) -> str:
     return f"{prefix}  {body}"
 
 
-def _agent_model(agent: Any) -> str:
+def agent_model(agent: Any) -> str:
     provider = sanitize_terminal_text(agent.provider, single_line=True) if agent.provider else ""
     model = sanitize_terminal_text(agent.model, single_line=True) if agent.model else ""
     if provider and model:
@@ -785,7 +765,7 @@ def _agent_model(agent: Any) -> str:
     return model or provider or "?"
 
 
-def _agent_rate(agent: Any) -> str:
+def agent_rate(agent: Any) -> str:
     value = agent.output_tokens_per_s
     return "?" if value is None else f"{value:.1f}"
 
@@ -805,10 +785,10 @@ def render_agent_lines(snapshot: Any) -> list[str]:
                 f"{pad_terminal_text(agent.task_id, 24)} "
                 f"{pad_terminal_text(state, 9)} role={agent.role} "
                 f"parent={parent} gen={agent.generation} turn={agent.turn} "
-                f"epoch={agent.epoch} model={_agent_model(agent)} calls={agent.calls} "
+                f"epoch={agent.epoch} model={agent_model(agent)} calls={agent.calls} "
                 f"tokens={agent.total_tokens} in={agent.input_tokens} "
                 f"out={agent.output_tokens} cached={agent.cached_tokens} "
-                f"out/s={_agent_rate(agent)} cost=${agent.estimated_cost_usd:.6f}",
+                f"out/s={agent_rate(agent)} cost=${agent.estimated_cost_usd:.6f}",
                 single_line=True,
             )
         )

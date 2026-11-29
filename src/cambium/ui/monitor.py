@@ -21,10 +21,10 @@ from typing import TextIO
 
 from ..doctor import CacheProviderStats, cache_provider_status, record_cache_event
 from ..observability import (
-    AgentSnapshot,
     ObservabilityState,
     SessionSnapshot,
 )
+from ..render import agent_model, agent_rate
 from ..store import StoreError
 from ..supervisor import EventCursor, read_events_with_cursor, snapshot_event_positions
 from ..textutil import (
@@ -32,9 +32,9 @@ from ..textutil import (
     format_cache_percentage,
     format_human_count,
     pad_terminal_text,
-    sanitize_terminal_text,
     terminal_display_width,
 )
+from .formatting import format_duration
 
 
 def _human_bytes(value: int) -> str:
@@ -47,45 +47,11 @@ def _human_bytes(value: int) -> str:
     return f"{rendered}MiB"
 
 
-def _duration(value: float | None) -> str:
-    if value is None:
-        return "?"
-    try:
-        seconds = max(0, int(value))
-    except (TypeError, ValueError, OverflowError):
-        return "?"
-    hours, remainder = divmod(seconds, 3600)
-    minutes, seconds = divmod(remainder, 60)
-    if hours:
-        return f"{hours}h{minutes:02d}m"
-    if minutes:
-        return f"{minutes}m{seconds:02d}s"
-    return f"{seconds}s"
-
-
-def _model(agent: AgentSnapshot) -> str:
-    provider = sanitize_terminal_text(agent.provider, single_line=True) if agent.provider else ""
-    model = sanitize_terminal_text(agent.model, single_line=True) if agent.model else ""
-    if provider and model:
-        return f"{provider}/{model}"
-    return model or provider or "?"
-
-
-def _rate(agent: AgentSnapshot) -> str:
-    value = agent.output_tokens_per_s
-    return "?" if value is None else f"{value:.1f}"
-
-
-def _border(title: str, width: int) -> str:
+def _border(title: str, width: int, *, top: bool = False) -> str:
     inner = max(0, width - 2)
     label = clip_terminal_text(f" {title} ", inner)
-    return "┌" + label + "─" * max(0, inner - terminal_display_width(label)) + "┐"
-
-
-def _rule(title: str, width: int) -> str:
-    inner = max(0, width - 2)
-    label = clip_terminal_text(f" {title} ", inner)
-    return "├" + label + "─" * max(0, inner - terminal_display_width(label)) + "┤"
+    left, right = ("┌", "┐") if top else ("├", "┤")
+    return left + label + "─" * max(0, inner - terminal_display_width(label)) + right
 
 
 def _inside(content: str, width: int) -> str:
@@ -135,11 +101,12 @@ def render_dashboard(
     width = max(60, width)
     height = max(18, height)
     session = str(Path(session_dir).expanduser())
-    lines = [_border("Cambium", width)]
+    lines = [_border("Cambium", width, top=True)]
     lines.append(
         _inside(
             f"session {clip_terminal_text(session, max(10, width - 45))}  "
-            f"status={snapshot.session_status}  elapsed={_duration(snapshot.elapsed_s)}  "
+            f"status={snapshot.session_status}  "
+            f"elapsed={format_duration(snapshot.elapsed_s, precision=0) or '?'}  "
             f"seq={snapshot.last_seq}",
             width,
         )
@@ -182,10 +149,10 @@ def render_dashboard(
     )
 
     cache_lines = _cache_rows(cache_stats)
-    lines.append(_rule("provider cache", width))
+    lines.append(_border("provider cache", width))
     lines.extend(_inside(line, width) for line in cache_lines)
 
-    lines.append(_rule("agents", width))
+    lines.append(_border("agents", width))
     compact = width < 105
     if compact:
         header = (
@@ -209,27 +176,27 @@ def render_dashboard(
             row = (
                 f" {role}  {pad_terminal_text(agent.task_id, 20)} "
                 f"{pad_terminal_text(agent.state, 10)} "
-                f"{pad_terminal_text(_model(agent), 24)} "
+                f"{pad_terminal_text(agent_model(agent), 24)} "
                 f"{agent.turn:>4} {format_human_count(agent.total_tokens):>7} "
-                f"{_rate(agent):>7} {clip_terminal_text(tool, 14)}"
+                f"{agent_rate(agent):>7} {clip_terminal_text(tool, 14)}"
             )
         else:
             row = (
                 f" {role}  {pad_terminal_text(agent.task_id, 24)} "
                 f"{pad_terminal_text(agent.state, 10)} "
-                f"{pad_terminal_text(_model(agent), 34)} "
+                f"{pad_terminal_text(agent_model(agent), 34)} "
                 f"{agent.generation:>3} {agent.turn:>4} {agent.epoch:>2} "
                 f"{format_human_count(agent.input_tokens):>7} "
                 f"{format_human_count(agent.output_tokens):>7} "
                 f"{format_human_count(agent.cached_tokens):>7} "
                 f"{format_human_count(agent.total_tokens):>7} "
-                f"{_rate(agent):>6} {clip_terminal_text(tool, 16)}"
+                f"{agent_rate(agent):>6} {clip_terminal_text(tool, 16)}"
             )
         lines.append(_inside(row, width))
     if not agents:
         lines.append(_inside(" no agents observed yet", width))
 
-    lines.append(_rule("recent durable events", width))
+    lines.append(_border("recent durable events", width))
     recent = snapshot.recent_events[-event_rows:]
     for event in recent:
         task = event.task_id or "-"
@@ -259,46 +226,6 @@ def snapshot_json(snapshot: SessionSnapshot) -> str:
     return json.dumps(asdict(snapshot), sort_keys=True, separators=(",", ":"))
 
 
-class AnsiDashboard:
-    """Append dashboard snapshots to the terminal's normal output buffer."""
-
-    def __init__(
-        self,
-        session_dir: str | Path,
-        *,
-        stream: TextIO | None = None,
-        enabled: bool = True,
-    ) -> None:
-        self.session_dir = Path(session_dir)
-        self.stream = sys.stdout if stream is None else stream
-        self.enabled = bool(enabled)
-
-    def __enter__(self) -> AnsiDashboard:
-        return self
-
-    def draw(
-        self,
-        snapshot: SessionSnapshot,
-        *,
-        cache_stats: Mapping[str, CacheProviderStats] | None = None,
-    ) -> None:
-        if not self.enabled:
-            return
-        size = shutil.get_terminal_size((120, 40))
-        lines = render_dashboard(
-            snapshot,
-            session_dir=self.session_dir,
-            width=size.columns,
-            height=size.lines,
-            cache_stats=cache_stats,
-        )
-        self.stream.write("\n".join(lines) + "\n")
-        self.stream.flush()
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        del exc_type, exc, tb
-
-
 def _latest_session(repo: Path | None) -> Path | None:
     def has_event_log(path: Path) -> bool:
         if (path / ".cambium" / "events.db").is_file():
@@ -320,17 +247,12 @@ def _latest_session(repo: Path | None) -> Path | None:
     root = Path.cwd() if repo is None else repo
     if has_event_log(root):
         candidates.append(root)
-    roots = (root / ".cambium" / "sessions",)
-    for root in roots:
-        if not root.is_dir():
-            continue
-        candidates.extend(path for path in root.iterdir() if path.is_dir() and has_event_log(path))
-    if not candidates:
-        return None
-    return max(
-        candidates,
-        key=lambda path: event_log_mtime(path),
-    )
+    sessions = root / ".cambium" / "sessions"
+    if sessions.is_dir():
+        candidates.extend(
+            path for path in sessions.iterdir() if path.is_dir() and has_event_log(path)
+        )
+    return max(candidates, key=event_log_mtime, default=None)
 
 
 def resolve_session(value: str | Path | None, *, repo: str | Path | None = None) -> Path:
@@ -364,69 +286,43 @@ async def monitor_session_async(
     out = sys.stdout if output_stream is None else output_stream
     state = ObservabilityState()
     event_cursor = EventCursor()
-    try:
-        snapshot_positions = snapshot_event_positions(session) if once or json_output else None
-    except (OSError, StoreError, ValueError) as exc:
-        print(f"cambium monitor: {exc}", file=sys.stderr)
-        return 1
-
-    def read_page(cursor: EventCursor) -> tuple[list[dict[str, object]], EventCursor]:
-        if snapshot_positions is None:
-            return read_events_with_cursor(session, cursor)
-        return read_events_with_cursor(
-            session,
-            cursor,
-            max_positions=snapshot_positions,
-        )
-
+    finite = once or json_output
     cache_stats: dict[str, CacheProviderStats] = {}
-    dashboard = AnsiDashboard(session, stream=out, enabled=not once and not json_output)
-    # Normal-buffer output keeps the initial view and each new event; it does
-    # not append unchanged screen snapshots while waiting for the next event.
     rendered = False
     try:
-        with dashboard:
-            while True:
-                events, event_cursor = read_page(event_cursor)
-                for event in events:
-                    record_cache_event(cache_stats, event)
-                state.extend(events)
-                # Cursor replay is deliberately paged so a long turn never
-                # materializes in one call.  One-shot output must drain every
-                # page before rendering; live monitoring keeps one page per
-                # poll and only treats an empty poll as reaching the tail.
-                if once or json_output:
-                    while events:
-                        events, event_cursor = read_page(event_cursor)
-                        for event in events:
-                            record_cache_event(cache_stats, event)
-                        state.extend(events)
-                snapshot = state.snapshot(session_dir=session)
-                if json_output:
-                    out.write(snapshot_json(snapshot) + "\n")
-                    out.flush()
-                    return 0
-                if once:
-                    frame = (
-                        "\n".join(
-                            render_dashboard(snapshot, session_dir=session, cache_stats=cache_stats)
-                        )
-                        + "\n"
-                    )
-                    out.write(frame)
-                    out.flush()
-                    return 0
-                if events or not rendered:
-                    dashboard.draw(snapshot, cache_stats=cache_stats)
-                    rendered = True
-                if not events and (
-                    snapshot.session_status in {"ended", "cancelled", "failed"}
-                    and snapshot.active_agents == 0
-                    and snapshot.queued_agents == 0
-                ):
-                    await asyncio.sleep(min(interval_s, 0.25))
-                    return 0
-                await asyncio.sleep(interval_s)
+        positions = snapshot_event_positions(session) if finite else None
+        while True:
+            events, event_cursor = read_events_with_cursor(
+                session, event_cursor, max_positions=positions
+            )
+            for event in events:
+                record_cache_event(cache_stats, event)
+            state.extend(events)
+            # A finite read drains the frozen event range before rendering.
+            if finite and events:
+                continue
+            snapshot = state.snapshot(session_dir=session)
+            if json_output:
+                out.write(snapshot_json(snapshot) + "\n")
+            elif once or events or not rendered:
+                size = os.terminal_size((120, 40)) if once else shutil.get_terminal_size((120, 40))
+                lines = render_dashboard(
+                    snapshot, session_dir=session, width=size.columns, height=size.lines,
+                    cache_stats=cache_stats,
+                )
+                out.write("\n".join(lines) + "\n")
+                rendered = True
+            out.flush()
+            if finite:
+                return 0
+            if not events and (
+                snapshot.session_status in {"ended", "cancelled", "failed"}
+                and snapshot.active_agents == 0
+                and snapshot.queued_agents == 0
+            ):
+                await asyncio.sleep(min(interval_s, 0.25))
+                return 0
+            await asyncio.sleep(interval_s)
     except (asyncio.CancelledError, KeyboardInterrupt):
         return 130
     except (OSError, StoreError, ValueError) as exc:
@@ -489,7 +385,6 @@ if __name__ == "__main__":
 
 
 __all__ = [
-    "AnsiDashboard",
     "main",
     "monitor_session",
     "monitor_session_async",
