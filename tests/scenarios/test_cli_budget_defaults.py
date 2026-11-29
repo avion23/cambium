@@ -63,7 +63,7 @@ def _interactive_budget(config: oneshot.OneShotConfig, tmp_path: Any) -> float:
         interactive_wall_budget_s=None,
         throughput_hint_tps=0.0,
     )
-    return oneshot._interactive_wall_budget_s(
+    return oneshot.interactive_wall_budget_s(
         config,
         [provider],
         session_dir=tmp_path,
@@ -84,7 +84,7 @@ def test_interactive_throughput_hint_keeps_default_floor(tmp_path: Any) -> None:
         throughput_hint_tps=100.0,
     )
     config = oneshot.OneShotConfig(interactive=True)
-    resolved = oneshot._interactive_wall_budget_s(config, [provider], session_dir=tmp_path)
+    resolved = oneshot.interactive_wall_budget_s(config, [provider], session_dir=tmp_path)
     # 12,000 tokens / 100 tps * 2.0 is only 240 seconds; the interactive floor
     # keeps the resolved budget at the 18,000-second default.
     assert resolved == oneshot.DEFAULT_INTERACTIVE_WALL_BUDGET_S
@@ -99,7 +99,7 @@ def test_interactive_provider_budget_wins_over_floor(tmp_path: Any) -> None:
     )
     config = oneshot.OneShotConfig(interactive=True)
     assert (
-        oneshot._interactive_wall_budget_s(config, [provider], session_dir=tmp_path)
+        oneshot.interactive_wall_budget_s(config, [provider], session_dir=tmp_path)
         == 30_000.0
     )
 

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from cambium.oneshot import OneShotConfig, _resolve_provider
+from cambium.oneshot import OneShotConfig, resolve_provider
 from cambium.store import read_events_file
 from tests.acceptance.test_live_coding_gate import _main_head, _scratch_repo
 from tests.scenarios.test_tui_live_pty import (
@@ -31,7 +31,7 @@ pytestmark = [pytest.mark.slow, pytest.mark.acceptance]
 def live_frontend(tmp_path: Path):
     repo, _ = _scratch_repo(tmp_path)
     try:
-        resolved, _ = _resolve_provider(OneShotConfig(repo=repo), repo)
+        resolved, _ = resolve_provider(OneShotConfig(repo=repo), repo)
     except (FileNotFoundError, ValueError) as exc:
         pytest.skip(f"live provider configuration unavailable: {exc}")
     # Exercise the real credential/fallback path, not a second test-only store
