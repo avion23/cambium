@@ -58,6 +58,12 @@ class FakeServer:
         self._httpd.server_close()
         self._thread.join()
 
+    def __enter__(self) -> FakeServer:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
 
 class _FakeHTTPServer(HTTPServer):
     fake: FakeServer
@@ -66,7 +72,7 @@ class _FakeHTTPServer(HTTPServer):
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
-    def do_POST(self) -> None:  # noqa: N802 (http.server API)
+    def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b""
         try:
@@ -112,7 +118,7 @@ class _Handler(BaseHTTPRequestHandler):
         except OSError:
             pass  # the client timed out (budget-capped attempt) and closed first
 
-    def do_GET(self) -> None:  # noqa: N802 (http.server API)
+    def do_GET(self) -> None:
         # urllib replays a 301/302/303 POST redirect as a GET; record it like a
         # POST so redirect-leak canaries observe a stray contact at the target.
         self.do_POST()

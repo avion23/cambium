@@ -11,7 +11,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from cambium import benchmark, cli, eval_harness, oneshot
+from cambium.auth import derived_env_name
 from cambium.benchmark import load_cases, write_json_report
 from cambium.eval_harness import (
     DEFAULT_EVAL_SUITE,
@@ -35,6 +38,33 @@ def _write_events(db_path: Path, events: list[dict[str, Any]]) -> None:
         store.close()
 
 
+def _ev(
+    kind: str,
+    ms: int,
+    payload: dict[str, Any] | None = None,
+    *,
+    task_id: str = "root",
+    **extra: Any,
+) -> dict[str, Any]:
+    merged = {**(payload or {}), **extra}
+    return {"kind": kind, "task_id": task_id, "monotonic_ms": ms, "payload": merged}
+
+
+def _write_session_run(
+    session_dir: Path,
+    *,
+    task_id: str = "t",
+    status: str = "succeeded",
+    end_ms: int = 3000,
+    usage_payload: dict[str, Any] | None = None,
+) -> None:
+    events = [_ev("task_assigned", 1000, task_id=task_id)]
+    if usage_payload is not None:
+        events.append(_ev("usage_event", 2000, usage_payload, task_id=task_id))
+    events.append(_ev("result", end_ms, task_id=task_id, status=status))
+    _write_events(session_dir / ".cambium" / "events.db", events)
+
+
 def test_benchmark_trace_and_report_preserve_rollover_and_usage(tmp_path: Path) -> None:
     case = {
         "id": "interactive",
@@ -48,21 +78,33 @@ def test_benchmark_trace_and_report_preserve_rollover_and_usage(tmp_path: Path) 
         "required_parallel_children": 2,
     }
     events = [
-        {"kind": "tool_event", "task_id": "root",
-         "payload": {"tool": "read_batch", "ok": True}},
+        {"kind": "tool_event", "task_id": "root", "payload": {"tool": "read_batch", "ok": True}},
         {"kind": "child_admitted", "task_id": "root", "payload": {"child_task_id": "a"}},
         {"kind": "child_admitted", "task_id": "root", "payload": {"child_task_id": "b"}},
         {"kind": "run_task", "task_id": "a", "generation": 1},
         {"kind": "run_task", "task_id": "b", "generation": 1},
-        {"kind": "usage_event", "task_id": "root", "payload": {
-            "call_kind": "agent", "provider": "primary",
-            "usage": {"input_tokens": 100, "output_tokens": 20, "cached_tokens": 40},
-        }},
-        {"kind": "usage_event", "task_id": "a", "payload": {
-            "call_kind": "summary", "provider": "secondary",
-            "usage": {"prompt_tokens": 50, "completion_tokens": 10,
-                      "cache_read_input_tokens": 20},
-        }},
+        {
+            "kind": "usage_event",
+            "task_id": "root",
+            "payload": {
+                "call_kind": "agent",
+                "provider": "primary",
+                "usage": {"input_tokens": 100, "output_tokens": 20, "cached_tokens": 40},
+            },
+        },
+        {
+            "kind": "usage_event",
+            "task_id": "a",
+            "payload": {
+                "call_kind": "summary",
+                "provider": "secondary",
+                "usage": {
+                    "prompt_tokens": 50,
+                    "completion_tokens": 10,
+                    "cache_read_input_tokens": 20,
+                },
+            },
+        },
         {"kind": "context_epoch_advanced", "payload": {"reason": "manual K0 rollover"}},
         {"kind": "context_epoch_advanced", "payload": {"reason": "automatic fold"}},
         {"kind": "child_result", "task_id": "a", "payload": {"parent_task_id": "root"}},
@@ -98,8 +140,12 @@ def test_benchmark_trace_and_report_preserve_rollover_and_usage(tmp_path: Path) 
         case, events, "base", "accepted", ["accepted", "changed"], summaries
     ).trace_ok
     assert not benchmark._evaluate_trace(
-        case, [e for e in events if e["kind"] != "context_epoch_advanced"],
-        "base", "accepted", heads, summaries,
+        case,
+        [e for e in events if e["kind"] != "context_epoch_advanced"],
+        "base",
+        "accepted",
+        heads,
+        summaries,
     ).trace_ok
     assert not benchmark._evaluate_trace(
         {**case, "required_summary_calls": 2}, events, "base", "accepted", heads, summaries
@@ -115,8 +161,11 @@ def test_benchmark_accepted_verification_rejects_out_of_scope_commit(tmp_path: P
         "split": "test",
         "files": {"allowed.txt": "original"},
         "allowed_files": ["allowed.txt"],
-        "check": ["{python}", "-c",
-                  "from pathlib import Path; assert Path('allowed.txt').read_text() == 'fixed'"],
+        "check": [
+            "{python}",
+            "-c",
+            "from pathlib import Path; assert Path('allowed.txt').read_text() == 'fixed'",
+        ],
     }
     repo = benchmark._repository(case, tmp_path)
     base = benchmark._git(repo, "rev-parse", "HEAD")
@@ -141,239 +190,130 @@ def test_benchmark_accepted_verification_rejects_out_of_scope_commit(tmp_path: P
 
 def test_inspect_session_single_pass_all_metrics_and_turns(tmp_path: Path) -> None:
     session_dir = tmp_path / "session"
-    db_path = session_dir / ".cambium" / "events.db"
     events = [
-        {
-            "kind": "task_assigned",
-            "task_id": "root",
-            "monotonic_ms": 1_000,
-            "payload": {"task_id": "root"},
-        },
-        {
-            "kind": "usage_event",
-            "task_id": "root",
-            "monotonic_ms": 2_000,
-            "payload": {
-                "turn": 1,
-                "call_kind": "agent",
-                "provider": "zai",
-                "model": "glm-4.7",
-                "latency_s": 2.0,
-                "estimated_cost_usd": 0.01,
-                "provider_cache_hit": True,
-                "raw_tail_bytes": 1200,
-                "summary_trunk_bytes": 400,
-                "usage": {
-                    "input_tokens": 1000,
-                    "output_tokens": 200,
-                    "cached_tokens": 600,
-                },
+        _ev("task_assigned", 1_000, {"task_id": "root"}),
+        _ev(
+            "usage_event",
+            2_000,
+            turn=1,
+            call_kind="agent",
+            provider="zai",
+            model="glm-4.7",
+            latency_s=2.0,
+            estimated_cost_usd=0.01,
+            provider_cache_hit=True,
+            raw_tail_bytes=1200,
+            summary_trunk_bytes=400,
+            usage={"input_tokens": 1000, "output_tokens": 200, "cached_tokens": 600},
+        ),
+        _ev("tool_event", 2_500, tool="read_batch", cmd="a.py", ok=True, turn=1),
+        _ev("tool_event", 2_600, tool="read_batch", cmd="a.py", ok=True, turn=1),
+        _ev("tool_event", 2_700, tool="repo_query", cmd="foo", ok=True, turn=1),
+        _ev("tool_event", 2_800, tool="repo_query", cmd="foo", ok=True, turn=2),
+        _ev("tool_event", 2_900, tool="run_shell", cmd="pytest", ok=False, turn=2),
+        _ev("log", 3_000, message="invalid_action: bad json"),
+        _ev("compaction_deferred", 3_100, turn=1),
+        _ev(
+            "usage_event",
+            4_000,
+            turn=2,
+            call_kind="summary",
+            provider="openai",
+            model="gpt-5",
+            latency_s=3.0,
+            estimated_cost_usd=0.02,
+            provider_cache_hit=False,
+            fell_back_from="zai",
+            raw_tail_bytes=2400,
+            summary_trunk_bytes=900,
+            usage={
+                "prompt_tokens": 500,
+                "completion_tokens": 100,
+                "prompt_tokens_details": {"cached_tokens": 200},
             },
-        },
-        {
-            "kind": "tool_event",
-            "task_id": "root",
-            "monotonic_ms": 2_500,
-            "payload": {"tool": "read_batch", "cmd": "a.py", "ok": True, "turn": 1},
-        },
-        {
-            "kind": "tool_event",
-            "task_id": "root",
-            "monotonic_ms": 2_600,
-            "payload": {"tool": "read_batch", "cmd": "a.py", "ok": True, "turn": 1},
-        },
-        {
-            "kind": "tool_event",
-            "task_id": "root",
-            "monotonic_ms": 2_700,
-            "payload": {"tool": "repo_query", "cmd": "foo", "ok": True, "turn": 1},
-        },
-        {
-            "kind": "tool_event",
-            "task_id": "root",
-            "monotonic_ms": 2_800,
-            "payload": {"tool": "repo_query", "cmd": "foo", "ok": True, "turn": 2},
-        },
-        {
-            "kind": "tool_event",
-            "task_id": "root",
-            "monotonic_ms": 2_900,
-            "payload": {"tool": "run_shell", "cmd": "pytest", "ok": False, "turn": 2},
-        },
-        {
-            "kind": "log",
-            "task_id": "root",
-            "monotonic_ms": 3_000,
-            "payload": {"message": "invalid_action: bad json"},
-        },
-        {
-            "kind": "compaction_deferred",
-            "task_id": "root",
-            "monotonic_ms": 3_100,
-            "payload": {"turn": 1},
-        },
-        {
-            "kind": "usage_event",
-            "task_id": "root",
-            "monotonic_ms": 4_000,
-            "payload": {
-                "turn": 2,
-                "call_kind": "summary",
-                "provider": "openai",
-                "model": "gpt-5",
-                "latency_s": 3.0,
-                "estimated_cost_usd": 0.02,
-                "provider_cache_hit": False,
-                "fell_back_from": "zai",
-                "raw_tail_bytes": 2400,
-                "summary_trunk_bytes": 900,
-                "usage": {
-                    "prompt_tokens": 500,
-                    "completion_tokens": 100,
-                    "prompt_tokens_details": {"cached_tokens": 200},
-                },
-            },
-        },
-        {
-            "kind": "context_epoch_advanced",
-            "task_id": "root",
-            "monotonic_ms": 4_100,
-            "payload": {"turn": 2, "reason": "rolling threshold"},
-        },
-        {
-            "kind": "context_epoch_advanced",
-            "task_id": "root",
-            "monotonic_ms": 4_200,
-            "payload": {"turn": 2, "reason": "manual K0 rollover"},
-        },
-        {
-            "kind": "compaction_failed",
-            "task_id": "root",
-            "monotonic_ms": 4_300,
-            "payload": {"turn": 2, "reason": "schema"},
-        },
-        {
-            "kind": "context_fork",
-            "task_id": "root",
-            "monotonic_ms": 4_400,
-            "payload": {"child_task_id": "c1"},
-        },
-        {
-            "kind": "context_fork_skipped",
-            "task_id": "root",
-            "monotonic_ms": 4_500,
-            "payload": {"child_task_id": "c2"},
-        },
-        {
-            "kind": "child_admitted",
-            "task_id": "root",
-            "monotonic_ms": 4_600,
-            "payload": {"child_task_id": "c1"},
-        },
-        {
-            "kind": "child_integrated",
-            "task_id": "root",
-            "monotonic_ms": 4_700,
-            "payload": {"child_task_id": "c1"},
-        },
-        {
-            "kind": "child_failed",
-            "task_id": "root",
-            "monotonic_ms": 4_800,
-            "payload": {"child_task_id": "c2"},
-        },
-        {
-            "kind": "child_rejected",
-            "task_id": "root",
-            "monotonic_ms": 4_900,
-            "payload": {"child_task_id": "c3"},
-        },
-        {
-            "kind": "heartbeat",
-            "task_id": "root",
-            "monotonic_ms": 5_000,
-            "payload": {"turn": 2},
-        },
-        {
-            "kind": "merge_started",
-            "task_id": "root",
-            "monotonic_ms": 5_500,
-            "payload": {"branch": "task/root"},
-        },
-        {
-            "kind": "merge_committed",
-            "task_id": "root",
-            "monotonic_ms": 6_000,
-            "payload": {"branch": "task/root"},
-        },
-        {
-            "kind": "result",
-            "task_id": "root",
-            "monotonic_ms": 7_000,
-            "payload": {"status": "succeeded"},
-        },
+        ),
+        _ev("context_epoch_advanced", 4_100, turn=2, reason="rolling threshold"),
+        _ev("context_epoch_advanced", 4_200, turn=2, reason="manual K0 rollover"),
+        _ev("compaction_failed", 4_300, turn=2, reason="schema"),
+        _ev("context_fork", 4_400, child_task_id="c1"),
+        _ev("context_fork_skipped", 4_500, child_task_id="c2"),
+        _ev("child_admitted", 4_600, child_task_id="c1"),
+        _ev("child_integrated", 4_700, child_task_id="c1"),
+        _ev("child_failed", 4_800, child_task_id="c2"),
+        _ev("child_rejected", 4_900, child_task_id="c3"),
+        _ev("heartbeat", 5_000, turn=2),
+        _ev("merge_started", 5_500, branch="task/root"),
+        _ev("merge_committed", 6_000, branch="task/root"),
+        _ev("result", 7_000, status="succeeded"),
     ]
-    _write_events(db_path, events)
+    _write_events(session_dir / ".cambium" / "events.db", events)
 
     metrics = inspect_session(session_dir)
-    assert metrics["db_count"] == 1
-    assert metrics["event_count"] == len(events)
-    assert metrics["tasks_started"] == 1
-    assert metrics["tasks_succeeded"] == 1
-    assert metrics["tasks_failed"] == 0
-    assert metrics["tasks_suspended"] == 0
-    assert metrics["merges_started"] == 1
-    assert metrics["merges_committed"] == 1
-    assert metrics["status"] == "succeeded"
-    assert metrics["wall_s"] == 6.0
-    assert metrics["turns"] == 2
-    assert metrics["calls_total"] == 2
-    assert metrics["agent_calls"] == 1
-    assert metrics["summary_calls"] == 1
-    assert metrics["input_tokens"] == 1500
-    assert metrics["cached_tokens"] == 800
-    assert metrics["uncached_input_tokens"] == 700
-    assert metrics["output_tokens"] == 300
+    expected_scalars = {
+        "db_count": 1,
+        "event_count": len(events),
+        "tasks_started": 1,
+        "tasks_succeeded": 1,
+        "tasks_failed": 0,
+        "tasks_suspended": 0,
+        "merges_started": 1,
+        "merges_committed": 1,
+        "status": "succeeded",
+        "wall_s": 6.0,
+        "turns": 2,
+        "calls_total": 2,
+        "agent_calls": 1,
+        "summary_calls": 1,
+        "input_tokens": 1500,
+        "cached_tokens": 800,
+        "uncached_input_tokens": 700,
+        "output_tokens": 300,
+        "cache_evidence_events": 2,
+        "cache_hit_events": 1,
+        # 10*1500 + 10*300 - 9*800 = 15000 + 3000 - 7200 = 10800
+        "effective_tokens_d10": 10800,
+        "effective_tokens_d": 1080.0,
+        "folds_succeeded": 1,
+        "k0_rollovers": 1,
+        "folds_deferred": 1,
+        "folds_failed": 1,
+        "max_raw_tail_bytes": 2400,
+        "max_summary_trunk_bytes": 900,
+        "context_forks": 1,
+        "context_fork_skipped": 1,
+        "children_admitted": 1,
+        "children_integrated": 1,
+        "children_failed": 1,
+        "children_rejected": 1,
+        "tool_calls": 5,
+        "tool_failures": 1,
+        "invalid_actions": 1,
+        "fallbacks": 1,
+        "read_repeats": 2,
+        "heartbeats": 1,
+        "providers": ["openai", "zai"],
+        "models": ["glm-4.7", "gpt-5"],
+    }
+    for key, expected in expected_scalars.items():
+        assert metrics[key] == expected, (key, metrics[key], expected)
     assert math.isclose(metrics["cache_hit_rate"], 800 / 1500)
-    assert metrics["cache_evidence_events"] == 2
-    assert metrics["cache_hit_events"] == 1
     assert math.isclose(metrics["reported_hit_rate"], 0.5)
-    # 10*1500 + 10*300 - 9*800 = 15000 + 3000 - 7200 = 10800
-    assert metrics["effective_tokens_d10"] == 10800
-    assert metrics["effective_tokens_d"] == 1080.0
     assert math.isclose(metrics["output_tokens_per_s"], 300 / 5.0)
     assert math.isclose(metrics["cost_usd"], 0.03)
-    assert metrics["folds_succeeded"] == 1
-    assert metrics["k0_rollovers"] == 1
-    assert metrics["folds_deferred"] == 1
-    assert metrics["folds_failed"] == 1
-    assert metrics["max_raw_tail_bytes"] == 2400
-    assert metrics["max_summary_trunk_bytes"] == 900
-    assert metrics["context_forks"] == 1
-    assert metrics["context_fork_skipped"] == 1
-    assert metrics["children_admitted"] == 1
-    assert metrics["children_integrated"] == 1
-    assert metrics["children_failed"] == 1
-    assert metrics["children_rejected"] == 1
-    assert metrics["tool_calls"] == 5
-    assert metrics["tool_failures"] == 1
-    assert metrics["invalid_actions"] == 1
-    assert metrics["fallbacks"] == 1
-    assert metrics["read_repeats"] == 2
-    assert metrics["heartbeats"] == 1
-    assert metrics["providers"] == ["openai", "zai"]
-    assert metrics["models"] == ["glm-4.7", "gpt-5"]
     assert len(metrics["turn_rows"]) == 2
     assert metrics["turn_rows"][0]["index"] == 1
     assert metrics["turn_rows"][1]["fell_back_from"] == "zai"
 
     report = format_session_report(metrics, show_turns=True)
-    assert "status=succeeded" in report
-    assert "D=1080.0" in report
-    assert "folds=1 k0=1" in report
-    assert "read_repeats=2" in report
-    assert "Turns:" in report
-    assert "[fb:zai]" in report
+    for snippet in (
+        "status=succeeded",
+        "D=1080.0",
+        "folds=1 k0=1",
+        "read_repeats=2",
+        "Turns:",
+        "[fb:zai]",
+    ):
+        assert snippet in report
 
 
 def _eval_summary(
@@ -421,22 +361,10 @@ def _write_summary(path: Path, summary: dict[str, Any]) -> Path:
 
 
 def test_compare_runs_known_answer_controls(tmp_path: Path) -> None:
-    base_dir = _write_summary(
-        tmp_path / "base_n3",
-        _eval_summary(
-            "base",
-            [
-                (
-                    "c1",
-                    [
-                        (True, 10.0, 1000.0, 0.4),
-                        (True, 10.0, 1000.0, 0.4),
-                        (True, 10.0, 1000.0, 0.4),
-                    ],
-                )
-            ],
-        ),
-    )
+    def write_case(name: str, trials: list[tuple[bool, float, float, float | None]]) -> Path:
+        return _write_summary(tmp_path / name, _eval_summary(name, [("c1", trials)]))
+
+    base_dir = write_case("base_n3", [(True, 10.0, 1000.0, 0.4)] * 3)
 
     # 1. Identity (A vs A) -> delta == 0, INCONCLUSIVE
     ident = compare_runs(base_dir, base_dir)
@@ -444,44 +372,16 @@ def test_compare_runs_known_answer_controls(tmp_path: Path) -> None:
     assert ident["median_delta_d_pct"] == 0.0
     assert ident["verdict"] == "INCONCLUSIVE (within noise)"
 
-    # 2. Quality regression -> WORSE (quality regression)
-    reg_dir = _write_summary(
-        tmp_path / "qual_reg",
-        _eval_summary(
-            "reg",
-            [
-                (
-                    "c1",
-                    [
-                        (True, 8.0, 700.0, 0.5),
-                        (False, 8.0, 700.0, 0.5),
-                        (True, 8.0, 700.0, 0.5),
-                    ],
-                )
-            ],
-        ),
+    # 2 & 3. Quality regression / gain
+    reg_dir = write_case(
+        "qual_reg", [(True, 8.0, 700.0, 0.5), (False, 8.0, 700.0, 0.5), (True, 8.0, 700.0, 0.5)]
     )
     assert compare_runs(base_dir, reg_dir)["verdict"] == "WORSE (quality regression)"
-
-    # 3. Quality gain -> BETTER (quality gain)
     assert compare_runs(reg_dir, base_dir)["verdict"] == "BETTER (quality gain)"
 
     # 4. Efficiency gain across n=3 repeats (-30% D) -> BETTER (efficiency), ci_upper < 0
-    eff_gain_dir = _write_summary(
-        tmp_path / "eff_gain",
-        _eval_summary(
-            "eff_gain",
-            [
-                (
-                    "c1",
-                    [
-                        (True, 8.0, 700.0, 0.6),
-                        (True, 7.5, 690.0, 0.6),
-                        (True, 8.5, 710.0, 0.6),
-                    ],
-                )
-            ],
-        ),
+    eff_gain_dir = write_case(
+        "eff_gain", [(True, 8.0, 700.0, 0.6), (True, 7.5, 690.0, 0.6), (True, 8.5, 710.0, 0.6)]
     )
     eff_gain = compare_runs(base_dir, eff_gain_dir)
     assert eff_gain["verdict"] == "BETTER (efficiency)"
@@ -489,84 +389,31 @@ def test_compare_runs_known_answer_controls(tmp_path: Path) -> None:
     assert math.isclose(eff_gain["median_delta_d_pct"], -30.0)
 
     # 5. Efficiency regression across n=3 repeats (+35% D) -> WORSE, ci_lower > 0
-    eff_reg_dir = _write_summary(
-        tmp_path / "eff_reg",
-        _eval_summary(
-            "eff_reg",
-            [
-                (
-                    "c1",
-                    [
-                        (True, 12.0, 1350.0, 0.2),
-                        (True, 12.5, 1340.0, 0.2),
-                        (True, 13.0, 1360.0, 0.2),
-                    ],
-                )
-            ],
-        ),
+    eff_reg_dir = write_case(
+        "eff_reg", [(True, 12.0, 1350.0, 0.2), (True, 12.5, 1340.0, 0.2), (True, 13.0, 1360.0, 0.2)]
     )
     eff_reg = compare_runs(base_dir, eff_reg_dir)
     assert eff_reg["verdict"] == "WORSE (efficiency regression)"
     assert eff_reg["ci_lower"] is not None and eff_reg["ci_lower"] > 0
 
     # 6. Single-run noisy +-15% change (n=1) -> INCONCLUSIVE (low n)
-    n1_base = _write_summary(
-        tmp_path / "n1_base",
-        _eval_summary("n1_base", [("c1", [(True, 10.0, 1000.0, 0.4)])]),
-    )
-    n1_cand = _write_summary(
-        tmp_path / "n1_cand",
-        _eval_summary("n1_cand", [("c1", [(True, 8.5, 850.0, 0.5)])]),
-    )
+    n1_base = write_case("n1_base", [(True, 10.0, 1000.0, 0.4)])
+    n1_cand = write_case("n1_cand", [(True, 8.5, 850.0, 0.5)])
     n1_cmp = compare_runs(n1_base, n1_cand)
     assert n1_cmp["paired_observations"] == 1
     assert n1_cmp["verdict"] == LOW_N_VERDICT
-    rendered = format_comparison(eff_gain)
-    assert "BETTER (efficiency)" in rendered
+    assert "BETTER (efficiency)" in format_comparison(eff_gain)
 
 
 def test_compare_runs_session_vs_session(tmp_path: Path) -> None:
-    s1 = tmp_path / "s1"
-    s2 = tmp_path / "s2"
-    _write_events(
-        s1 / ".cambium" / "events.db",
-        [
-            {"kind": "task_assigned", "task_id": "t", "monotonic_ms": 1000, "payload": {}},
-            {
-                "kind": "usage_event",
-                "task_id": "t",
-                "monotonic_ms": 2000,
-                "payload": {
-                    "usage": {"input_tokens": 100, "output_tokens": 50, "cached_tokens": 0}
-                },
-            },
-            {
-                "kind": "result",
-                "task_id": "t",
-                "monotonic_ms": 3000,
-                "payload": {"status": "succeeded"},
-            },
-        ],
+    s1, s2, s_fail = tmp_path / "s1", tmp_path / "s2", tmp_path / "s_fail"
+    _write_session_run(
+        s1, usage_payload={"usage": {"input_tokens": 100, "output_tokens": 50, "cached_tokens": 0}}
     )
-    _write_events(
-        s2 / ".cambium" / "events.db",
-        [
-            {"kind": "task_assigned", "task_id": "t", "monotonic_ms": 1000, "payload": {}},
-            {
-                "kind": "usage_event",
-                "task_id": "t",
-                "monotonic_ms": 2000,
-                "payload": {
-                    "usage": {"input_tokens": 80, "output_tokens": 40, "cached_tokens": 40}
-                },
-            },
-            {
-                "kind": "result",
-                "task_id": "t",
-                "monotonic_ms": 2500,
-                "payload": {"status": "succeeded"},
-            },
-        ],
+    _write_session_run(
+        s2,
+        end_ms=2500,
+        usage_payload={"usage": {"input_tokens": 80, "output_tokens": 40, "cached_tokens": 40}},
     )
     report = compare_runs(s1, s2)
     assert report["mode"] == "session"
@@ -574,19 +421,7 @@ def test_compare_runs_session_vs_session(tmp_path: Path) -> None:
     assert report["verdict"] == "INCONCLUSIVE (single-run noise)"
     assert SINGLE_RUN_WARNING in format_comparison(report)
 
-    s_fail = tmp_path / "s_fail"
-    _write_events(
-        s_fail / ".cambium" / "events.db",
-        [
-            {"kind": "task_assigned", "task_id": "t", "monotonic_ms": 1000, "payload": {}},
-            {
-                "kind": "result",
-                "task_id": "t",
-                "monotonic_ms": 2000,
-                "payload": {"status": "failed"},
-            },
-        ],
-    )
+    _write_session_run(s_fail, status="failed", end_ms=2000)
     assert compare_runs(s1, s_fail)["verdict"] == "WORSE (quality regression)"
     assert compare_runs(s_fail, s1)["verdict"] == "BETTER (quality gain)"
 
@@ -636,58 +471,49 @@ def test_eval_suite_loads_and_has_valid_sixteen_cases() -> None:
 
 def test_cli_inspect_run_eval_dry_run_and_compare(tmp_path: Path, capsys: Any) -> None:
     session_dir = tmp_path / "sess"
-    _write_events(
-        session_dir / ".cambium" / "events.db",
-        [
-            {"kind": "task_assigned", "task_id": "root", "monotonic_ms": 1000, "payload": {}},
-            {
-                "kind": "usage_event",
-                "task_id": "root",
-                "monotonic_ms": 2000,
-                "payload": {
-                    "turn": 1,
-                    "provider": "zai",
-                    "model": "glm-4.7",
-                    "usage": {"input_tokens": 100, "output_tokens": 50, "cached_tokens": 50},
-                },
-            },
-            {
-                "kind": "result",
-                "task_id": "root",
-                "monotonic_ms": 3000,
-                "payload": {"status": "succeeded"},
-            },
-        ],
+    _write_session_run(
+        session_dir,
+        task_id="root",
+        usage_payload={
+            "turn": 1,
+            "provider": "zai",
+            "model": "glm-4.7",
+            "usage": {"input_tokens": 100, "output_tokens": 50, "cached_tokens": 50},
+        },
     )
     assert cli.main(["inspect-run", str(session_dir), "--json"]) == 0
     parsed = json.loads(capsys.readouterr().out)
-    assert parsed["status"] == "succeeded"
-    assert parsed["effective_tokens_d10"] == 1050
+    assert parsed["status"] == "succeeded" and parsed["effective_tokens_d10"] == 1050
 
-    assert cli.main(
-        [
-            "eval",
-            "--dry-run",
-            "--case",
-            "bugfix-pricing",
-            "--repeats",
-            "3",
-            "--concurrency",
-            "2",
-            "--provider",
-            "zai",
-            "--model",
-            "glm-5.3-flash",
-            "--tag",
-            "smoke",
-        ]
-    ) == 0
+    assert (
+        cli.main(
+            [
+                "eval",
+                "--dry-run",
+                "--case",
+                "bugfix-pricing",
+                "--repeats",
+                "3",
+                "--concurrency",
+                "2",
+                "--provider",
+                "zai",
+                "--model",
+                "glm-5.3-flash",
+                "--tag",
+                "smoke",
+            ]
+        )
+        == 0
+    )
     dry = json.loads(capsys.readouterr().out)
-    assert dry["repeats"] == 3
-    assert dry["concurrency"] == 2
-    assert dry["provider"] == "zai"
-    assert dry["model"] == "glm-5.3-flash"
-    assert dry["tag"] == "smoke"
+    assert (dry["repeats"], dry["concurrency"], dry["provider"], dry["model"], dry["tag"]) == (
+        3,
+        2,
+        "zai",
+        "glm-5.3-flash",
+        "smoke",
+    )
     assert [c["id"] for c in dry["cases"]] == ["bugfix-pricing"]
 
     assert cli.main(["compare", str(session_dir), str(session_dir), "--json"]) == 0
@@ -723,18 +549,7 @@ def test_run_eval_parallel_concurrency_preserves_order_and_forwards_model(
             time.sleep(0.05)
         call_counter += 1
         sess = output / f"sess-{case['id']}-{call_counter}"
-        _write_events(
-            sess / ".cambium" / "events.db",
-            [
-                {"kind": "task_assigned", "task_id": "r", "monotonic_ms": 1000, "payload": {}},
-                {
-                    "kind": "result",
-                    "task_id": "r",
-                    "monotonic_ms": 1500,
-                    "payload": {"status": "succeeded"},
-                },
-            ],
-        )
+        _write_session_run(sess, task_id="r", end_ms=1500)
         return {
             "passed": True,
             "score": 1.0,
@@ -763,8 +578,7 @@ def test_run_eval_parallel_concurrency_preserves_order_and_forwards_model(
     for cid in ("bugfix-pricing", "refactor-invoice"):
         assert [t["repeat"] for t in summary["cases"][cid]["trials"]] == [1, 2]
     assert seen_models == ["glm-5.3-flash"] * 4
-    assert summary["model"] == "glm-5.3-flash"
-    assert summary["concurrency"] == 2
+    assert summary["model"] == "glm-5.3-flash" and summary["concurrency"] == 2
 
 
 def test_eval_suite_verifier_scripts_compile_and_fail_on_initial_fixtures(tmp_path: Path) -> None:
@@ -840,38 +654,34 @@ def test_resolve_eval_budget_scales_with_trials_and_honors_overrides(capsys: Any
     }
 
 
-def test_eval_pinned_provider_disables_cross_provider_fallback(tmp_path: Path) -> None:
-    from cambium.auth import derived_env_name
+def _write_providers_file(path: Path, *providers: dict[str, Any]) -> Path:
+    path.write_text(json.dumps({"providers": list(providers)}), encoding="utf-8")
+    return path
 
+
+def test_eval_pinned_provider_disables_cross_provider_fallback(tmp_path: Path) -> None:
     primary_env = derived_env_name("primary")
     secondary_env = derived_env_name("secondary")
     repo = tmp_path / "repo"
     repo.mkdir()
-    providers_path = tmp_path / "providers.json"
-    providers_path.write_text(
-        json.dumps(
-            {
-                "providers": [
-                    {
-                        "name": "primary",
-                        "base_url": "http://127.0.0.1:1/v1",
-                        "model": "m-primary",
-                        "tier": "strong",
-                        "api_key_env": primary_env,
-                        "api_key": "k-primary",
-                    },
-                    {
-                        "name": "secondary",
-                        "base_url": "http://127.0.0.1:2/v1",
-                        "model": "m-secondary",
-                        "tier": "fast",
-                        "api_key_env": secondary_env,
-                        "api_key": "k-secondary",
-                    },
-                ]
-            }
-        ),
-        encoding="utf-8",
+    providers_path = _write_providers_file(
+        tmp_path / "providers.json",
+        {
+            "name": "primary",
+            "base_url": "http://127.0.0.1:1/v1",
+            "model": "m-primary",
+            "tier": "strong",
+            "api_key_env": primary_env,
+            "api_key": "k-primary",
+        },
+        {
+            "name": "secondary",
+            "base_url": "http://127.0.0.1:2/v1",
+            "model": "m-secondary",
+            "tier": "fast",
+            "api_key_env": secondary_env,
+            "api_key": "k-secondary",
+        },
     )
     config = oneshot.OneShotConfig(
         prompt="task",
@@ -912,10 +722,6 @@ def test_eval_pinned_provider_disables_cross_provider_fallback(tmp_path: Path) -
 def test_cli_and_eval_reasoning_effort_override_end_to_end(
     tmp_path: Path, monkeypatch: Any, capsys: Any
 ) -> None:
-    import pytest
-
-    from cambium.auth import derived_env_name
-
     # CLI argument parsing accepts --reasoning-effort on both `run` and `eval`
     # and rejects blank values.
     parser = cli._build_parser()
@@ -924,20 +730,18 @@ def test_cli_and_eval_reasoning_effort_override_end_to_end(
     )
     assert run_args.reasoning_effort == "low"
 
-    eval_args = parser.parse_args(
-        [
-            "eval",
-            "--provider",
-            "zai",
-            "--model",
-            "glm-5.4",
-            "--reasoning-effort",
-            "low",
-            "--case",
-            "bugfix-pricing",
-            "--dry-run",
-        ]
-    )
+    base_eval_argv = [
+        "eval",
+        "--provider",
+        "zai",
+        "--model",
+        "glm-5.4",
+        "--reasoning-effort",
+        "low",
+        "--case",
+        "bugfix-pricing",
+    ]
+    eval_args = parser.parse_args([*base_eval_argv, "--dry-run"])
     assert eval_args.reasoning_effort == "low"
 
     with pytest.raises(SystemExit):
@@ -947,16 +751,14 @@ def test_cli_and_eval_reasoning_effort_override_end_to_end(
     # Dry-run JSON includes reasoning_effort.
     assert eval_harness.run_eval(eval_args) == 0
     dry = json.loads(capsys.readouterr().out)
-    assert dry["provider"] == "zai"
-    assert dry["model"] == "glm-5.4"
-    assert dry["reasoning_effort"] == "low"
+    assert (dry["provider"], dry["model"], dry["reasoning_effort"]) == ("zai", "glm-5.4", "low")
 
     # Non-dry run forwards reasoning_effort to run_case and records it in summary.json.
     seen_efforts: list[str | None] = []
     session_dir = tmp_path / "fake-session"
     session_dir.mkdir()
 
-    def fake_run_case(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    def fake_run_case(*_args: Any, **kwargs: Any) -> dict[str, Any]:
         seen_efforts.append(kwargs.get("reasoning_effort"))
         return {
             "passed": True,
@@ -968,23 +770,7 @@ def test_cli_and_eval_reasoning_effort_override_end_to_end(
 
     monkeypatch.setattr(eval_harness, "run_case", fake_run_case)
     run_out = tmp_path / "eval-out"
-    live_args = parser.parse_args(
-        [
-            "eval",
-            "--provider",
-            "zai",
-            "--model",
-            "glm-5.4",
-            "--reasoning-effort",
-            "low",
-            "--case",
-            "bugfix-pricing",
-            "--tag",
-            "smoke",
-            "--output",
-            str(run_out),
-        ]
-    )
+    live_args = parser.parse_args([*base_eval_argv, "--tag", "smoke", "--output", str(run_out)])
     assert eval_harness.run_eval(live_args) == 0
     assert seen_efforts == ["low"]
     summary = json.loads((run_out / "smoke" / "summary.json").read_text(encoding="utf-8"))
@@ -995,23 +781,16 @@ def test_cli_and_eval_reasoning_effort_override_end_to_end(
     zai_env = derived_env_name("zai")
     repo = tmp_path / "repo"
     repo.mkdir()
-    providers_path = tmp_path / "providers.json"
-    providers_path.write_text(
-        json.dumps(
-            {
-                "providers": [
-                    {
-                        "name": "zai",
-                        "base_url": "http://127.0.0.1:8080/v1",
-                        "model": "glm-5.3",
-                        "tier": "strong",
-                        "api_key_env": zai_env,
-                        "api_key": "k-zai",
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
+    providers_path = _write_providers_file(
+        tmp_path / "providers.json",
+        {
+            "name": "zai",
+            "base_url": "http://127.0.0.1:8080/v1",
+            "model": "glm-5.3",
+            "tier": "strong",
+            "api_key_env": zai_env,
+            "api_key": "k-zai",
+        },
     )
     config = oneshot.OneShotConfig(
         prompt="task",
@@ -1024,9 +803,8 @@ def test_cli_and_eval_reasoning_effort_override_end_to_end(
     )
     assert config.reasoning_effort == "low"
     resolved, _env = oneshot.resolve_provider(config, repo)
-    assert resolved.fanout_config is not None
-    assert resolved.fanout_config["reasoning_effort"] == "low"
+    assert (
+        resolved.fanout_config is not None and resolved.fanout_config["reasoning_effort"] == "low"
+    )
     plan = oneshot.build_plan(resolved, repo, tmp_path / "sess")
     assert plan["tasks"][0]["fanout_config"]["reasoning_effort"] == "low"
-
-

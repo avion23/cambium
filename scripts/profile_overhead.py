@@ -49,19 +49,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
-ROOT = Path(__file__).resolve().parents[1]
-SRC = ROOT / "src"
-if str(SRC) not in sys.path:
-    sys.path.insert(0, str(SRC))
-
-import cambium.diffundo as diffundo_module  # noqa: E402
-import cambium.ui.tui_screen as tui_screen  # noqa: E402
-from cambium.checkpoints import (  # noqa: E402
+import cambium.diffundo as diffundo_module
+import cambium.ui.tui_screen as tui_screen
+from cambium.checkpoints import (
     CHECKPOINT_EPOCH_SCHEMA,
     canonical_json_bytes,
     write_epoch_checkpoint,
 )
-from cambium.diffundo import (  # noqa: E402
+from cambium.diffundo import (
     AuthMode,
     CredentialSource,
     Diffundo,
@@ -70,13 +65,16 @@ from cambium.diffundo import (  # noqa: E402
     ProviderTier,
     _codex_request_body,
 )
-from cambium.merge import MergeSequencer  # noqa: E402
-from cambium.prompts import CODING_AGENT  # noqa: E402
-from cambium.schemas import TOOL_SCHEMAS, validate_tool_call  # noqa: E402
-from cambium.store import EventStore  # noqa: E402
-from cambium.ui.tui_screen import LinearTimeline, Transcript  # noqa: E402
-from cambium.worker_actions import build_agent_prompt  # noqa: E402
-from cambium.worker_config import AgentConfig  # noqa: E402
+from cambium.merge import MergeSequencer
+from cambium.prompts import CODING_AGENT
+from cambium.schemas import TOOL_SCHEMAS, validate_tool_call
+from cambium.store import EventStore
+from cambium.ui.tui_screen import LinearTimeline, Transcript
+from cambium.worker_actions import build_agent_prompt
+from cambium.worker_config import AgentConfig
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
 
 DEFAULT_ITERATIONS = 12
 DEFAULT_WARMUPS = 2

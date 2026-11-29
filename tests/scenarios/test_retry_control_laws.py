@@ -80,6 +80,59 @@ def _codex_sse_ok(text: str = "ok", model: str = "gpt-codex") -> bytes:
     return f"data: {json.dumps(completed)}\n\ndata: [DONE]\n\n".encode()
 
 
+class _ScriptedHTTPServer(ThreadingHTTPServer):
+    scripted: _ScriptedServer
+
+
+class _ScriptedHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length)
+        server = cast(_ScriptedHTTPServer, self.server).scripted
+        with server._lock:
+            server.calls.append(
+                {
+                    "path": self.path,
+                    "auth": self.headers.get("Authorization", ""),
+                    "body": raw.decode("utf-8", errors="replace"),
+                    "started": time.monotonic(),
+                }
+            )
+            spec = (
+                server._responses.pop(0)
+                if server._responses
+                else {"status": 200, "body": _ok_payload()}
+            )
+        delay = float(spec.get("delay", 0.0))
+        if delay > 0:
+            time.sleep(delay)
+        barrier = spec.get("barrier")
+        if barrier is not None:
+            barrier.wait(timeout=2.0)
+        body = spec.get("body", {})
+        if isinstance(body, bytes):
+            encoded = body
+        elif isinstance(body, str):
+            encoded = body.encode("utf-8")
+        else:
+            encoded = json.dumps(body).encode("utf-8")
+        self.send_response(int(spec.get("status", 200)))
+        self.send_header("Content-Type", spec.get("content_type", "application/json"))
+        self.send_header("Content-Length", str(len(encoded)))
+        for k, v in spec.get("headers", {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        try:
+            self.wfile.write(encoded)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
 class _ScriptedServer:
     """Loopback HTTP server supporting custom status, headers, raw body, and delay."""
 
@@ -87,58 +140,10 @@ class _ScriptedServer:
         self._responses = list(responses)
         self.calls: list[dict[str, Any]] = []
         self._lock = threading.Lock()
-        server = self
-
-        class Handler(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.0"
-
-            def do_POST(self) -> None:  # noqa: N802
-                length = int(self.headers.get("Content-Length") or 0)
-                raw = self.rfile.read(length)
-                with server._lock:
-                    server.calls.append(
-                        {
-                            "path": self.path,
-                            "auth": self.headers.get("Authorization", ""),
-                            "body": raw.decode("utf-8", errors="replace"),
-                            "started": time.monotonic(),
-                        }
-                    )
-                    spec = (
-                        server._responses.pop(0)
-                        if server._responses
-                        else {"status": 200, "body": _ok_payload()}
-                    )
-                delay = float(spec.get("delay", 0.0))
-                if delay > 0:
-                    time.sleep(delay)
-                barrier = spec.get("barrier")
-                if barrier is not None:
-                    barrier.wait(timeout=2.0)
-                body = spec.get("body", {})
-                if isinstance(body, bytes):
-                    encoded = body
-                elif isinstance(body, str):
-                    encoded = body.encode("utf-8")
-                else:
-                    encoded = json.dumps(body).encode("utf-8")
-                self.send_response(int(spec.get("status", 200)))
-                headers = spec.get("headers", {})
-                content_type = spec.get("content_type", "application/json")
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(encoded)))
-                for k, v in headers.items():
-                    self.send_header(k, v)
-                self.end_headers()
-                try:
-                    self.wfile.write(encoded)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-
-            def log_message(self, format: str, *args: object) -> None:
-                pass
-
-        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._httpd = cast(
+            _ScriptedHTTPServer, ThreadingHTTPServer(("127.0.0.1", 0), _ScriptedHandler)
+        )
+        self._httpd.scripted = self
         self._thread = threading.Thread(
             target=self._httpd.serve_forever, kwargs={"poll_interval": 0.005}, daemon=True
         )
@@ -152,6 +157,12 @@ class _ScriptedServer:
         self._httpd.shutdown()
         self._httpd.server_close()
         self._thread.join()
+
+    def __enter__(self) -> _ScriptedServer:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
 
 def _provider(
@@ -201,8 +212,7 @@ def test_large_error_body_classifies_quota_and_reset_before_display_truncation()
             "quota_owner": "team-omega",
         }
     }
-    server = _ScriptedServer([{"status": 429, "body": big_payload}])
-    try:
+    with _ScriptedServer([{"status": 429, "body": big_payload}]) as server:
         prov = _provider("bigbody", server, max_retries=2)
         router = Diffundo((prov,), pause_timeout_s=0.01, retry_base_delay_s=0.01)
         with pytest.raises(AllProvidersFailed) as exc_info:
@@ -215,8 +225,6 @@ def test_large_error_body_classifies_quota_and_reset_before_display_truncation()
         assert secret not in err.message
         assert len(err.message) <= 560
         assert len(server.calls) == 1
-    finally:
-        server.close()
 
 
 @pytest.mark.parametrize(
@@ -235,10 +243,9 @@ def test_http_status_taxonomy_402_404_410_413_422_and_zero_retries(
     expected_real_death: bool,
     expected_health: HealthState,
 ) -> None:
-    server = _ScriptedServer(
+    with _ScriptedServer(
         [{"status": status, "body": {"error": {"message": f"status {status}"}}}] * 4
-    )
-    try:
+    ) as server:
         prov = _provider(f"st-{status}", server, max_retries=3, cooldown_s=0.05)
         router = Diffundo((prov,), pause_timeout_s=0.01, retry_base_delay_s=0.01)
         with pytest.raises(AllProvidersFailed) as exc_info:
@@ -250,8 +257,6 @@ def test_http_status_taxonomy_402_404_410_413_422_and_zero_retries(
         assert err.is_real_death is expected_real_death
         assert router.health(prov.name) is expected_health
         assert len(server.calls) == 1
-    finally:
-        server.close()
 
 
 def test_retry_after_and_rate_limit_header_parsing() -> None:
@@ -297,16 +302,12 @@ def test_retry_after_and_rate_limit_header_parsing() -> None:
 
     # Retry-After preserved on 503 and 529 over real HTTP.
     for status in (503, 529):
-        server = _ScriptedServer(
-            [
-                {
-                    "status": status,
-                    "headers": {"Retry-After": "1.25"},
-                    "body": {"error": {"message": "overloaded"}},
-                }
-            ]
-        )
-        try:
+        spec = {
+            "status": status,
+            "headers": {"Retry-After": "1.25"},
+            "body": {"error": {"message": "overloaded"}},
+        }
+        with _ScriptedServer([spec]) as server:
             prov = _provider(f"ov-{status}", server, max_retries=0)
             router = Diffundo((prov,), pause_timeout_s=0.01, retry_base_delay_s=0.01)
             with pytest.raises(AllProvidersFailed) as exc_info:
@@ -315,8 +316,6 @@ def test_retry_after_and_rate_limit_header_parsing() -> None:
             assert isinstance(err, ProviderError)
             assert err.http_status == status
             assert err.retry_after_s == pytest.approx(1.25)
-        finally:
-            server.close()
 
 
 def test_body_retry_after_handles_codex_iso8601_and_epoch_ms() -> None:
@@ -333,42 +332,41 @@ def test_body_retry_after_handles_codex_iso8601_and_epoch_ms() -> None:
 
 
 def test_zai_1113_429_freeform_quota_and_403_rate_limit_separation() -> None:
-    server = _ScriptedServer([])
-    try:
+    with _ScriptedServer([]) as server:
         prov = _provider("zai-cls", server)
         router = Diffundo((prov,), pause_timeout_s=0.01)
+        body_1113 = json.dumps({"error": {"code": "1113", "message": "Insufficient balance"}})
         # ZAI 1113 on both 429 and 400 -> QUOTA.
-        err_429_1113 = router._classify_http(
-            prov, 429, json.dumps({"error": {"code": "1113", "message": "Insufficient balance"}})
-        )
-        assert err_429_1113.outcome is ProviderOutcome.QUOTA
-        err_400_1113 = router._classify_http(
-            prov, 400, json.dumps({"error": {"code": "1113", "message": "Insufficient balance"}})
-        )
-        assert err_400_1113.outcome is ProviderOutcome.QUOTA
+        assert router._classify_http(prov, 429, body_1113).outcome is ProviderOutcome.QUOTA
+        assert router._classify_http(prov, 400, body_1113).outcome is ProviderOutcome.QUOTA
 
         # 429 freeform quota fallback vs transient rate limit.
-        err_429_quota = router._classify_http(
-            prov, 429, json.dumps({"error": {"message": "You exceeded your current quota"}})
+        assert (
+            router._classify_http(
+                prov, 429, json.dumps({"error": {"message": "You exceeded your current quota"}})
+            ).outcome
+            is ProviderOutcome.QUOTA
         )
-        assert err_429_quota.outcome is ProviderOutcome.QUOTA
-        err_429_rl = router._classify_http(
-            prov, 429, json.dumps({"error": {"message": "Too many requests per second"}})
+        assert (
+            router._classify_http(
+                prov, 429, json.dumps({"error": {"message": "Too many requests per second"}})
+            ).outcome
+            is ProviderOutcome.RATE_LIMITED
         )
-        assert err_429_rl.outcome is ProviderOutcome.RATE_LIMITED
 
         # 403 with "rate_limit" is RATE_LIMITED, NOT QUOTA.
-        err_403_rl = router._classify_http(prov, 403, "request rate_limit exceeded")
-        assert err_403_rl.outcome is ProviderOutcome.RATE_LIMITED
-        err_403_quota = router._classify_http(prov, 403, "insufficient credit balance")
-        assert err_403_quota.outcome is ProviderOutcome.QUOTA
-    finally:
-        server.close()
+        assert (
+            router._classify_http(prov, 403, "request rate_limit exceeded").outcome
+            is ProviderOutcome.RATE_LIMITED
+        )
+        assert (
+            router._classify_http(prov, 403, "insufficient credit balance").outcome
+            is ProviderOutcome.QUOTA
+        )
 
 
 def test_stream_errors_preserve_quota_rate_limit_reset_and_owner() -> None:
-    server = _ScriptedServer([])
-    try:
+    with _ScriptedServer([]) as server:
         prov = _provider("stream-p", server)
         codex_quota = _codex_stream_error(
             prov,
@@ -405,8 +403,6 @@ def test_stream_errors_preserve_quota_rate_limit_reset_and_owner() -> None:
         assert chat_quota.outcome is ProviderOutcome.QUOTA
         assert chat_quota.retry_after_s == pytest.approx(900.0)
         assert chat_quota.account_quota_owner == "acct-zai"
-    finally:
-        server.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -440,46 +436,38 @@ def test_transient_429_decoupled_from_cooldown_and_retry_after_zero_and_jitter()
     assert all(10.0 <= d <= 11.0 for d in jittered_10s)
 
     # ZAI 1302 without Retry-After and cooldown_s=60s retries quickly (NOT 60s).
-    server = _ScriptedServer(
+    with _ScriptedServer(
         [
             {"status": 429, "body": {"error": {"code": "1302", "message": "concurrency burst"}}},
             {"status": 200, "body": _ok_payload("recovered")},
         ]
-    )
-    try:
+    ) as server:
         prov = _provider("zai-burst", server, cooldown_s=60.0, max_retries=2)
         router = Diffundo((prov,), call_budget_s=5.0, retry_base_delay_s=0.01)
         start = time.monotonic()
         res = asyncio.run(router.call(ProviderTier.FAST, PROMPT))
-        elapsed = time.monotonic() - start
         assert res.content == "recovered"
         assert len(server.calls) == 2
-        assert elapsed < 0.5
-    finally:
-        server.close()
+        assert time.monotonic() - start < 0.5
 
     # Retry-After: 0 works immediately (is None check, not falsy check).
-    zero_server = _ScriptedServer(
+    with _ScriptedServer(
         [
             {"status": 429, "headers": {"Retry-After": "0"}, "body": {"error": {"code": "1302"}}},
             {"status": 200, "body": _ok_payload("zero-ok")},
         ]
-    )
-    try:
+    ) as zero_server:
         prov = _provider("rl-zero", zero_server, cooldown_s=60.0, max_retries=1)
         router = Diffundo((prov,), call_budget_s=5.0, retry_base_delay_s=5.0)
         start = time.monotonic()
         res = asyncio.run(router.call(ProviderTier.FAST, PROMPT))
         assert res.content == "zero-ok"
         assert time.monotonic() - start < 0.5
-    finally:
-        zero_server.close()
 
     # Exhausted RATE_LIMITED with Retry-After: 2.0 sets ~2s cooldown, NOT 60s.
-    cd_server = _ScriptedServer(
+    with _ScriptedServer(
         [{"status": 429, "headers": {"Retry-After": "2"}, "body": {"error": {"code": "1302"}}}]
-    )
-    try:
+    ) as cd_server:
         prov = _provider("rl-cd", cd_server, cooldown_s=60.0, max_retries=0)
         router = Diffundo((prov,), pause_timeout_s=0.01, retry_base_delay_s=0.01)
         with pytest.raises(AllProvidersFailed) as exc_info:
@@ -490,47 +478,34 @@ def test_transient_429_decoupled_from_cooldown_and_retry_after_zero_and_jitter()
         assert err.retry_after_s is not None and 1.5 <= err.retry_after_s <= 2.5
         remaining_cd = router._runtime(prov.name).cooldown_until - time.monotonic()
         assert 1.5 <= remaining_cd <= 2.5
-    finally:
-        cd_server.close()
 
 
 def test_backoff_never_sleeps_past_admission_deadline() -> None:
-    server = _ScriptedServer(
+    with _ScriptedServer(
         [
             {"status": 429, "headers": {"Retry-After": "5"}, "body": {"error": {"code": "1302"}}},
             {"status": 200, "body": _ok_payload("late")},
         ]
-    )
-    try:
+    ) as server:
         prov = _provider("adm-p", server, max_retries=2)
         router = Diffundo((prov,), call_budget_s=30.0, pause_timeout_s=0.01)
         start = time.monotonic()
         with pytest.raises(CallAdmissionDeadlineExceeded):
-            asyncio.run(
-                router.call(
-                    ProviderTier.FAST,
-                    PROMPT,
-                    admission_deadline=start + 0.2,
-                )
-            )
-        elapsed = time.monotonic() - start
-        assert elapsed < 0.18
+            asyncio.run(router.call(ProviderTier.FAST, PROMPT, admission_deadline=start + 0.2))
+        assert time.monotonic() - start < 0.18
         assert len(server.calls) == 1
-    finally:
-        server.close()
 
 
 def test_runtime_lock_released_during_http_io_and_backoff_sleep() -> None:
     # Deterministic rendezvous proof: both requests must be in-flight inside HTTP I/O
     # simultaneously to pass the barrier (impossible if runtime.lock were held).
     barrier = threading.Barrier(2)
-    server = _ScriptedServer(
+    with _ScriptedServer(
         [
             {"status": 200, "body": _ok_payload("one"), "barrier": barrier},
             {"status": 200, "body": _ok_payload("two"), "barrier": barrier},
         ]
-    )
-    try:
+    ) as server:
         prov = _provider("conc-p", server, rpm=120)
         router = Diffundo((prov,), call_budget_s=5.0)
 
@@ -541,13 +516,10 @@ def test_runtime_lock_released_during_http_io_and_backoff_sleep() -> None:
             )
             return r1.content, r2.content
 
-        c1, c2 = asyncio.run(run_both())
-        assert {c1, c2} == {"one", "two"}
-    finally:
-        server.close()
+        assert set(asyncio.run(run_both())) == {"one", "two"}
 
     # Backoff sleep also releases runtime.lock: coroutine 2 completes while coroutine 1 sleeps.
-    sleep_server = _ScriptedServer(
+    with _ScriptedServer(
         [
             {
                 "status": 503,
@@ -557,8 +529,7 @@ def test_runtime_lock_released_during_http_io_and_backoff_sleep() -> None:
             {"status": 200, "body": _ok_payload("fast-c2")},
             {"status": 200, "body": _ok_payload("retried-c1")},
         ]
-    )
-    try:
+    ) as sleep_server:
         prov2 = _provider("conc-sleep", sleep_server, rpm=120, max_retries=1)
         router2 = Diffundo((prov2,), call_budget_s=5.0)
         order: list[str] = []
@@ -572,7 +543,9 @@ def test_runtime_lock_released_during_http_io_and_backoff_sleep() -> None:
 
             async def call1() -> str:
                 res = await router2.call(
-                    ProviderTier.FAST, PROMPT, on_status=on_status  # type: ignore[arg-type]
+                    ProviderTier.FAST,
+                    PROMPT,
+                    on_status=on_status,  # type: ignore[arg-type]
                 )
                 order.append("c1_done")
                 return res.content
@@ -588,23 +561,18 @@ def test_runtime_lock_released_during_http_io_and_backoff_sleep() -> None:
             return await asyncio.gather(call1(), call2())
 
         res1, res2 = asyncio.run(run_sleep_concurrency())
-        assert res1 == "retried-c1"
-        assert res2 == "fast-c2"
+        assert (res1, res2) == ("retried-c1", "fast-c2")
         assert order == ["c1_backoff", "c2_done", "c1_done"]
-    finally:
-        sleep_server.close()
 
 
 def test_quota_ledger_reconciles_actual_requests_zero_on_failed_attempt(tmp_path: Path) -> None:
-    db_path = tmp_path / "quota-fail.db"
-    ledger = QuotaLedger(db_path)
+    ledger = QuotaLedger(tmp_path / "quota-fail.db")
     window = QuotaWindowSpec(
         name="rpm", duration_s=60.0, request_allowance=5, token_allowance=100_000
     )
-    server = _ScriptedServer(
+    with _ScriptedServer(
         [{"status": 500, "body": {"error": {"message": "internal server error"}}}]
-    )
-    try:
+    ) as server:
         prov = _provider("qfail", server, max_retries=0, cooldown_s=0.0, quota_windows=(window,))
         router = Diffundo((prov,), pause_timeout_s=0.01, quota_ledger=ledger)
         with pytest.raises(AllProvidersFailed):
@@ -613,14 +581,13 @@ def test_quota_ledger_reconciles_actual_requests_zero_on_failed_attempt(tmp_path
         assert len(snapshots) == 1
         assert snapshots[0].used_requests == 0
         assert snapshots[0].used_tokens == 0
-    finally:
-        server.close()
 
 
 def test_recovery_monitor_no_busy_spin_when_pinned_provider_cooling_down() -> None:
-    s1 = _ScriptedServer([{"status": 200, "body": _ok_payload("p1")}])
-    s2 = _ScriptedServer([{"status": 200, "body": _ok_payload("p2")}])
-    try:
+    with (
+        _ScriptedServer([{"status": 200, "body": _ok_payload("p1")}]) as s1,
+        _ScriptedServer([{"status": 200, "body": _ok_payload("p2")}]) as s2,
+    ):
         p1 = _provider("pin-cool", s1, cooldown_s=30.0)
         p2 = _provider("sib-ok", s2, cooldown_s=30.0)
         router = Diffundo((p1, p2), primary_provider="pin-cool", pause_timeout_s=0.12)
@@ -643,9 +610,6 @@ def test_recovery_monitor_no_busy_spin_when_pinned_provider_cooling_down() -> No
         # healthy and spun thousands of times in 0.12s.
         assert candidate_checks <= 6
         assert s2.calls == []
-    finally:
-        s1.close()
-        s2.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -655,29 +619,24 @@ def test_recovery_monitor_no_busy_spin_when_pinned_provider_cooling_down() -> No
 
 def test_shared_sqlite_cooldown_coordinates_independent_routers(tmp_path: Path) -> None:
     db_path = tmp_path / "shared-cooldown.db"
-    s_primary = _ScriptedServer(
-        [{"status": 429, "headers": {"Retry-After": "15"}, "body": {"error": {"code": "1302"}}}]
-    )
-    s_backup = _ScriptedServer([{"status": 200, "body": _ok_payload("backup-served")}])
-    try:
+    with (
+        _ScriptedServer(
+            [{"status": 429, "headers": {"Retry-After": "15"}, "body": {"error": {"code": "1302"}}}]
+        ) as s_primary,
+        _ScriptedServer([{"status": 200, "body": _ok_payload("backup-served")}]) as s_backup,
+    ):
         p_primary = _provider("shared-a", s_primary, priority=0, max_retries=0)
         p_backup = _provider("shared-b", s_backup, priority=1, max_retries=0)
 
         # Neither provider declares static quota_windows; SQLite cooldown sharing still works.
-        router_a = Diffundo(
-            (p_primary,),
-            pause_timeout_s=0.01,
-            quota_ledger=QuotaLedger(db_path),
-        )
+        router_a = Diffundo((p_primary,), pause_timeout_s=0.01, quota_ledger=QuotaLedger(db_path))
         with pytest.raises(AllProvidersFailed):
             asyncio.run(router_a.call(ProviderTier.FAST, PROMPT))
         assert len(s_primary.calls) == 1
 
         # Independent second router/process sees shared cooldown and skips shared-a immediately.
         router_b = Diffundo(
-            (p_primary, p_backup),
-            pause_timeout_s=0.01,
-            quota_ledger=QuotaLedger(db_path),
+            (p_primary, p_backup), pause_timeout_s=0.01, quota_ledger=QuotaLedger(db_path)
         )
         res = asyncio.run(router_b.call(ProviderTier.FAST, PROMPT))
         assert res.provider == "shared-b"
@@ -700,9 +659,6 @@ def test_shared_sqlite_cooldown_coordinates_independent_routers(tmp_path: Path) 
         # clear_cooldown with older as_of does not erase a newer cooldown.
         ledger.clear_cooldown("shared-a", as_of=now - 10.0)
         assert ledger.active_cooldown("shared-a", now=now) is not None
-    finally:
-        s_primary.close()
-        s_backup.close()
 
 
 def test_debt_merge_preserves_longer_on_disk_retry_at_and_sqlite_retry_has_jitter(
@@ -717,22 +673,19 @@ def test_debt_merge_preserves_longer_on_disk_retry_at_and_sqlite_retry_has_jitte
 
     # Session A records a 1-hour quota retry_at and saves.
     store_a.record(
-        {"provider": "zai", "failure_reason": "quota: exhausted", "retry_after_s": 3600.0},
+        {"provider": "zai", "failure_reason": "quota: exhausted", "retry_after_s": 3600.0}
     )
     store_a.save()
 
     # Session B records a later failure with retry_after_s=None and saves.
-    store_b.record(
-        {"provider": "zai", "failure_reason": "error: timeout"},
-    )
+    store_b.record({"provider": "zai", "failure_reason": "error: timeout"})
     store_b.save()
 
     reloaded = DebtStore(debt_path)
     reloaded.load()
     entry = reloaded.as_mapping().get("zai")
     assert entry is not None
-    assert entry.retry_at is not None
-    assert entry.retry_at >= now + 3590.0
+    assert entry.retry_at is not None and entry.retry_at >= now + 3590.0
 
     # SQLite busy retry sleeps with jitter instead of deterministic fixed steps.
     ledger = QuotaLedger(tmp_path / "busy.db")
@@ -763,19 +716,20 @@ def test_debt_merge_preserves_longer_on_disk_retry_at_and_sqlite_retry_has_jitte
 
 
 def test_warm_kv_lease_retries_once_on_timeout_then_fails_over_on_second_timeout() -> None:
-    s1 = _ScriptedServer(
-        [
-            {"status": 200, "body": _ok_payload("turn1", model="m1")},
-            # Turn 2: first attempt times out, single warm-lease retry succeeds.
-            {"status": 200, "body": _ok_payload("slow", model="m1"), "delay": 0.4},
-            {"status": 200, "body": _ok_payload("turn2-retry-ok", model="m1")},
-            # Turn 3: both attempts time out -> soft lease released & fails over to p2.
-            {"status": 200, "body": _ok_payload("slow1", model="m1"), "delay": 0.4},
-            {"status": 200, "body": _ok_payload("slow2", model="m1"), "delay": 0.4},
-        ]
-    )
-    s2 = _ScriptedServer([{"status": 200, "body": _ok_payload("turn3-fallback", model="m2")}])
-    try:
+    with (
+        _ScriptedServer(
+            [
+                {"status": 200, "body": _ok_payload("turn1", model="m1")},
+                # Turn 2: first attempt times out, single warm-lease retry succeeds.
+                {"status": 200, "body": _ok_payload("slow", model="m1"), "delay": 0.4},
+                {"status": 200, "body": _ok_payload("turn2-retry-ok", model="m1")},
+                # Turn 3: both attempts time out -> soft lease released & fails over to p2.
+                {"status": 200, "body": _ok_payload("slow1", model="m1"), "delay": 0.4},
+                {"status": 200, "body": _ok_payload("slow2", model="m1"), "delay": 0.4},
+            ]
+        ) as s1,
+        _ScriptedServer([{"status": 200, "body": _ok_payload("turn3-fallback", model="m2")}]) as s2,
+    ):
         p1 = _provider("warm1", s1, model="m1", timeout_s=0.15, cooldown_s=0.0, priority=0)
         p2 = _provider("warm2", s2, model="m2", timeout_s=2.0, cooldown_s=0.0, priority=1)
         router = Diffundo(
@@ -798,29 +752,19 @@ def test_warm_kv_lease_retries_once_on_timeout_then_fails_over_on_second_timeout
         assert r3.provider == "warm2"
         assert r3.content == "turn3-fallback"
         assert r3.fell_back_from == "warm1"
-    finally:
-        s1.close()
-        s2.close()
 
 
 def test_soft_lease_fails_over_immediately_on_quota_without_inline_sleep() -> None:
-    s1 = _ScriptedServer(
-        [
-            {"status": 200, "body": _ok_payload("turn1", model="m1")},
-            {
-                "status": 429,
-                "body": {
-                    "error": {
-                        "code": "1308",
-                        "message": "5-hour usage limit reached",
-                        "resets_in_seconds": 120,
-                    }
-                },
-            },
-        ]
-    )
-    s2 = _ScriptedServer([{"status": 200, "body": _ok_payload("sibling-ok", model="m2")}])
-    try:
+    quota_err = {"code": "1308", "message": "5-hour usage limit reached", "resets_in_seconds": 120}
+    with (
+        _ScriptedServer(
+            [
+                {"status": 200, "body": _ok_payload("turn1", model="m1")},
+                {"status": 429, "body": {"error": quota_err}},
+            ]
+        ) as s1,
+        _ScriptedServer([{"status": 200, "body": _ok_payload("sibling-ok", model="m2")}]) as s2,
+    ):
         p1 = _provider("q-soft1", s1, model="m1", priority=0, max_retries=2)
         p2 = _provider("q-soft2", s2, model="m2", priority=1, max_retries=2)
         router = Diffundo((p1, p2), call_budget_s=180.0, pause_timeout_s=0.01)
@@ -831,42 +775,24 @@ def test_soft_lease_fails_over_immediately_on_quota_without_inline_sleep() -> No
 
         start = time.monotonic()
         r2 = asyncio.run(router.call(ProviderTier.FAST, PROMPT))
-        elapsed = time.monotonic() - start
         assert r2.provider == "q-soft2"
         assert r2.content == "sibling-ok"
         assert r2.fell_back_from == "q-soft1"
         assert router.provider_lease is None
-        assert elapsed < 0.5  # Never slept 120s inline!
+        assert time.monotonic() - start < 0.5  # Never slept 120s inline!
         assert len(s1.calls) == 2
-    finally:
-        s1.close()
-        s2.close()
 
 
 def test_strict_pin_never_silently_switches_provider_or_model() -> None:
-    s1 = _ScriptedServer(
-        [
-            {
-                "status": 429,
-                "body": {
-                    "error": {
-                        "code": "1308",
-                        "message": "quota exhausted",
-                        "resets_in_seconds": 3600,
-                    }
-                },
-            }
-        ]
-    )
-    s2 = _ScriptedServer([{"status": 200, "body": _ok_payload("must-not-use", model="m2")}])
-    try:
+    quota_err = {"code": "1308", "message": "quota exhausted", "resets_in_seconds": 3600}
+    with (
+        _ScriptedServer([{"status": 429, "body": {"error": quota_err}}]) as s1,
+        _ScriptedServer([{"status": 200, "body": _ok_payload("must-not-use", model="m2")}]) as s2,
+    ):
         p1 = _provider("strict1", s1, model="m1", priority=0)
         p2 = _provider("strict2", s2, model="m2", priority=1)
         router = Diffundo(
-            (p1, p2),
-            primary_provider="strict1",
-            strict_pin=True,
-            pause_timeout_s=0.01,
+            (p1, p2), primary_provider="strict1", strict_pin=True, pause_timeout_s=0.01
         )
         with pytest.raises(AllProvidersFailed) as exc_info:
             asyncio.run(
@@ -876,9 +802,6 @@ def test_strict_pin_never_silently_switches_provider_or_model() -> None:
         assert isinstance(err, ProviderError)
         assert err.outcome is ProviderOutcome.QUOTA
         assert s2.calls == []
-    finally:
-        s1.close()
-        s2.close()
 
 
 def test_provider_call_failure_reason_surfaces_quota_reset_owner_and_message() -> None:
@@ -902,8 +825,7 @@ def test_summary_defers_on_rate_limited_and_merge_does_not_double_escalate() -> 
     assert not _is_deferrable_summary_provider_error(quota_err, force=False)
 
     # _merge_summary_retry_after must not double-escalate parent COOLDOWN -> OPEN.
-    server = _ScriptedServer([])
-    try:
+    with _ScriptedServer([]) as server:
         prov = _provider("merge-p", server, cooldown_s=10.0)
         parent = Diffundo((prov,))
         parent_rt = parent._runtime("merge-p")
@@ -918,8 +840,6 @@ def test_summary_defers_on_rate_limited_and_merge_does_not_double_escalate() -> 
         parent._merge_summary_retry_after(prov, 8.0, summary_rt)
         assert parent_rt.health is HealthState.COOLDOWN
         assert parent_rt.cooldown_until - time.monotonic() >= 7.0
-    finally:
-        server.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -928,7 +848,8 @@ def test_summary_defers_on_rate_limited_and_merge_does_not_double_escalate() -> 
 
 
 def test_oauth_refresh_retries_transient_429_and_5xx_not_invalid_grant() -> None:
-    server = _ScriptedServer(
+    sleeps: list[float] = []
+    with _ScriptedServer(
         [
             {"status": 429, "body": {"error": "rate_limited"}},
             {"status": 503, "body": {"error": "temporarily_unavailable"}},
@@ -942,9 +863,7 @@ def test_oauth_refresh_retries_transient_429_and_5xx_not_invalid_grant() -> None
                 },
             },
         ]
-    )
-    sleeps: list[float] = []
-    try:
+    ) as server:
         tokens = refresh_access_token(
             server.base_url,
             "client-id",
@@ -958,15 +877,10 @@ def test_oauth_refresh_retries_transient_429_and_5xx_not_invalid_grant() -> None
         assert len(server.calls) == 3
         assert len(sleeps) == 2
         assert all(d > 0 for d in sleeps)
-    finally:
-        server.close()
 
     # invalid_grant fails immediately with 0 retries.
-    bad_server = _ScriptedServer(
-        [{"status": 400, "body": {"error": "invalid_grant"}}] * 3
-    )
     bad_sleeps: list[float] = []
-    try:
+    with _ScriptedServer([{"status": 400, "body": {"error": "invalid_grant"}}] * 3) as bad_server:
         with pytest.raises(InvalidGrantError):
             refresh_access_token(
                 bad_server.base_url,
@@ -978,12 +892,34 @@ def test_oauth_refresh_retries_transient_429_and_5xx_not_invalid_grant() -> None
             )
         assert len(bad_server.calls) == 1
         assert bad_sleeps == []
-    finally:
-        bad_server.close()
 
 
 def test_codex_mid_session_401_refreshes_once_before_quarantining() -> None:
-    server = _ScriptedServer(
+    def make_codex_router(name: str, server: _ScriptedServer, refresher: Any) -> Diffundo:
+        prov = ProviderConfig(
+            name=name,
+            tier=ProviderTier.STRONG,
+            base_url="",
+            api_key_env="",
+            model="gpt-codex",
+            auth=AuthMode.CODEX_CHATGPT,
+            protocol=Protocol.CODEX_RESPONSES,
+        )
+        return Diffundo(
+            (prov,),
+            credential_source=CredentialSource(access_token="stale-tok", account_id="acct-1"),
+            credential_refresh=refresher,
+            codex_profile={"api_origin": server.base_url, "api_path": "/responses"},
+            pause_timeout_s=0.01,
+        )
+
+    refresh_calls: list[tuple[str, str]] = []
+
+    def refresher(provider_name: str, rejected: str) -> CredentialSource:
+        refresh_calls.append((provider_name, rejected))
+        return CredentialSource(access_token="fresh-tok", account_id="acct-1")
+
+    with _ScriptedServer(
         [
             {"status": 401, "body": {"error": {"message": "token expired"}}},
             {
@@ -992,70 +928,31 @@ def test_codex_mid_session_401_refreshes_once_before_quarantining() -> None:
                 "content_type": "text/event-stream",
             },
         ]
-    )
-    refresh_calls: list[tuple[str, str]] = []
-
-    def refresher(provider_name: str, rejected: str) -> CredentialSource:
-        refresh_calls.append((provider_name, rejected))
-        return CredentialSource(access_token="fresh-tok", account_id="acct-1")
-
-    try:
-        codex_prov = ProviderConfig(
-            name="codex-auth",
-            tier=ProviderTier.STRONG,
-            base_url="",
-            api_key_env="",
-            model="gpt-codex",
-            auth=AuthMode.CODEX_CHATGPT,
-            protocol=Protocol.CODEX_RESPONSES,
-        )
-        router = Diffundo(
-            (codex_prov,),
-            credential_source=CredentialSource(access_token="stale-tok", account_id="acct-1"),
-            credential_refresh=refresher,
-            codex_profile={"api_origin": server.base_url, "api_path": "/responses"},
-            pause_timeout_s=0.01,
-        )
+    ) as server:
+        router = make_codex_router("codex-auth", server, refresher)
         res = asyncio.run(router.call(ProviderTier.STRONG, PROMPT))
         assert res.content == "refreshed-ok"
         assert refresh_calls == [("codex-auth", "stale-tok")]
         assert router.health("codex-auth") is HealthState.HEALTHY
         assert server.calls[0]["auth"] == "Bearer stale-tok"
         assert server.calls[1]["auth"] == "Bearer fresh-tok"
-    finally:
-        server.close()
 
     # If the refreshed token also returns 401, stop after 1 refresh and disable.
-    fail_server = _ScriptedServer(
-        [
-            {"status": 401, "body": {"error": {"message": "expired"}}},
-            {"status": 401, "body": {"error": {"message": "still invalid"}}},
-        ]
-    )
     fail_refreshes = 0
 
     def failing_refresher(provider_name: str, rejected: str) -> CredentialSource:
         nonlocal fail_refreshes
+        del provider_name, rejected
         fail_refreshes += 1
         return CredentialSource(access_token=f"tok-{fail_refreshes}", account_id="acct-1")
 
-    try:
-        codex_prov = ProviderConfig(
-            name="codex-fail",
-            tier=ProviderTier.STRONG,
-            base_url="",
-            api_key_env="",
-            model="gpt-codex",
-            auth=AuthMode.CODEX_CHATGPT,
-            protocol=Protocol.CODEX_RESPONSES,
-        )
-        router = Diffundo(
-            (codex_prov,),
-            credential_source=CredentialSource(access_token="stale-tok", account_id="acct-1"),
-            credential_refresh=failing_refresher,
-            codex_profile={"api_origin": fail_server.base_url, "api_path": "/responses"},
-            pause_timeout_s=0.01,
-        )
+    with _ScriptedServer(
+        [
+            {"status": 401, "body": {"error": {"message": "expired"}}},
+            {"status": 401, "body": {"error": {"message": "still invalid"}}},
+        ]
+    ) as fail_server:
+        router = make_codex_router("codex-fail", fail_server, failing_refresher)
         with pytest.raises(AllProvidersFailed) as exc_info:
             asyncio.run(router.call(ProviderTier.STRONG, PROMPT))
         err = exc_info.value.last_error
@@ -1064,8 +961,6 @@ def test_codex_mid_session_401_refreshes_once_before_quarantining() -> None:
         assert fail_refreshes == 1
         assert len(fail_server.calls) == 2
         assert router.health("codex-fail") is HealthState.DISABLED
-    finally:
-        fail_server.close()
 
 
 def test_supervisor_serialize_worker_debt_preserves_all_quality_fields(tmp_path: Path) -> None:

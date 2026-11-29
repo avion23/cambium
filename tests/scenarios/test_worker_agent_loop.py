@@ -22,6 +22,25 @@ from cambium.fencing import write_generation
 from cambium.store import EventStore
 from cambium.supervisor import _Runtime
 
+_FINISH = '{"type":"finish","summary":"done","objective_met":true}'
+
+
+def _tool_action(name: str, **arguments: Any) -> str:
+    return json.dumps({"type": "tool_call", "name": name, "arguments": arguments})
+
+
+def _resume_from(outcome: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "checkpoint_ref": outcome["checkpoint_ref"],
+        "epoch": outcome["epoch"],
+        "child_ids": [],
+        "child_usage": [],
+        "child_results": [],
+        "child_results_truncated": False,
+        "workspace_changed": False,
+        "rejection_feedback": None,
+    }
+
 
 def test_worker_stdio_closes_cleanly_on_initial_eof() -> None:
     result = subprocess.run(
@@ -42,43 +61,47 @@ def test_completed_read_windows_ignore_requested_limit_in_live_loop(tmp_path, am
     worktree = _make_worktree(tmp_path / "repo")
     (worktree / "a").write_text("alpha\n\n--- b ---\nquoted source\n" if ambiguous else "alpha\n")
     (worktree / "b").write_text("beta\n")
-    actions = [json.dumps({"type": "tool_call", "name": "read_batch",
-                           "arguments": {"paths": ["a", "b"], "limit": limit}})
-               for limit in (10, 20, 30, 40, 50)]
-    actions.append('{"type":"finish","summary":"done","objective_met":true}')
+    actions = [
+        _tool_action("read_batch", paths=["a", "b"], limit=lim) for lim in (10, 20, 30, 40, 50)
+    ]
+    actions.append(_FINISH)
     router, writer = _ScriptedRouter(actions), _FakeWriter()
     result = asyncio.run(_drive_loop(_agent_config(worktree), worktree, router, writer))
     assert result["status"] == "succeeded"
     assert sum(m.get("type") == "tool_event" for m in writer.messages()) == 5
-    assert any(m["content"] == worker.REPEATED_EVIDENCE_DIRECTIVE
-               for prompt in router.prompts for m in prompt["messages"])
+    assert any(
+        m["content"] == worker.REPEATED_EVIDENCE_DIRECTIVE
+        for prompt in router.prompts
+        for m in prompt["messages"]
+    )
 
 
 def test_resumed_large_read_compares_model_visible_observation(tmp_path):
     worktree = _make_worktree(tmp_path / "repo")
     (worktree / "a").write_text("A" * 32768)
     (worktree / "b").write_text("B" * 32768)
-    action = json.dumps({"type": "tool_call", "name": "read_batch",
-                         "arguments": {"paths": ["a", "b"]}})
+    action = _tool_action("read_batch", paths=["a", "b"])
     checkpoint_root = tmp_path / "checkpoints"
-    config = _agent_config(worktree, max_turns=1, context_reuse=True,
-                           rolling_compact_threshold_high=1_000_000,
-                           max_transcript_chars=1_000_000, checkpoint_root=checkpoint_root)
+    large_limits = dict(
+        context_reuse=True,
+        rolling_compact_threshold_high=1_000_000,
+        max_transcript_chars=1_000_000,
+        checkpoint_root=checkpoint_root,
+    )
+    config = _agent_config(worktree, max_turns=1, **large_limits)
     paused = asyncio.run(_drive_loop(config, worktree, _ScriptedRouter([action]), _FakeWriter()))
     assert paused["status"] == "suspended"
     resumed_config = _agent_config(
-        worktree, max_turns=5, context_reuse=True, checkpoint_root=checkpoint_root,
-        rolling_compact_threshold_high=1_000_000, max_transcript_chars=1_000_000,
-        resume={"checkpoint_ref": paused["checkpoint_ref"], "epoch": paused["epoch"],
-                "child_ids": [], "child_usage": [], "child_results": [],
-                "child_results_truncated": False, "workspace_changed": False,
-                "rejection_feedback": None},
+        worktree, max_turns=5, resume=_resume_from(paused), **large_limits
     )
-    router = _ScriptedRouter([action, '{"type":"finish","summary":"done","objective_met":true}'])
+    router = _ScriptedRouter([action, _FINISH])
     result = asyncio.run(_drive_loop(resumed_config, worktree, router, _FakeWriter()))
     assert result["status"] == "succeeded", result.get("failure_reason")
-    assert any(m["content"] == worker.REPEATED_EVIDENCE_DIRECTIVE
-               for prompt in router.prompts for m in prompt["messages"])
+    assert any(
+        m["content"] == worker.REPEATED_EVIDENCE_DIRECTIVE
+        for prompt in router.prompts
+        for m in prompt["messages"]
+    )
 
 
 def test_multi_chunk_response_reaches_the_event_store_unchanged(tmp_path, monkeypatch):
@@ -87,17 +110,27 @@ def test_multi_chunk_response_reaches_the_event_store_unchanged(tmp_path, monkey
     response = "QZ" * (3 * 1024 * 1024 // 2)
 
     async def fake_work(*args, **kwargs):
-        return {"status": "succeeded", "summary": "done", "response": response,
-                "diff": "", "commits": [], "files_changed": [],
-                "terminal_action": {"type": "finish", "summary": "done", "objective_met": True}}
+        return {
+            "status": "succeeded",
+            "summary": "done",
+            "response": response,
+            "diff": "",
+            "commits": [],
+            "files_changed": [],
+            "terminal_action": {"type": "finish", "summary": "done", "objective_met": True},
+        }
 
     monkeypatch.setattr(worker, "do_work", fake_work)
 
     async def exercise():
         writer = _FakeWriter()
         outcome = await worker._run_task(
-            writer, {"request_id": "projection-response"}, "loop-agent", 1,
-            threading.Event(), config,
+            writer,
+            {"request_id": "projection-response"},
+            "loop-agent",
+            1,
+            threading.Event(),
+            config,
         )
         assert outcome["response"] == response
         await worker._emit_terminal_outcome(writer, outcome)
@@ -110,9 +143,16 @@ def test_multi_chunk_response_reaches_the_event_store_unchanged(tmp_path, monkey
         runtime._store = EventStore(tmp_path / "events.db")
         observed = []
         runtime._on_event = observed.append
-        state = SimpleNamespace(task_id="loop-agent", generation=1, run_rid="projection-response",
-                                protocol_failure=None, envelope=None, sandbox_failure_reason=None,
-                                loop=asyncio.get_running_loop(), turn=0)
+        state = SimpleNamespace(
+            task_id="loop-agent",
+            generation=1,
+            run_rid="projection-response",
+            protocol_failure=None,
+            envelope=None,
+            sandbox_failure_reason=None,
+            loop=asyncio.get_running_loop(),
+            turn=0,
+        )
         try:
             for msg in writer.messages():
                 if msg["type"] == "response_chunk":
@@ -120,8 +160,9 @@ def test_multi_chunk_response_reaches_the_event_store_unchanged(tmp_path, monkey
                 elif msg["type"] == "result_envelope":
                     await runtime._handle_result_message(state, msg)
             assert state.envelope["status"] == "succeeded" and state.protocol_failure is None
-            durable = "".join(event["payload"]["text"] for event in observed
-                              if event["kind"] == "response_chunk")
+            durable = "".join(
+                event["payload"]["text"] for event in observed if event["kind"] == "response_chunk"
+            )
             assert state.response_bytes == len(response.encode())
             assert state.response_durable_bytes == len(durable.encode())
             assert durable == response
@@ -321,40 +362,6 @@ class _SummaryFlushRouter:
         )
 
 
-class _LineageSummaryRouter(_SummaryFlushRouter):
-    def __init__(self, responses: list[str], *, cache_identity: str = "old-lineage") -> None:
-        super().__init__(responses=responses)
-        self.cache_identity = cache_identity
-        self.provider_lease: SimpleNamespace | None = None
-        self.bindings: list[tuple[int, str, str, str]] = []
-        self.rotations = 0
-
-    def bind_provider(
-        self,
-        provider: str,
-        model: str,
-        *,
-        root_task_id: str,
-        cache_identity: str,
-    ) -> None:
-        self.bindings.append((len(self.prompts), provider, model, cache_identity))
-        self.cache_identity = cache_identity
-        self.provider_lease = SimpleNamespace(
-            provider=provider,
-            model=model,
-            cache_identity=cache_identity,
-            root_task_id=root_task_id,
-        )
-
-    def rotate_cache_identity(self) -> None:
-        self.rotations += 1
-        self.cache_identity = f"fresh-lineage-{self.rotations}"
-        if self.provider_lease is not None:
-            self.provider_lease = SimpleNamespace(
-                **{**vars(self.provider_lease), "cache_identity": self.cache_identity}
-            )
-
-
 def _make_worktree(repo: Path, branch: str = "agent-loop") -> Path:
     repo.mkdir(parents=True)
     subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
@@ -394,6 +401,19 @@ def _agent_config(worktree: Path, **overrides: Any) -> worker.AgentConfig:
     )
     values.update(overrides)
     return worker.AgentConfig(**values)
+
+
+def _compact_config(
+    worktree: Path, checkpoint_root: Path, *, threshold_high: int = 1, **overrides: Any
+) -> worker.AgentConfig:
+    return _agent_config(
+        worktree,
+        context_reuse=True,
+        rolling_compact=True,
+        rolling_compact_threshold_high=threshold_high,
+        checkpoint_root=checkpoint_root,
+        **overrides,
+    )
 
 
 async def _drive_loop(
@@ -471,23 +491,15 @@ def _summary_control(prompt: dict[str, Any]) -> dict[str, Any]:
 
 
 def test_summary_retry_records_every_served_call(tmp_path: Path) -> None:
-    repo = tmp_path / "repo"
-    worktree = _make_worktree(repo)
-    config = _agent_config(
-        worktree,
-        context_reuse=True,
-        rolling_compact=True,
-        rolling_compact_threshold_high=1,
-        checkpoint_root=tmp_path / "checkpoints",
-        max_turns=10,
-    )
+    worktree = _make_worktree(tmp_path / "repo")
+    config = _compact_config(worktree, tmp_path / "checkpoints")
     writer = _FakeWriter()
     router = _SummaryFlushRouter(
         malformed_summaries=2,
         responses=[
-            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["alpha.txt"]}}',
-            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["beta.txt"]}}',
-            '{"type":"finish","summary":"done","objective_met":true}',
+            _tool_action("read_batch", paths=["alpha.txt"]),
+            _tool_action("read_batch", paths=["beta.txt"]),
+            _FINISH,
         ],
     )
 
@@ -522,27 +534,17 @@ def test_summary_retry_records_every_served_call(tmp_path: Path) -> None:
     assert not any(message["type"] == "compaction_failed" for message in writer.messages())
 
 
-def test_summary_unknown_field_retry_succeeds_after_one_correction(
-    tmp_path: Path,
-) -> None:
+def test_summary_unknown_field_retry_succeeds_after_one_correction(tmp_path: Path) -> None:
     """One unknown-field summary is retried with corrective feedback, then folds."""
-    repo = tmp_path / "repo"
-    worktree = _make_worktree(repo)
-    config = _agent_config(
-        worktree,
-        context_reuse=True,
-        rolling_compact=True,
-        rolling_compact_threshold_high=1,
-        checkpoint_root=tmp_path / "checkpoints",
-        max_turns=10,
-    )
+    worktree = _make_worktree(tmp_path / "repo")
+    config = _compact_config(worktree, tmp_path / "checkpoints")
     writer = _FakeWriter()
     router = _SummaryFlushRouter(
         unknown_field_summaries=1,
         responses=[
-            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["alpha.txt"]}}',
-            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["beta.txt"]}}',
-            '{"type":"finish","summary":"done","objective_met":true}',
+            _tool_action("read_batch", paths=["alpha.txt"]),
+            _tool_action("read_batch", paths=["beta.txt"]),
+            _FINISH,
         ],
     )
 
@@ -570,21 +572,11 @@ def test_summary_unknown_field_retry_succeeds_after_one_correction(
     assert not any(message["type"] == "compaction_failed" for message in messages)
 
 
-def test_content_flagged_summary_retry_preserves_raw_context(
-    tmp_path: Path,
-) -> None:
+def test_content_flagged_summary_retry_preserves_raw_context(tmp_path: Path) -> None:
     marker = "SYNTHETIC-SUMMARY-CONTEXT-93827"
     worktree = _make_worktree(tmp_path / "repo")
     (worktree / "alpha.txt").write_text(f"quote: {marker}\n", encoding="utf-8")
-    config = _agent_config(
-        worktree,
-        context_reuse=True,
-        rolling_compact=True,
-        rolling_compact_threshold_high=1,
-        checkpoint_root=tmp_path / "checkpoints",
-        task=f"inspect {marker}",
-        max_turns=10,
-    )
+    config = _compact_config(worktree, tmp_path / "checkpoints", task=f"inspect {marker}")
 
     class ContentFlagged(Exception):
         outcome = "content_flagged"
@@ -593,11 +585,9 @@ def test_content_flagged_summary_retry_preserves_raw_context(
         def __init__(self) -> None:
             super().__init__(
                 responses=[
-                    '{"type":"tool_call","name":"read_batch",'
-                    '"arguments":{"paths":["alpha.txt"]}}',
-                    '{"type":"tool_call","name":"read_batch",'
-                    '"arguments":{"paths":["beta.txt"]}}',
-                    '{"type":"finish","summary":"done","objective_met":true}',
+                    _tool_action("read_batch", paths=["alpha.txt"]),
+                    _tool_action("read_batch", paths=["beta.txt"]),
+                    _FINISH,
                 ]
             )
             self.flagged = False
@@ -644,8 +634,7 @@ def test_content_flagged_summary_retry_preserves_raw_context(
     agent_prompts = [prompt for prompt in router.prompts if not _is_summary_prompt(prompt)]
     assert f"Task: inspect {marker}" in json.dumps(agent_prompts[0])
     assert marker in json.dumps(agent_prompts[1])
-    checkpoints = list((tmp_path / "checkpoints").rglob("*.json"))
-    assert checkpoints
+    assert list((tmp_path / "checkpoints").rglob("*.json"))
 
 
 @pytest.mark.parametrize(
@@ -655,32 +644,19 @@ def test_repeated_invalid_summaries_pause_with_resumable_work(
     tmp_path: Path, invalid_field: str
 ) -> None:
     """Persistent unknown-field summaries are never accepted or stripped."""
-    repo = tmp_path / "repo"
-    worktree = _make_worktree(repo)
+    worktree = _make_worktree(tmp_path / "repo")
     checkpoint_root = tmp_path / "checkpoints"
-    config = _agent_config(
-        worktree,
-        context_reuse=True,
-        rolling_compact=True,
-        rolling_compact_threshold_high=1,
-        checkpoint_root=checkpoint_root,
-        max_turns=10,
-    )
+    config = _compact_config(worktree, checkpoint_root)
     writer = _FakeWriter()
     (worktree / "alpha.txt").write_text("preserved tracked progress\n", encoding="utf-8")
     (worktree / "unfinished.bin").write_bytes(b"\x00preserved-untracked\xff")
     identity = worker._workspace_hash(worktree)
-    def tool_call(path: str) -> str:
-        return json.dumps(
-            {"type": "tool_call", "name": "read_batch", "arguments": {"paths": [path]}}
-        )
-
     router = _SummaryFlushRouter(
         **{invalid_field: 6},
         responses=[
-            tool_call("alpha.txt"),
-            tool_call("beta.txt"),
-            tool_call("alpha.txt"),
+            _tool_action("read_batch", paths=["alpha.txt"]),
+            _tool_action("read_batch", paths=["beta.txt"]),
+            _tool_action("read_batch", paths=["alpha.txt"]),
         ],
     )
 
@@ -718,36 +694,20 @@ def test_repeated_invalid_summaries_pause_with_resumable_work(
     assert checkpoint["usage"] == outcome["usage"]
     assert worker._workspace_hash(worktree) == identity
     assert (worktree / "unfinished.bin").read_bytes() == b"\x00preserved-untracked\xff"
-    resumed_config = _agent_config(
-        worktree,
-        context_reuse=True,
-        rolling_compact=True,
-        rolling_compact_threshold_high=1,
-        checkpoint_root=checkpoint_root,
-        resume={
-            "checkpoint_ref": outcome["checkpoint_ref"],
-            "epoch": outcome["epoch"],
-            "child_results": [],
-            "child_ids": [],
-            "child_usage": [],
-            "child_results_truncated": False,
-            "workspace_changed": False,
-            "rejection_feedback": None,
-        },
-    )
+    resumed_config = _compact_config(worktree, checkpoint_root, resume=_resume_from(outcome))
     checkpoint_path = checkpoint_root / outcome["checkpoint_ref"]
     saved_payload = json.loads(checkpoint_path.read_text())
-    prior_commits = [subprocess.check_output(
-        ["git", "-C", str(worktree), "rev-parse", "HEAD"], text=True
-    ).strip()]
+    prior_commits = [
+        subprocess.check_output(
+            ["git", "-C", str(worktree), "rev-parse", "HEAD"], text=True
+        ).strip()
+    ]
     saved_payload["commits_so_far"] = prior_commits
     checkpoint_path.write_text(json.dumps(saved_payload))
     # A resumed fold can fail before making any agent call. It must update
     # usage on the same completed-turn checkpoint, not invent a completed turn.
     still_invalid = _SummaryFlushRouter(**{invalid_field: 2}, responses=[])
-    paused_again = asyncio.run(
-        _drive_loop(resumed_config, worktree, still_invalid, _FakeWriter())
-    )
+    paused_again = asyncio.run(_drive_loop(resumed_config, worktree, still_invalid, _FakeWriter()))
     assert paused_again["status"] == "suspended", paused_again
     assert all(_is_summary_prompt(prompt) for prompt in still_invalid.prompts)
     assert len(still_invalid.prompts) == 2
@@ -760,9 +720,7 @@ def test_repeated_invalid_summaries_pause_with_resumable_work(
     assert repeated_checkpoint["usage"] == paused_again["usage"]
     assert repeated_checkpoint["commits_so_far"] == prior_commits
     resumed_router = _SummaryFlushRouter()
-    resumed = asyncio.run(
-        _drive_loop(resumed_config, worktree, resumed_router, _FakeWriter())
-    )
+    resumed = asyncio.run(_drive_loop(resumed_config, worktree, resumed_router, _FakeWriter()))
     assert resumed["status"] == "succeeded", resumed
     assert resumed["turn"] == outcome["turn"] + 1
     assert resumed["commits_so_far"] == prior_commits
@@ -798,7 +756,11 @@ def test_turn_checkpoint_rejects_another_task_with_same_sanitized_id(tmp_path: P
     original = _agent_config(worktree, task_id="a/b", checkpoint_root=checkpoint_root)
     other = _agent_config(worktree, task_id="a_b", checkpoint_root=checkpoint_root)
     path = worker._write_checkpoint_file(
-        original, 1, [{"role": "user", "content": "only task a/b owns this"}], {}, [],
+        original,
+        1,
+        [{"role": "user", "content": "only task a/b owns this"}],
+        {},
+        [],
         no_progress_actions=0,
     )
     assert path is not None
@@ -806,9 +768,17 @@ def test_turn_checkpoint_rejects_another_task_with_same_sanitized_id(tmp_path: P
     with pytest.raises(worker.ContextForkError, match="task_id mismatch"):
         worker._load_turn_checkpoint(other, ref)
     runtime = _Runtime(tmp_path / "session", None)
-    assert asyncio.run(runtime._checkpoint_resume_payload({
-        "task_id": "a_b", "worktree_path": str(worktree),
-    })) is None
+    assert (
+        asyncio.run(
+            runtime._checkpoint_resume_payload(
+                {
+                    "task_id": "a_b",
+                    "worktree_path": str(worktree),
+                }
+            )
+        )
+        is None
+    )
 
 
 @pytest.mark.parametrize("batch_size", [1, 3])
@@ -816,24 +786,15 @@ def test_failed_compaction_at_context_limit_pauses_before_next_agent_call(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, batch_size: int
 ) -> None:
     worktree = _make_worktree(tmp_path / "repo")
-    config = _agent_config(
-        worktree,
-        context_reuse=True,
-        rolling_compact=True,
-        rolling_compact_threshold_high=10_000_000,
-        checkpoint_root=tmp_path / "checkpoints",
-    )
+    config = _compact_config(worktree, tmp_path / "checkpoints", threshold_high=10_000_000)
     monkeypatch.setattr(worker, "MAX_CONTEXT_MESSAGES", 4)
-    router = _SummaryFlushRouter(
-        invalid_objective_summaries=2,
-        responses=[json.dumps({
-            "type": "tool_call",
-            "calls": [
-                {"name": "read_batch", "arguments": {"paths": ["alpha.txt"]}}
-                for _ in range(batch_size)
-            ],
-        })],
-    )
+    batch_call = {
+        "type": "tool_call",
+        "calls": [
+            {"name": "read_batch", "arguments": {"paths": ["alpha.txt"]}} for _ in range(batch_size)
+        ],
+    }
+    router = _SummaryFlushRouter(invalid_objective_summaries=2, responses=[json.dumps(batch_call)])
     writer = _FakeWriter()
     outcome = asyncio.run(_drive_loop(config, worktree, router, writer))
     assert outcome["status"] == "suspended", outcome
@@ -843,51 +804,15 @@ def test_failed_compaction_at_context_limit_pauses_before_next_agent_call(
     assert not any(message["type"] == "compaction_failed" for message in writer.messages())
 
 
-# ---------------------------------------------------------------------------
-# Direct tool action reaches completion without a plan-only turn
-# ---------------------------------------------------------------------------
+def _batch_read_call(path: str) -> str:
+    return json.dumps(
+        {"type": "tool_call", "calls": [{"name": "read_batch", "arguments": {"paths": [path]}}]}
+    )
 
 
-# ---------------------------------------------------------------------------
-# Transcript summarization (pure function)
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# Feedback loop: lint diagnostics from write_file reach the transcript
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# Heartbeat drain: _run_task does not block on a heartbeat that sleeps long
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# Publish scan: incidental cache/build artifacts never block or enter the commit
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# Tool progress delivery: a backpressured consumer never blocks or fails
-# the tool, and the newest tail is always the last emitted delta
-
-
-def test_zero_token_budget_is_unlimited_and_positive_budget_still_stops(
-    tmp_path: Path,
-) -> None:
+def test_zero_token_budget_is_unlimited_and_positive_budget_still_stops(tmp_path: Path) -> None:
     worktree = _make_worktree(tmp_path / "repo")
-    responses = [
-        json.dumps(
-            {
-                "type": "tool_call",
-                "calls": [
-                    {"name": "read_batch", "arguments": {"paths": ["alpha.txt"]}}
-                ],
-            }
-        ),
-        '{"type":"finish","summary":"done","objective_met":true}',
-    ]
+    responses = [_batch_read_call("alpha.txt"), _FINISH]
 
     def _loop_state_budget(prompt: dict[str, Any]) -> str:
         """Return the budget field from the prompt's loop-state tail."""
@@ -909,10 +834,7 @@ def test_zero_token_budget_is_unlimited_and_positive_budget_still_stops(
     assert unlimited["status"] == "succeeded", unlimited
     assert len(unlimited_router.prompts) == 2
     assert unlimited["usage"]["total_tokens"] > 1
-    assert [_loop_state_budget(prompt) for prompt in unlimited_router.prompts] == [
-        "unlimited",
-        "unlimited",
-    ]
+    assert [_loop_state_budget(p) for p in unlimited_router.prompts] == ["unlimited", "unlimited"]
 
     capped_router = _ScriptedRouter(responses)
     capped = asyncio.run(
@@ -926,41 +848,22 @@ def test_zero_token_budget_is_unlimited_and_positive_budget_still_stops(
     assert capped.get("suspension_reason") is None
     assert capped.get("checkpoint_ref") is None
     capped_budget = _loop_state_budget(capped_router.prompts[0])
-    assert capped_budget.endswith("%"), capped_budget
-    assert capped_budget != "unlimited", capped_budget
+    assert capped_budget.endswith("%") and capped_budget != "unlimited"
 
 
-def test_zero_turn_limit_is_unbounded_and_positive_limit_still_stops(
-    tmp_path: Path,
-) -> None:
+def test_zero_turn_limit_is_unbounded_and_positive_limit_still_stops(tmp_path: Path) -> None:
     worktree = _make_worktree(tmp_path / "repo")
-    read_alpha = json.dumps(
-        {
-            "type": "tool_call",
-            "calls": [{"name": "read_batch", "arguments": {"paths": ["alpha.txt"]}}],
-        }
-    )
-    read_beta = json.dumps(
-        {
-            "type": "tool_call",
-            "calls": [{"name": "read_batch", "arguments": {"paths": ["beta.txt"]}}],
-        }
-    )
-    finish = '{"type":"finish","summary":"done","objective_met":true}'
+    read_alpha, read_beta = _batch_read_call("alpha.txt"), _batch_read_call("beta.txt")
 
-    unbounded_router = _ScriptedRouter([read_alpha, read_beta, finish])
+    unbounded_router = _ScriptedRouter([read_alpha, read_beta, _FINISH])
     unbounded = asyncio.run(
         _drive_loop(_agent_config(worktree, max_turns=0), worktree, unbounded_router)
     )
-
     assert unbounded["status"] == "succeeded", unbounded
     assert len(unbounded_router.prompts) == 3
 
-    capped_router = _ScriptedRouter([read_alpha, finish])
-    capped = asyncio.run(
-        _drive_loop(_agent_config(worktree, max_turns=1), worktree, capped_router)
-    )
-
+    capped_router = _ScriptedRouter([read_alpha, _FINISH])
+    capped = asyncio.run(_drive_loop(_agent_config(worktree, max_turns=1), worktree, capped_router))
     assert capped["status"] == "failed", capped
     assert "no terminal action before turn limit (1)" in capped["failure_reason"]
     assert len(capped_router.prompts) == 1
@@ -970,47 +873,32 @@ def test_final_tool_action_suspends_for_turn_limit_and_resumes(tmp_path: Path) -
     worktree = _make_worktree(tmp_path / "repo")
     checkpoint_root = tmp_path / "session" / ".cambium" / "checkpoints"
     effect_path = worktree / "turn-one.txt"
-    write_once = json.dumps(
-        {
-            "type": "tool_call",
-            "name": "write_file",
-            "arguments": {"path": "turn-one.txt", "content": "written once\n"},
-        }
-    )
-    finish = '{"type":"finish","summary":"resumed and done","objective_met":true}'
+    write_once = _tool_action("write_file", path="turn-one.txt", content="written once\n")
     config = _agent_config(
         worktree, max_turns=1, context_reuse=True, checkpoint_root=checkpoint_root
     )
     writer = _FakeWriter()
-    router = _ScriptedRouter([write_once])
-    outcome = asyncio.run(_drive_loop(config, worktree, router, writer))
+    outcome = asyncio.run(_drive_loop(config, worktree, _ScriptedRouter([write_once]), writer))
 
     assert outcome["status"] == "suspended", outcome
     assert outcome["suspension_reason"] == "turn_limit"
     assert outcome["failure_reason"] is None
-    assert outcome["turn"] == 1
-    assert outcome["epoch"] == 1
+    assert outcome["turn"] == 1 and outcome["epoch"] == 1
     assert outcome["checkpoint_ref"].endswith("turn-001.json")
     assert outcome["usage"]["total_tokens"] == 10
     assert effect_path.read_text(encoding="utf-8") == "written once\n"
     checkpoint = worker._load_turn_checkpoint(config, outcome["checkpoint_ref"])
-    assert checkpoint["turn"] == 1
-    assert checkpoint["suspension_reason"] == "turn_limit"
+    assert checkpoint["turn"] == 1 and checkpoint["suspension_reason"] == "turn_limit"
     assert checkpoint["usage"] == outcome["usage"]
-    assert any(
-        message["content"].startswith("tool write_file ok=True")
-        for message in checkpoint["transcript"]
-    )
+    assert any(m["content"].startswith("tool write_file ok=True") for m in checkpoint["transcript"])
 
     worker_messages = writer.messages()
     write_event = next(
-        message
-        for message in worker_messages
-        if message.get("type") == "tool_event" and message.get("tool") == "write_file"
+        m
+        for m in worker_messages
+        if m.get("type") == "tool_event" and m.get("tool") == "write_file"
     )
-    checkpoint_message = next(
-        message for message in worker_messages if message.get("type") == "checkpoint"
-    )
+    checkpoint_message = next(m for m in worker_messages if m.get("type") == "checkpoint")
     assert write_event["ok"] is True and write_event["turn"] == 1
     assert checkpoint_message["turn"] == 1
     assert worker_messages.index(write_event) < worker_messages.index(checkpoint_message)
@@ -1032,31 +920,21 @@ def test_final_tool_action_suspends_for_turn_limit_and_resumes(tmp_path: Path) -
         max_turns=1,
         context_reuse=True,
         checkpoint_root=checkpoint_root,
-        resume={
-            "checkpoint_ref": outcome["checkpoint_ref"],
-            "epoch": outcome["epoch"],
-            "child_ids": [],
-            "child_usage": [],
-            "child_results": [],
-            "child_results_truncated": False,
-            "workspace_changed": False,
-            "rejection_feedback": None,
-        },
+        resume=_resume_from(outcome),
     )
-    resumed_router = _ScriptedRouter([finish])
+    resumed_router = _ScriptedRouter(
+        ['{"type":"finish","summary":"resumed and done","objective_met":true}']
+    )
     resumed_writer = _FakeWriter()
-    resumed = asyncio.run(
-        _drive_loop(resumed_config, worktree, resumed_router, resumed_writer)
-    )
+    resumed = asyncio.run(_drive_loop(resumed_config, worktree, resumed_router, resumed_writer))
 
     assert resumed["status"] == "succeeded", resumed
-    assert resumed["turn"] == 2
-    assert resumed["usage"]["total_tokens"] == 20
+    assert resumed["turn"] == 2 and resumed["usage"]["total_tokens"] == 20
     assert len(resumed_router.prompts) == 1
     assert effect_path.read_text(encoding="utf-8") == "written once\n"
     assert not any(
-        message.get("type") == "tool_event" and message.get("tool") == "write_file"
-        for message in resumed_writer.messages()
+        m.get("type") == "tool_event" and m.get("tool") == "write_file"
+        for m in resumed_writer.messages()
     )
 
 
@@ -1064,69 +942,43 @@ def test_token_budget_pause_after_write_resumes_with_fresh_window(tmp_path: Path
     worktree = _make_worktree(tmp_path / "repo")
     checkpoint_root = tmp_path / "session" / ".cambium" / "checkpoints"
     effect_path = worktree / "token-window.txt"
-    write_once = json.dumps(
-        {
-            "type": "tool_call",
-            "name": "write_file",
-            "arguments": {"path": "token-window.txt", "content": "written once\n"},
-        }
-    )
+    write_once = _tool_action("write_file", path="token-window.txt", content="written once\n")
     config = _agent_config(
-        worktree,
-        max_tokens=10,
-        context_reuse=True,
-        checkpoint_root=checkpoint_root,
+        worktree, max_tokens=10, context_reuse=True, checkpoint_root=checkpoint_root
     )
-    writer = _FakeWriter()
-    router = _ScriptedRouter([write_once])
-    paused = asyncio.run(_drive_loop(config, worktree, router, writer))
+    paused = asyncio.run(
+        _drive_loop(config, worktree, _ScriptedRouter([write_once]), _FakeWriter())
+    )
 
     assert paused["status"] == "suspended", paused
     assert paused["suspension_reason"] == "token_budget"
-    assert paused["turn"] == 1
-    assert paused["usage"]["total_tokens"] == 10
+    assert paused["turn"] == 1 and paused["usage"]["total_tokens"] == 10
     assert effect_path.read_text(encoding="utf-8") == "written once\n"
     checkpoint = worker._load_turn_checkpoint(config, paused["checkpoint_ref"])
-    assert checkpoint["turn"] == 1
-    assert checkpoint["suspension_reason"] == "token_budget"
+    assert checkpoint["turn"] == 1 and checkpoint["suspension_reason"] == "token_budget"
     assert checkpoint["usage"] == paused["usage"]
-    assert any(
-        message["content"].startswith("tool write_file ok=True")
-        for message in checkpoint["transcript"]
-    )
+    assert any(m["content"].startswith("tool write_file ok=True") for m in checkpoint["transcript"])
 
     resumed_config = _agent_config(
         worktree,
         max_tokens=10,
         context_reuse=True,
         checkpoint_root=checkpoint_root,
-        resume={
-            "checkpoint_ref": paused["checkpoint_ref"],
-            "epoch": paused["epoch"],
-            "child_ids": [],
-            "child_usage": [],
-            "child_results": [],
-            "child_results_truncated": False,
-            "workspace_changed": False,
-            "rejection_feedback": None,
-        },
+        resume=_resume_from(paused),
     )
     resumed_writer = _FakeWriter()
     resumed_router = _ScriptedRouter(
         ['{"type":"finish","summary":"finished in fresh window","objective_met":true}']
     )
-    resumed = asyncio.run(
-        _drive_loop(resumed_config, worktree, resumed_router, resumed_writer)
-    )
+    resumed = asyncio.run(_drive_loop(resumed_config, worktree, resumed_router, resumed_writer))
 
     assert resumed["status"] == "succeeded", resumed
-    assert resumed["turn"] == 2
-    assert resumed["usage"]["total_tokens"] == 20
+    assert resumed["turn"] == 2 and resumed["usage"]["total_tokens"] == 20
     assert len(resumed_router.prompts) == 1
     assert effect_path.read_text(encoding="utf-8") == "written once\n"
     assert not any(
-        message.get("type") == "tool_event" and message.get("tool") == "write_file"
-        for message in resumed_writer.messages()
+        m.get("type") == "tool_event" and m.get("tool") == "write_file"
+        for m in resumed_writer.messages()
     )
 
 
@@ -1135,18 +987,16 @@ def test_resumed_exhausted_window_hard_deadline_fails_without_typeerror(tmp_path
     (worktree / "a.txt").write_text("alpha\n", encoding="utf-8")
     checkpoint_root = tmp_path / "session" / ".cambium" / "checkpoints"
     budget_window = {"id": "win-1", "turn_limit": 1}
-    action = json.dumps(
-        {"type": "tool_call", "name": "read_batch", "arguments": {"paths": ["a.txt"]}}
+    action = _tool_action("read_batch", paths=["a.txt"])
+    base_kwargs = dict(
+        max_turns=1,
+        context_reuse=True,
+        checkpoint_root=checkpoint_root,
+        budget_window=budget_window,
     )
     paused = asyncio.run(
         _drive_loop(
-            _agent_config(
-                worktree,
-                max_turns=1,
-                context_reuse=True,
-                checkpoint_root=checkpoint_root,
-                budget_window=budget_window,
-            ),
+            _agent_config(worktree, **base_kwargs),
             worktree,
             _ScriptedRouter([action]),
             _FakeWriter(),
@@ -1159,22 +1009,10 @@ def test_resumed_exhausted_window_hard_deadline_fails_without_typeerror(tmp_path
         _drive_loop(
             _agent_config(
                 worktree,
-                max_turns=1,
                 wall_admission_deadline=expired,
                 wall_hard_deadline=expired,
-                context_reuse=True,
-                checkpoint_root=checkpoint_root,
-                budget_window=budget_window,
-                resume={
-                    "checkpoint_ref": paused["checkpoint_ref"],
-                    "epoch": paused["epoch"],
-                    "child_ids": [],
-                    "child_usage": [],
-                    "child_results": [],
-                    "child_results_truncated": False,
-                    "workspace_changed": False,
-                    "rejection_feedback": None,
-                },
+                resume=_resume_from(paused),
+                **base_kwargs,
             ),
             worktree,
             _ScriptedRouter([]),
@@ -1229,29 +1067,25 @@ def test_rolling_compaction_preserves_latest_unseen_tool_turn(tmp_path: Path) ->
     beta_marker = "BETA-UNIQUE-PAYLOAD-" + ("y" * 200)
     (worktree / "alpha.txt").write_text(alpha_marker + "\n", encoding="utf-8")
     (worktree / "beta.txt").write_text(beta_marker + "\n", encoding="utf-8")
-    config = _agent_config(
-        worktree,
-        context_reuse=True,
-        rolling_compact=True,
-        rolling_compact_threshold_high=100,
-        checkpoint_root=tmp_path / "checkpoints",
-        max_turns=10,
-    )
+    config = _compact_config(worktree, tmp_path / "checkpoints", threshold_high=100)
     router = _SummaryFlushRouter(
         responses=[
-            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["alpha.txt"]}}',
-            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["beta.txt"]}}',
+            _tool_action("read_batch", paths=["alpha.txt"]),
+            _tool_action("read_batch", paths=["beta.txt"]),
             '{"type":"finish","summary":"saw both files","objective_met":true}',
         ]
     )
-    writer = _FakeWriter()
-    outcome = asyncio.run(_drive_loop(config, worktree, router, writer, "unseen-turn"))
+    outcome = asyncio.run(_drive_loop(config, worktree, router, _FakeWriter(), "unseen-turn"))
     assert outcome["status"] == "succeeded", outcome
 
     # Prompt sequence: agent turn 1, agent turn 2 (NO premature summary!), summary fold of turn 1,
     # agent turn 3 (sees summary of turn 1 + raw turn 2 verbatim).
-    kinds = ["summary" if _is_summary_prompt(p) else "agent" for p in router.prompts]
-    assert kinds == ["agent", "agent", "summary", "agent"]
+    assert ["summary" if _is_summary_prompt(p) else "agent" for p in router.prompts] == [
+        "agent",
+        "agent",
+        "summary",
+        "agent",
+    ]
 
     agent_prompts = [p for p in router.prompts if not _is_summary_prompt(p)]
     summary_prompts = [p for p in router.prompts if _is_summary_prompt(p)]
@@ -1269,33 +1103,23 @@ def test_rolling_compaction_preserves_latest_unseen_tool_turn(tmp_path: Path) ->
 def test_rolling_compaction_allows_repeated_identical_read_across_folds(tmp_path: Path) -> None:
     """Repeating an identical read across two rolling folds must not trigger compaction_failed."""
     worktree = _make_worktree(tmp_path / "repo")
-    (worktree / "alpha.txt").write_text("alpha-body-" + ("a" * 120) + "\n", encoding="utf-8")
-    (worktree / "beta.txt").write_text("beta-body-" + ("b" * 120) + "\n", encoding="utf-8")
-    (worktree / "gamma.txt").write_text("gamma-body-" + ("c" * 120) + "\n", encoding="utf-8")
-    config = _agent_config(
-        worktree,
-        context_reuse=True,
-        rolling_compact=True,
-        rolling_compact_threshold_high=80,
-        checkpoint_root=tmp_path / "checkpoints",
-        max_turns=10,
-    )
+    for name, ch in (("alpha", "a"), ("beta", "b"), ("gamma", "c")):
+        (worktree / f"{name}.txt").write_text(f"{name}-body-{ch * 120}\n", encoding="utf-8")
+    config = _compact_config(worktree, tmp_path / "checkpoints", threshold_high=80)
     router = _SummaryFlushRouter(
         responses=[
-            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["alpha.txt"]}}',
-            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["beta.txt"]}}',
-            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["alpha.txt"]}}',
-            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["gamma.txt"]}}',
+            *(
+                _tool_action("read_batch", paths=[f"{n}.txt"])
+                for n in ("alpha", "beta", "alpha", "gamma")
+            ),
             '{"type":"finish","summary":"completed repeated folds","objective_met":true}',
         ]
     )
     writer = _FakeWriter()
     outcome = asyncio.run(_drive_loop(config, worktree, router, writer, "repeated-fold"))
     assert outcome["status"] == "succeeded", outcome
-    messages = writer.messages()
-    assert not any(m["type"] == "compaction_failed" for m in messages)
-    summary_prompts = [p for p in router.prompts if _is_summary_prompt(p)]
-    assert len(summary_prompts) == 3
+    assert not any(m["type"] == "compaction_failed" for m in writer.messages())
+    assert sum(1 for p in router.prompts if _is_summary_prompt(p)) == 3
 
 
 def test_rolling_compaction_skips_micro_fold_and_preserves_summary_prefix(tmp_path: Path) -> None:
@@ -1304,36 +1128,29 @@ def test_rolling_compaction_skips_micro_fold_and_preserves_summary_prefix(tmp_pa
     (worktree / "big1.txt").write_text("BIG1-" + ("a" * 900) + "\n", encoding="utf-8")
     (worktree / "tiny.txt").write_text("hi\n", encoding="utf-8")
     (worktree / "big2.txt").write_text("BIG2-" + ("b" * 900) + "\n", encoding="utf-8")
-    config = _agent_config(
-        worktree,
-        context_reuse=True,
-        rolling_compact=True,
-        rolling_compact_threshold_high=400,
-        checkpoint_root=tmp_path / "checkpoints",
-        max_turns=10,
-    )
+    config = _compact_config(worktree, tmp_path / "checkpoints", threshold_high=400)
     router = _SummaryFlushRouter(
         responses=[
-            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["big1.txt"]}}',
-            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["tiny.txt"]}}',
-            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["big2.txt"]}}',
+            *(_tool_action("read_batch", paths=[p]) for p in ("big1.txt", "tiny.txt", "big2.txt")),
             '{"type":"finish","summary":"done without micro-fold","objective_met":true}',
         ]
     )
-    writer = _FakeWriter()
-    outcome = asyncio.run(_drive_loop(config, worktree, router, writer, "no-micro-fold"))
+    outcome = asyncio.run(_drive_loop(config, worktree, router, _FakeWriter(), "no-micro-fold"))
     assert outcome["status"] == "succeeded", outcome
 
     # Turn 1 (big1) -> Turn 2 (tiny) -> Fold 1 (big1, >400 chars) -> Turn 3 (big2)
     # -> NO micro-fold of tiny.txt (~140 chars <= 400) before Turn 4 finish!
-    kinds = ["summary" if _is_summary_prompt(p) else "agent" for p in router.prompts]
-    assert kinds == ["agent", "agent", "summary", "agent", "agent"]
+    assert ["summary" if _is_summary_prompt(p) else "agent" for p in router.prompts] == [
+        "agent",
+        "agent",
+        "summary",
+        "agent",
+        "agent",
+    ]
 
-    turn2_agent = router.prompts[1]
-    fold1_summary = router.prompts[2]
+    turn2_agent, fold1_summary = router.prompts[1], router.prompts[2]
     # Summary prompt preserves exact messages prefix from turn 2 agent call (including loop-state)
     # and carries tools with tool_choice="none" for prompt-cache continuity.
     assert fold1_summary["messages"][:-1] == turn2_agent["messages"]
     assert fold1_summary["tools"] == turn2_agent["tools"]
     assert fold1_summary["tool_choice"] == "none"
-# ---------------------------------------------------------------------------
