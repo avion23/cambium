@@ -1089,11 +1089,11 @@ def _response_markdown(render: Any, response: Any) -> str:
     ]
     if summaries:
         return "\n\n".join(summaries)
-    return render._sanitize_field(render.render_text_result(response))
+    return sanitize_terminal_text(render.render_text_result(response), single_line=True)
 
 
 def _write_result(out: TextIO, render: Any, response: Any) -> None:
-    text = render._sanitize_field(render.render_text_result(response))
+    text = sanitize_terminal_text(render.render_text_result(response), single_line=True)
     _write_line(out, text)
     summaries = [
         entry.summary

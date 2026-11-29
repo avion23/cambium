@@ -55,7 +55,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 import cambium.diffundo as diffundo_module  # noqa: E402
-import cambium.tui_screen as tui_screen  # noqa: E402
+import cambium.ui.tui_screen as tui_screen  # noqa: E402
 from cambium.diffundo import (  # noqa: E402
     AuthMode,
     CredentialSource,
@@ -69,7 +69,7 @@ from cambium.merge import MergeSequencer  # noqa: E402
 from cambium.prompts import CODING_AGENT  # noqa: E402
 from cambium.schemas import TOOL_SCHEMAS, validate_tool_call  # noqa: E402
 from cambium.store import EventStore  # noqa: E402
-from cambium.tui_screen import LinearTimeline, Transcript  # noqa: E402
+from cambium.ui.tui_screen import LinearTimeline, Transcript  # noqa: E402
 from cambium.worker import (  # noqa: E402
     CHECKPOINT_EPOCH_SCHEMA,
     AgentConfig,
@@ -811,7 +811,7 @@ def _tui_measurements(*, iterations: int, warmups: int) -> list[Measurement]:
         return os.terminal_size((120, 40))
 
     # Prime one live session through the same observe/draw sequence used by
-    # ``cambium.tui``.  Reusing this initialized timeline keeps the benchmark
+    # ``cambium.ui.tui``.  Reusing this initialized timeline keeps the benchmark
     # modest while every measured seam still runs after thousands of events.
     _stream, transcript, timeline = _tui_prime_live(snapshot, size_provider=fixed_size)
     if len(transcript.entries) != _TUI_RETAINED_ENTRIES:
