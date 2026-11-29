@@ -66,6 +66,30 @@ def test_child_mapper_allowlist_and_scratchpad_canary() -> None:
     assert "CANARY" not in json.dumps(child)
 
 
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        ({"merge_status": "Complete"}, "done"),
+        ({"merge_status": {"exit_code": 0}}, "done"),
+        ({"merge_status": "unknown"}, "failed"),
+        ({"evaluator_status": "approved"}, "done"),
+        ({"evaluator_status": {"rejected": "yes"}}, "rejected"),
+        ({"evaluator_status": "unknown", "timeout": True}, "rejected"),
+    ],
+)
+def test_result_verdicts_fail_closed(fields, expected) -> None:
+    assert status_from_wire(_wire(**fields)) == expected
+
+
+def test_child_result_sequences_are_validated_and_copied() -> None:
+    commits = ["a", "b"]
+    child = wire_to_child_result(_wire(commits=commits, files_changed=("file",)))
+    assert child["commits"] == commits and child["commits"] is not commits
+    assert child["files_changed"] == ["file"]
+    with pytest.raises(TypeError, match="must contain strings"):
+        wire_to_child_result(_wire(commits=[1]))
+
+
 def test_compaction_suspension_keeps_status_when_reason_mentions_provider_timeout() -> None:
     wire = _wire(status="suspended", failure_reason="summary provider timeout; work preserved")
     assert status_from_wire(wire) == "suspended"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import subprocess
 import sys
@@ -12,6 +13,11 @@ import pytest
 from cambium.store import (
     CRITICAL_KINDS,
     EventStore,
+    StoreError,
+    count_events_file,
+    iter_event_pages,
+    max_event_seq_file,
+    read_events_file,
 )
 
 
@@ -111,3 +117,48 @@ def test_close_drains_pending_appends(tmp_path) -> None:
         assert [e["payload"]["i"] for e in events] == list(range(100))
     finally:
         reopened.close()
+
+
+@pytest.mark.parametrize("sqlite", [False, True])
+def test_readers_agree_on_durable_events(tmp_path, sqlite) -> None:
+    path = tmp_path / "events.db"
+    if sqlite:
+        store = _open(path)
+        for i in range(3):
+            store.append({"kind": "log", "payload": {"i": i}})
+        store.close()
+    else:
+        events = [{"seq": i + 1, "kind": "log", "payload": {"i": i}} for i in range(3)]
+        path.write_text("\n".join(map(json.dumps, events)) + "\n\n{", encoding="utf-8")
+
+    assert count_events_file(path) == max_event_seq_file(path) == 3
+    events = read_events_file(path, after_seq=1)
+    assert [event["seq"] for event in events] == [2, 3]
+    assert list(iter_event_pages(path, after_seq=1, page_size=1)) == [[e] for e in events]
+    with pytest.raises(StoreError, match="read cap"):
+        read_events_file(path, max_rows=2)
+
+
+def test_readers_reject_symlink_and_ignore_missing_or_directory(tmp_path) -> None:
+    missing = tmp_path / "missing"
+    for path in (missing, tmp_path):
+        assert read_events_file(path) == list(iter_event_pages(path)) == []
+        assert count_events_file(path) == max_event_seq_file(path) == 0
+    symlink = tmp_path / "link"
+    symlink.symlink_to(missing)
+    for reader in (read_events_file, iter_event_pages, count_events_file, max_event_seq_file):
+        with pytest.raises(StoreError, match="must not be a symlink"):
+            reader(symlink)
+
+
+@pytest.mark.parametrize(
+    ("tail", "message"),
+    [(b"{\n", "invalid JSON"), (b"{}", "missing fields"), (b"\xff\n", "invalid JSON")],
+)
+def test_jsonl_readers_reject_corruption(tmp_path, tail, message) -> None:
+    path = tmp_path / "events.jsonl"
+    path.write_bytes(b'{"seq":1,"kind":"log","payload":{}}\n' + tail)
+    with pytest.raises(StoreError, match=message):
+        read_events_file(path, max_rows=1)
+    with pytest.raises(StoreError, match=message):
+        list(iter_event_pages(path, page_size=1))

@@ -193,6 +193,18 @@ def _set_busy_timeout(conn: sqlite3.Connection, ms: int) -> sqlite3.Cursor:
     return conn.execute(f"PRAGMA busy_timeout={int(ms)}")
 
 
+def _is_regular_event_file(path: Path) -> bool:
+    try:
+        path_stat = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise StoreError(f"cannot inspect event store {path}: {exc}") from exc
+    if stat.S_ISLNK(path_stat.st_mode):
+        raise StoreError(f"event store path must not be a symlink: {path}")
+    return stat.S_ISREG(path_stat.st_mode)
+
+
 def read_events_file(
     db_path: Path | str,
     after_seq: int = 0,
@@ -206,15 +218,7 @@ def read_events_file(
     ``MAX_EVENT_ROWS_PER_READ``) before materializing the result list.
     """
     path = Path(db_path)
-    try:
-        path_stat = path.lstat()
-    except FileNotFoundError:
-        return []
-    except OSError as exc:
-        raise StoreError(f"cannot inspect event store {path}: {exc}") from exc
-    if stat.S_ISLNK(path_stat.st_mode):
-        raise StoreError(f"event store path must not be a symlink: {path}")
-    if not stat.S_ISREG(path_stat.st_mode):
+    if not _is_regular_event_file(path):
         return []
     row_limit = _event_row_limit(max_rows)
     try:
@@ -249,15 +253,7 @@ def iter_event_pages(
         raise ValueError("page_size must be a positive integer")
 
     path = Path(db_path)
-    try:
-        path_stat = path.lstat()
-    except FileNotFoundError:
-        return iter(())
-    except OSError as exc:
-        raise StoreError(f"cannot inspect event store {path}: {exc}") from exc
-    if stat.S_ISLNK(path_stat.st_mode):
-        raise StoreError(f"event store path must not be a symlink: {path}")
-    if not stat.S_ISREG(path_stat.st_mode):
+    if not _is_regular_event_file(path):
         return iter(())
     try:
         with path.open("rb") as handle:
@@ -277,15 +273,7 @@ def count_events_file(
 ) -> int:
     """Return a store's row count without materializing its events."""
     path = Path(db_path)
-    try:
-        path_stat = path.lstat()
-    except FileNotFoundError:
-        return 0
-    except OSError as exc:
-        raise StoreError(f"cannot inspect event store {path}: {exc}") from exc
-    if stat.S_ISLNK(path_stat.st_mode):
-        raise StoreError(f"event store path must not be a symlink: {path}")
-    if not stat.S_ISREG(path_stat.st_mode):
+    if not _is_regular_event_file(path):
         return 0
     try:
         with path.open("rb") as handle:
@@ -311,15 +299,7 @@ def max_event_seq_file(
 ) -> int:
     """Return the durable tail sequence without materializing event rows."""
     path = Path(db_path)
-    try:
-        path_stat = path.lstat()
-    except FileNotFoundError:
-        return 0
-    except OSError as exc:
-        raise StoreError(f"cannot inspect event store {path}: {exc}") from exc
-    if stat.S_ISLNK(path_stat.st_mode):
-        raise StoreError(f"event store path must not be a symlink: {path}")
-    if not stat.S_ISREG(path_stat.st_mode):
+    if not _is_regular_event_file(path):
         return 0
     try:
         with path.open("rb") as handle:
@@ -529,6 +509,21 @@ def _jsonl_seen_event_id(path: Path, event_id: str, before_line: int) -> bool:
     return False
 
 
+def _decode_jsonl_line(path: Path, line_no: int, raw_line: bytes) -> dict[str, Any] | None:
+    if not raw_line.strip():
+        return None
+    try:
+        value = json.loads(raw_line.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        if not raw_line.endswith(b"\n"):
+            return None
+        raise _event_store_error(path, "invalid JSON", line_no) from exc
+    try:
+        return _validate_event_record(value)
+    except (TypeError, ValueError) as exc:
+        raise _event_store_error(path, str(exc), line_no) from exc
+
+
 def _iter_jsonl_event_pages(
     path: Path, after_seq: int, page_size: int
 ) -> Iterator[list[dict[str, Any]]]:
@@ -539,20 +534,9 @@ def _iter_jsonl_event_pages(
     try:
         with path.open("rb") as handle:
             for line_no, raw_line in enumerate(handle, start=1):
-                if not raw_line.strip():
+                event = _decode_jsonl_line(path, line_no, raw_line)
+                if event is None:
                     continue
-                complete_line = raw_line.endswith(b"\n")
-                try:
-                    line = raw_line.decode("utf-8")
-                    value = json.loads(line)
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                    if not complete_line:
-                        continue
-                    raise _event_store_error(path, "invalid JSON", line_no) from exc
-                try:
-                    event = _validate_event_record(value)
-                except (TypeError, ValueError) as exc:
-                    raise _event_store_error(path, str(exc), line_no) from exc
 
                 seq = event["seq"]
                 if seq <= previous_seq:
@@ -656,20 +640,9 @@ def _read_jsonl_events(path: Path, max_rows: int) -> list[dict[str, Any]]:
     try:
         with path.open("rb") as handle:
             for line_no, raw_line in enumerate(handle, start=1):
-                if not raw_line.strip():
+                event = _decode_jsonl_line(path, line_no, raw_line)
+                if event is None:
                     continue
-                complete_line = raw_line.endswith(b"\n")
-                try:
-                    line = raw_line.decode("utf-8")
-                    value = json.loads(line)
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                    if not complete_line:
-                        continue
-                    raise _event_store_error(path, "invalid JSON", line_no) from exc
-                try:
-                    event = _validate_event_record(value)
-                except (TypeError, ValueError) as exc:
-                    raise _event_store_error(path, str(exc), line_no) from exc
                 if len(events) >= max_rows:
                     raise StoreError(f"event store {path} exceeds the {max_rows}-row read cap")
                 events.append(event)
