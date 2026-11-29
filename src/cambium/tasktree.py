@@ -226,15 +226,10 @@ def _assign_layout(
     BFS from the root; a node's ``width_idx`` is its position among its
     parent's children, children ordered by ``task_id`` for determinism.
     """
-    depth: dict[str, int] = {}
-    width_idx: dict[str, int] = {}
-    depth[root] = 0
-    width_idx[root] = 0
+    depth = {root: 0}
+    width_idx = {root: 0}
     queue = [root]
-    head = 0
-    while head < len(queue):
-        parent = queue[head]
-        head += 1
+    for parent in queue:
         for index, child in enumerate(sorted(children.get(parent, []))):
             depth[child] = depth[parent] + 1
             width_idx[child] = index
@@ -333,10 +328,9 @@ def build_tree(
     """Build and validate a :class:`TaskTree` from a planner payload."""
     if not isinstance(plan, dict) or not isinstance(plan.get("tasks"), list):
         raise TaskPlanError("plan must be a dict with a 'tasks' list")
-    if not isinstance(max_depth, int) or isinstance(max_depth, bool):
-        raise TaskPlanError("max_depth must be an integer")
-    if not isinstance(max_width, int) or isinstance(max_width, bool):
-        raise TaskPlanError("max_width must be an integer")
+    for name, bound in (("max_depth", max_depth), ("max_width", max_width)):
+        if not isinstance(bound, int) or isinstance(bound, bool):
+            raise TaskPlanError(f"{name} must be an integer")
     order, kinds, specs, deps = _parse_plan_tasks(plan["tasks"])
     edges, depth, width_idx = _validate_tree_structure(
         order, deps, max_depth=max_depth, max_width=max_width

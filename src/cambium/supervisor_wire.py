@@ -11,7 +11,7 @@ import math
 import os
 import re
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -464,6 +464,36 @@ def _invalid_cache_key_fields(cache_key: Mapping[str, Any]) -> list[str]:
     return invalid
 
 
+def _invalid_fields(
+    msg: Mapping[str, Any],
+    fields: Sequence[str],
+    valid: Callable[[Any], bool],
+    *,
+    optional: bool = False,
+) -> list[str]:
+    return [
+        field
+        for field in fields
+        if (not optional or field in msg) and not valid(msg.get(field))
+    ]
+
+
+def _positive_int(value: Any) -> bool:
+    return type(value) is int and value > 0
+
+
+def _nonnegative_int(value: Any) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _nonempty_string(value: Any) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+def _finite_nonnegative_number(value: Any) -> bool:
+    return type(value) in (int, float) and value >= 0 and math.isfinite(value)
+
+
 def invalid_context_checkpoint_fields(msg: dict[str, Any]) -> list[str]:
     """Return context_checkpoint fields whose values must not enter the runtime.
 
@@ -477,13 +507,8 @@ def invalid_context_checkpoint_fields(msg: dict[str, Any]) -> list[str]:
     cache_key = msg.get("cache_key")
     if not isinstance(cache_key, dict):
         return ["cache_key"]
-    invalid: list[str] = []
-    for field_name in ("epoch", "turn"):
-        if not (type(msg.get(field_name)) is int and cast(int, msg.get(field_name)) > 0):
-            invalid.append(field_name)
-    checkpoint_ref = msg.get("checkpoint_ref")
-    if not isinstance(checkpoint_ref, str) or not checkpoint_ref:
-        invalid.append("checkpoint_ref")
+    invalid = _invalid_fields(msg, ("epoch", "turn"), _positive_int)
+    invalid.extend(_invalid_fields(msg, ("checkpoint_ref",), _nonempty_string))
     invalid.extend(_invalid_cache_key_fields(cache_key))
     return invalid
 
@@ -506,14 +531,12 @@ def invalid_context_epoch_advanced_fields(msg: dict[str, Any]) -> list[str]:
     invalid = invalid_context_checkpoint_fields(checkpoint)
     if msg.get("type") != "context_epoch_advanced":
         invalid.append("type")
-    for field_name in ("request_id", "task_id", "checkpoint_ref"):
-        value = msg.get(field_name)
-        if not isinstance(value, str) or not value:
-            invalid.append(field_name)
-    for field_name in ("generation", "epoch", "turn", "folded_from_epoch"):
-        value = msg.get(field_name)
-        if type(value) is not int or value <= 0:
-            invalid.append(field_name)
+    invalid.extend(
+        _invalid_fields(msg, ("request_id", "task_id", "checkpoint_ref"), _nonempty_string)
+    )
+    invalid.extend(
+        _invalid_fields(msg, ("generation", "epoch", "turn", "folded_from_epoch"), _positive_int)
+    )
     if "reason" not in msg:
         invalid.append("reason")
     elif msg["reason"] is not None and not isinstance(msg["reason"], str):
@@ -529,17 +552,9 @@ def invalid_compaction_notice_fields(msg: dict[str, Any], expected_type: str) ->
     invalid: list[str] = []
     if msg.get("type") != expected_type:
         invalid.append("type")
-    for field_name in ("request_id", "task_id"):
-        value = msg.get(field_name)
-        if not isinstance(value, str) or not value:
-            invalid.append(field_name)
-    for field_name in ("generation", "epoch"):
-        value = msg.get(field_name)
-        if type(value) is not int or value <= 0:
-            invalid.append(field_name)
-    reason = msg.get("reason")
-    if not isinstance(reason, str) or not reason:
-        invalid.append("reason")
+    invalid.extend(_invalid_fields(msg, ("request_id", "task_id"), _nonempty_string))
+    invalid.extend(_invalid_fields(msg, ("generation", "epoch"), _positive_int))
+    invalid.extend(_invalid_fields(msg, ("reason",), _nonempty_string))
     return invalid
 
 
@@ -551,11 +566,8 @@ def invalid_provider_boundary_degraded_fields(msg: dict[str, Any]) -> list[str]:
     invalid: list[str] = []
     if msg.get("type") != "provider_boundary_degraded":
         invalid.append("type")
-    for field_name in ("task_id", "error_type"):
-        if not isinstance(msg.get(field_name), str) or not msg[field_name]:
-            invalid.append(field_name)
-    if type(msg.get("generation")) is not int or msg["generation"] <= 0:
-        invalid.append("generation")
+    invalid.extend(_invalid_fields(msg, ("task_id", "error_type"), _nonempty_string))
+    invalid.extend(_invalid_fields(msg, ("generation",), _positive_int))
     if (
         "request_id" in msg
         and msg["request_id"] is not None
@@ -1191,29 +1203,14 @@ def invalid_tool_event_fields(msg: dict[str, Any]) -> list[str]:
 
     Only field names are reported; invalid values are never echoed back.
     """
-    invalid: list[str] = []
-    for field_name in _TOOL_EVENT_INT_FIELDS:
-        if field_name in msg and not (type(msg[field_name]) is int and msg[field_name] >= 0):
-            invalid.append(field_name)
+    invalid = _invalid_fields(msg, _TOOL_EVENT_INT_FIELDS, _nonnegative_int, optional=True)
     if "ok" in msg and type(msg["ok"]) is not bool:
         invalid.append("ok")
-    for field_name in _TOOL_EVENT_DURATION_FIELDS:
-        value = msg.get(field_name)
-        if field_name in msg and not (
-            type(value) in (int, float)
-            and cast(int | float, value) >= 0
-            and math.isfinite(cast(int | float, value))
-        ):
-            invalid.append(field_name)
-    artifact_present = [field_name in msg for field_name in TOOL_OUTPUT_ARTIFACT_FIELDS]
-    if any(artifact_present) and not all(artifact_present):
-        invalid.extend(
-            field_name
-            for field_name, present in zip(
-                TOOL_OUTPUT_ARTIFACT_FIELDS, artifact_present, strict=True
-            )
-            if not present
-        )
+    invalid.extend(
+        _invalid_fields(msg, _TOOL_EVENT_DURATION_FIELDS, _finite_nonnegative_number, optional=True)
+    )
+    if any(field in msg for field in TOOL_OUTPUT_ARTIFACT_FIELDS):
+        invalid.extend(field for field in TOOL_OUTPUT_ARTIFACT_FIELDS if field not in msg)
     if "output_ref" in msg and (
         not isinstance(msg["output_ref"], str)
         or _TOOL_OUTPUT_REF_RE.fullmatch(msg["output_ref"]) is None
@@ -1290,10 +1287,7 @@ def invalid_tool_output_delta_fields(msg: dict[str, Any]) -> list[str]:
         "monotonic_ms",
     }
     invalid = sorted(set(msg) - allowed)
-    for field_name in ("turn", "monotonic_ms"):
-        value = msg.get(field_name)
-        if field_name in msg and not (type(value) is int and value >= 0):
-            invalid.append(field_name)
+    invalid.extend(_invalid_fields(msg, ("turn", "monotonic_ms"), _nonnegative_int, optional=True))
     tool = msg.get("tool")
     if not isinstance(tool, str) or not tool:
         invalid.append("tool")
@@ -1319,23 +1313,16 @@ def valid_usage_count(value: Any) -> bool:
 
 
 def _invalid_usage_scalars(msg: Mapping[str, Any]) -> list[str]:
-    invalid: list[str] = []
-    for field_name in _USAGE_EVENT_INT_FIELDS:
-        if field_name in msg and not (type(msg[field_name]) is int and msg[field_name] >= 0):
-            invalid.append(field_name)
-    for field_name in _USAGE_EVENT_FLOAT_FIELDS:
-        value = msg.get(field_name)
-        if field_name in msg and not (
-            type(value) in (int, float)
-            and cast(int | float, value) >= 0
-            and math.isfinite(cast(int | float, value))
-        ):
-            invalid.append(field_name)
-    for field_name in _USAGE_EVENT_STR_FIELDS:
-        if field_name in msg and not (type(msg[field_name]) is str and msg[field_name]):
-            invalid.append(field_name)
-    if "fork_of" in msg and not (type(msg["fork_of"]) is str and msg["fork_of"]):
-        invalid.append("fork_of")
+    invalid = _invalid_fields(msg, _USAGE_EVENT_INT_FIELDS, _nonnegative_int, optional=True)
+    invalid.extend(
+        _invalid_fields(msg, _USAGE_EVENT_FLOAT_FIELDS, _finite_nonnegative_number, optional=True)
+    )
+    invalid.extend(
+        _invalid_fields(
+            msg, (*_USAGE_EVENT_STR_FIELDS, "fork_of"),
+            lambda value: type(value) is str and bool(value), optional=True,
+        )
+    )
     if "call_kind" in msg and msg["call_kind"] not in {"agent", "summary"}:
         invalid.append("call_kind")
     if "provider_cache_hit" in msg and type(msg["provider_cache_hit"]) is not bool:

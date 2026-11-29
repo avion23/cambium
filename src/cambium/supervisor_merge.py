@@ -911,12 +911,8 @@ async def resolve_merge_conflict(
         else:
             last_reason = (
                 envelope_text(resolver_envelope, "failure_reason")
-                if resolver_envelope is not None
-                else None
-            ) or (
-                resolver_result.reason
-                if resolver_result is not None and resolver_result.reason
-                else "resolver_failed"
+                or (resolver_result.reason if resolver_result is not None else None)
+                or "resolver_failed"
             )
         last_status = "unresolvable" if explicit_unresolvable else "failed"
         await host.emit(
@@ -986,51 +982,33 @@ async def _emit_merge_failure(
     handle_non_fast_forward: bool = False,
 ) -> None:
     error_type = exc.__class__.__name__
+    summary = str(exc)[:512]
+    payload: dict[str, Any] = {
+        "merge_error": error_type,
+        "message": summary,
+        "generation": generation,
+    }
     if isinstance(exc, ResolverJoinInvariantError):
-        await host.emit(
-            "merge_failed",
-            task_id=task_id,
-            merge_error=error_type,
-            status="join_invariant_failed",
-            reason="parent_worktree_head_mismatch",
-            message=str(exc)[:512],
-            generation=generation,
+        payload.update(
+            status="join_invariant_failed", reason="parent_worktree_head_mismatch"
         )
-        return
-    if isinstance(exc, MergeConflictError):
-        summary = str(exc)[:512]
-        diff_evidence = exc.diff_evidence
-        conflict_payload: dict[str, Any] = {
-            # Keep the old event kind and fields so renderers and operators
-            # consuming merge_failed remain compatible.
-            "merge_error": error_type,
-            "message": summary,
-            "status": "merge_conflict",
-            "conflicted_files": exc.conflicted_files,
-            "summary": summary,
-            "diff_evidence": diff_evidence,
-            "evidence": diff_evidence,
-            "diff": diff_evidence,
-            "unified_diff": diff_evidence,
-            "diff_truncated": exc.diff_truncated,
-            "integration_head": exc.integration_head or fallback_head,
-            "generation": generation,
-        }
+    elif isinstance(exc, MergeConflictError):
+        # Keep the legacy evidence aliases for existing event consumers.
+        payload.update(
+            status="merge_conflict",
+            conflicted_files=exc.conflicted_files,
+            summary=summary,
+            diff_truncated=exc.diff_truncated,
+            integration_head=exc.integration_head or fallback_head,
+        )
+        payload.update(dict.fromkeys(
+            ("diff_evidence", "evidence", "diff", "unified_diff"), exc.diff_evidence
+        ))
         if record_conflict:
-            host.merge_conflicts[task_id] = dict(conflict_payload)
-        await host.emit("merge_failed", task_id=task_id, **conflict_payload)
-        return
-    extra: dict[str, Any] = {}
-    if not (handle_non_fast_forward and error_type == "NonFastForwardError"):
-        extra["internal"] = True
-    await host.emit(
-        "merge_failed",
-        task_id=task_id,
-        merge_error=error_type,
-        message=str(exc)[:512],
-        generation=generation,
-        **extra,
-    )
+            host.merge_conflicts[task_id] = dict(payload)
+    elif not (handle_non_fast_forward and error_type == "NonFastForwardError"):
+        payload["internal"] = True
+    await host.emit("merge_failed", task_id=task_id, **payload)
 
 
 async def _ff_and_verify_parent_worktree(
@@ -1131,20 +1109,23 @@ async def _integrate_child_into_suspended_parent(
             )
             if current_source_head != source_head:
                 raise RuntimeError("child source branch changed during integration staging")
+            integration_payload = {
+                "task_id": task_id,
+                "parent_task_id": parent_task_id,
+                "old": parent_head,
+                "new": staging_tip,
+                "repo": str(repo),
+                "parent_branch": parent_spec["branch"],
+                "child_branch": branch,
+                "generation": handle.generation,
+                "_deferred_observers": deferred,
+            }
             await host.emit(
                 "child_integration_prepared",
-                task_id=task_id,
-                parent_task_id=parent_task_id,
-                old=parent_head,
-                new=staging_tip,
-                repo=str(repo),
-                parent_branch=parent_spec["branch"],
-                child_branch=branch,
+                **integration_payload,
                 staging_ref=seq.staging_ref,
                 staging_branch=seq.staging_branch,
                 staging_worktree=str(throwaway),
-                generation=handle.generation,
-                _deferred_observers=deferred,
             )
             prepared_persisted = True
             await _ff_and_verify_parent_worktree(
@@ -1153,17 +1134,9 @@ async def _integrate_child_into_suspended_parent(
             )
             await host.emit(
                 "child_integrated",
-                task_id=task_id,
-                parent_task_id=parent_task_id,
-                old=parent_head,
-                new=staging_tip,
-                repo=str(repo),
-                parent_branch=parent_spec["branch"],
-                child_branch=branch,
+                **integration_payload,
                 source_head=source_head,
-                generation=handle.generation,
                 recovered=False,
-                _deferred_observers=deferred,
             )
             integrated_persisted = True
             parent_spec["base_commit"] = staging_tip

@@ -997,6 +997,24 @@ _REFUSAL_CODEX_ERROR_MARKERS = ("content_policy", "refus")
 _ERROR_TOKEN_RE = re.compile(r"[^a-z0-9]+")
 
 
+def _stream_error_outcome(error: Mapping[str, Any]) -> ProviderOutcome | None:
+    """Shared structured-first classification for provider stream errors."""
+    outcome = structured_http_outcome(error)
+    if outcome is None:
+        outcome = structured_error_outcome(
+            error,
+            policy_outcome=ProviderOutcome.REFUSAL,
+            strict_prompt_flag=True,
+        )
+    if outcome is None:
+        lowered = error_message_text(error).casefold()
+        if any(marker in lowered for marker in _QUOTA_TEXT_MARKERS):
+            return ProviderOutcome.QUOTA
+        if any(marker in lowered for marker in _RATE_LIMIT_TEXT_MARKERS):
+            return ProviderOutcome.RATE_LIMITED
+    return outcome
+
+
 def codex_stream_error(
     provider: ProviderConfig, error: Mapping[str, Any], access_token: str
 ) -> ProviderError:
@@ -1010,21 +1028,9 @@ def codex_stream_error(
     elif codex_config_400(error):
         outcome = ProviderOutcome.CONFIG_ERROR
     else:
-        outcome = structured_http_outcome(error)
-        if outcome is None:
-            outcome = structured_error_outcome(
-                error,
-                policy_outcome=ProviderOutcome.REFUSAL,
-                strict_prompt_flag=True,
-            )
+        outcome = _stream_error_outcome(error)
     if outcome is None:
-        lowered = error_message_text(error).casefold()
-        if any(marker in lowered for marker in _QUOTA_TEXT_MARKERS):
-            outcome = ProviderOutcome.QUOTA
-        elif any(marker in lowered for marker in _RATE_LIMIT_TEXT_MARKERS):
-            outcome = ProviderOutcome.RATE_LIMITED
-        else:
-            outcome = _keyword_codex_outcome(error_message_text(error))
+        outcome = _keyword_codex_outcome(error_message_text(error))
     return ProviderError(
         provider.name,
         outcome,
@@ -1040,19 +1046,7 @@ def chat_stream_error(
     raw_text = json.dumps(error, default=str)
     retry_after_s = body_retry_after(error)
     quota_owner = account_quota_owner(raw_text, api_key)
-    outcome = structured_http_outcome(error)
-    if outcome is None:
-        outcome = structured_error_outcome(
-            error,
-            policy_outcome=ProviderOutcome.REFUSAL,
-            strict_prompt_flag=True,
-        )
-    if outcome is None:
-        lowered = error_message_text(error).casefold()
-        if any(marker in lowered for marker in _QUOTA_TEXT_MARKERS):
-            outcome = ProviderOutcome.QUOTA
-        elif any(marker in lowered for marker in _RATE_LIMIT_TEXT_MARKERS):
-            outcome = ProviderOutcome.RATE_LIMITED
+    outcome = _stream_error_outcome(error)
     display = redact_error_text(error_message_text(error), api_key)[:300]
     return ProviderError(
         provider.name,
@@ -1108,101 +1102,46 @@ def _classify_http_403(
     content_flagged: bool,
 ) -> ProviderError:
     """Classify the provider-specific meanings carried by HTTP 403."""
-    display = message[:_ERROR_DISPLAY_MAX_CHARS]
-    if retry_after_s is None:
-        retry_after_s = body_retry_after(message)
+    retry_after_s = _retry_hint(retry_after_s, message)
     if _WAF_403_RE.search(message) or _CLOUDFLARE_1010_RE.search(message):
-        # A WAF/browser block says nothing about the provider credential. Keep
-        # it retryable with bounded backoff.
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.ERROR,
-            f"HTTP 403 WAF/network block: {display}",
-            cause,
-            retry_after_s=retry_after_s,
-            http_status=403,
-        )
-    lowered = error_message_text(message).casefold()
-    if structured_http is ProviderOutcome.RATE_LIMITED:
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.RATE_LIMITED,
-            f"HTTP 403 request rate limit: {display}",
-            cause,
-            retry_after_s=retry_after_s,
-            http_status=403,
-        )
-    if structured_http is ProviderOutcome.QUOTA or any(
-        marker in lowered for marker in _HTTP_403_QUOTA_MARKERS
-    ):
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.QUOTA,
-            f"HTTP 403 quota/billing: {display}",
-            cause,
-            retry_after_s=retry_after_s,
-            account_quota_owner=account_quota_owner,
-            http_status=403,
-        )
-    if any(marker in lowered for marker in _RATE_LIMIT_TEXT_MARKERS):
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.RATE_LIMITED,
-            f"HTTP 403 request rate limit: {display}",
-            cause,
-            retry_after_s=retry_after_s,
-            http_status=403,
-        )
-    if structured_http is ProviderOutcome.CONFIG_ERROR or any(
-        marker in lowered for marker in _HTTP_403_MODEL_MARKERS
-    ):
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.CONFIG_ERROR,
-            f"HTTP 403 model entitlement: {display}",
-            cause,
-            http_status=403,
-        )
-    if content_flagged:
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.CONTENT_FLAGGED,
-            f"HTTP 403 policy/content flag: {display}",
-            cause,
-            http_status=403,
-        )
-    if structured_http is ProviderOutcome.AUTH_ERROR:
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.AUTH_ERROR,
-            f"HTTP 403 credential rejected: {display}",
-            cause,
-            http_status=403,
-        )
-    if any(marker in lowered for marker in _HTTP_403_REFUSAL_MARKERS):
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.REFUSAL,
-            f"HTTP 403 policy/content refusal: {display}",
-            cause,
-            http_status=403,
-        )
-    if any(marker in lowered for marker in _HTTP_403_AUTH_MARKERS):
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.AUTH_ERROR,
-            f"HTTP 403 credential rejected: {display}",
-            cause,
-            http_status=403,
-        )
-    # An unlabelled 403 remains fail-closed as an auth failure. Known
-    # provider/WAF, entitlement, quota, and policy shapes above avoid
-    # damaging provider health for their respective non-auth causes.
+        # A WAF/browser block is not evidence against the provider credential.
+        outcome, label = ProviderOutcome.ERROR, " WAF/network block"
+    else:
+        lowered = error_message_text(message).casefold()
+        if structured_http is ProviderOutcome.RATE_LIMITED:
+            outcome, label = ProviderOutcome.RATE_LIMITED, " request rate limit"
+        elif structured_http is ProviderOutcome.QUOTA or any(
+            marker in lowered for marker in _HTTP_403_QUOTA_MARKERS
+        ):
+            outcome, label = ProviderOutcome.QUOTA, " quota/billing"
+        elif any(marker in lowered for marker in _RATE_LIMIT_TEXT_MARKERS):
+            outcome, label = ProviderOutcome.RATE_LIMITED, " request rate limit"
+        elif structured_http is ProviderOutcome.CONFIG_ERROR or any(
+            marker in lowered for marker in _HTTP_403_MODEL_MARKERS
+        ):
+            outcome, label = ProviderOutcome.CONFIG_ERROR, " model entitlement"
+        elif content_flagged:
+            outcome, label = ProviderOutcome.CONTENT_FLAGGED, " policy/content flag"
+        elif structured_http is ProviderOutcome.AUTH_ERROR:
+            outcome, label = ProviderOutcome.AUTH_ERROR, " credential rejected"
+        elif any(marker in lowered for marker in _HTTP_403_REFUSAL_MARKERS):
+            outcome, label = ProviderOutcome.REFUSAL, " policy/content refusal"
+        elif any(marker in lowered for marker in _HTTP_403_AUTH_MARKERS):
+            outcome, label = ProviderOutcome.AUTH_ERROR, " credential rejected"
+        else:
+            # An unlabelled 403 remains fail-closed as an auth failure.
+            outcome, label = ProviderOutcome.AUTH_ERROR, ""
     return ProviderError(
         provider.name,
-        ProviderOutcome.AUTH_ERROR,
-        f"HTTP 403: {display}",
+        outcome,
+        f"HTTP 403{label}: {message[:_ERROR_DISPLAY_MAX_CHARS]}",
         cause,
+        retry_after_s=(
+            retry_after_s if outcome in (
+                ProviderOutcome.ERROR, ProviderOutcome.RATE_LIMITED, ProviderOutcome.QUOTA
+            ) else None
+        ),
+        account_quota_owner=account_quota_owner if outcome is ProviderOutcome.QUOTA else None,
         http_status=403,
     )
 
@@ -1253,15 +1192,7 @@ def _classify_http_400(
 ) -> ProviderError:
     """Classify the request-level meanings carried by HTTP 400."""
     display = message[:_ERROR_DISPLAY_MAX_CHARS]
-    if transport_outcome is not None:
-        return ProviderError(
-            provider.name,
-            transport_outcome,
-            f"HTTP 400: {display}",
-            cause,
-            http_status=400,
-        )
-    if structured_http is ProviderOutcome.QUOTA:
+    if transport_outcome is None and structured_http is ProviderOutcome.QUOTA:
         return ProviderError(
             provider.name,
             ProviderOutcome.QUOTA,
@@ -1271,25 +1202,17 @@ def _classify_http_400(
             account_quota_owner=quota_owner,
             http_status=400,
         )
-    if content_flagged:
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.CONTENT_FLAGGED,
-            f"HTTP 400 prompt/content flag: {display}",
-            cause,
-            http_status=400,
-        )
-    # Deterministic HTTP 400s are permanent request-level rejections
-    # (verified live: zai 1214 'messages illegal' was retried then
-    # cooled down). A generic 400 used to fall to the retryable ERROR
-    # class; classify it as REFUSAL so it is never retried and never
-    # drives a health transition.
+    # Deterministic generic 400s are permanent request-level refusals, not
+    # retryable endpoint errors. A transport-specific verdict takes precedence.
+    outcome = transport_outcome
+    label = ""
+    if outcome is None:
+        if content_flagged:
+            outcome, label = ProviderOutcome.CONTENT_FLAGGED, " prompt/content flag"
+        else:
+            outcome = ProviderOutcome.REFUSAL
     return ProviderError(
-        provider.name,
-        ProviderOutcome.REFUSAL,
-        f"HTTP 400: {display}",
-        cause,
-        http_status=400,
+        provider.name, outcome, f"HTTP 400{label}: {display}", cause, http_status=400
     )
 
 
