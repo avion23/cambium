@@ -6,6 +6,7 @@ import os
 import shutil
 import signal
 import threading
+from dataclasses import dataclass, replace
 from typing import Any, TextIO
 
 from ..textutil import sanitize_terminal_text, terminal_display_width, terminal_grapheme_spans
@@ -64,6 +65,17 @@ def _stream_entry_content(entry: TranscriptEntry) -> str:
     return text
 
 
+@dataclass(frozen=True, slots=True)
+class _TimelineRequest:
+    snapshot: Any
+    transcript: Transcript
+    session_description: str
+    branch_line: str
+    cumulative_line: str
+    input_label: str
+    activity: str
+
+
 class LinearTimeline:
     """Append-only primary-buffer terminal presentation.
 
@@ -72,8 +84,6 @@ class LinearTimeline:
     those rows in place, then leaves the cursor on the input row so new output
     follows the terminal's normal bottom-scroll behaviour.
     """
-
-    _Request = tuple[Any, Transcript, str, str, str, str, str]
 
     def __init__(self, stream: TextIO, *, enabled: bool = True) -> None:
         self.stream = stream
@@ -95,8 +105,8 @@ class LinearTimeline:
         self._managed_input_active = False
         self._last_restored_input_text: str | None = None
         self._last_restored_input_label = "›"
-        self._pending_draw: LinearTimeline._Request | None = None
-        self._last_request: LinearTimeline._Request | None = None
+        self._pending_draw: _TimelineRequest | None = None
+        self._last_request: _TimelineRequest | None = None
         self._timeline_initialized = False
         self._last_history_entries: tuple[TranscriptEntry, ...] = ()
         self._last_stream_text = ""
@@ -398,7 +408,7 @@ class LinearTimeline:
             return
         self._last_size = shutil.get_terminal_size((120, 40))
         label = clip(sanitize_terminal_text(input_label).replace(chr(10), " "), 8)
-        request: LinearTimeline._Request = (
+        request = _TimelineRequest(
             snapshot,
             transcript,
             sanitize_terminal_text(session_description).replace(chr(10), " "),
@@ -489,16 +499,8 @@ class LinearTimeline:
             )
         return history_new
 
-    def _draw_now(self, request: LinearTimeline._Request, *, force: bool = False) -> None:
-        (
-            snapshot,
-            transcript,
-            session_description,
-            branch_line,
-            cumulative_line,
-            input_label,
-            activity,
-        ) = request
+    def _draw_now(self, request: _TimelineRequest, *, force: bool = False) -> None:
+        transcript = request.transcript
         width = max(1, self._last_size.columns)
         current_entries = transcript.entries
         width_changed = self._last_rendered_width not in {None, width}
@@ -545,13 +547,13 @@ class LinearTimeline:
             )
 
         status = status_line(
-            snapshot,
+            request.snapshot,
             transcript,
-            session_description=session_description,
-            branch_line=branch_line,
-            cumulative_line=cumulative_line,
+            session_description=request.session_description,
+            branch_line=request.branch_line,
+            cumulative_line=request.cumulative_line,
             width=width,
-            activity_line=activity,
+            activity_line=request.activity,
             show_detail=self._show_detail,
             color=self.color,
             prefix=False,
@@ -625,7 +627,7 @@ class LinearTimeline:
         previous_size = self._last_size
         self._last_size = shutil.get_terminal_size((120, 40))
         activity = sanitize_terminal_text(activity_line).replace(chr(10), " ")
-        request = (*self._last_request[:6], activity)
+        request = replace(self._last_request, activity=activity)
         if self._input_active and (
             self._input_line_text() is None
             or (not self._native_input and not self._managed_input_active)

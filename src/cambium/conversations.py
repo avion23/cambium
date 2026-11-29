@@ -755,11 +755,11 @@ class ConversationStore:
         os.fsync(self._wal_fd)
         os.fsync(self._db_fd)
 
-    @staticmethod
-    def _summary_range(meta: Any) -> tuple[int, int] | None:
+    @classmethod
+    def _summary_range(cls, meta: Any) -> tuple[int, int] | None:
         if meta is None:
             return None
-        decoded = ConversationStore._decode_meta(meta)
+        decoded = cls._decode_meta(meta)
         if decoded is None:
             return None
         covers_from = decoded.get("covers_from")
@@ -810,8 +810,8 @@ class ConversationStore:
 
         return [cls._row_to_dict(row) for row in rows]
 
-    @staticmethod
-    def _row_to_dict(row: tuple[Any, ...]) -> dict[str, Any]:
+    @classmethod
+    def _row_to_dict(cls, row: tuple[Any, ...]) -> dict[str, Any]:
         row_id, node_id, parent_id, turn, role, content, ts, seq, tokens, kind, meta = row
         return {
             "id": int(row_id),
@@ -824,7 +824,7 @@ class ConversationStore:
             "seq": int(seq),
             "tokens": None if tokens is None else int(tokens),
             "kind": kind,
-            "meta": ConversationStore._decode_meta(meta),
+            "meta": cls._decode_meta(meta),
         }
 
     @staticmethod
@@ -860,10 +860,10 @@ class ConversationStore:
         if not isinstance(content, str):
             raise TypeError("content must be a string")
 
-    @staticmethod
-    def _validate_parent_id(parent_id: int | None) -> None:
+    @classmethod
+    def _validate_parent_id(cls, parent_id: int | None) -> None:
         if parent_id is not None:
-            ConversationStore._validate_row_id(parent_id, "parent_id")
+            cls._validate_row_id(parent_id, "parent_id")
 
     @staticmethod
     def _validate_row_id(value: int, name: str) -> None:
