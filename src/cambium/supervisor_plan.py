@@ -117,6 +117,10 @@ class TaskResult:
     diff_truncated: bool = False
     files_changed: tuple[str, ...] = ()
     timeout_phase: str | None = None
+    # True for a dynamically delegated child (or resolver) task rather than
+    # a task from the plan.  Kept in ``PlanResult.results`` for inspection,
+    # but excluded from the session exit code.
+    is_dynamic_child: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,20 +131,25 @@ class PlanResult:
 
     @property
     def exit_code(self) -> int:
-        if not self.results:
+        # The session exit code is the verdict over the planned tasks: a
+        # dynamic child that failed or timed out but was recovered by its
+        # succeeded parent must not fail the session.
+        planned = tuple(result for result in self.results if not result.is_dynamic_child)
+        results = planned or self.results
+        if not results:
             return 1
         if any(
             result.status not in {"succeeded", "suspended"} and result.timeout_phase is None
-            for result in self.results
+            for result in results
         ):
             return EXIT_CODES["failed"]
-        if any(result.timeout_phase is not None for result in self.results):
+        if any(result.timeout_phase is not None for result in results):
             return EXIT_CODES["timeout"]
-        if all(r.status in {"succeeded", "suspended"} for r in self.results) and any(
-            r.status == "suspended" for r in self.results
+        if all(r.status in {"succeeded", "suspended"} for r in results) and any(
+            r.status == "suspended" for r in results
         ):
             return EXIT_CODES["suspended"]
-        return EXIT_CODES["done"] if all(r.status == "succeeded" for r in self.results) else 1
+        return EXIT_CODES["done"] if all(r.status == "succeeded" for r in results) else 1
 
 
 class DuplicateTaskIDError(ValueError):

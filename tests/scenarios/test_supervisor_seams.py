@@ -20,6 +20,7 @@ from cambium.event_replay import (
     read_status_events,
     snapshot_event_positions,
 )
+from cambium.results import EXIT_CODES
 from cambium.routing import LaneState
 from cambium.store import EventStore
 from cambium.supervisor import _Runtime, reject_reused_session, run_plan
@@ -408,6 +409,78 @@ def _proposal(child_task_id: str = "c1") -> dict[str, Any]:
         "kind": "feature",
         "spec": {"task": "subtask"},
     }
+
+
+def _settled_runtime(
+    session: Path, repo: Path, statuses: dict[str, str], **timeout: str
+) -> PlanResult:
+    """Record terminal ``TaskResult`` entries for one planned ``root`` plus dynamic children."""
+    runtime = _Runtime(session, None, context_reuse=False)
+    runtime.set_session_tasks([_root_spec(session, repo)])
+    for task_id, status in statuses.items():
+        runtime._results[task_id] = TaskResult(
+            task_id=task_id,
+            status=status,
+            exit_code=0 if status == "succeeded" else 1,
+            timeout_phase=timeout.get(task_id),
+        )
+    return runtime.plan_result()
+
+
+def test_exit_code_ignores_failed_dynamic_child_recovered_by_root(tmp_path: Path) -> None:
+    session, repo = tmp_path / "session", tmp_path / "repo"
+    for child_status, phase, child_id in (("failed", None, "c1"), ("failed", "wall", "c2")):
+        result = _settled_runtime(
+            session, repo, {"root": "succeeded", child_id: child_status}, **{child_id: phase}
+            if phase
+            else {}
+        )
+        assert result.exit_code == 0
+        # The dynamic child stays observable in the aggregated results.
+        assert [r.task_id for r in result.results] == ["root", child_id]
+        assert [r.is_dynamic_child for r in result.results] == [False, True]
+        assert result.results[1].status == "failed"
+
+
+def test_exit_code_failed_root_is_not_rescued_by_succeeded_dynamic_child(tmp_path: Path) -> None:
+    session, repo = tmp_path / "session", tmp_path / "repo"
+    result = _settled_runtime(session, repo, {"root": "failed", "c1": "succeeded"})
+    assert result.exit_code == EXIT_CODES["failed"]
+    assert result.results[1].is_dynamic_child is True
+    suspended = _settled_runtime(session, repo, {"root": "suspended", "c1": "succeeded"})
+    assert suspended.exit_code == EXIT_CODES["suspended"]
+
+
+def test_exit_code_dynamic_only_results_still_fail(tmp_path: Path) -> None:
+    session, repo = tmp_path / "session", tmp_path / "repo"
+    # No planned task recorded yet: fall back to every result rather than reporting success.
+    result = _settled_runtime(session, repo, {"c1": "failed"})
+    assert result.exit_code == EXIT_CODES["failed"]
+    assert result.results[0].is_dynamic_child is True
+
+
+def test_exit_code_static_plan_failure_is_failed(tmp_path: Path) -> None:
+    session, repo = tmp_path / "session", tmp_path / "repo"
+    runtime = _Runtime(session, None, context_reuse=False)
+    runtime.set_session_tasks(
+        [
+            _root_spec(session, repo),
+            _root_spec(session, repo, task_id="t2", worktree_path=str(session / "wt-t2")),
+        ]
+    )
+    runtime._results["root"] = TaskResult(task_id="root", status="succeeded", exit_code=0)
+    runtime._results["t2"] = TaskResult(task_id="t2", status="failed", exit_code=1)
+    result = runtime.plan_result()
+    assert [r.is_dynamic_child for r in result.results] == [False, False]
+    assert result.exit_code == EXIT_CODES["failed"]
+    runtime._results["t2"] = TaskResult(
+        task_id="t2", status="failed", exit_code=EXIT_CODES["timeout"], timeout_phase="wall"
+    )
+    assert runtime.plan_result().exit_code == EXIT_CODES["timeout"]
+    runtime._results["t2"] = TaskResult(
+        task_id="t2", status="suspended", exit_code=EXIT_CODES["suspended"]
+    )
+    assert runtime.plan_result().exit_code == EXIT_CODES["suspended"]
 
 
 def test_runtime_hosts_alias_runtime_state_and_callbacks(tmp_path: Path) -> None:

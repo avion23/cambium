@@ -963,8 +963,14 @@ class _Runtime:
                             else result.fell_back_from
                         ),
                     )
-            results.append(result)
+            results.append(replace(result, is_dynamic_child=task_id in self._dynamic_task_ids))
         return PlanResult(results=tuple(results))
+
+    @property
+    def _dynamic_task_ids(self) -> frozenset[str]:
+        """Task ids supervised on behalf of a parent (delegated children, resolvers)."""
+        planned = {spec["task_id"] for spec in self._session_tasks}
+        return frozenset(task_id for task_id in self._results if task_id not in planned)
 
     # -- git plumbing (off the loop) -----------------------------------------
 
