@@ -1,12 +1,21 @@
-"""Public credential rejection does not load the optional SDK."""
+"""Scenarios for the optional DSPy CambiumLM adapter boundary."""
+
+from __future__ import annotations
 
 import json
 from dataclasses import replace
+from typing import Any
 
 import pytest
 
 import cambium.lm as lm_module
-from cambium.diffundo import Diffundo, ProviderConfig, ProviderTier, RouterConfigSnapshot
+from cambium.diffundo import (
+    CallResult,
+    Diffundo,
+    ProviderConfig,
+    ProviderTier,
+    RouterConfigSnapshot,
+)
 from cambium.lm import CambiumLM, _CambiumLMMixin
 from cambium.provider_config import AuthMode, Protocol
 
@@ -74,8 +83,63 @@ def test_serialize_diffundo_reads_only_the_public_config_snapshot() -> None:
             snapshot = super().router_config_snapshot()
             return replace(snapshot, providers=snapshot.providers[:1], call_budget_s=7.5)
 
-    payload = _CambiumLMMixin._serialize_diffundo(_SnapshotRouter(_router()._providers))
+    providers = _router().router_config_snapshot().providers
+    payload = _CambiumLMMixin._serialize_diffundo(_SnapshotRouter(providers))
     assert payload is not None
     data = json.loads(payload)
     assert [provider["name"] for provider in data["providers"]] == ["zai"]
     assert data["call_budget_s"] == 7.5
+
+
+def test_cambium_lm_call_copy_and_state_round_trip_without_retaining_history() -> None:
+    dspy = pytest.importorskip("dspy")
+    from dspy.clients.base_lm import GLOBAL_HISTORY
+
+    calls: list[dict[str, Any]] = []
+
+    class _FakeDiffundo:
+        async def call(
+            self,
+            tier: ProviderTier,
+            prompt: dict[str, Any],
+            *,
+            model: str | None = None,
+            budget_usd: float | None = None,
+        ) -> CallResult:
+            calls.append(
+                {
+                    "tier": tier,
+                    "prompt": prompt,
+                    "model": model,
+                    "budget_usd": budget_usd,
+                }
+            )
+            return CallResult(
+                provider="fake",
+                model=model or "fake-model",
+                tier=tier,
+                content="ok",
+                latency_s=0.01,
+                usage={"prompt_tokens": 3, "completion_tokens": 1},
+            )
+
+    history_before = len(GLOBAL_HISTORY)
+    lm = CambiumLM(
+        _FakeDiffundo(),
+        ProviderTier.FAST,
+        model="fake-v1",
+        budget_usd=1.25,
+        launch_kwargs={"tags": ["opt"]},
+    )
+    copied = lm.copy(tier=ProviderTier.STRONG, budget_usd=2.5)
+    state = copied.dump_state()
+    json.dumps(state)
+    reloaded = dspy.BaseLM.load_state(state, allow_custom_lm_class=True)
+
+    assert reloaded(messages=[{"role": "user", "content": "ping"}]) == ["ok"]
+    assert calls[-1]["tier"] is ProviderTier.STRONG
+    assert calls[-1]["model"] == "fake-v1"
+    assert calls[-1]["budget_usd"] == 2.5
+    assert calls[-1]["prompt"]["messages"] == [{"role": "user", "content": "ping"}]
+    assert reloaded.history == []
+    assert len(GLOBAL_HISTORY) == history_before
