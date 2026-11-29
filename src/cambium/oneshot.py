@@ -9,7 +9,6 @@ only the selected environment name to the worker process.
 
 from __future__ import annotations
 
-import json
 import math
 import os
 import subprocess
@@ -20,7 +19,6 @@ from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import Enum
-from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -32,6 +30,7 @@ from .auth import (
     scrub_environment,
 )
 from .context_policy import CastPolicy
+from .interactive_state import default_session_branch, interactive_history_dirs
 from .ipc import MAX_LINE_BYTES
 from .provider_config import (
     AuthMode,
@@ -341,48 +340,6 @@ def provider_config_path(config: OneShotConfig, repo: Path) -> Path:
     return path.resolve()
 
 
-def _interactive_history_dirs(session_dir: str | Path | None) -> tuple[Path, ...]:
-    """Return completed turn leaves for the current interactive branch.
-
-    ``run_oneshot`` resolves a provider after :class:`InteractiveSession` has
-    allocated the next ``turn-NNNN`` directory.  Reading the parent here keeps
-    the budget decision at the same config-to-plan boundary while avoiding a
-    dependency from the oneshot layer back into the interactive session
-    object.  A malformed or unavailable history is intentionally treated as
-    no history; a stale metrics file must never make a prompt fail.
-    """
-    if session_dir is None:
-        return ()
-    candidate = Path(session_dir).expanduser().resolve()
-    root = candidate.parent if candidate.name.startswith("turn-") else candidate
-    if not root.is_dir():
-        return ()
-    branch_start_turn = 0
-    manifest = root / ".cambium" / "interactive.json"
-    try:
-        document = json.loads(manifest.read_text(encoding="utf-8"))
-        value = document.get("branch_start_turn") if isinstance(document, dict) else None
-        if type(value) is int and value >= 0:
-            branch_start_turn = value
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        branch_start_turn = 0
-    turns: list[tuple[int, Path]] = []
-    try:
-        children = tuple(root.iterdir())
-    except OSError:
-        return ()
-    for child in children:
-        if not child.is_dir() or not child.name.startswith("turn-"):
-            continue
-        try:
-            number = int(child.name.removeprefix("turn-"))
-        except ValueError:
-            continue
-        if number > branch_start_turn:
-            turns.append((number, child))
-    return tuple(path for _number, path in sorted(turns))
-
-
 def _as_int(value: Any, default: int) -> int:
     """Convert an operator/config integer without raising on adjacent junk."""
     try:
@@ -437,7 +394,7 @@ def _interactive_observed_metrics(
     total_output = 0.0
     total_latency = 0.0
     largest_turn_output = 0.0
-    for turn_dir in _interactive_history_dirs(session_dir):
+    for turn_dir in interactive_history_dirs(session_dir):
         turn_output = 0.0
         try:
             events = supervisor.read_events(turn_dir)
@@ -559,38 +516,18 @@ def _apply_interactive_wall_budget(
 
 
 def _stored_provider_environment(
-    provider_name: str,
-    auth_store: AuthStore | None = None,
-    *,
-    provider_config_path: str | Path | None = None,
+    provider: ProviderConfig, store: AuthStore
 ) -> dict[str, str]:
-    """Return one selected credential without changing ``os.environ``.
-
-    The inline config key wins; otherwise the AuthStore entry for the
-    provider is handed over under its configured ``api_key_env`` name, so a
-    provider the readiness gate authorized via the store actually reaches
-    the worker.
-    """
-    try:
-        provider = next(
-            provider
-            for provider in load_providers(provider_config_path)
-            if provider.name == provider_name
-        )
-    except StopIteration:
-        raise ValueError("provider credential is not configured") from None
+    """Return a selected provider's credential without changing os.environ."""
     if provider.api_key:
         return {provider.api_key_env: provider.api_key} if provider.api_key_env else {}
-    store = auth_store if auth_store is not None else AuthStore()
     try:
         document = store.read()
     except AuthError as exc:
         raise ValueError("provider credential is not configured") from exc
     for credential in document.providers:
-        if credential.provider == provider_name:
-            if not provider.api_key_env:
-                return {}
-            return {provider.api_key_env: credential.api_key}
+        if credential.provider == provider.name:
+            return {provider.api_key_env: credential.api_key} if provider.api_key_env else {}
     raise ValueError("provider credential is not configured")
 
 
@@ -655,7 +592,7 @@ def authorized_providers(
     ]
 
 
-def _routing_state_path(config: OneShotConfig, repo: Path) -> Path:
+def routing_state_path(config: OneShotConfig, repo: Path) -> Path:
     if config.routing_state_path is not None:
         return Path(config.routing_state_path).expanduser().resolve()
     return repo / ".cambium" / "routing-state.json"
@@ -664,7 +601,7 @@ def _routing_state_path(config: OneShotConfig, repo: Path) -> Path:
 def _routing_debt(config: OneShotConfig, repo: Path) -> dict[str, Any]:
     from .routing import DebtStore
 
-    store = DebtStore(_routing_state_path(config, repo))
+    store = DebtStore(routing_state_path(config, repo))
     store.load()
     return store.as_mapping()
 
@@ -712,18 +649,13 @@ def _validate_single_codex_oauth(authorized: Sequence[Any]) -> None:
 def _collect_provider_env(
     authorized: Sequence[Any],
     store: AuthStore,
-    config_path: Path | None,
 ) -> tuple[dict[str, str], tuple[str, ...]]:
     environment: dict[str, str] = {}
     env_keys: list[str] = []
     for candidate in authorized:
         if _is_codex_oauth_provider(candidate) or candidate.auth is AuthMode.NONE:
             continue
-        environment.update(
-            _stored_provider_environment(
-                candidate.name, store, provider_config_path=config_path
-            )
-        )
+        environment.update(_stored_provider_environment(candidate, store))
         if candidate.api_key_env:
             env_keys.append(candidate.api_key_env)
     return environment, tuple(env_keys)
@@ -763,7 +695,7 @@ def _resolve_pool_provider(
             "no eligible provider with stored credentials; configure an API key or OAuth "
             f"session{detail}"
         )
-    environment, provider_env_keys = _collect_provider_env(authorized, store, config_path)
+    environment, provider_env_keys = _collect_provider_env(authorized, store)
     resolved = replace(
         config,
         provider=None,
@@ -806,19 +738,8 @@ def _resolve_env_key_providers(
     ]
     if excluded:
         raise ValueError("provider credential lane is excluded: " + ", ".join(excluded))
-    candidates = [
-        provider
-        for provider in candidates
-        if provider_exclusion_reason(provider, routing_debt) is None
-    ]
     for candidate in candidates:
-        environment.update(
-            _stored_provider_environment(
-                candidate.name,
-                env_store,
-                provider_config_path=config.provider_config_path,
-            )
-        )
+        environment.update(_stored_provider_environment(candidate, env_store))
     return _apply_interactive_wall_budget(config, ()), environment
 
 
@@ -908,7 +829,7 @@ def _resolve_pinned_provider(
     fanout_config = _with_fanout_reasoning_effort(config.fanout_config, config.reasoning_effort)
     fanout_config["tier"] = selected.tier.value
     fanout_config["model"] = effective_model
-    environment, provider_env_keys = _collect_provider_env(authorized, store, config_path)
+    environment, provider_env_keys = _collect_provider_env(authorized, store)
     resolved = replace(
         config,
         provider=selected.name,
@@ -978,12 +899,6 @@ def allocate_session_dir(repo: str | Path) -> Path:
     with suppress(OSError):
         os.chmod(root, 0o700)
     return Path(tempfile.mkdtemp(prefix="run-", dir=root))
-
-
-def default_session_branch(session_dir: Path) -> str:
-    """Return a stable, private branch name for one concrete session leaf."""
-    suffix = sha256(str(session_dir).encode("utf-8")).hexdigest()[:16]
-    return f"cambium-oneshot-{suffix}"
 
 
 def _oneshot_branch_for_cleanup(
@@ -1154,6 +1069,31 @@ def admit_session(config: OneShotConfig, session_dir: Path) -> None:
     reject_reused_session(path)
 
 
+async def run_resolved_plan(
+    config: OneShotConfig,
+    repo: Path,
+    session_dir: Path,
+    plan: dict[str, Any],
+    provider_environment: Mapping[str, str],
+    *,
+    reject_reused_session: bool,
+    on_event: EventSink | None = None,
+    max_concurrent_tasks: int | None = None,
+) -> PlanResult:
+    """Submit a resolved leaf with the common supervisor execution options."""
+    kwargs: dict[str, Any] = {
+        "on_event": on_event,
+        "routing_state_path": routing_state_path(config, repo),
+        "reject_reused_session": reject_reused_session,
+        "context_reuse": config.context_reuse,
+    }
+    if provider_environment:
+        kwargs["provider_environment"] = provider_environment
+    if max_concurrent_tasks is not None:
+        kwargs["max_concurrent_tasks"] = max_concurrent_tasks
+    return await supervisor.run_plan(session_dir, plan, **kwargs)
+
+
 async def run_oneshot(config: OneShotConfig, on_event: EventSink | None = None) -> PlanResult:
     """Run one prompt through exactly one supervisor plan."""
     repo = resolve_repo(config.repo)
@@ -1181,30 +1121,17 @@ async def run_oneshot(config: OneShotConfig, on_event: EventSink | None = None) 
     # The usage-debt ledger is repo-scoped by default so real runs keep
     # cross-session burn per repository without touching a user-global file;
     # tests against temporary repos are isolated automatically.
-    routing_state_path = _routing_state_path(resolved, repo)
-    routing_state_lock_path = Path(routing_state_path).with_name(
-        f".{Path(routing_state_path).name}.lock"
+    routing_path = routing_state_path(resolved, repo)
+    routing_state_lock_path = routing_path.with_name(f".{routing_path.name}.lock")
+    result = await run_resolved_plan(
+        resolved,
+        repo,
+        session_dir,
+        plan,
+        provider_environment,
+        reject_reused_session=resolved.session_mode is SessionMode.NEW,
+        on_event=on_event
     )
-    reject_reused = resolved.session_mode is SessionMode.NEW
-    if provider_environment:
-        result = await supervisor.run_plan(
-            session_dir,
-            plan,
-            on_event=on_event,
-            provider_environment=provider_environment,
-            routing_state_path=routing_state_path,
-            reject_reused_session=reject_reused,
-            context_reuse=resolved.context_reuse,
-        )
-    else:
-        result = await supervisor.run_plan(
-            session_dir,
-            plan,
-            on_event=on_event,
-            routing_state_path=routing_state_path,
-            reject_reused_session=reject_reused,
-            context_reuse=resolved.context_reuse,
-        )
     if result.exit_code == 0 and oneshot_branch is not None:
         try:
             _delete_oneshot_branch(repo, oneshot_branch)
