@@ -161,10 +161,6 @@ class LintDiag:
                 )
         return diagnostics[:50]
 
-    def lint_files(self, paths: list[Path]) -> dict[Path, list[dict]]:
-        """Return the diagnostics for each requested path."""
-        return {path: self.lint_file(path) for path in paths}
-
     @staticmethod
     def format_diags(diags: list[dict], *, max_lines: int = 20) -> str:
         """Expose :func:`format_diags` on the adapter without adding state."""

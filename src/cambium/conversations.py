@@ -32,7 +32,7 @@ import threading
 import time
 from contextlib import closing
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 _WRITER_BUSY_TIMEOUT_MS = 5000
 _STARTUP_TIMEOUT_S = 10.0
@@ -42,8 +42,7 @@ _SCHEMA_VERSION = 2
 _SENTINEL = object()
 _BRANCH_ROLE = "branch"
 _SUMMARY_ROLE = "summary"
-_KIND_ORDER = ("turn", "summary", "system")
-_VALID_KINDS = frozenset(_KIND_ORDER)
+_VALID_KINDS = frozenset({"turn", "summary", "system"})
 _PENDING_QUEUED = 0
 _PENDING_RUNNING = 1
 _PENDING_CANCELLED = 2
@@ -370,67 +369,6 @@ class ConversationStore:
             if head is None:
                 raise ValueError(f"node_id has no conversation rows: {node_id!r}")
             return self._chain(conn, int(head[0]), stop_id=to_id)
-
-    def raw_range(self, node_id: str, from_id: int, to_id: int) -> list[dict[str, Any]]:
-        self._validate_node_id(node_id)
-        self._validate_parent_id(from_id)
-        self._validate_parent_id(to_id)
-        if from_id > to_id:
-            raise ValueError("from_id must not be greater than to_id")
-        records = self.history(node_id)
-        indexes = {record["id"]: index for index, record in enumerate(records)}
-        start = indexes.get(from_id)
-        end = indexes.get(to_id)
-        if start is None or end is None or start > end:
-            raise ValueError(f"conversation range is not on node {node_id!r}'s path")
-        return records[start : end + 1]
-
-    def token_accounting(self, node_id: str) -> dict[str, Any]:
-        """Return token totals and the latest summary's reduction envelope.
-
-        Totals cover the active head chain, with NULL token values omitted.
-        The returned dictionary has ``tokens_by_kind`` for the three supported
-        kinds, ``reduction`` for the latest summary, and ``covered_range`` with
-        ``from``/``to`` ids. Nodes without a summary return ``None`` for the
-        latter two values.
-        """
-        self._validate_node_id(node_id)
-        with closing(self._reader()) as conn:
-            head = conn.execute(_SELECT_HEAD, (node_id,)).fetchone()
-            records = [] if head is None else self._chain(conn, int(head[0]))
-
-        tokens_by_kind = dict.fromkeys(_KIND_ORDER, 0)
-        for record in records:
-            tokens = record["tokens"]
-            if tokens is not None:
-                tokens_by_kind[record["kind"]] = tokens_by_kind.get(record["kind"], 0) + int(tokens)
-
-        latest_summary = next(
-            (record for record in reversed(records) if record["kind"] == "summary"),
-            None,
-        )
-        reduction: int | None = None
-        covered_range: dict[str, int] | None = None
-        if latest_summary is not None and isinstance(latest_summary["meta"], dict):
-            meta = latest_summary["meta"]
-            values = (
-                meta.get("covers_from"),
-                meta.get("covers_to"),
-                meta.get("tokens_before"),
-                meta.get("tokens_after"),
-            )
-            if all(isinstance(value, int) and not isinstance(value, bool) for value in values):
-                covers_from, covers_to, tokens_before, tokens_after = cast(
-                    tuple[int, int, int, int], values
-                )
-                covered_range = {"from": covers_from, "to": covers_to}
-                reduction = tokens_before - tokens_after
-
-        return {
-            "tokens_by_kind": tokens_by_kind,
-            "reduction": reduction,
-            "covered_range": covered_range,
-        }
 
     def close(self) -> None:
         """Drain queued writes, fsync the WAL/database, and stop the writer."""
@@ -810,7 +748,7 @@ class ConversationStore:
         )
         values = dict(zip(fields, row, strict=True))
         for field in ("id", "parent_id", "turn", "seq", "tokens"):
-            if field not in ("parent_id", "tokens") or values[field] is not None:
+            if values[field] is not None or field in ("id", "turn", "seq"):
                 values[field] = int(values[field])
         values["meta"] = cls._decode_meta(values["meta"])
         return values
