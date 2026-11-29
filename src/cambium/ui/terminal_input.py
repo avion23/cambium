@@ -214,22 +214,41 @@ class TerminalInput:
             self.continued.clear()
         self._submit(value)
 
-    def _key(self, key: str) -> None:  # noqa: C901 - flat terminal-key dispatch
-        # POSIX terminals commonly report Enter as CRLF.  We process CR as
-        # the submit event and discard only its immediately following LF,
-        # including when the pair is split across separate reads.
-        suppress_lf = getattr(self, "_suppress_lf", False)
-        if key == "\n" and suppress_lf:
-            self._suppress_lf = False
-            return
-        self._suppress_lf = key in {"\r", "\x1b\r"}
-        if key == "\x1b[200~":
-            self.pasting = True
-        elif key == "\x1b[201~":
-            self.pasting = False
-        elif key == "\x1b[17~":  # F6 selects another lane without submitting the draft.
-            self.focus()
-        elif key in {"\x1b[D", "\x02"}:
+    def _delete_word(self) -> None:
+        start, _ = _line_bounds(self.text, self.cursor)
+        end = self.cursor
+        while end > start:
+            previous = _previous_boundary(self.text, end)
+            if not self.text[previous:end].isspace():
+                break
+            end = previous
+        while end > start:
+            previous = _previous_boundary(self.text, end)
+            if self.text[previous:end].isspace():
+                break
+            end = previous
+        self.text = self.text[:end] + self.text[self.cursor :]
+        self.cursor = end
+
+    def _move_vertical(self, key: str) -> None:
+        # Arrow keys edit a multiline draft instead of replacing it with history.
+        start, current_end = _line_bounds(self.text, self.cursor)
+        column = _line_cell_width(self.text[start : self.cursor])
+        if key == "\x1b[A" and start:
+            previous_end = start - 1
+            previous = self.text.rfind("\n", 0, previous_end) + 1
+            self.cursor = previous + _index_at_cell(self.text[previous:previous_end], column)
+        elif key == "\x1b[B":
+            if current_end < len(self.text):
+                following = self.text.find("\n", current_end + 1)
+                following_end = len(self.text) if following < 0 else following
+                following_start = current_end + 1
+                self.cursor = following_start + _index_at_cell(
+                    self.text[following_start:following_end], column
+                )
+
+    def _edit_key(self, key: str) -> bool:
+        if key in {"\x1b[D", "\x02"}:
             self.cursor = _previous_boundary(self.text, self.cursor)
         elif key in {"\x1b[C", "\x06"}:
             self.cursor = _next_boundary(self.text, self.cursor)
@@ -263,36 +282,9 @@ class TerminalInput:
             _, end = _line_bounds(self.text, self.cursor)
             self.text = self.text[: self.cursor] + self.text[end:]
         elif key == "\x17":
-            start, _ = _line_bounds(self.text, self.cursor)
-            end = self.cursor
-            while end > start:
-                previous = _previous_boundary(self.text, end)
-                if not self.text[previous:end].isspace():
-                    break
-                end = previous
-            while end > start:
-                previous = _previous_boundary(self.text, end)
-                if self.text[previous:end].isspace():
-                    break
-                end = previous
-            self.text = self.text[:end] + self.text[self.cursor :]
-            self.cursor = end
+            self._delete_word()
         elif key in {"\x1b[A", "\x1b[B"} and "\n" in self.text:
-            # Arrow keys edit a multiline draft instead of replacing it with history.
-            start, current_end = _line_bounds(self.text, self.cursor)
-            column = _line_cell_width(self.text[start : self.cursor])
-            if key == "\x1b[A" and start:
-                previous_end = start - 1
-                previous = self.text.rfind("\n", 0, previous_end) + 1
-                self.cursor = previous + _index_at_cell(self.text[previous:previous_end], column)
-            elif key == "\x1b[B":
-                if current_end < len(self.text):
-                    following = self.text.find("\n", current_end + 1)
-                    following_end = len(self.text) if following < 0 else following
-                    following_start = current_end + 1
-                    self.cursor = following_start + _index_at_cell(
-                        self.text[following_start:following_end], column
-                    )
+            self._move_vertical(key)
         elif key in {"\x1b[A", "\x1b[B"}:
             if self.history_index == len(self.history):
                 self.draft = self.text
@@ -304,6 +296,27 @@ class TerminalInput:
                 else self.draft
             )
             self.cursor = len(self.text)
+        else:
+            return False
+        return True
+
+    def _key(self, key: str) -> None:
+        # POSIX terminals commonly report Enter as CRLF.  We process CR as
+        # the submit event and discard only its immediately following LF,
+        # including when the pair is split across separate reads.
+        suppress_lf = getattr(self, "_suppress_lf", False)
+        if key == "\n" and suppress_lf:
+            self._suppress_lf = False
+            return
+        self._suppress_lf = key in {"\r", "\x1b\r"}
+        if key == "\x1b[200~":
+            self.pasting = True
+        elif key == "\x1b[201~":
+            self.pasting = False
+        elif key == "\x1b[17~":  # F6 selects another lane without submitting the draft.
+            self.focus()
+        elif self._edit_key(key):
+            return
         elif key == "\x03":
             self.block, self.continued = None, []
             self._submit(self.interrupt())
