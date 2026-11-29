@@ -243,9 +243,9 @@ def is_evidence_read_call(call: Mapping[str, Any]) -> bool:
 
 def _repair_tool_batch_closer(text: str) -> tuple[Any, int] | None:
     """Normalize one observed provider typo without guessing action semantics."""
-    if not (
-        text.startswith(('{"type":"tool_call","calls":[', '{"calls":['))
-    ) or not text.endswith("}]}]}"):
+    if not (text.startswith(('{"type":"tool_call","calls":[', '{"calls":['))) or not text.endswith(
+        "}]}]}"
+    ):
         return None
     repaired = text[:-5] + "}}]}"
     try:
@@ -908,7 +908,10 @@ def success_usage_event(
             raise ValueError("provider usage metadata contains a non-finite retry delay")
         event["retry_after_s"] = max(0.0, retry_after)
     for field in (
-        "request_rate_status", "account_quota_owner", "prompt_prefix_bytes", "provider_cache_hit"
+        "request_rate_status",
+        "account_quota_owner",
+        "prompt_prefix_bytes",
+        "provider_cache_hit",
     ):
         value = getattr(result, field)
         if value is not None:
@@ -1223,9 +1226,7 @@ def summarize_transcript(
     return fitted
 
 
-def correct_summary_contract_prompt(
-    prompt: dict[str, Any], error: str
-) -> dict[str, Any]:
+def correct_summary_contract_prompt(prompt: dict[str, Any], error: str) -> dict[str, Any]:
     """Append one concise contract correction to the summary prompt."""
     retry_prompt = copy.deepcopy(prompt)
     messages = retry_prompt.get("messages")
@@ -1435,9 +1436,7 @@ def resolve_fork_prefix(
     mismatch = _check_fork_descriptor_compatibility(checkpoint, descriptor, tools_sha256, model)
     if mismatch is not None:
         return None, mismatch
-    forked = build_forked_prompt(
-        checkpoint, child_task_lines(config.task, config.parent_envelope)
-    )
+    forked = build_forked_prompt(checkpoint, child_task_lines(config.task, config.parent_envelope))
     integrity_error = _verify_forked_prompt_integrity(checkpoint, forked)
     if integrity_error is not None:
         return None, integrity_error
@@ -1878,8 +1877,12 @@ class ProgressDetector:
         paths: Sequence[Any], result_content: str
     ) -> list[tuple[str, str]] | None:
         """Split only unambiguous read_batch path envelopes; otherwise decline."""
-        if not paths or len(paths) > READ_BATCH_MAX_FILES or not all(
-            isinstance(path, str) and "\n" not in path and "\r" not in path for path in paths
+        if (
+            not paths
+            or len(paths) > READ_BATCH_MAX_FILES
+            or not all(
+                isinstance(path, str) and "\n" not in path and "\r" not in path for path in paths
+            )
         ):
             return None
         sections: list[tuple[str, str]] = []
@@ -1940,10 +1943,7 @@ class ProgressDetector:
             coverage = "complete"
             content = ""
         elif not has_window_args:
-            complete = (
-                "... [file truncated]" not in body
-                and "... [output truncated]" not in body
-            )
+            complete = "... [file truncated]" not in body and "... [output truncated]" not in body
             coverage = "complete" if complete else "unresolved-full-read"
         else:
             coverage = {"offset": arguments.get("offset"), "limit": arguments.get("limit")}

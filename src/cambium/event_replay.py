@@ -320,9 +320,7 @@ def _collect_tail_root_records(
         next_positions["root"] = max(event["seq"] for event in root_events)
     for event in root_events:
         logical_turn = _interactive_event_turn(event, fallback_turn)
-        records.append(
-            (logical_turn, event["seq"], _interactive_event_timestamp(event), 1, event)
-        )
+        records.append((logical_turn, event["seq"], _interactive_event_timestamp(event), 1, event))
 
 
 def _read_interactive_events_with_cursor(
@@ -346,9 +344,7 @@ def _read_interactive_events_with_cursor(
     records: list[_EventRecord] = []
     fallback_turn = turn_stores[-1][0] + 1 if turn_stores else 0
 
-    prefetched_turn, prefetched_page = _find_first_contributing_turn(
-        turn_stores, positions, limits
-    )
+    prefetched_turn, prefetched_page = _find_first_contributing_turn(turn_stores, positions, limits)
     root_event_db = session_dir / ".cambium" / "events.db"
     root_after = positions.get("root", 0)
     if prefetched_turn is not None:
@@ -517,8 +513,7 @@ def _read_interactive_turn_stores_after(
             continue
         remaining = max(remaining - consumed, 0)
         records.extend(
-            (turn, event["seq"], _interactive_event_timestamp(event), 0, event)
-            for event in events
+            (turn, event["seq"], _interactive_event_timestamp(event), 0, event) for event in events
         )
     return records
 
@@ -712,9 +707,7 @@ def read_status_events(session_dir: Path | str) -> list[dict[str, Any]]:
             if projected is None:
                 continue
             event = _normalize_child_parent(projected)
-            records.append(
-                (turn, event["seq"], _interactive_event_timestamp(event), 0, event)
-            )
+            records.append((turn, event["seq"], _interactive_event_timestamp(event), 0, event))
 
     for raw_event in root_events:
         payload = raw_event.get("payload")
@@ -732,8 +725,6 @@ def read_status_events(session_dir: Path | str) -> list[dict[str, Any]]:
                 continue
         event = _normalize_child_parent(projected)
         logical_turn = _interactive_event_turn(raw_event, latest_turn + 1)
-        records.append(
-            (logical_turn, event["seq"], _interactive_event_timestamp(event), 1, event)
-        )
+        records.append((logical_turn, event["seq"], _interactive_event_timestamp(event), 1, event))
 
     return _numbered_records(records)

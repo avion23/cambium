@@ -353,6 +353,7 @@ def entry_lines(
         label_prefix = ""
     continuation_prefix = "    " if label_prefix else ""
     body_width = max(1, width - terminal_display_width(label_prefix))
+
     def detail_lines(text: str) -> list[str]:
         if detail_limit is not None:
             return _bounded_markdown_lines(text, body_width, detail_limit, color=color)
@@ -378,7 +379,8 @@ def entry_lines(
     for line in lines[1:]:
         role = (
             "dim"
-            if entry.role == "error" and entry.tool_name is None
+            if entry.role == "error"
+            and entry.tool_name is None
             and line.lstrip().startswith(FAILURE_CONTEXT_PREFIX)
             else entry.role
         )
@@ -671,8 +673,12 @@ class LinearTimeline:
             text, cursor = text[start : len(text) if end < 0 else end], cursor - start
 
         def display(value: str) -> str:
-            return (sanitize_terminal_text(value).replace("\r", " ")
-                    .replace("\n", "↵").replace("\t", " "))
+            return (
+                sanitize_terminal_text(value)
+                .replace("\r", " ")
+                .replace("\n", "↵")
+                .replace("\t", " ")
+            )
 
         before = display(text[:cursor])
         text = display(text)

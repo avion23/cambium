@@ -35,8 +35,12 @@ TOOL_STREAM_KINDS = frozenset(
     }
 )
 STREAM_DELTA_KINDS = (ASSISTANT_STREAM_KINDS | TOOL_STREAM_KINDS) - {
-    "assistant_message", "assistant_output", "assistant_text", "message",
-    "tool_message", "tool_output",
+    "assistant_message",
+    "assistant_output",
+    "assistant_text",
+    "message",
+    "tool_message",
+    "tool_output",
 }
 STREAM_TEXT_LIMIT = 16_384
 # Supervisor transport frames are capped at 32 KiB.  Durable response chunks

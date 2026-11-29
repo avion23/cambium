@@ -93,9 +93,7 @@ def test_manifest_and_turn_directory_policy(tmp_path: Path) -> None:
     assert read_manifest_document(manifest) == document
 
 
-def _write_turn_plan(
-    turn_dir: Path, repo: Path, *, context_reuse: bool = False
-) -> dict[str, Any]:
+def _write_turn_plan(turn_dir: Path, repo: Path, *, context_reuse: bool = False) -> dict[str, Any]:
     task = {
         "task_id": INTERACTIVE_TASK_ID,
         "task": "inspect source",
@@ -110,9 +108,7 @@ def _write_turn_plan(
     return task
 
 
-def _event(
-    kind: str, payload: dict[str, Any], *, generation: int = 1
-) -> dict[str, Any]:
+def _event(kind: str, payload: dict[str, Any], *, generation: int = 1) -> dict[str, Any]:
     if kind == "session_ended":
         return {"kind": kind, "payload": payload}
     return {

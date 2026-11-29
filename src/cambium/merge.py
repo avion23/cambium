@@ -64,13 +64,20 @@ CONFLICT_EVIDENCE_MAX_BYTES = 4 * 1024
 ZERO_SHA = "0" * 40
 
 _IN_PROGRESS_GIT_PATH_ARGS = (
-    "--git-path", "rebase-merge",
-    "--git-path", "rebase-apply",
-    "--git-path", "MERGE_HEAD",
-    "--git-path", "CHERRY_PICK_HEAD",
-    "--git-path", "REVERT_HEAD",
-    "--git-path", "BISECT_LOG",
-    "--git-path", "sequencer",
+    "--git-path",
+    "rebase-merge",
+    "--git-path",
+    "rebase-apply",
+    "--git-path",
+    "MERGE_HEAD",
+    "--git-path",
+    "CHERRY_PICK_HEAD",
+    "--git-path",
+    "REVERT_HEAD",
+    "--git-path",
+    "BISECT_LOG",
+    "--git-path",
+    "sequencer",
 )
 _UNMERGED_PAIRS = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
 _QUARANTINE_ENV = "GIT_QUARANTINE_PATH"
@@ -408,9 +415,7 @@ class MergeSequencer:
         branch = self._run(
             entry, "symbolic-ref", "--quiet", "--short", "HEAD", check=False
         ).stdout.strip()
-        result = self._run(
-            common_dir, "worktree", "remove", "--force", str(entry), check=False
-        )
+        result = self._run(common_dir, "worktree", "remove", "--force", str(entry), check=False)
         if result.returncode != 0:
             raise StagingCleanupError("cannot prune registered quarantine worktree")
         if branch.startswith("cambium-merge/"):
@@ -830,9 +835,7 @@ class MergeSequencer:
         # Fresh throwaway worktree on a new staging branch at the worker tip.
         self._run(repo, "update-ref", staging_ref, worker_tip, check=True)
         try:
-            self._run(
-                repo, "worktree", "add", "-B", staging_branch, str(worktree_path), worker_tip
-            )
+            self._run(repo, "worktree", "add", "-B", staging_branch, str(worktree_path), worker_tip)
         except GitError:
             self._run(repo, "update-ref", "-d", staging_ref, check=False)
             raise
@@ -894,9 +897,7 @@ class MergeSequencer:
         return result.returncode == 0
 
     def _is_ancestor(self, repo: Path, ancestor: str, descendant: str) -> bool:
-        result = self._run(
-            repo, "merge-base", "--is-ancestor", ancestor, descendant, check=False
-        )
+        result = self._run(repo, "merge-base", "--is-ancestor", ancestor, descendant, check=False)
         if result.returncode == 0:
             return True
         if result.returncode == 1:
@@ -994,9 +995,7 @@ class MergeSequencer:
                 ),
             )
 
-        result = self._run(
-            repo, "update-ref", MAIN_REF, new_tip_commit, expected_old, check=False
-        )
+        result = self._run(repo, "update-ref", MAIN_REF, new_tip_commit, expected_old, check=False)
         if result.returncode == 0:
             return
 

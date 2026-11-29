@@ -63,8 +63,12 @@ def test_generation_host_reuses_process_and_shared_session_state(tmp_path: Path)
             handle = WorkerHandle(task_id, generation)
             runtime._handles[task_id] = handle
             outcome = await drive_generation(
-                host, spec, handle,
-                ready_timeout=5.0, heartbeat_interval=0.1, heartbeat_timeout=5.0,
+                host,
+                spec,
+                handle,
+                ready_timeout=5.0,
+                heartbeat_interval=0.1,
+                heartbeat_timeout=5.0,
                 wall_budget=10.0,
             )
             assert outcome.clean and outcome.correlated and outcome.reuse_ready

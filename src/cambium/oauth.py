@@ -458,7 +458,9 @@ def _atomic_write(dir_fd: int, name: str, data: bytes) -> None:
 
 
 def _validate_record_fields(
-    doc: OAuthDoc, disabled: bool, expected: OAuthRecord | None = None,
+    doc: OAuthDoc,
+    disabled: bool,
+    expected: OAuthRecord | None = None,
 ) -> None:
     if not isinstance(doc, OAuthDoc):
         raise OAuthSchemaError("oauth store document is invalid")
@@ -604,7 +606,11 @@ class OAuthStore:
         return self._upsert(doc, disabled, expected=expected)
 
     def _upsert(
-        self, doc: OAuthDoc, disabled: bool, *, expected: OAuthRecord | None,
+        self,
+        doc: OAuthDoc,
+        disabled: bool,
+        *,
+        expected: OAuthRecord | None,
     ) -> bool:
         if expected is not None and not self._path.parent.is_dir():
             return False

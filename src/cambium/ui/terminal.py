@@ -365,13 +365,13 @@ class TerminalInput:
                 continue
             if end <= start:
                 break
-            space = self.text[previous:min(following, end)].isspace()
+            space = self.text[previous : min(following, end)].isspace()
             if not space:
                 skipping_space = False
             elif not skipping_space:
                 break
             end = previous
-        self.text = self.text[:end] + self.text[self.cursor:]
+        self.text = self.text[:end] + self.text[self.cursor :]
         self.cursor = end
 
     def _move_vertical(self, key: str) -> None:

@@ -449,9 +449,7 @@ def _resolve_and_verify_base_head(
     rc, head_sha, err = git("rev-parse", "HEAD", cwd=worktree)
     if rc != 0:
         return None, f"cannot resolve worktree HEAD: {err}"
-    rc, resolved_base, err = git(
-        "rev-parse", "--verify", f"{base_commit}^{{commit}}", cwd=worktree
-    )
+    rc, resolved_base, err = git("rev-parse", "--verify", f"{base_commit}^{{commit}}", cwd=worktree)
     if rc != 0:
         return None, f"cannot resolve base_commit {base_commit}: {err}"
     if head_sha != resolved_base:
@@ -558,7 +556,10 @@ def _finalize_noop_worktree(
 
 
 def loop_result_envelope(
-    loop_outcome: dict[str, Any], *, status: str, failure_reason: str | None,
+    loop_outcome: dict[str, Any],
+    *,
+    status: str,
+    failure_reason: str | None,
     requires_commit: bool,
 ) -> dict[str, Any]:
     outcome: dict[str, Any] = {
@@ -1004,7 +1005,8 @@ async def _emit_response_chunks(writer: asyncio.StreamWriter, outcome: dict[str,
 
 def cancel_terminal_if_requested(outcome: dict[str, Any], requested: bool) -> None:
     if requested and outcome.get("status") in {
-        TaskStatus.SUCCEEDED.value, TaskStatus.SUSPENDED.value,
+        TaskStatus.SUCCEEDED.value,
+        TaskStatus.SUSPENDED.value,
     }:
         outcome["status"] = TaskStatus.CANCELLED.value
         outcome["failure_reason"] = "task cancelled before terminal result"
@@ -1269,7 +1271,12 @@ async def _handle_rebind_init(
 
 RunTask = Callable[
     [
-        asyncio.StreamWriter, dict[str, Any], str, int, threading.Event, AgentConfig,
+        asyncio.StreamWriter,
+        dict[str, Any],
+        str,
+        int,
+        threading.Event,
+        AgentConfig,
         dict[tuple[str, str], asyncio.Future[dict[str, Any]]] | None,
     ],
     Coroutine[Any, Any, dict[str, Any]],
@@ -1277,7 +1284,9 @@ RunTask = Callable[
 
 
 async def _handle_run_task_message(
-    writer: asyncio.StreamWriter, msg: dict[str, Any], session: _WireSession,
+    writer: asyncio.StreamWriter,
+    msg: dict[str, Any],
+    session: _WireSession,
     run_task_fn: RunTask,
 ) -> int | None:
     if session.current is not None:
@@ -1345,8 +1354,10 @@ async def _handle_wire_message(
             )
             await emit_terminal_outcome(writer, outcome, stop=session.stop)
         await _send_exit(
-            writer, task_id=session.init_config.task_id,
-            generation=session.init_config.generation, reason="shutdown"
+            writer,
+            task_id=session.init_config.task_id,
+            generation=session.init_config.generation,
+            reason="shutdown",
         )
         return 0
     return await _fatal(writer, msg, f"unknown message type {mtype!r}")
@@ -1414,8 +1425,10 @@ async def run_wire(
                 except BaseException:
                     pass
             await _send_exit(
-                writer, task_id=session.init_config.task_id,
-                generation=session.init_config.generation, reason="idle"
+                writer,
+                task_id=session.init_config.task_id,
+                generation=session.init_config.generation,
+                reason="idle",
             )
             return 0
         except MessageTooLong:
@@ -1427,8 +1440,10 @@ async def run_wire(
             if session.first.get("worker_reuse") and session.current is None:
                 return 0
             await _send_exit(
-                writer, task_id=session.init_config.task_id,
-                generation=session.init_config.generation, reason="crash"
+                writer,
+                task_id=session.init_config.task_id,
+                generation=session.init_config.generation,
+                reason="crash",
             )
             return 1
 

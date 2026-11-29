@@ -291,9 +291,7 @@ class InteractiveSessionLock:
         self.release()
 
 
-def read_manifest_document(
-    path: Path, *, max_bytes: int = 1024 * 1024
-) -> dict[str, Any] | None:
+def read_manifest_document(path: Path, *, max_bytes: int = 1024 * 1024) -> dict[str, Any] | None:
     try:
         raw = path.read_bytes()
         if len(raw) > max_bytes:
@@ -496,9 +494,7 @@ class _TurnEvidenceTracker:
             return
         if generation in self.failed_generations:
             return
-        candidate = context_seed_from_event(
-            self.turn_dir, event, strict=True
-        )
+        candidate = context_seed_from_event(self.turn_dir, event, strict=True)
         self.latest_context = candidate
         self.latest_context_generation = generation if candidate is not None else None
         self.latest_context_seq = seq if candidate is not None else None
@@ -642,8 +638,7 @@ class _TurnEvidenceTracker:
                 self.latest_context is not None
                 and self.assigned_seq is not None
                 and (
-                    self.latest_context_seq is None
-                    or self.latest_context_seq <= self.assigned_seq
+                    self.latest_context_seq is None or self.latest_context_seq <= self.assigned_seq
                 )
             )
             or (context_required and self.latest_context is None)
@@ -889,7 +884,7 @@ def durable_turn_evidence(
 
 
 def iter_durable_context_seeds(
-    turn_dir: Path
+    turn_dir: Path,
 ) -> Iterator[tuple[Mapping[str, Any], Mapping[str, Any], ContextSeed]]:
     event_db = turn_dir / ".cambium" / "events.db"
     if not event_db.is_file() or event_db.is_symlink():

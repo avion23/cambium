@@ -73,6 +73,7 @@ from .summary_trunk import (
 if TYPE_CHECKING:
     from .diffundo import ProviderConfig
 
+
 @dataclass(frozen=True, slots=True)
 class BranchHead:
     """One durable checkpoint head discovered in an interactive turn log."""
@@ -95,6 +96,7 @@ class InteractiveTurn:
     summary_trunk_ref: str | None
     branch_generation: int
     branch_start_turn: int
+
 
 class InteractiveSession:
     """Single-writer semantic branch spanning many one-shot supervisor leaves."""
@@ -410,9 +412,7 @@ class InteractiveSession:
         self._last_checkpoint = None
 
         turn_dirs = list(self.active_turn_dirs())
-        listed_sources = {
-            turn_dir.resolve() for _number, turn_dir in listed_turn_dirs(self.root)
-        }
+        listed_sources = {turn_dir.resolve() for _number, turn_dir in listed_turn_dirs(self.root)}
         source_resolved = manifest_seed.source_session.resolve() if manifest_seed else None
         if manifest_seed is not None and source_resolved not in listed_sources:
             return

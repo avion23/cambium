@@ -545,9 +545,7 @@ def _decode_sqlite_rows(
         except json.JSONDecodeError as exc:
             has_later = index < len(rows) - 1 or (
                 check_later_in_db
-                and conn.execute(
-                    "SELECT 1 FROM events WHERE seq > ? LIMIT 1", (row[0],)
-                ).fetchone()
+                and conn.execute("SELECT 1 FROM events WHERE seq > ? LIMIT 1", (row[0],)).fetchone()
                 is not None
             )
             if has_later:

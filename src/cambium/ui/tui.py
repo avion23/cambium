@@ -222,15 +222,15 @@ def _unframe_bracketed_paste(value: str, source: TextIO) -> str:
                 _strip_bracketed_paste_markers(accumulated[:end] + suffix)
             )
         if start < 0 and not pending:
-            return sanitize_terminal_text(
-                _strip_bracketed_paste_markers(accumulated)
-            ).rstrip("\r\n")
+            return sanitize_terminal_text(_strip_bracketed_paste_markers(accumulated)).rstrip(
+                "\r\n"
+            )
 
         line = source.readline()
         if line == "":
-            return sanitize_terminal_text(
-                _strip_bracketed_paste_markers(accumulated)
-            ).rstrip("\r\n")
+            return sanitize_terminal_text(_strip_bracketed_paste_markers(accumulated)).rstrip(
+                "\r\n"
+            )
         accumulated += pending + line
 
 
@@ -458,9 +458,7 @@ async def _run_legacy(
         return ExitCode.SUCCESS
 
 
-def _cmd_focus(
-    argument: str, snapshot: SessionSnapshot, timeline: LinearTimeline | None
-) -> str:
+def _cmd_focus(argument: str, snapshot: SessionSnapshot, timeline: LinearTimeline | None) -> str:
     choices = [agent.task_id for agent in snapshot.agents]
     if not argument:
         return "focus: " + ", ".join(choices) + " (F6 cycles without submitting input)"
@@ -719,16 +717,23 @@ class _InteractiveTuiRunner:
             pass
 
     def _draw_timeline(
-        self, snapshot: SessionSnapshot, *, active: bool = False,
-        activity_line: str = "", force: bool = False, include_usage: bool | None = None,
+        self,
+        snapshot: SessionSnapshot,
+        *,
+        active: bool = False,
+        activity_line: str = "",
+        force: bool = False,
+        include_usage: bool | None = None,
     ) -> None:
         with self.timeline_stream.frame():
             self.timeline.draw(
-                snapshot, self.transcript,
+                snapshot,
+                self.transcript,
                 session_description=self.session.describe(),
                 branch_line=branch_line(self.session),
                 cumulative_line=self.cumulative.line(
-                    snapshot=snapshot, active=active if include_usage is None else include_usage,
+                    snapshot=snapshot,
+                    active=active if include_usage is None else include_usage,
                 ),
                 activity_line=activity_line,
                 turn_active=active,
@@ -753,7 +758,9 @@ class _InteractiveTuiRunner:
 
     def _guarded_draw(self, draw: Callable[[], None]) -> None:
         self.live_render_enabled = _safe_live_draw(
-            draw, error=self.err, disable=self._disable_live_render,
+            draw,
+            error=self.err,
+            disable=self._disable_live_render,
         )
 
     def _redraw_for_resize(self) -> None:
@@ -775,7 +782,10 @@ class _InteractiveTuiRunner:
                 activity_line = ""
                 running = False
             self._draw_timeline(
-                snapshot, active=running, activity_line=activity_line, force=True,
+                snapshot,
+                active=running,
+                activity_line=activity_line,
+                force=True,
             )
 
         self._guarded_draw(redraw)
@@ -807,9 +817,7 @@ class _InteractiveTuiRunner:
         def read() -> None:
             error: BaseException | None
             try:
-                value = _read_timeline_prompt(
-                    self.source, self.timeline, native=self.native_input
-                )
+                value = _read_timeline_prompt(self.source, self.timeline, native=self.native_input)
             except BaseException as exc:
                 value, error = None, exc
             else:
@@ -880,9 +888,7 @@ class _InteractiveTuiRunner:
             self.cumulative = Cumulative(billing_labels=dict(self.billing_labels))
             self.sequence = 0
             self.transcript.clear()
-            self.transcript.system(
-                "Started a fresh semantic branch; old artifacts remain durable."
-            )
+            self.transcript.system("Started a fresh semantic branch; old artifacts remain durable.")
             return True
         if command.startswith("/"):
             output = _command_output(
@@ -946,7 +952,9 @@ class _InteractiveTuiRunner:
             live_snapshot = self.state.snapshot(session_dir=turn.session_dir)
             self._guarded_draw(
                 lambda: self._draw_timeline(
-                    live_snapshot, active=True, activity_line=activity.render(),
+                    live_snapshot,
+                    active=True,
+                    activity_line=activity.render(),
                 ),
             )
 
@@ -1008,9 +1016,7 @@ class _InteractiveTuiRunner:
                 self.input_task = None
                 queued_prompt = task.result()
                 self._flush_timeline()
-                self._handle_active_input(
-                    queued_prompt, turn=turn, request_cancel=request_cancel
-                )
+                self._handle_active_input(queued_prompt, turn=turn, request_cancel=request_cancel)
                 self._start_input_read()
             if turn_task in done:
                 return await turn_task
@@ -1078,7 +1084,10 @@ class _InteractiveTuiRunner:
         self.active_activity = activity
         initial_snapshot = self.state.snapshot(session_dir=turn.session_dir)
         self._draw_timeline(
-            initial_snapshot, active=True, activity_line=activity.render(), include_usage=False,
+            initial_snapshot,
+            active=True,
+            activity_line=activity.render(),
+            include_usage=False,
         )
         activity_task = self.loop.create_task(self._activity_ticks(activity))
 

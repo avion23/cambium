@@ -236,9 +236,7 @@ def _append_progress_fields(target: list[str], mapping: Mapping[str, Any]) -> No
         and isinstance(commits_so_far, list | tuple)
     ):
         token_text = "unknown" if tokens is None else str(tokens)
-        target.append(
-            f"progress=turns:{turns},tokens:{token_text},commits:{len(commits_so_far)}"
-        )
+        target.append(f"progress=turns:{turns},tokens:{token_text},commits:{len(commits_so_far)}")
     next_action = progress.get("next_action")
     if isinstance(next_action, str) and next_action:
         target.append(f"next_action={_sanitize_field(next_action)}")
@@ -271,9 +269,7 @@ def _render_plan_entry_salvage(entry: Mapping[str, Any], task: str) -> str | Non
     return f"{heading}\n[salvage diff unavailable in result record]"
 
 
-def _append_plan_results(
-    parts: list[str], results: list[Any] | tuple[Any, ...]
-) -> list[str]:
+def _append_plan_results(parts: list[str], results: list[Any] | tuple[Any, ...]) -> list[str]:
     def safe(value: Any) -> str:
         return _sanitize_field(str(value))
 
@@ -296,7 +292,9 @@ def _append_plan_results(
         if salvage_section := _render_plan_entry_salvage(entry, task):
             salvage_sections.append(salvage_section)
     for label, values in (
-        ("plan_status", statuses), ("plan_failures", failures), ("plan_summaries", summaries)
+        ("plan_status", statuses),
+        ("plan_failures", failures),
+        ("plan_summaries", summaries),
     ):
         if values:
             parts.append(f"{label}={{{', '.join(values)}}}")
@@ -340,9 +338,7 @@ def _append_result_metrics(parts: list[str], record: Mapping[str, Any]) -> None:
         parts.append(f"merge={_sanitize_field(merge_sha)[:12]}")
 
 
-def _format_result_output(
-    line: str, record: Mapping[str, Any], salvage_sections: list[str]
-) -> str:
+def _format_result_output(line: str, record: Mapping[str, Any], salvage_sections: list[str]) -> str:
     salvage_diff = record.get("unified_diff")
     if isinstance(salvage_diff, str) and salvage_diff:
         salvage_ref = record.get("salvage_ref")
@@ -479,7 +475,8 @@ def _usage_breakdown_parts(breakdown: Any) -> tuple[Any, Any, Any]:
         )
     if isinstance(breakdown, Mapping):
         return (
-            breakdown.get("total"), breakdown.get("by_task") or (),
+            breakdown.get("total"),
+            breakdown.get("by_task") or (),
             breakdown.get("by_provider") or (),
         )
     raise TypeError(
@@ -675,10 +672,12 @@ def render_event_line(event: Mapping[str, Any], *, stream: Any = None) -> str:
         payload = {key: value for key, value in event.items() if key not in _EVENT_ENVELOPE_KEYS}
     formatter = _EVENT_FORMATTERS.get(kind)
     if kind in _EVENT_FIELDS:
-        body = _join(*(
-            _pair(payload, field) if isinstance(field, str) else _pair(payload, *field)
-            for field in _EVENT_FIELDS[kind]
-        ))
+        body = _join(
+            *(
+                _pair(payload, field) if isinstance(field, str) else _pair(payload, *field)
+                for field in _EVENT_FIELDS[kind]
+            )
+        )
     elif formatter is None:
         body = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     elif formatter in _STREAM_FORMATTERS:

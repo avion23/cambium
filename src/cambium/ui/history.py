@@ -51,9 +51,16 @@ def _without_result_text(event: Mapping[str, Any]) -> Mapping[str, Any]:
         key in payload for key in ("summary", "assistant_text", "output_text")
     ):
         return event
-    stripped = {k: v for k, v in payload.items() if k not in {
-        "summary", "assistant_text", "output_text",
-    }}
+    stripped = {
+        k: v
+        for k, v in payload.items()
+        if k
+        not in {
+            "summary",
+            "assistant_text",
+            "output_text",
+        }
+    }
     return {**event, "payload": stripped}
 
 
@@ -206,7 +213,9 @@ def _reconstruct_response_batch(
 
 
 _RESPONSE_LIFECYCLE_KINDS = _RESPONSE_FAILURE_KINDS | {
-    "merge_committed", "resolver_succeeded", "exit",
+    "merge_committed",
+    "resolver_succeeded",
+    "exit",
 }
 
 
@@ -323,7 +332,10 @@ class _BoundedRestoreEvents:
     def events(self) -> list[dict[str, Any]]:
         selected = dict(self._tail)
         for records in (
-            self._prompts, self._tool_events, self._timeline_events, self._lifecycle_events,
+            self._prompts,
+            self._tool_events,
+            self._timeline_events,
+            self._lifecycle_events,
         ):
             selected.update(records)
         for identity, bucket in self._responses.items():
@@ -483,8 +495,13 @@ def restore_history(
 
 
 _USAGE_FIELDS = (
-    "calls", "summary_calls", "input_tokens", "output_tokens",
-    "cached_tokens", "total_tokens", "estimated_cost_usd",
+    "calls",
+    "summary_calls",
+    "input_tokens",
+    "output_tokens",
+    "cached_tokens",
+    "total_tokens",
+    "estimated_cost_usd",
 )
 
 
@@ -660,5 +677,6 @@ def response_summaries(response: Any) -> str:
 
 def response_markdown(render: Any, response: Any) -> str:
     return response_summaries(response) or sanitize_terminal_text(
-        render.render_text_result(response), single_line=True,
+        render.render_text_result(response),
+        single_line=True,
     )

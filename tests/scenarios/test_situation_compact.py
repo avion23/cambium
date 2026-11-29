@@ -495,9 +495,10 @@ def test_cast_fold_reemits_epoch_baseline_and_preserves_summary_cache_prefix(
     assert "AUTHORITY" not in turn4_block
 
     # Post-fold turn 4 is a strict append-only extension of turn 3.
-    assert router.prompts[4]["messages"][: len(router.prompts[3]["messages"])] == router.prompts[3][
-        "messages"
-    ]
+    assert (
+        router.prompts[4]["messages"][: len(router.prompts[3]["messages"])]
+        == router.prompts[3]["messages"]
+    )
 
 
 def test_non_trunk_mode_emits_epoch_then_deltas(tmp_path: Path) -> None:

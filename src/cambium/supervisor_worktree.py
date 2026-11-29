@@ -199,9 +199,7 @@ async def kill_worker(proc: asyncio.subprocess.Process) -> None:
         pass
 
 
-def kill_worktree_process_groups(
-    worktree: Path, skip_groups: frozenset[int] = frozenset()
-) -> None:
+def kill_worktree_process_groups(worktree: Path, skip_groups: frozenset[int] = frozenset()) -> None:
     """Kill process groups whose cwd is inside a tree before removing it."""
     if os.name != "posix":
         return
@@ -807,9 +805,7 @@ async def resync_primary_worktree(
             return
         stale_reason, stale_lines = await _check_primary_worktree_clean(host, repo, old_ref)
         if stale_reason is None:
-            stale_reason, stale_lines = await _ignored_path_collisions(
-                host, repo, old_ref, new_ref
-            )
+            stale_reason, stale_lines = await _ignored_path_collisions(host, repo, old_ref, new_ref)
         if stale_reason is not None:
             await mark_stale(stale_reason, stale_lines)
             return
@@ -1198,7 +1194,11 @@ async def recover_worktree_locked(
     _identity, status_known, dirty = await probe_worktree_status(host, spec)
 
     history_reason = await worktree_history_guard(
-        host, repo, worktree, spec["branch"], spec["base_commit"],
+        host,
+        repo,
+        worktree,
+        spec["branch"],
+        spec["base_commit"],
         base_is_published=base_is_published,
     )
     if history_reason:
@@ -1219,12 +1219,20 @@ async def recover_worktree_locked(
 
     quiescent = await _quiesce_worktree_writers(host, spec, worktree)
     history_reason = await worktree_history_guard(
-        host, repo, worktree, spec["branch"], spec["base_commit"],
+        host,
+        repo,
+        worktree,
+        spec["branch"],
+        spec["base_commit"],
         base_is_published=base_is_published,
     )
     if history_reason:
         await _defer_recovery_error(
-            host, spec, worktree, salvage_generation, status_known and quiescent,
+            host,
+            spec,
+            worktree,
+            salvage_generation,
+            status_known and quiescent,
             reason=history_reason,
         )
 
@@ -1235,12 +1243,20 @@ async def recover_worktree_locked(
         )
 
     history_reason = await worktree_history_guard(
-        host, repo, worktree, spec["branch"], spec["base_commit"],
+        host,
+        repo,
+        worktree,
+        spec["branch"],
+        spec["base_commit"],
         base_is_published=base_is_published,
     )
     if history_reason:
         await _defer_recovery_error(
-            host, spec, worktree, salvage_generation, final_status_known and quiescent,
+            host,
+            spec,
+            worktree,
+            salvage_generation,
+            final_status_known and quiescent,
             reason=history_reason,
         )
 
@@ -1401,9 +1417,7 @@ async def _terminate_task_processes_for_prune(
             await handle.proc.wait()
         except (ProcessLookupError, OSError):
             pass
-    pooled_pgids = frozenset(
-        entry.proc.pid for entry in host.pool if entry.proc.returncode is None
-    )
+    pooled_pgids = frozenset(entry.proc.pid for entry in host.pool if entry.proc.returncode is None)
     await asyncio.to_thread(host.kill_process_groups_fn, worktree, pooled_pgids)
 
 
@@ -1505,8 +1519,13 @@ async def _prune_worktree_locked(
         )
         if history_reason:
             await defer_worktree_salvage(
-                host, spec, salvage_generation=salvage_generation, reason=history_reason,
-                mark_defer_cleanup=True, retain_ref=True, deferred_observers=deferred,
+                host,
+                spec,
+                salvage_generation=salvage_generation,
+                reason=history_reason,
+                mark_defer_cleanup=True,
+                retain_ref=True,
+                deferred_observers=deferred,
             )
             return
         await salvage_worktree(
@@ -1517,8 +1536,13 @@ async def _prune_worktree_locked(
         )
         if history_reason:
             await defer_worktree_salvage(
-                host, spec, salvage_generation=salvage_generation, reason=history_reason,
-                mark_defer_cleanup=True, retain_ref=True, deferred_observers=deferred,
+                host,
+                spec,
+                salvage_generation=salvage_generation,
+                reason=history_reason,
+                mark_defer_cleanup=True,
+                retain_ref=True,
+                deferred_observers=deferred,
             )
             return
 
@@ -1558,8 +1582,13 @@ async def _prune_worktree_locked(
     )
     if history_reason:
         await defer_worktree_salvage(
-            host, spec, salvage_generation=salvage_generation, reason=history_reason,
-            mark_defer_cleanup=True, retain_ref=True, deferred_observers=deferred,
+            host,
+            spec,
+            salvage_generation=salvage_generation,
+            reason=history_reason,
+            mark_defer_cleanup=True,
+            retain_ref=True,
+            deferred_observers=deferred,
         )
         return
     if not generation_invalidated and not await _invalidate_worktree_fence(
@@ -1615,25 +1644,41 @@ async def _cleanup_unregistered_orphan(
         return
     base_is_published = bool(spec.get("_base_is_published", True))
     history_reason = await worktree_history_guard(
-        host, repo, worktree, spec["branch"], spec["base_commit"],
+        host,
+        repo,
+        worktree,
+        spec["branch"],
+        spec["base_commit"],
         base_is_published=base_is_published,
     )
     if history_reason:
         await defer_worktree_salvage(
-            host, spec, salvage_generation=salvage_generation, reason=history_reason,
-            mark_defer_cleanup=True, retain_ref=True,
+            host,
+            spec,
+            salvage_generation=salvage_generation,
+            reason=history_reason,
+            mark_defer_cleanup=True,
+            retain_ref=True,
         )
         return
     shutil.rmtree(worktree, ignore_errors=True)
     await host.git(repo, "worktree", "prune", check=False)
     history_reason = await worktree_history_guard(
-        host, repo, worktree, spec["branch"], spec["base_commit"],
+        host,
+        repo,
+        worktree,
+        spec["branch"],
+        spec["base_commit"],
         base_is_published=base_is_published,
     )
     if history_reason:
         await defer_worktree_salvage(
-            host, spec, salvage_generation=salvage_generation, reason=history_reason,
-            mark_defer_cleanup=True, retain_ref=True,
+            host,
+            spec,
+            salvage_generation=salvage_generation,
+            reason=history_reason,
+            mark_defer_cleanup=True,
+            retain_ref=True,
         )
         return
     await host.git(repo, "branch", "-D", spec["branch"], check=False)

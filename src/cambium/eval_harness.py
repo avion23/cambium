@@ -184,9 +184,7 @@ def _record_usage(acc: _SessionAccumulator, payload: Mapping[str, Any]) -> None:
         acc.models.add(model_str)
 
     fell_back_from = payload.get("fell_back_from")
-    fell_back_str = (
-        fell_back_from if isinstance(fell_back_from, str) and fell_back_from else None
-    )
+    fell_back_str = fell_back_from if isinstance(fell_back_from, str) and fell_back_from else None
     if fell_back_str is not None:
         acc.fallbacks += 1
 
@@ -215,12 +213,7 @@ def _record_tool(acc: _SessionAccumulator, payload: Mapping[str, Any]) -> None:
         acc.tool_failures += 1
     tool = payload.get("tool")
     cmd = payload.get("cmd")
-    if (
-        isinstance(tool, str)
-        and tool in _READ_REPEAT_TOOLS
-        and isinstance(cmd, str)
-        and cmd
-    ):
+    if isinstance(tool, str) and tool in _READ_REPEAT_TOOLS and isinstance(cmd, str) and cmd:
         sig = (tool, cmd)
         if sig in acc.seen_reads:
             acc.read_repeats += 1
@@ -251,9 +244,7 @@ _EVENT_COUNTER_ATTR: dict[str, str] = {
 }
 
 
-def _record_event_kind(
-    acc: _SessionAccumulator, kind: str, payload: Mapping[str, Any]
-) -> None:
+def _record_event_kind(acc: _SessionAccumulator, kind: str, payload: Mapping[str, Any]) -> None:
     if counter := _EVENT_COUNTER_ATTR.get(kind):
         setattr(acc, counter, getattr(acc, counter) + 1)
     elif kind == "result":
@@ -340,9 +331,7 @@ def inspect_session(session_dir: Path | str) -> dict[str, Any]:
         "cached_tokens": acc.cached_tokens,
         "uncached_input_tokens": max(0, acc.input_tokens - acc.cached_tokens),
         "output_tokens": acc.output_tokens,
-        "cache_hit_rate": (
-            acc.cached_tokens / acc.input_tokens if acc.input_tokens > 0 else None
-        ),
+        "cache_hit_rate": (acc.cached_tokens / acc.input_tokens if acc.input_tokens > 0 else None),
         "cache_evidence_events": acc.cache_evidence_events,
         "cache_hit_events": acc.cache_hit_events,
         "reported_hit_rate": (
@@ -513,9 +502,7 @@ def _select_eval_cases(
     return selected
 
 
-def _aggregate_case_trials(
-    case: dict[str, Any], trials: list[dict[str, Any]]
-) -> dict[str, Any]:
+def _aggregate_case_trials(case: dict[str, Any], trials: list[dict[str, Any]]) -> dict[str, Any]:
     total = len(trials)
     passed = sum(1 for t in trials if t["passed"])
     return {
@@ -918,8 +905,7 @@ def _bootstrap_median_ci(values: Sequence[float]) -> tuple[float, float]:
     rng = random.Random(_BOOTSTRAP_SEED)
     n = len(values)
     medians = [
-        median(values[rng.randrange(n)] for _ in range(n))
-        for _ in range(_BOOTSTRAP_RESAMPLES)
+        median(values[rng.randrange(n)] for _ in range(n)) for _ in range(_BOOTSTRAP_RESAMPLES)
     ]
     return percentile(medians, 0.025), percentile(medians, 0.975)
 
@@ -1079,6 +1065,7 @@ def format_comparison(report: Mapping[str, Any]) -> str:
             if deltas["cache_hit_rate"] is None
             else f"{deltas['cache_hit_rate'] * 100:+.1f}pp"
         )
+
         def _int_row(key: str) -> tuple[str, str, str, str]:
             return (key, str(base[key]), str(cand[key]), f"{deltas[key]:+d}")
 
@@ -1131,12 +1118,10 @@ def format_comparison(report: Mapping[str, Any]) -> str:
     ]
     for row in report["cases"]:
         pass_col = (
-            f"{row['base_passed']}/{row['base_total']}->"
-            f"{row['cand_passed']}/{row['cand_total']}"
+            f"{row['base_passed']}/{row['base_total']}->{row['cand_passed']}/{row['cand_total']}"
         )
         wall_col = (
-            f"{_fmt_float(row.get('base_wall_s'), 1)}->"
-            f"{_fmt_float(row.get('cand_wall_s'), 1)}"
+            f"{_fmt_float(row.get('base_wall_s'), 1)}->{_fmt_float(row.get('cand_wall_s'), 1)}"
         )
         d_col = f"{_fmt_float(row.get('base_d'), 0)}->{_fmt_float(row.get('cand_d'), 0)}"
         pp = row.get("delta_cache_hit_rate_pp")

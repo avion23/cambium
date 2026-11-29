@@ -1,4 +1,5 @@
 """The repeated-evidence warning survives turn and epoch checkpoints unchanged."""
+
 from __future__ import annotations
 
 import json
@@ -17,10 +18,20 @@ def test_repeat_warning_roundtrips_through_checkpoints(tmp_path: Path, directive
     worktree = tmp_path / "repo"
     worktree.mkdir()
     assert worker.git("init", "-b", "main", cwd=worktree)[0] == 0
-    assert worker.git(
-        "-c", "user.name=agent-local", "-c", "user.email=agent-local@example.invalid",
-        "commit", "--allow-empty", "-m", "initial", cwd=worktree,
-    )[0] == 0
+    assert (
+        worker.git(
+            "-c",
+            "user.name=agent-local",
+            "-c",
+            "user.email=agent-local@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "initial",
+            cwd=worktree,
+        )[0]
+        == 0
+    )
     config = worker.AgentConfig(
         task_id="repeat-warning",
         generation=1,
@@ -57,11 +68,13 @@ def test_repeat_warning_roundtrips_through_checkpoints(tmp_path: Path, directive
             *persisted[:1],
             {
                 "role": "assistant",
-                "content": json.dumps({
-                    "type": "tool_call",
-                    "name": "read_batch",
-                    "arguments": {"paths": ["alpha.txt"]},
-                }),
+                "content": json.dumps(
+                    {
+                        "type": "tool_call",
+                        "name": "read_batch",
+                        "arguments": {"paths": ["alpha.txt"]},
+                    }
+                ),
             },
             {
                 "role": "user",
@@ -85,11 +98,7 @@ def test_repeat_warning_roundtrips_through_checkpoints(tmp_path: Path, directive
         tools_sha256="0" * 64,
     )
     assert epoch is not None
-    saved_epoch = worker._load_epoch_checkpoint(
-        config, epoch.checkpoint_ref, expect_task_id=True
-    )
+    saved_epoch = worker._load_epoch_checkpoint(config, epoch.checkpoint_ref, expect_task_id=True)
     assert saved_epoch.task_id == config.task_id and saved_epoch.epoch == 1
     assert saved_epoch.continuation_suffix == transcript
-    assert saved_epoch.cache_key.full_sha256 == worker._messages_sha256(
-        saved_epoch.full_messages
-    )
+    assert saved_epoch.cache_key.full_sha256 == worker._messages_sha256(saved_epoch.full_messages)

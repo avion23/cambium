@@ -98,10 +98,7 @@ def test_interactive_provider_budget_wins_over_floor(tmp_path: Any) -> None:
         throughput_hint_tps=100.0,
     )
     config = oneshot.OneShotConfig(interactive=True)
-    assert (
-        oneshot.interactive_wall_budget_s(config, [provider], session_dir=tmp_path)
-        == 30_000.0
-    )
+    assert oneshot.interactive_wall_budget_s(config, [provider], session_dir=tmp_path) == 30_000.0
 
 
 def test_interactive_explicit_budgets_win(tmp_path: Any) -> None:

@@ -1294,8 +1294,7 @@ class Diffundo:
         state = AttemptState(
             started_wall=time.time(),
             warm_lease_active=(
-                self._provider_lease is not None
-                and self._provider_lease.provider == provider.name
+                self._provider_lease is not None and self._provider_lease.provider == provider.name
             ),
             deadline=deadline,
             admission_deadline=admission_deadline,

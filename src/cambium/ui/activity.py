@@ -180,8 +180,11 @@ class ActivityState:
             if not isinstance(label, str):
                 return
             key = next(
-                (k for k in reversed(self._tools)
-                 if self._tools[k][0] == label and not k.startswith("id:")),
+                (
+                    k
+                    for k in reversed(self._tools)
+                    if self._tools[k][0] == label and not k.startswith("id:")
+                ),
                 "",
             )
         if key not in self._tools:
@@ -314,8 +317,10 @@ class ActivityState:
         self._observe_provider(data)
         self._observe_cooldown(data)
 
-        if kind in TURN_ERROR_KINDS or kind in FAILURE_EVENT_KINDS or (
-            data.get("status") in FAILURE_STATUSES
+        if (
+            kind in TURN_ERROR_KINDS
+            or kind in FAILURE_EVENT_KINDS
+            or (data.get("status") in FAILURE_STATUSES)
         ):
             self.complete(succeeded=False)
             return

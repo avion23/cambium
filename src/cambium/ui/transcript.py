@@ -128,10 +128,7 @@ def _is_private_payload(value: Any) -> bool:
             return True
         for key in ("type", "kind", "event"):
             kind = value.get(key)
-            if (
-                isinstance(kind, str)
-                and kind.casefold().replace("-", "_") in PRIVATE_CONTENT_TYPES
-            ):
+            if isinstance(kind, str) and kind.casefold().replace("-", "_") in PRIVATE_CONTENT_TYPES:
                 return True
         return any(_is_private_payload(item) for item in value.values())
     if isinstance(value, list | tuple):
@@ -211,6 +208,7 @@ def event_tool_id(data: Mapping[str, Any]) -> str | None:
             return tool_id
     return None
 
+
 def _duration_ms(value: Any) -> int | float | None:
     if type(value) not in (int, float):
         return None
@@ -259,8 +257,7 @@ def _tool_detail_value(value: Any) -> str | None:
 
 def _tool_details(data: Mapping[str, Any]) -> list[tuple[str, str]]:
     return [
-        (key, detail) for key in TOOL_DETAIL_KEYS
-        if (detail := _tool_detail_value(data.get(key)))
+        (key, detail) for key in TOOL_DETAIL_KEYS if (detail := _tool_detail_value(data.get(key)))
     ]
 
 
@@ -768,11 +765,15 @@ class Transcript:
         owner_task_id: str | None = None,
         tool_name: str | None = None,
     ) -> None:
-        if self._stream_role != role or (
-            message_id is not None
-            and self._stream_message_id is not None
-            and message_id != self._stream_message_id
-        ) or (tool_key is not None and tool_key != self._stream_tool_key):
+        if (
+            self._stream_role != role
+            or (
+                message_id is not None
+                and self._stream_message_id is not None
+                and message_id != self._stream_message_id
+            )
+            or (tool_key is not None and tool_key != self._stream_tool_key)
+        ):
             self._commit_stream()
 
         self._stream_role = role
@@ -1048,7 +1049,8 @@ class Transcript:
         if kind in {"child_admitted", "child_rejected"}:
             message = f"{kind.replace('_', ' ')}: {_child_descriptor(record, data)}"
             details = (
-                _event_field(data, "reason", limit=96), _event_field(data, "message", limit=160),
+                _event_field(data, "reason", limit=96),
+                _event_field(data, "message", limit=160),
             )
         elif kind in CHILD_START_KINDS and (
             data.get("child_task_id") is not None

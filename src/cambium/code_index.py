@@ -24,19 +24,69 @@ from typing import Any
 
 _MAX_FILE_BYTES = 2 * 1024 * 1024
 _MAX_LSP_BYTES = 4 * 1024 * 1024
-_SOURCE_SUFFIXES = frozenset({
-    ".py", ".pyi", ".rs", ".go", ".c", ".h", ".cc", ".cpp", ".hpp", ".java",
-    ".kt", ".kts", ".js", ".jsx", ".ts", ".tsx", ".rb", ".php", ".swift",
-    ".scala", ".sh", ".bash", ".zsh", ".toml", ".yaml", ".yml", ".json", ".md",
-})
-_SKIP_DIRS = frozenset({
-    ".git", ".cambium", ".venv", "venv", "node_modules", "target", "dist",
-    "build", "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache",
-})
-_LSP_ENV_ALLOWLIST = frozenset({
-    "PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "GOPATH", "GOROOT",
-    "CARGO_HOME", "RUSTUP_HOME", "JAVA_HOME", "NODE_PATH",
-})
+_SOURCE_SUFFIXES = frozenset(
+    {
+        ".py",
+        ".pyi",
+        ".rs",
+        ".go",
+        ".c",
+        ".h",
+        ".cc",
+        ".cpp",
+        ".hpp",
+        ".java",
+        ".kt",
+        ".kts",
+        ".js",
+        ".jsx",
+        ".ts",
+        ".tsx",
+        ".rb",
+        ".php",
+        ".swift",
+        ".scala",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".toml",
+        ".yaml",
+        ".yml",
+        ".json",
+        ".md",
+    }
+)
+_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".cambium",
+        ".venv",
+        "venv",
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+    }
+)
+_LSP_ENV_ALLOWLIST = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "TMPDIR",
+        "GOPATH",
+        "GOROOT",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "JAVA_HOME",
+        "NODE_PATH",
+    }
+)
 _LSP_METHODS = {
     "definition": "textDocument/definition",
     "references": "textDocument/references",
@@ -45,10 +95,21 @@ _LSP_METHODS = {
     "diagnostics": "textDocument/diagnostic",
 }
 _LSP_LANGUAGE_IDS = {
-    ".py": "python", ".pyi": "python", ".rs": "rust", ".go": "go",
-    ".js": "javascript", ".jsx": "javascriptreact", ".ts": "typescript",
-    ".tsx": "typescriptreact", ".c": "c", ".h": "c", ".cc": "cpp",
-    ".cpp": "cpp", ".hpp": "cpp", ".java": "java", ".kt": "kotlin",
+    ".py": "python",
+    ".pyi": "python",
+    ".rs": "rust",
+    ".go": "go",
+    ".js": "javascript",
+    ".jsx": "javascriptreact",
+    ".ts": "typescript",
+    ".tsx": "typescriptreact",
+    ".c": "c",
+    ".h": "c",
+    ".cc": "cpp",
+    ".cpp": "cpp",
+    ".hpp": "cpp",
+    ".java": "java",
+    ".kt": "kotlin",
 }
 _GENERIC_SYMBOL = re.compile(
     r"^\s*(?:(?:pub|public|private|protected|static|async|export|default|final|sealed)\s+)*"
@@ -84,7 +145,10 @@ def _inside(root: Path, candidate: Path, message: str = "path escapes the worktr
 
 
 def _walk_source_files(
-    root: Path, *, max_files: int = 10_000, max_total_bytes: int = 64 * 1024 * 1024,
+    root: Path,
+    *,
+    max_files: int = 10_000,
+    max_total_bytes: int = 64 * 1024 * 1024,
 ):
     stack = [root.resolve()]
     files = total = 0
@@ -235,7 +299,11 @@ def _reference_positions(path: Path, text: str, symbol: str) -> list[tuple[int, 
 
 
 def find_references(
-    root: str | Path, symbol: str, *, max_results: int = 100, scope: str | None = None,
+    root: str | Path,
+    symbol: str,
+    *,
+    max_results: int = 100,
+    scope: str | None = None,
 ) -> list[SourceLocation]:
     """Find bounded exact-identifier references across source files."""
     if not isinstance(symbol, str) or _IDENTIFIER.fullmatch(symbol) is None:
@@ -259,7 +327,11 @@ def find_references(
 
 
 def read_symbol(
-    root: str | Path, path: str, line: int, *, context_lines: int = 40,
+    root: str | Path,
+    path: str,
+    line: int,
+    *,
+    context_lines: int = 40,
 ) -> dict[str, Any]:
     """Return one bounded source window around a declaration/reference."""
     if line <= 0:
@@ -386,34 +458,38 @@ def _run_lsp_exchange(
     published: list[bool],
 ) -> Any:
     root_uri, uri = worktree.as_uri(), target.as_uri()
-    transport.send({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "processId": None,
-            "rootUri": root_uri,
-            "workspaceFolders": [{"uri": root_uri, "name": worktree.name}],
-            "capabilities": {},
-        },
-    })
+    transport.send(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "processId": None,
+                "rootUri": root_uri,
+                "workspaceFolders": [{"uri": root_uri, "name": worktree.name}],
+                "capabilities": {},
+            },
+        }
+    )
     while (msg := transport.recv()).get("id") != 1:
         pass
     if "error" in msg:
         raise LspQueryError(f"language server initialize failed: {msg['error']!r}")
     transport.send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
-    transport.send({
-        "jsonrpc": "2.0",
-        "method": "textDocument/didOpen",
-        "params": {
-            "textDocument": {
-                "uri": uri,
-                "languageId": _LSP_LANGUAGE_IDS.get(target.suffix.lower(), "plaintext"),
-                "version": 1,
-                "text": text,
-            }
-        },
-    })
+    transport.send(
+        {
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": _LSP_LANGUAGE_IDS.get(target.suffix.lower(), "plaintext"),
+                    "version": 1,
+                    "text": text,
+                }
+            },
+        }
+    )
     params: dict[str, Any] = {"textDocument": {"uri": uri}}
     if method not in {"document_symbols", "diagnostics"}:
         params["position"] = {"line": line - 1, "character": column - 1}
@@ -488,8 +564,16 @@ def query_lsp(
     rel_path = str(target.relative_to(worktree))
     try:
         result = _run_lsp_exchange(
-            transport, worktree, target, text, method, protocol_method,
-            line, column, diagnostics, published,
+            transport,
+            worktree,
+            target,
+            text,
+            method,
+            protocol_method,
+            line,
+            column,
+            diagnostics,
+            published,
         )
         return {
             "method": method,

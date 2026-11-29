@@ -98,10 +98,13 @@ def _resume_fixture(tmp_path):
     checkpoint_dir.mkdir(parents=True)
     checkpoint = checkpoint_dir / "turn-001.json"
     checkpoint.write_text(
-        json.dumps({
-            "task_id": task_id, "turn": 1,
-            "workspace_hash": worker_module._workspace_hash(worktree),
-        })
+        json.dumps(
+            {
+                "task_id": task_id,
+                "turn": 1,
+                "workspace_hash": worker_module._workspace_hash(worktree),
+            }
+        )
     )
     spec = {
         "task_id": task_id,
@@ -187,10 +190,13 @@ def test_workspace_hash_rejects_changed_checkpoint_untracked_file(tmp_path, chan
     untracked.write_bytes(original)
     checkpoint = session / ".cambium" / "checkpoints" / spec["task_id"] / "turn-001.json"
     checkpoint.write_text(
-        json.dumps({
-            "task_id": spec["task_id"], "turn": 1,
-            "workspace_hash": worker_module._workspace_hash(repo),
-        })
+        json.dumps(
+            {
+                "task_id": spec["task_id"],
+                "turn": 1,
+                "workspace_hash": worker_module._workspace_hash(repo),
+            }
+        )
     )
     if change == "modified":
         untracked.write_bytes(b"changed bytes\x00\xff")
@@ -208,10 +214,13 @@ def test_workspace_hash_rejects_same_path_binary_content_change(tmp_path):
     _git(repo, "add", "binary.bin")
     checkpoint = session / ".cambium" / "checkpoints" / spec["task_id"] / "turn-001.json"
     checkpoint.write_text(
-        json.dumps({
-            "task_id": spec["task_id"], "turn": 1,
-            "workspace_hash": worker_module._workspace_hash(repo),
-        })
+        json.dumps(
+            {
+                "task_id": spec["task_id"],
+                "turn": 1,
+                "workspace_hash": worker_module._workspace_hash(repo),
+            }
+        )
     )
     (repo / "binary.bin").write_bytes(b"revision B\x00\xff")
     _git(repo, "add", "binary.bin")
@@ -305,9 +314,7 @@ def _rebased_publication_worktree(tmp_path):
 
 
 @pytest.mark.parametrize("advance_task_branch", [False, True])
-def test_prune_uses_exact_durable_rebased_publication_evidence(
-    tmp_path, advance_task_branch
-):
+def test_prune_uses_exact_durable_rebased_publication_evidence(tmp_path, advance_task_branch):
     (
         repo,
         _session,
@@ -350,11 +357,14 @@ def test_prune_uses_exact_durable_rebased_publication_evidence(
             assert expected_head == source_head
             assert rebased_tip != source_head
             assert not worktree.exists()
-            assert subprocess.run(
-                ["git", "-C", str(repo), "show-ref", "--verify", "--quiet", branch_ref],
-                capture_output=True,
-                text=True,
-            ).returncode == 1
+            assert (
+                subprocess.run(
+                    ["git", "-C", str(repo), "show-ref", "--verify", "--quiet", branch_ref],
+                    capture_output=True,
+                    text=True,
+                ).returncode
+                == 1
+            )
     finally:
         store.close()
 
@@ -634,31 +644,21 @@ def test_failed_retention_leaves_worktree_and_surfaces_incomplete_ref(tmp_path):
         assert metadata["worktree_path"] == str(worktree)
         assert "retention_ref" not in metadata or metadata["retention_ref"] is None
 
-    deferred = [
-        event for event in events if event.get("kind") == "worktree_cleanup_deferred"
-    ]
+    deferred = [event for event in events if event.get("kind") == "worktree_cleanup_deferred"]
     assert deferred
     assert all(event["payload"]["path"] == str(worktree) for event in deferred)
 
     # Removing the ignored file does not authorize recovery to reset dirty work.
     ignored.unlink()
     with pytest.raises(WorktreeRecoveryError, match=r"deferred \(dirty\)"):
-        asyncio.run(
-            _Runtime(session, None)._recover_worktree(
-                spec, generation=2
-            )
-        )
+        asyncio.run(_Runtime(session, None)._recover_worktree(spec, generation=2))
     assert "MM tracked.py" in _git(worktree, "status", "--porcelain")
-    assert (worktree / "tracked.py").read_text().endswith(
-        f'credential = "{tracked_credential}"\n'
-    )
+    assert (worktree / "tracked.py").read_text().endswith(f'credential = "{tracked_credential}"\n')
     assert (worktree / "tracked.bin").read_bytes() == b"\0changed\xfe"
     assert (worktree / "untracked.txt").read_text().endswith(f"{untracked_credential}\n")
     assert (worktree / "untracked.bin").read_bytes() == b"\0untracked\xfd"
     assert (worktree / "zz-large.txt").read_bytes() == large_content
-    metadata = json.loads(
-        (session / "salvage" / "fp3-sanitize" / "2" / "salvage.json").read_text()
-    )
+    metadata = json.loads((session / "salvage" / "fp3-sanitize" / "2" / "salvage.json").read_text())
     assert metadata["complete_work_retained"] is False
     assert metadata["worktree_path"] == str(worktree)
 
@@ -693,9 +693,7 @@ def test_recovery_preserves_unignored_generation_fence(tmp_path, monkeypatch):
     assert read_generation(worktree) == 6
     assert injected_file.read_bytes() == injected_bytes
     assert "?? late-write.bin" in _git(worktree, "status", "--porcelain")
-    metadata = json.loads(
-        (session / "salvage" / "fp3-sanitize" / "5" / "salvage.json").read_text()
-    )
+    metadata = json.loads((session / "salvage" / "fp3-sanitize" / "5" / "salvage.json").read_text())
     assert metadata["complete_work_retained"] is False
     assert metadata["worktree_path"] == str(worktree)
     deferred = [event for event in events if event.get("kind") == "worktree_cleanup_deferred"]
@@ -789,9 +787,7 @@ def test_forced_cleanup_recovers_pending_stash_before_fence_advance(tmp_path):
     assert read_generation(worktree) == 6
     assert worktree.is_dir()
     assert "MM tracked.py" in _git(worktree, "status", "--porcelain")
-    assert _git(worktree, "show", ":tracked.py") == (
-        'staged_work_marker = "keep-staged-content"'
-    )
+    assert _git(worktree, "show", ":tracked.py") == ('staged_work_marker = "keep-staged-content"')
     assert (worktree / "tracked.py").read_text() == (
         'staged_work_marker = "keep-staged-content"\n'
         'unstaged_work_marker = "keep-unstaged-content"\n'
@@ -817,9 +813,7 @@ def test_forced_cleanup_recovers_pending_stash_before_fence_advance(tmp_path):
     ]
     assert deferred
     assert deferred[-1]["payload"]["path"] == str(worktree)
-    assert deferred[-1]["payload"]["salvage_ref"] == (
-        "salvage/fp3-sanitize/5/workspace.diff"
-    )
+    assert deferred[-1]["payload"]["salvage_ref"] == ("salvage/fp3-sanitize/5/workspace.diff")
 
 
 def test_dirty_ignored_restart_does_not_overwrite_pending_stash_marker(tmp_path):
@@ -862,9 +856,7 @@ def test_dirty_ignored_restart_does_not_overwrite_pending_stash_marker(tmp_path)
         assert (worktree / "zz-large.txt").read_bytes() == large_content
         assert ignored.read_bytes() == ignored_bytes
 
-        sidecar = (
-            session / "salvage" / "fp3-sanitize" / str(generation) / "salvage.json"
-        )
+        sidecar = session / "salvage" / "fp3-sanitize" / str(generation) / "salvage.json"
         metadata = json.loads(sidecar.read_text())
         assert metadata["complete_work_retained"] is False
         assert metadata["worktree_path"] == str(worktree)
@@ -902,8 +894,7 @@ def test_ensure_preserves_unregistered_clean_task_worktree(tmp_path, monkeypatch
             hidden = str(worktree.resolve())
             records = result.split("\0")
             result = "\0".join(
-                record for record in records
-                if record != f"worktree {hidden}" and record != hidden
+                record for record in records if record != f"worktree {hidden}" and record != hidden
             )
         return result
 

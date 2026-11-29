@@ -44,15 +44,11 @@ def _host() -> tuple[SimpleNamespace, list[tuple[str, dict[str, Any]]]]:
     async def emit(kind: str, **fields: Any) -> None:
         events.append((kind, fields))
 
-    host = SimpleNamespace(
-        git=git, git_stdout=git_stdout, emit=emit, primary_worktree_states={}
-    )
+    host = SimpleNamespace(git=git, git_stdout=git_stdout, emit=emit, primary_worktree_states={})
     return host, events
 
 
-def _make_repo(
-    repo: Path, gitignore: str = "__pycache__/\n.pytest_cache/\nbuild/\n*.log\n"
-) -> str:
+def _make_repo(repo: Path, gitignore: str = "__pycache__/\n.pytest_cache/\nbuild/\n*.log\n") -> str:
     repo.mkdir()
     _git(repo, "init", "-q", "-b", "main")
     _git(repo, "config", "user.email", "test@example.invalid")
@@ -290,9 +286,7 @@ def test_ignored_file_inside_tracked_directory_becoming_file_blocks_resync(
     _git(repo, "commit", "-q", "-m", "pkg dir")
     (repo / "pkg" / "debug.log").write_text("keep\n", encoding="utf-8")
 
-    _old, _new, state, _events = _publish_and_resync(
-        repo, {"pkg": "file\n"}, ("pkg/inner.py",)
-    )
+    _old, _new, state, _events = _publish_and_resync(repo, {"pkg": "file\n"}, ("pkg/inner.py",))
 
     assert state["reason"] == "ignored_path_collision"
     assert (repo / "pkg" / "debug.log").read_text(encoding="utf-8") == "keep\n"
@@ -313,9 +307,7 @@ def test_ignored_symlink_dir_inside_tracked_directory_becoming_file_blocks_resyn
     _git(repo, "commit", "-q", "-m", "pkg dir")
     (repo / "pkg" / "ignlink").symlink_to(ext)
 
-    _old, _new, state, _events = _publish_and_resync(
-        repo, {"pkg": "file\n"}, ("pkg/inner.py",)
-    )
+    _old, _new, state, _events = _publish_and_resync(repo, {"pkg": "file\n"}, ("pkg/inner.py",))
 
     assert state["reason"] == "ignored_path_collision"
     assert (repo / "pkg" / "ignlink").is_symlink()

@@ -264,9 +264,10 @@ def _full_sections(state: BranchState) -> dict[str, list[str]]:
         "AUTHORITY": _authority_rows(state, compact=False),
         "ACCEPTED": [
             *_scalars(*_accepted_pairs(state)),
-            *(_collection("verification", state.knowledge.verifications) or _scalars(
-                ("verification", "unknown")
-            )),
+            *(
+                _collection("verification", state.knowledge.verifications)
+                or _scalars(("verification", "unknown"))
+            ),
         ],
         "DELTA": _scalars(
             ("last_meaningful_delta", state.control.last_meaningful_delta),
@@ -344,9 +345,7 @@ def _fit_frame(
     return "\n".join(frame) + "\n"
 
 
-def render_situation_frame(
-    state: BranchState, limits: SituationFrameLimits | None = None
-) -> str:
+def render_situation_frame(state: BranchState, limits: SituationFrameLimits | None = None) -> str:
     """Render one deterministic, bounded SituationFrame with every section header."""
 
     def header(payload: list[str]) -> str:

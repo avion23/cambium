@@ -82,9 +82,11 @@ def _task_state(store: Path, task_id: str) -> BranchState | None:
     for event in _iter_store_events(store):
         payload = dict(event.get("payload") or {})
         admission = event.get("kind") == "child_admitted"
-        if admission and isinstance(event.get("payload"), Mapping) and payload.get(
-            "child_task_id"
-        ) == task_id:
+        if (
+            admission
+            and isinstance(event.get("payload"), Mapping)
+            and payload.get("child_task_id") == task_id
+        ):
             found = True
             state = _project_child_admission(state, event, task_id)
             continue

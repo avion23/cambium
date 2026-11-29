@@ -368,9 +368,7 @@ def context_state_message(
 ) -> dict[str, str]:
     """Render one deterministic loop-status line as user-role tail data."""
     if max_tokens > 0:
-        budget_remaining_pct = max(
-            0, 100 - min(100, budget_new_tokens * 100 // max_tokens)
-        )
+        budget_remaining_pct = max(0, 100 - min(100, budget_new_tokens * 100 // max_tokens))
         budget_status = f"{budget_remaining_pct}%"
     else:
         budget_status = "unlimited"
@@ -652,9 +650,7 @@ def worker_situation_state(
     )
     resources = replace(
         state.resources,
-        remaining_turns=(
-            max(0, config.max_turns - turn + 1) if config.max_turns > 0 else None
-        ),
+        remaining_turns=(max(0, config.max_turns - turn + 1) if config.max_turns > 0 else None),
         remaining_wall_s=max(0.0, wall_deadline - time.monotonic()),
         provider=last_provider or state.resources.provider,
         model=model,
@@ -1010,9 +1006,7 @@ async def emit_context_checkpoint(
     )
 
 
-def _checkpoint_event_fields(
-    config: AgentConfig, checkpoint: ContextCheckpoint
-) -> dict[str, Any]:
+def _checkpoint_event_fields(config: AgentConfig, checkpoint: ContextCheckpoint) -> dict[str, Any]:
     return {
         "task_id": config.task_id,
         "generation": config.generation,

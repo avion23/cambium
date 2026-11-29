@@ -653,8 +653,11 @@ class _AgentLoopRunner:
 
     def _arm_finalization(self, turn: int, *, turn_limit: bool = True) -> None:
         arm_finalization(
-            turn, state=self.state, config=self.config,
-            soft_cap=self.soft_cap, turn_limit=turn_limit,
+            turn,
+            state=self.state,
+            config=self.config,
+            soft_cap=self.soft_cap,
+            turn_limit=turn_limit,
         )
 
     async def _bound_context(self, turn: int, *, force: bool = False) -> tuple[bool, Any]:
@@ -819,9 +822,7 @@ class _AgentLoopRunner:
                             f"redacted checkpoint cache lineage unavailable: {exc}"
                         ) from exc
             else:
-                bind_router_checkpoint_lineage(
-                    self.router, resume_checkpoint, self.config.task_id
-                )
+                bind_router_checkpoint_lineage(self.router, resume_checkpoint, self.config.task_id)
         except ContextForkError as exc:
             return self._result("failed", f"context_resume_failed: {exc}", 0)
 
@@ -903,9 +904,7 @@ class _AgentLoopRunner:
         if not (self.config.max_turns > 0 and self.first_turn > self.config.max_turns):
             return None
         checkpoint_budget_window = (
-            self.turn_checkpoint.get("budget_window")
-            if self.turn_checkpoint is not None
-            else None
+            self.turn_checkpoint.get("budget_window") if self.turn_checkpoint is not None else None
         )
         window = self.config.budget_window
         matching_window = (
@@ -1040,7 +1039,8 @@ class _AgentLoopRunner:
             return self._result("failed", f"context_resume_failed: {exc}", 0)
         if resume is not None:
             restore = (
-                self._restore_from_turn_checkpoint if resume_kind == "turn"
+                self._restore_from_turn_checkpoint
+                if resume_kind == "turn"
                 else self._restore_from_epoch_checkpoint
             )
             early = restore(resume, standalone_resume)
@@ -1124,7 +1124,9 @@ class _AgentLoopRunner:
             )
         if time.monotonic() >= self.admission_deadline:
             return await self._pause_or_fail_budget(
-                "wall_clock", turn - 1, completed_turn=self.last_turn_checkpoint or turn - 1,
+                "wall_clock",
+                turn - 1,
+                completed_turn=self.last_turn_checkpoint or turn - 1,
                 fallback_message=phase_failure(
                     "wall admission deadline exceeded", final_synthesis=self.final_synthesis_call
                 ),
@@ -1325,7 +1327,9 @@ class _AgentLoopRunner:
             )
         if time.monotonic() >= self.admission_deadline:
             return await self._pause_or_fail_budget(
-                "wall_clock", turn - 1, completed_turn=self.last_turn_checkpoint or turn - 1,
+                "wall_clock",
+                turn - 1,
+                completed_turn=self.last_turn_checkpoint or turn - 1,
                 fallback_message=phase_failure(
                     "wall admission deadline exceeded without a resumable checkpoint",
                     final_synthesis=self.final_synthesis_call,
@@ -1658,9 +1662,7 @@ class _AgentLoopRunner:
             terminal_messages = copy.deepcopy(list(self.state.base_messages))
             terminal_suffix = copy.deepcopy(self.state.context_continuation)
         else:
-            terminal_messages = strip_finalization_directive(
-                copy.deepcopy(sent_prompt["messages"])
-            )
+            terminal_messages = strip_finalization_directive(copy.deepcopy(sent_prompt["messages"]))
             terminal_suffix = [
                 *copy.deepcopy(post_call_messages),
                 copy.deepcopy(action_message),
@@ -2074,9 +2076,7 @@ class _AgentLoopRunner:
             self.state.base_messages is not None
             and self.config.checkpoint_root is not None
             and any(
-                name == "delegate"
-                and value.ok
-                and args["spec"]["context_mode"] == "semantic"
+                name == "delegate" and value.ok and args["spec"]["context_mode"] == "semantic"
                 for name, args, value in batch_results
             )
         )
@@ -2143,8 +2143,7 @@ class _AgentLoopRunner:
         post_call_messages: list[dict[str, Any]],
     ) -> dict[str, Any] | None:
         denials = [
-            permission_denied(call["name"], call["arguments"], self.config)
-            for call in tool_calls
+            permission_denied(call["name"], call["arguments"], self.config) for call in tool_calls
         ]
         if any(denial is not None for denial in denials):
             return await self._handle_denied_tool_batch(
@@ -2159,8 +2158,7 @@ class _AgentLoopRunner:
             batch_deadline_exceeded,
         ) = await self._dispatch_tool_batch(turn, tool_calls)
         batch_deadline_exceeded = batch_deadline_exceeded or any(
-            "hard wall deadline" in (tool_result.error or "")
-            for _, _, tool_result in batch_results
+            "hard wall deadline" in (tool_result.error or "") for _, _, tool_result in batch_results
         )
         self._record_batch_observations(
             turn,
@@ -2177,8 +2175,11 @@ class _AgentLoopRunner:
             repeat_directive = (
                 REPEATED_EVIDENCE_FINALIZATION_DIRECTIVE
                 if finalization_due(
-                    turn, self.state.finalized, self.state.budget_new_tokens,
-                    self.soft_cap, self.config,
+                    turn,
+                    self.state.finalized,
+                    self.state.budget_new_tokens,
+                    self.soft_cap,
+                    self.config,
                 )
                 else REPEATED_EVIDENCE_DIRECTIVE
             )
@@ -2556,11 +2557,12 @@ async def _do_provider_work(
         lifecycle_ack_waiters=lifecycle_ack_waiters,
     )
     loop_status = loop_outcome["status"]
-    if (
-        loop_status == "suspended"
-        and loop_outcome.get("suspension_reason")
-        in {"compaction", "turn_limit", "token_budget", "wall_clock"}
-    ):
+    if loop_status == "suspended" and loop_outcome.get("suspension_reason") in {
+        "compaction",
+        "turn_limit",
+        "token_budget",
+        "wall_clock",
+    }:
         # Do not stage/commit a partially completed task. Its checkpoint binds
         # the intact workspace; only explicit continuation may run it again.
         outcome = _loop_failure_outcome(loop_outcome)
@@ -2570,6 +2572,7 @@ async def _do_provider_work(
         return outcome
     if loop_status not in {"succeeded", TaskStatus.SUSPENDED.value}:
         return _loop_failure_outcome(loop_outcome)
+
     def write_final_checkpoint(sha: str) -> Path | None:
         return write_checkpoint_file(
             config,

@@ -58,6 +58,7 @@ TERMINAL_LIFECYCLES = frozenset(
     }
 )
 
+
 @dataclass(frozen=True, slots=True)
 class Identity:
     """Stable runtime identity and lifecycle for one branch."""

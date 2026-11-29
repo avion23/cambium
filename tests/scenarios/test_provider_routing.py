@@ -252,9 +252,12 @@ def test_provider_exclusion_reason_admission_invariant() -> None:
     active_debt = ProviderDebt(disable_reason="auth_error:bad_key", disable_at=1_000.0)
     assert provider_exclusion_reason(provider, {"p1": active_debt}) is None
     # Mapping-shaped debt records are honoured the same as ProviderDebt instances.
-    assert provider_exclusion_reason(
-        provider, {"p1": {"disable_reason": "config_error:x", "disable_at": time.time()}}
-    ) == "active config_error quarantine"
+    assert (
+        provider_exclusion_reason(
+            provider, {"p1": {"disable_reason": "config_error:x", "disable_at": time.time()}}
+        )
+        == "active config_error quarantine"
+    )
     recent = time.time()
     active = ProviderDebt(disable_reason="auth_error:bad_key", disable_at=recent)
     assert provider_exclusion_reason(provider, {"p1": active}) == "active auth_error quarantine"

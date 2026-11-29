@@ -318,8 +318,7 @@ def _resolve_chunk_limits(total_limit: int | None, max_chunks: int | None) -> tu
     if type(resolved_total) is not int or resolved_total <= 0:
         raise ValueError("response total limit must be a positive integer")
     resolved_chunks = (
-        (resolved_total + _RESPONSE_CHUNK_WORST_CASE_BYTES - 1)
-        // _RESPONSE_CHUNK_WORST_CASE_BYTES
+        (resolved_total + _RESPONSE_CHUNK_WORST_CASE_BYTES - 1) // _RESPONSE_CHUNK_WORST_CASE_BYTES
         if max_chunks is None
         else max_chunks
     )
@@ -917,9 +916,7 @@ def _render_fitted_content(
         return task_message(
             bound(content[len("<cambium-task>\nTask: ") : -len("\n</cambium-task>")])
         )["content"]
-    if content.startswith(
-        ("Child task result:\n", "Child task: ", "<cambium-parent-context>\n")
-    ):
+    if content.startswith(("Child task result:\n", "Child task: ", "<cambium-parent-context>\n")):
         return map_envelope_prose(content, bound)
     if content.startswith("<cambium-"):
         raise ContextForkError("projected structured message exceeds its rendered byte cap")
@@ -1073,6 +1070,7 @@ def _message_fingerprints(
         "message_count": len(provider_messages),
     }
 
+
 def _apply_checkpoint_redaction(
     checkpoint: ContextCheckpoint,
     placeholder_ref: str,
@@ -1093,6 +1091,7 @@ def _apply_checkpoint_redaction(
         redacted_key["provider_boundary"]
     )
     return payload, CacheKeyDescriptor(**redacted_key)
+
 
 def _publish_epoch_checkpoint(path: Path, content: str) -> None:
     try:
@@ -1144,9 +1143,7 @@ def write_epoch_checkpoint(
     if not validated_provider or validated_provider[0]["role"] != "system":
         raise ContextForkError("checkpoint provider_messages must start with system")
     resolved_usage = {} if cumulative_usage is None else cumulative_usage
-    resolved_deadline = (
-        time.time() + config.max_wall_s if wall_deadline is None else wall_deadline
-    )
+    resolved_deadline = time.time() + config.max_wall_s if wall_deadline is None else wall_deadline
     _validate_epoch_write_scalars(
         turn,
         epoch,
@@ -1382,20 +1379,22 @@ def validate_epoch_checkpoint_data(
     usage, created_at, wall_deadline = _validate_epoch_runtime_state(joined)
     # The header enforces the exact dataclass key set; normalize only fields
     # whose validated representation differs from the persisted JSON.
-    return ContextCheckpoint(**{
-        **joined,
-        "schema": CHECKPOINT_EPOCH_SCHEMA,
-        "generation": generation,
-        "epoch": epoch,
-        "turn": turn,
-        "created_at": created_at,
-        "cache_key": cache_key_descriptor,
-        "provider_messages": provider_messages,
-        "continuation_suffix": continuation_suffix,
-        "admitted_child_task_ids": admitted_child_task_ids,
-        "cumulative_usage": usage,
-        "wall_deadline": wall_deadline,
-    })
+    return ContextCheckpoint(
+        **{
+            **joined,
+            "schema": CHECKPOINT_EPOCH_SCHEMA,
+            "generation": generation,
+            "epoch": epoch,
+            "turn": turn,
+            "created_at": created_at,
+            "cache_key": cache_key_descriptor,
+            "provider_messages": provider_messages,
+            "continuation_suffix": continuation_suffix,
+            "admitted_child_task_ids": admitted_child_task_ids,
+            "cumulative_usage": usage,
+            "wall_deadline": wall_deadline,
+        }
+    )
 
 
 def _read_checkpoint_json(root: Path, checkpoint_ref: str) -> Any:

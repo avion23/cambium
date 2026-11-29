@@ -372,10 +372,9 @@ def should_promote(
         for score in (*base_val_scores, *cand_val_scores, *base_test_scores, *cand_test_scores)
     ):
         return False
-    return (
-        mean(cand_val_scores) - mean(base_val_scores) >= min_score_gain
-        and mean(cand_test_scores) >= mean(base_test_scores)
-    )
+    return mean(cand_val_scores) - mean(base_val_scores) >= min_score_gain and mean(
+        cand_test_scores
+    ) >= mean(base_test_scores)
 
 
 def run(args: Any) -> int:

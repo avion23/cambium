@@ -307,7 +307,10 @@ async def monitor_session_async(
             elif once or events or not rendered:
                 size = os.terminal_size((120, 40)) if once else shutil.get_terminal_size((120, 40))
                 lines = render_dashboard(
-                    snapshot, session_dir=session, width=size.columns, height=size.lines,
+                    snapshot,
+                    session_dir=session,
+                    width=size.columns,
+                    height=size.lines,
                     cache_stats=cache_stats,
                 )
                 out.write("\n".join(lines) + "\n")

@@ -130,7 +130,6 @@ class ChildProposalError(ValueError):
     """A declared child proposal set failed schema validation."""
 
 
-
 _FORK_DESCRIPTOR_KEYS = frozenset(
     {
         "checkpoint_ref",
@@ -417,8 +416,12 @@ def validate_resume(value: Any) -> dict[str, Any] | None:
             "resume 'rejection_feedback' must be None or a non-empty string "
             f"of at most {MAX_REJECTION_FEEDBACK_CHARS} characters"
         )
-    return {**value, "child_ids": child_ids, "child_usage": child_usage,
-            "child_results": validated_results}
+    return {
+        **value,
+        "child_ids": child_ids,
+        "child_usage": child_usage,
+        "child_results": validated_results,
+    }
 
 
 def validate_finite_json(value: Any, location: str, *, depth: int = 0) -> None:
@@ -725,8 +728,7 @@ def _codex_credential_source(providers: list[Any]) -> CredentialSource | None:
     # mapping exists: fail closed rather than silently share a credential.
     if len(codex_providers) > 1:
         raise ValueError(
-            "multiple codex_chatgpt providers require per-provider "
-            "credential sources (unsupported)"
+            "multiple codex_chatgpt providers require per-provider credential sources (unsupported)"
         )
     codex = codex_providers[0]
     suffix = oauth_env_suffix(codex.name)
@@ -870,9 +872,7 @@ def provider_router(
     )
 
 
-def _positive_int(
-    value: Any, name: str, default: int, *, allow_zero: bool = False
-) -> int:
+def _positive_int(value: Any, name: str, default: int, *, allow_zero: bool = False) -> int:
     if value is None:
         return default
     minimum = 0 if allow_zero else 1
@@ -1072,7 +1072,9 @@ class AgentConfig:
             raise ValueError("init debt must be a mapping")
         session_id = os.environ.get("CAMBIUM_SESSION_ID")
         return cls._from_payload(
-            init, "init", budget_values,
+            init,
+            "init",
+            budget_values,
             task=task if isinstance(task, str) else "",
             worktree=Path(worktree) if isinstance(worktree, str) else None,
             base_commit=base_commit if isinstance(base_commit, str) else None,
@@ -1091,7 +1093,8 @@ class AgentConfig:
             ),
             budget_window=(
                 budget_window_descriptor(init["budget_window"], "init")
-                if "budget_window" in init else None
+                if "budget_window" in init
+                else None
             ),
         )
 
@@ -1127,7 +1130,8 @@ class AgentConfig:
         if type(authorized_explicit) is not bool:
             raise ValueError(f"{source} authorized_providers_explicit must be a boolean")
         max_transcript_chars = _positive_int(
-            values.get("max_transcript_chars"), f"{source} max_transcript_chars",
+            values.get("max_transcript_chars"),
+            f"{source} max_transcript_chars",
             MAX_TRANSCRIPT_CHARS,
         )
         budget_source = "init budget." if source == "init" else "run_task "
@@ -1149,8 +1153,10 @@ class AgentConfig:
                 values.get("max_turns"), f"{source} max_turns", DEFAULT_MAX_TURNS, allow_zero=True
             ),
             max_tokens=_positive_int(
-                values.get("max_tokens"), f"{source} max_tokens",
-                DEFAULT_MAX_TOKENS, allow_zero=True
+                values.get("max_tokens"),
+                f"{source} max_tokens",
+                DEFAULT_MAX_TOKENS,
+                allow_zero=True,
             ),
             shell_permission=shell_permission,
             network_permission=network_permission,
@@ -1201,7 +1207,8 @@ def merge_task_config(
     )
     run_wall_deadlines = _wall_deadline_pair(run, "run_task")
     wall_admission_deadline, wall_hard_deadline = (
-        init_wall_deadlines or run_wall_deadlines
+        init_wall_deadlines
+        or run_wall_deadlines
         or (config.wall_admission_deadline, config.wall_hard_deadline)
     )
     overrides: dict[str, Any] = {}
@@ -1244,18 +1251,17 @@ def merge_task_config(
         wall_admission_deadline=wall_admission_deadline,
         wall_hard_deadline=wall_hard_deadline,
         requirements=(
-            config.requirements if config.requirements is not None
+            config.requirements
+            if config.requirements is not None
             else task_requirements(run, fanout_config)
         ),
-        parent_envelope=config.parent_envelope or validate_parent_envelope(
-            run.get("parent_envelope")
-        ),
+        parent_envelope=config.parent_envelope
+        or validate_parent_envelope(run.get("parent_envelope")),
         rolling_compact_threshold_high=_rolling_compact_threshold(
             threshold_values, config.max_transcript_chars, "run_task"
         ),
-        summary_trunk_ref=config.summary_trunk_ref or validate_summary_trunk_ref(
-            run.get("summary_trunk_ref")
-        ),
+        summary_trunk_ref=config.summary_trunk_ref
+        or validate_summary_trunk_ref(run.get("summary_trunk_ref")),
         resume=config.resume or validate_resume(run.get("resume")),
         **overrides,
     )
@@ -1264,7 +1270,9 @@ def merge_task_config(
 def config_from_run(run: dict[str, Any]) -> AgentConfig:
     """Fallback config when do_work is invoked directly (no init message)."""
     return AgentConfig._from_payload(
-        run, "run_task", run,
+        run,
+        "run_task",
+        run,
         task=str(run.get("task", "")),
         worktree=(
             Path(run["worktree_path"]) if isinstance(run.get("worktree_path"), str) else None

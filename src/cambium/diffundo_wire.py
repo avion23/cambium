@@ -53,8 +53,8 @@ from .prompts import adapt_system_prompt_for_native_tools
 from .provider_config import AuthMode, Protocol, is_loopback_host
 from .schemas import NATIVE_CONTROL_TOOL_SCHEMAS, TOOL_SCHEMAS
 
-STREAM_ACTIVITY_TOUCH: contextvars.ContextVar[Callable[[], None] | None] = (
-    contextvars.ContextVar("_cambium_stream_activity_touch", default=None)
+STREAM_ACTIVITY_TOUCH: contextvars.ContextVar[Callable[[], None] | None] = contextvars.ContextVar(
+    "_cambium_stream_activity_touch", default=None
 )
 
 
@@ -192,7 +192,8 @@ def read_provider_sse(
             "data after terminal [DONE] event" if scan.saw_post_done_data else "invalid event data"
         )
         raise ProviderError(
-            provider, ProviderOutcome.ERROR,
+            provider,
+            ProviderOutcome.ERROR,
             f"malformed response: chat SSE stream contains {detail}",
         )
     return bytes(body), tuple(scan.events)
@@ -281,8 +282,14 @@ class RawResponse:
             if not isinstance(model, str):
                 raise TypeError("model must be a string")
             return self._result(
-                provider, prompt, model, content, usage, tool_calls,
-                retry_after_s, account_quota_owner,
+                provider,
+                prompt,
+                model,
+                content,
+                usage,
+                tool_calls,
+                retry_after_s,
+                account_quota_owner,
             )
         except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
             raise ProviderError(
@@ -290,7 +297,6 @@ class RawResponse:
                 ProviderOutcome.ERROR,
                 "malformed response: invalid response fields",
             ) from exc
-
 
     def _result(
         self,
@@ -380,8 +386,14 @@ class CodexRawResponse(RawResponse):
             if isinstance(response, dict) and isinstance(response.get("model"), str):
                 model = response["model"]
             return self._result(
-                provider, prompt, model, self.text, usage, calls or None,
-                retry_after_s, account_quota_owner,
+                provider,
+                prompt,
+                model,
+                self.text,
+                usage,
+                calls or None,
+                retry_after_s,
+                account_quota_owner,
                 assistant_phase=phase if phase in {"commentary", "final_answer"} else None,
                 assistant_messages=messages,
             )
@@ -548,7 +560,8 @@ def _unwrap_canonical_finish_content(message: Mapping[str, Any]) -> str | None:
 
 
 def _replay_messages(
-    messages: list[Any], replay_native_tools: bool,
+    messages: list[Any],
+    replay_native_tools: bool,
 ) -> Iterator[tuple[Any, list[tuple[str, str, str, str]]]]:
     """Consume only complete call/observation pairs, preserving canonical call IDs."""
     index = 0
@@ -558,16 +571,20 @@ def _replay_messages(
             calls = _parse_canonical_tool_call_message(message)
             observations = _paired_tool_observations(messages, index + 1, calls) if calls else None
             if calls and observations is not None:
-                yield message, [
-                    (
-                        f"call_{index}_{call_idx}", call["name"],
-                        json.dumps(call["arguments"], separators=(",", ":"), sort_keys=True),
-                        observation,
-                    )
-                    for call_idx, (call, observation) in enumerate(
-                        zip(calls, observations, strict=True)
-                    )
-                ]
+                yield (
+                    message,
+                    [
+                        (
+                            f"call_{index}_{call_idx}",
+                            call["name"],
+                            json.dumps(call["arguments"], separators=(",", ":"), sort_keys=True),
+                            observation,
+                        )
+                        for call_idx, (call, observation) in enumerate(
+                            zip(calls, observations, strict=True)
+                        )
+                    ],
+                )
                 index += 1 + len(calls)
                 continue
             finish_text = _unwrap_canonical_finish_content(message)
@@ -581,13 +598,20 @@ def chat_wire_messages(messages: list[Any], *, replay_native_tools: bool) -> lis
     result: list[Any] = []
     for message, calls in _replay_messages(messages, replay_native_tools):
         if calls:
-            result.append({
-                "role": "assistant", "content": "", "tool_calls": [
-                    {"id": call_id, "type": "function",
-                     "function": {"name": name, "arguments": arguments}}
-                    for call_id, name, arguments, _ in calls
-                ],
-            })
+            result.append(
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": name, "arguments": arguments},
+                        }
+                        for call_id, name, arguments, _ in calls
+                    ],
+                }
+            )
             result.extend(
                 {"role": "tool", "tool_call_id": call_id, "content": observation}
                 for call_id, _, _, observation in calls
@@ -723,9 +747,7 @@ def chat_wire_tools(tools: list[Any]) -> list[dict[str, Any]]:
                 "function": {
                     "name": tool["name"],
                     "description": tool.get("description", ""),
-                    "parameters": tool.get(
-                        "parameters", {"type": "object", "properties": {}}
-                    ),
+                    "parameters": tool.get("parameters", {"type": "object", "properties": {}}),
                 },
             }
         )
@@ -1396,9 +1418,7 @@ def _classified_http_failure(
         status,
         redacted_body,
         cause=http_cause,
-        retry_after_s=(
-            parse_retry_after(exc.headers) if status in (403, 429, 503, 529) else None
-        ),
+        retry_after_s=(parse_retry_after(exc.headers) if status in (403, 429, 503, 529) else None),
         account_quota_owner=account_quota_owner(error_body, secret),
     )
     return http_error, http_cause

@@ -521,9 +521,7 @@ def _apply_interactive_wall_budget(
     )
 
 
-def _stored_provider_environment(
-    provider: ProviderConfig, store: AuthStore
-) -> dict[str, str]:
+def _stored_provider_environment(provider: ProviderConfig, store: AuthStore) -> dict[str, str]:
     """Return a selected provider's credential without changing os.environ."""
     if provider.api_key:
         return {provider.api_key_env: provider.api_key} if provider.api_key_env else {}
@@ -712,9 +710,7 @@ def _resolve_pool_provider(
         # resolution so the ledger balances the pick; the worker requires
         # a concrete (tier, model) which admission always writes before
         # spawn.
-        fanout_config=_with_fanout_reasoning_effort(
-            config.fanout_config, config.reasoning_effort
-        ),
+        fanout_config=_with_fanout_reasoning_effort(config.fanout_config, config.reasoning_effort),
         provider_env_keys=provider_env_keys,
         model_candidates=tuple(sorted({candidate.model for candidate in authorized})),
     )
@@ -757,9 +753,7 @@ def _select_pinned_provider(
     from .routing import provider_exclusion_reason
 
     if config.provider is None and config.model is not None:
-        model_matches = [
-            candidate for candidate in providers if candidate.model == config.model
-        ]
+        model_matches = [candidate for candidate in providers if candidate.model == config.model]
         exclusions = [
             f"{candidate.name} ({reason})"
             for candidate in model_matches
@@ -1136,7 +1130,7 @@ async def run_oneshot(config: OneShotConfig, on_event: EventSink | None = None) 
         plan,
         provider_environment,
         reject_reused_session=resolved.session_mode is SessionMode.NEW,
-        on_event=on_event
+        on_event=on_event,
     )
     if result.exit_code == 0 and oneshot_branch is not None:
         try:

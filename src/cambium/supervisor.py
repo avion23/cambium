@@ -845,9 +845,7 @@ class _Runtime:
         task_id = spec.get("task_id")
         if not isinstance(task_id, str) or not task_id:
             return None
-        directory = (
-            self._session_dir.resolve() / ".cambium" / "checkpoints" / safe_task_id(task_id)
-        )
+        directory = self._session_dir.resolve() / ".cambium" / "checkpoints" / safe_task_id(task_id)
         try:
             candidates = sorted(
                 (path for path in directory.iterdir() if path.is_file() and not path.is_symlink()),
@@ -884,9 +882,7 @@ class _Runtime:
         return None
 
     @staticmethod
-    def _checkpoint_is_exhausted_window(
-        checkpoint: Mapping[str, Any], window: Any = None
-    ) -> bool:
+    def _checkpoint_is_exhausted_window(checkpoint: Mapping[str, Any], window: Any = None) -> bool:
         turn = checkpoint.get("turn")
         budget_window = checkpoint.get("budget_window")
         if (
@@ -895,8 +891,7 @@ class _Runtime:
             or type(budget_window.get("turn_limit")) is not int
             or budget_window["turn_limit"] <= 0
             or turn != budget_window["turn_limit"]
-            or checkpoint.get("suspension_reason")
-            not in (None, "compaction", "turn_limit")
+            or checkpoint.get("suspension_reason") not in (None, "compaction", "turn_limit")
         ):
             return False
         if window is None:
@@ -921,9 +916,7 @@ class _Runtime:
             checkpoint is not None
             and type(checkpoint[1].get("generation")) is int
             and checkpoint[1]["generation"] < generation
-            and self._checkpoint_is_exhausted_window(
-                checkpoint[1], spec.get("_budget_window")
-            )
+            and self._checkpoint_is_exhausted_window(checkpoint[1], spec.get("_budget_window"))
         )
         if (
             checkpoint is None
@@ -931,10 +924,7 @@ class _Runtime:
             or checkpoint[0] != checkpoint_ref
             or checkpoint[1].get("task_id") != task_id
             or checkpoint[1].get("task") != spec.get("task")
-            or (
-                checkpoint[1].get("generation") != generation
-                and not stale_exhausted
-            )
+            or (checkpoint[1].get("generation") != generation and not stale_exhausted)
             or (
                 checkpoint[1].get("suspension_reason") != reason
                 and not (stale_exhausted and reason == "turn_limit")
@@ -956,9 +946,7 @@ class _Runtime:
                     network_permission=False,
                     heartbeat_interval_s=1.0,
                     max_wall_s=1.0,
-                    checkpoint_root=(
-                        self._session_dir.resolve() / ".cambium" / "checkpoints"
-                    ),
+                    checkpoint_root=(self._session_dir.resolve() / ".cambium" / "checkpoints"),
                 ),
                 checkpoint_ref,
             )
@@ -1233,9 +1221,7 @@ class _Runtime:
                 )
             except TimeoutError as exc:
                 reason = str(exc).strip().replace("\n", " ")[:512] or "wall admission timed out"
-                await self.emit(
-                    "timeout", task_id=task_id, phase="wall", detail=reason
-                )
+                await self.emit("timeout", task_id=task_id, phase="wall", detail=reason)
                 await self.emit("worker_failed", task_id=task_id, reason=reason)
                 self._results[task_id] = TaskResult(
                     task_id=task_id,
@@ -1537,9 +1523,7 @@ class _Runtime:
         spec.pop("_retain_worktree", None)
         return generation
 
-    async def _emit_task_assigned(
-        self, spec: dict[str, Any], repo: Path, worktree: Path
-    ) -> None:
+    async def _emit_task_assigned(self, spec: dict[str, Any], repo: Path, worktree: Path) -> None:
         assigned_payload: dict[str, Any] = {
             "task_id": spec["task_id"],
             "parent_task_id": spec.get("parent_task_id"),
@@ -1839,7 +1823,8 @@ class _Runtime:
         assigned_provider = spec.get("assigned_provider")
         leased_lane = (
             self._lanes.get(assigned_provider)
-            if spec.get("_lane_reserved") and isinstance(assigned_provider, str) else None
+            if spec.get("_lane_reserved") and isinstance(assigned_provider, str)
+            else None
         )
         release_lane(self._lanes, spec)
         self._lane_changed.set()
@@ -2347,9 +2332,7 @@ class _Runtime:
             )
             return False, generation, restarts
         restarts += 1
-        delay = random.uniform(
-            0.0, min(RESTART_MAX_DELAY_S, RESTART_BASE_DELAY_S * 2**restarts)
-        )
+        delay = random.uniform(0.0, min(RESTART_MAX_DELAY_S, RESTART_BASE_DELAY_S * 2**restarts))
         await self.emit(
             "restart_scheduled",
             task_id=task_id,
@@ -2638,9 +2621,7 @@ class _Runtime:
     ) -> None:
         await handle_tool_or_pong_message(self.emit, state, msg)
 
-    async def _handle_checkpoint_message(
-        self, state: GenerationState, msg: dict[str, Any]
-    ) -> None:
+    async def _handle_checkpoint_message(self, state: GenerationState, msg: dict[str, Any]) -> None:
         await handle_checkpoint_message(self.emit, state, msg)
 
     async def _handle_tool_lifecycle_message(

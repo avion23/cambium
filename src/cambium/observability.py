@@ -350,8 +350,16 @@ def _apply_assignment(agent: _Agent, kind: str, payload: Mapping[str, Any]) -> N
 
 
 def _event_detail(kind: str, payload: Mapping[str, Any]) -> str:
-    for key in ("message", "reason", "failure_reason", "status", "tool", "provider",
-                "model", "assigned_provider"):
+    for key in (
+        "message",
+        "reason",
+        "failure_reason",
+        "status",
+        "tool",
+        "provider",
+        "model",
+        "assigned_provider",
+    ):
         if value := _string(payload.get(key)):
             return value.replace("\n", " ")[:160]
     if kind == "usage_event":
@@ -867,7 +875,11 @@ class ObservabilityState:
                 _set_state(agent, "failed")
         else:
             cls._apply_agent_terminal_lifecycle(
-                agent, kind=kind, payload=payload, task_id=task_id, child_id=child_id,
+                agent,
+                kind=kind,
+                payload=payload,
+                task_id=task_id,
+                child_id=child_id,
                 generation=generation,
             )
 
@@ -1227,7 +1239,8 @@ class ObservabilityState:
         if context_agent is None or context_agent.checkpoint_ref is None:
             context_agent = next(
                 (
-                    agent for agent in reversed(self._agents.values())
+                    agent
+                    for agent in reversed(self._agents.values())
                     if agent.checkpoint_ref is not None
                 ),
                 context_agent,

@@ -206,9 +206,7 @@ def test_mixed_root_result_keeps_the_single_suspended_task_recovery(tmp_path: Pa
     salvage_ref = "salvage/paused-task/1/workspace.diff"
     resume_command = shlex.join(["cambium", "session", "resume", str(session.resolve())])
     runtime = _Runtime(session, None)
-    runtime._results["done-task"] = TaskResult(
-        task_id="done-task", status="succeeded", exit_code=0
-    )
+    runtime._results["done-task"] = TaskResult(task_id="done-task", status="succeeded", exit_code=0)
     runtime._results["paused-task"] = TaskResult(
         task_id="paused-task",
         status="suspended",

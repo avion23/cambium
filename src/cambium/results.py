@@ -31,16 +31,42 @@ from types import MappingProxyType
 from typing import Any
 
 CHILD_RESULT_KEYS: tuple[str, ...] = (
-    "parent_task_id", "unified_diff", "diff_truncated", "summary", "metric_score",
-    "metric_breakdown", "commits", "files_changed", "status",
+    "parent_task_id",
+    "unified_diff",
+    "diff_truncated",
+    "summary",
+    "metric_score",
+    "metric_breakdown",
+    "commits",
+    "files_changed",
+    "status",
 )
 
 ROOT_RESULT_KEYS: tuple[str, ...] = (
-    "status", "exit_code", "commits", "files_changed", "unified_diff", "diff_truncated",
-    "summary", "provider", "fell_back_from", "metric_score", "metric_breakdown",
-    "parent_task_id", "event_log_ref", "session_id", "started_at", "ended_at",
-    "failure_reason", "suspension_reason", "resumable", "checkpoint_ref", "salvage_ref",
-    "worktree_path", "progress", "resume_command",
+    "status",
+    "exit_code",
+    "commits",
+    "files_changed",
+    "unified_diff",
+    "diff_truncated",
+    "summary",
+    "provider",
+    "fell_back_from",
+    "metric_score",
+    "metric_breakdown",
+    "parent_task_id",
+    "event_log_ref",
+    "session_id",
+    "started_at",
+    "ended_at",
+    "failure_reason",
+    "suspension_reason",
+    "resumable",
+    "checkpoint_ref",
+    "salvage_ref",
+    "worktree_path",
+    "progress",
+    "resume_command",
 )
 
 _SUSPENSION_REASONS = frozenset({"compaction", "turn_limit", "token_budget", "wall_clock"})
@@ -49,38 +75,96 @@ _TURN_CHECKPOINT_NAME = re.compile(r"turn-[0-9]{3,}\.json\Z")
 _EPOCH_CHECKPOINT_NAME = re.compile(r"epoch-[0-9]{3,}-[0-9a-f]{16}-[0-9a-f]{16}\.json\Z")
 _MAX_PROGRESS_BYTES = 16 * 1024
 _MAX_UNIFIED_DIFF_BYTES = 1_000_000
-_RECOVERY_RESULT_KEYS = frozenset({
-    "suspension_reason", "resumable", "checkpoint_ref", "salvage_ref",
-    "worktree_path", "progress", "resume_command",
-})
+_RECOVERY_RESULT_KEYS = frozenset(
+    {
+        "suspension_reason",
+        "resumable",
+        "checkpoint_ref",
+        "salvage_ref",
+        "worktree_path",
+        "progress",
+        "resume_command",
+    }
+)
 
 EXIT_CODES: dict[str, int] = {
-    "done": 0, "failed": 1, "rejected": 2, "timeout": 3, "cancelled": 4, "suspended": 5,
+    "done": 0,
+    "failed": 1,
+    "rejected": 2,
+    "timeout": 3,
+    "cancelled": 4,
+    "suspended": 5,
 }
 
 _MISSING = object()
-_CANCEL_TOKENS = frozenset({
-    "cancel", "cancelled", "canceled", "cancellation", "aborted", "shutdown",
-})
+_CANCEL_TOKENS = frozenset(
+    {
+        "cancel",
+        "cancelled",
+        "canceled",
+        "cancellation",
+        "aborted",
+        "shutdown",
+    }
+)
 _TIMEOUT_TOKENS = frozenset({"timeout", "timed_out", "watchdog_timeout"})
 _TIMEOUT_REASON_MARKERS = (
-    "timeout", "timed_out", "watchdog_timeout", "ready_timeout", "ping_no_pong",
+    "timeout",
+    "timed_out",
+    "watchdog_timeout",
+    "ready_timeout",
+    "ping_no_pong",
 )
-_REJECT_TOKENS = frozenset({
-    "reject", "rejected", "evaluator_reject", "evaluator_rejected", "evaluator_rejection",
-    "review_reject", "review_rejected", "review_rejection",
-})
-_SUCCESS_SIGNAL_TOKENS = frozenset({
-    "done", "succeeded", "success", "complete", "completed", "ok", "passed",
-})
+_REJECT_TOKENS = frozenset(
+    {
+        "reject",
+        "rejected",
+        "evaluator_reject",
+        "evaluator_rejected",
+        "evaluator_rejection",
+        "review_reject",
+        "review_rejected",
+        "review_rejection",
+    }
+)
+_SUCCESS_SIGNAL_TOKENS = frozenset(
+    {
+        "done",
+        "succeeded",
+        "success",
+        "complete",
+        "completed",
+        "ok",
+        "passed",
+    }
+)
 _EVALUATOR_SUCCESS_SIGNAL_TOKENS = _SUCCESS_SIGNAL_TOKENS | {"approved"}
-_HARD_FAILURE_TOKENS = frozenset({
-    "crash", "crashed", "failed", "failure", "fatal", "fatal_error", "protocol",
-    "protocol_error", "protocol_failed", "restart_exhausted", "restart_exhaust",
-    "restarts_exhausted", "gate_failed", "merge_failed",
-})
+_HARD_FAILURE_TOKENS = frozenset(
+    {
+        "crash",
+        "crashed",
+        "failed",
+        "failure",
+        "fatal",
+        "fatal_error",
+        "protocol",
+        "protocol_error",
+        "protocol_failed",
+        "restart_exhausted",
+        "restart_exhaust",
+        "restarts_exhausted",
+        "gate_failed",
+        "merge_failed",
+    }
+)
 _FAILURE_MARKERS = (
-    "crash", "fatal", "protocol", "restart_exhaust", "max_restart", "gate_fail", "merge_fail",
+    "crash",
+    "fatal",
+    "protocol",
+    "restart_exhaust",
+    "max_restart",
+    "gate_fail",
+    "merge_fail",
 )
 
 
@@ -543,8 +627,10 @@ def _valid_checkpoint_ref(value: str) -> bool:
         len(parts) == 2
         and _CHECKPOINT_TASK_COMPONENT.fullmatch(parts[0]) is not None
         and parts[0] not in {".", ".."}
-        and (_TURN_CHECKPOINT_NAME.fullmatch(parts[1]) is not None
-             or _EPOCH_CHECKPOINT_NAME.fullmatch(parts[1]) is not None)
+        and (
+            _TURN_CHECKPOINT_NAME.fullmatch(parts[1]) is not None
+            or _EPOCH_CHECKPOINT_NAME.fullmatch(parts[1]) is not None
+        )
     )
 
 

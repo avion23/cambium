@@ -84,9 +84,10 @@ def render_quota_rows(windows: Iterable[QuotaWindowSnapshot], width: int = 44) -
         elif terminal_display_width(compact) <= width:
             rows.append(compact)
         else:
-            rows.extend(clip_terminal_text(row, width) for row in (
-                subject, *(f"   {field}" for field in fields)
-            ))
+            rows.extend(
+                clip_terminal_text(row, width)
+                for row in (subject, *(f"   {field}" for field in fields))
+            )
     return rows
 
 
@@ -269,9 +270,13 @@ def _append_status_detail_parts(
     if getattr(signal, "value", signal) == "likely":
         parts.append(status_paint("parallel=likely", "yellow", color))
     timings = getattr(snapshot, "phase_timings", None)
-    parts.extend(phase_duration_parts(
-        timings, ("llm", "sum", "startup", "child", "", "join"), precision=1,
-    ))
+    parts.extend(
+        phase_duration_parts(
+            timings,
+            ("llm", "sum", "startup", "child", "", "join"),
+            precision=1,
+        )
+    )
     agent_count = len(getattr(snapshot, "agents", ()))
     active_count = _usage_int(getattr(snapshot, "active_agents", 0))
     if agent_count:

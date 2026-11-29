@@ -757,9 +757,7 @@ def _parse_cache_capability(raw: Mapping[str, object], location: str) -> CacheCa
         raise _error(f"{location}.cache_capability", str(exc)) from exc
 
 
-def _resolve_provider_cache_capability(
-    raw: dict[str, object], location: str
-) -> CacheCapability:
+def _resolve_provider_cache_capability(raw: dict[str, object], location: str) -> CacheCapability:
     # Preserve legacy ``price_per_1m_cached_in`` as the effective cache-read
     # tariff when no explicit ``cache_read_price`` was supplied in the cache block.
     cache_capability = _parse_cache_capability(raw, location)
@@ -788,9 +786,7 @@ def _resolve_provider_cache_capability(
         raise _error(f"{location}.price_per_1m_cached_in", str(exc)) from exc
 
 
-def _validate_identity_and_transport(
-    raw: dict[str, object], location: str
-) -> dict[str, Any]:
+def _validate_identity_and_transport(raw: dict[str, object], location: str) -> dict[str, Any]:
     unknown = sorted(set(raw) - _PROVIDER_FIELDS)
     if unknown:
         raise _error(location, f"unknown field(s): {', '.join(map(repr, unknown))}")
@@ -890,9 +886,7 @@ def _paired_positive_int(
     return legacy, canonical
 
 
-def _validate_pricing(
-    raw: dict[str, object], legacy_price: float, location: str
-) -> dict[str, Any]:
+def _validate_pricing(raw: dict[str, object], legacy_price: float, location: str) -> dict[str, Any]:
     price_in = _require_number(
         raw.get("price_per_1m_in", legacy_price), f"{location}.price_per_1m_in", nonnegative=True
     )
@@ -942,9 +936,14 @@ def _validate_throughput_and_strings(
         if raw_tps is None
         else _require_number(raw_tps, f"{location}.tokens_per_s", nonnegative=True)
     )
-    if tokens_per_s is not None and "throughput_hint_tps" in raw and throughput_hint_tps not in (
-        0,
-        tokens_per_s,
+    if (
+        tokens_per_s is not None
+        and "throughput_hint_tps" in raw
+        and throughput_hint_tps
+        not in (
+            0,
+            tokens_per_s,
+        )
     ):
         raise _error(
             location, "throughput_hint_tps and tokens_per_s must agree when both are declared"

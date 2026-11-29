@@ -201,9 +201,14 @@ _INVALID_PROMPT_POLICY_MARKERS = frozenset(
     }
 )
 _STRUCTURED_POLICY_FLAG_CODES = frozenset({"content_policy_violation", "content_filter_violation"})
-_CODEX_CONFIG_CODES = frozenset({
-    "model_not_found", "unsupported_model", "invalid_parameter", "unsupported_parameter",
-})
+_CODEX_CONFIG_CODES = frozenset(
+    {
+        "model_not_found",
+        "unsupported_model",
+        "invalid_parameter",
+        "unsupported_parameter",
+    }
+)
 _STRUCTURED_CODEX_OUTCOMES = {
     **dict.fromkeys(_CODEX_CONFIG_CODES, ProviderOutcome.CONFIG_ERROR),
     "service_unavailable_error": ProviderOutcome.ERROR,
@@ -347,8 +352,7 @@ def sandbox_restriction_detected(
         if getattr(item, "errno", None) in (errno.EACCES, errno.EPERM):
             return True
         if any(
-            type(getattr(item, field_name, None)) is int
-            and getattr(item, field_name) in (126, 127)
+            type(getattr(item, field_name, None)) is int and getattr(item, field_name) in (126, 127)
             for field_name in ("returncode", "exit_code")
         ):
             return True
@@ -475,8 +479,7 @@ class AllProvidersFailed(DiffundoError):
             else ""
         )
         message = reason or (
-            f"all providers failed: tried {list(providers_tried)}; "
-            f"last error: {last_error!r}"
+            f"all providers failed: tried {list(providers_tried)}; last error: {last_error!r}"
         )
         super().__init__(message + exclusions)
         self.providers_tried = tuple(providers_tried)
@@ -794,9 +797,7 @@ _STANDARD_RESET_HEADERS: tuple[tuple[str, str | None], ...] = (
 )
 
 
-def _paired_reset_delay(
-    headers: Any, pairs: tuple[tuple[str, str | None], ...]
-) -> float | None:
+def _paired_reset_delay(headers: Any, pairs: tuple[tuple[str, str | None], ...]) -> float | None:
     """Longest reset among exhausted (reset, remaining) pairs, else among all."""
     exhausted: list[float] = []
     reported: list[float] = []
@@ -1100,9 +1101,10 @@ def _classify_http_403(
         f"HTTP 403{label}: {message[:_ERROR_DISPLAY_MAX_CHARS]}",
         cause,
         retry_after_s=(
-            retry_after_s if outcome in (
-                ProviderOutcome.ERROR, ProviderOutcome.RATE_LIMITED, ProviderOutcome.QUOTA
-            ) else None
+            retry_after_s
+            if outcome
+            in (ProviderOutcome.ERROR, ProviderOutcome.RATE_LIMITED, ProviderOutcome.QUOTA)
+            else None
         ),
         account_quota_owner=account_quota_owner if outcome is ProviderOutcome.QUOTA else None,
         http_status=403,
@@ -1215,37 +1217,56 @@ def classify_http(
     elif status in (413, 422):
         outcome, label = (
             (ProviderOutcome.CONTENT_FLAGGED, " prompt/content flag")
-            if content_flagged else (ProviderOutcome.REFUSAL, "")
+            if content_flagged
+            else (ProviderOutcome.REFUSAL, "")
         )
     elif status == 429:
         return _classify_http_429(
-            provider, message, cause=cause, retry_after_s=retry_after_s,
-            quota_owner=account_quota_owner, structured_http=structured_http,
+            provider,
+            message,
+            cause=cause,
+            retry_after_s=retry_after_s,
+            quota_owner=account_quota_owner,
+            structured_http=structured_http,
         )
     elif status == 403:
         return _classify_http_403(
-            provider, message, cause=cause, retry_after_s=retry_after_s,
-            account_quota_owner=account_quota_owner, structured_http=structured_http,
+            provider,
+            message,
+            cause=cause,
+            retry_after_s=retry_after_s,
+            account_quota_owner=account_quota_owner,
+            structured_http=structured_http,
             content_flagged=content_flagged,
         )
     elif status == 401:
         outcome, label = ProviderOutcome.AUTH_ERROR, ""
     elif status == 400:
         return _classify_http_400(
-            provider, message, cause=cause, retry_after_s=retry_after_s,
-            quota_owner=account_quota_owner, structured_http=structured_http,
-            content_flagged=content_flagged, transport_outcome=transport_outcome,
+            provider,
+            message,
+            cause=cause,
+            retry_after_s=retry_after_s,
+            quota_owner=account_quota_owner,
+            structured_http=structured_http,
+            content_flagged=content_flagged,
+            transport_outcome=transport_outcome,
         )
     elif content_flagged:
         outcome, label = ProviderOutcome.CONTENT_FLAGGED, " prompt/content flag"
     else:
         outcome, label = ProviderOutcome.ERROR, ""
     return ProviderError(
-        provider.name, outcome, f"HTTP {status}{label}: {display}", cause,
-        retry_after_s=_retry_hint(retry_after_s, message) if (
+        provider.name,
+        outcome,
+        f"HTTP {status}{label}: {display}",
+        cause,
+        retry_after_s=_retry_hint(retry_after_s, message)
+        if (
             outcome is ProviderOutcome.QUOTA
             or (outcome is ProviderOutcome.ERROR and status in (503, 529))
-        ) else None,
+        )
+        else None,
         account_quota_owner=account_quota_owner if outcome is ProviderOutcome.QUOTA else None,
         http_status=status,
     )

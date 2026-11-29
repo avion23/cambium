@@ -50,8 +50,14 @@ def test_completion_stop_is_not_cancellation_but_late_cancel_is() -> None:
             return {"status": "succeeded", "summary": "done"}
 
         outcome = await run_task(
-            stream, {"request_id": "run"}, "task", 1, stop, config,
-            progress=AgentProgress(), do_work_fn=work,
+            stream,
+            {"request_id": "run"},
+            "task",
+            1,
+            stop,
+            config,
+            progress=AgentProgress(),
+            do_work_fn=work,
         )
         assert stop.is_set() and not stop.cancel_requested
         await emit_terminal_outcome(stream, outcome, stop=stop)
@@ -76,38 +82,54 @@ def test_wire_rebind_resets_cancellation_and_gates_lifecycle() -> None:
         stops: list[CancellationEvent] = []
 
         async def runner(
-            writer: asyncio.StreamWriter, run: dict[str, Any], task_id: str,
-            generation: int, stop: CancellationEvent, config: AgentConfig,
+            writer: asyncio.StreamWriter,
+            run: dict[str, Any],
+            task_id: str,
+            generation: int,
+            stop: CancellationEvent,
+            config: AgentConfig,
             waiters: dict[tuple[str, str], asyncio.Future[dict[str, Any]]],
         ) -> dict[str, Any]:
             stops.append(stop)
             assert not stop.is_set() and not stop.cancel_requested
-            await await_tool_lifecycle_ack(
-                writer, config, "run_shell", 1, 0, 1, "started", waiters
-            )
+            await await_tool_lifecycle_ack(writer, config, "run_shell", 1, 0, 1, "started", waiters)
             assert not waiters
             if generation == 1:
                 while not stop.is_set():
                     await asyncio.sleep(0)
             return {
-                "request_id": run["request_id"], "task_id": task_id,
-                "generation": generation, "status": "succeeded", "summary": "done",
+                "request_id": run["request_id"],
+                "task_id": task_id,
+                "generation": generation,
+                "status": "succeeded",
+                "summary": "done",
             }
 
         session = asyncio.create_task(run_wire(reader, stream, runner))
         try:
             for generation in (1, 2):
-                feed(reader, type="init", request_id=f"init-{generation}",
-                     task_id="task", generation=generation, worker_reuse=True)
+                feed(
+                    reader,
+                    type="init",
+                    request_id=f"init-{generation}",
+                    task_id="task",
+                    generation=generation,
+                    worker_reuse=True,
+                )
                 ready = await writer.next_message("ready")
                 assert ready["generation"] == generation
-                feed(reader, type="run_task", request_id=f"run-{generation}",
-                     generation=generation)
+                feed(reader, type="run_task", request_id=f"run-{generation}", generation=generation)
                 started = await writer.next_message("tool_started")
                 assert started["generation"] == generation
-                feed(reader, type="tool_lifecycle_ack", phase="started",
-                     tool_id=started["tool_id"], task_id="task",
-                     generation=generation, ok=True)
+                feed(
+                    reader,
+                    type="tool_lifecycle_ack",
+                    phase="started",
+                    tool_id=started["tool_id"],
+                    task_id="task",
+                    generation=generation,
+                    ok=True,
+                )
                 if generation == 1:
                     feed(reader, type="cancel", request_id="cancel")
                     assert (await writer.next_message("ok"))["request_id"] == "cancel"

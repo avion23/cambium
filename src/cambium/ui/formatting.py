@@ -205,11 +205,18 @@ def format_duration(value: Any, *, precision: int = 2) -> str | None:
 
 
 def phase_duration_parts(
-    timings: Any, labels: tuple[str, ...], *, precision: int = 2,
+    timings: Any,
+    labels: tuple[str, ...],
+    *,
+    precision: int = 2,
 ) -> list[str]:
     fields = (
-        "provider_time_s", "summary_time_s", "child_admission_to_ready_s",
-        "child_runtime_s", "child_integration_s", "join_resume_s",
+        "provider_time_s",
+        "summary_time_s",
+        "child_admission_to_ready_s",
+        "child_runtime_s",
+        "child_integration_s",
+        "join_resume_s",
     )
     parts = []
     for field, label in zip(fields, labels, strict=True):

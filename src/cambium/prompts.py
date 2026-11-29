@@ -92,6 +92,8 @@ def adapt_system_prompt_for_native_tools(content: str) -> str:
     if updated.endswith("\nAvailable tools:"):
         updated = updated[: -len("\nAvailable tools:")]
     return updated
+
+
 def validate_policy(value: object) -> dict[str, str]:
     """Validate one complete text artifact at the configuration boundary."""
     if not isinstance(value, Mapping) or set(value) != {"coding", "summary"}:

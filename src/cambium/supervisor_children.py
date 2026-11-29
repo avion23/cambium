@@ -104,11 +104,13 @@ def strict_envelope(spec: dict[str, Any], msg: dict[str, Any]) -> dict[str, Any]
     one. Used both for the parent envelope admitted into a child's
     context and for a dynamic child's own upward result.
     """
-    values = bounded_strict_envelope({
-        **msg,
-        "parent_task_id": spec.get("parent_task_id"),
-        "unified_diff": msg.get("diff", ""),
-    })
+    values = bounded_strict_envelope(
+        {
+            **msg,
+            "parent_task_id": spec.get("parent_task_id"),
+            "unified_diff": msg.get("diff", ""),
+        }
+    )
     return {key: values[key] for key in ENVELOPE_KEYS}
 
 
@@ -423,9 +425,7 @@ def child_results_for_resume(
                 "parent_task_id": parent_task_id,
                 "summary": cap_utf8(cast(str, summary), MAX_ENVELOPE_FIELD_CHARS),
                 "status": (
-                    "cancelled"
-                    if result is not None and result.reason == "cancelled"
-                    else "failed"
+                    "cancelled" if result is not None and result.reason == "cancelled" else "failed"
                 ),
             }
         if len(child_results) >= MAX_ENVELOPE_ITEMS:
@@ -539,8 +539,7 @@ async def _pin_declared_child(
     elif context_mode == "semantic":
         checkpoint_ref = epoch.get("checkpoint_ref") if isinstance(epoch, dict) else None
         child_spec["summary_trunk_ref"] = validate_semantic_checkpoint(
-            host,
-            parent_task_id, checkpoint_ref
+            host, parent_task_id, checkpoint_ref
         )
         compatible, semantic_reuse, inherit_provider = False, True, True
     else:
@@ -606,8 +605,7 @@ async def pin_fork_child(
     cache_key = epoch.get("cache_key") if isinstance(epoch, dict) else None
     if declared is not None:
         await _pin_declared_child(
-            host,
-            child_spec, parent_task_id, child_task_id, kind, declared, epoch, cache_key
+            host, child_spec, parent_task_id, child_task_id, kind, declared, epoch, cache_key
         )
         return
 
@@ -995,9 +993,7 @@ async def _await_lane(
                 await asyncio.wait_for(host.lane_changed.wait(), timeout=delay)
             except TimeoutError:
                 if time.monotonic() >= deadline:
-                    raise TimeoutError(
-                        "provider capacity wait exceeded task wall budget"
-                    ) from exc
+                    raise TimeoutError("provider capacity wait exceeded task wall budget") from exc
 
 
 def capture_child_result(
@@ -1052,11 +1048,13 @@ def synthetic_child_result(
     else:
         status = "failed" if result.status != "succeeded" else "succeeded"
         reason = result.reason or "child failed"
-    return bounded_strict_envelope({
-        "parent_task_id": parent_task_id,
-        "summary": reason,
-        "status": status,
-    })
+    return bounded_strict_envelope(
+        {
+            "parent_task_id": parent_task_id,
+            "summary": reason,
+            "status": status,
+        }
+    )
 
 
 async def publish_child_result(
@@ -1101,9 +1099,7 @@ async def complete_child(
         host.child_result_by_task[task_id] = envelope
         parent_task_id = host.child_parent[task_id]
         host.child_envelopes[parent_task_id] = [
-            item
-            for item in host.child_envelopes.get(parent_task_id, ())
-            if item is not previous
+            item for item in host.child_envelopes.get(parent_task_id, ()) if item is not previous
         ]
         host.child_envelopes[parent_task_id].append(envelope)
         host.child_result_meta.setdefault(task_id, (None, None))

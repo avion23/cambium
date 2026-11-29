@@ -91,9 +91,7 @@ def _init_git_repo(repo: Path, files: dict[str, str] | None = None) -> str:
     subprocess.run(
         ["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True
     )
-    return subprocess.check_output(
-        ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
-    ).strip()
+    return subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
 
 
 def test_run_plan_reject_reused_session_does_not_shadow_function(tmp_path: Path) -> None:
@@ -432,9 +430,10 @@ def test_exit_code_ignores_failed_dynamic_child_recovered_by_root(tmp_path: Path
     session, repo = tmp_path / "session", tmp_path / "repo"
     for child_status, phase, child_id in (("failed", None, "c1"), ("failed", "wall", "c2")):
         result = _settled_runtime(
-            session, repo, {"root": "succeeded", child_id: child_status}, **{child_id: phase}
-            if phase
-            else {}
+            session,
+            repo,
+            {"root": "succeeded", child_id: child_status},
+            **{child_id: phase} if phase else {},
         )
         assert result.exit_code == 0
         # The dynamic child stays observable in the aggregated results.

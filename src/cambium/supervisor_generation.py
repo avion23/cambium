@@ -371,7 +371,8 @@ async def _report_outbound_message_too_long(
 
 
 def _resolve_init_wall_deadlines(
-    wall_stop_grace_s: float, loop_now: float,
+    wall_stop_grace_s: float,
+    loop_now: float,
     remaining_wall_budget: float | None,
     wall_admission_deadline: float | None,
     wall_hard_deadline: float | None,
@@ -516,7 +517,10 @@ def build_generation_init_message(
         wall_hard_deadline,
     ) = _resolve_init_wall_deadlines(
         host.wall_stop_grace_s,
-        loop_now, remaining_wall_budget, wall_admission_deadline, wall_hard_deadline
+        loop_now,
+        remaining_wall_budget,
+        wall_admission_deadline,
+        wall_hard_deadline,
     )
     epoch_now = time.time()
     init_msg: dict[str, Any] = {
@@ -533,8 +537,7 @@ def build_generation_init_message(
         "heartbeat": {"interval_s": heartbeat_interval, "timeout_s": heartbeat_timeout},
         "budget": {
             "max_wall_s": max(0.0, remaining_wall_budget),
-            "wall_admission_deadline": epoch_now
-            + (wall_admission_deadline - loop_now),
+            "wall_admission_deadline": epoch_now + (wall_admission_deadline - loop_now),
             "wall_hard_deadline": epoch_now + (wall_hard_deadline - loop_now),
             "max_restarts": DEFAULT_MAX_RESTARTS,
         },
@@ -711,7 +714,9 @@ async def _read_generation_stdout(
                 # non-object JSON).
                 state.parse_errors += 1
                 await _emit_generation(
-                    host.io, state, "parse_error",
+                    host.io,
+                    state,
+                    "parse_error",
                     message="valid JSON line is not an object",
                 )
                 if state.parse_errors > MAX_PARSE_ERRORS:
@@ -724,7 +729,9 @@ async def _read_generation_stdout(
     except (ValueError, asyncio.LimitOverrunError) as exc:
         state.message_too_long = True
         await _emit_generation(
-            host.io, state, "protocol",
+            host.io,
+            state,
+            "protocol",
             note="MessageTooLong",
             message=str(exc)[:256],
         )
@@ -759,9 +766,7 @@ async def _start_generation(
         deadline=_stdin_deadline(state.wall_deadline),
     )
     state.phase = "ready"
-    state.ready_deadline = (
-        state.loop.time() + ready_timeout if init_written else state.loop.time()
-    )
+    state.ready_deadline = state.loop.time() + ready_timeout if init_written else state.loop.time()
     state.timeout_phase = "stdin" if not init_written else None
 
 
@@ -816,7 +821,9 @@ async def _probe_after_eof(host: GenerationHost, state: GenerationState) -> bool
     ):
         state.timeout_phase = "pong"
         await _emit_generation(
-            host.io, state, "protocol",
+            host.io,
+            state,
+            "protocol",
             note="missing correlated pong after EOF",
             expected=pong_rid,
         )
@@ -832,7 +839,9 @@ async def _probe_after_eof(host: GenerationHost, state: GenerationState) -> bool
         if protocol_version_mismatch(response):
             state.protocol_failure = "PROTO_VERSION_MISMATCH"
             await _emit_generation(
-                host.io, state, "protocol",
+                host.io,
+                state,
+                "protocol",
                 error_type=state.protocol_failure,
                 expected=PROTO,
                 got=response.get("proto"),
@@ -840,14 +849,18 @@ async def _probe_after_eof(host: GenerationHost, state: GenerationState) -> bool
             return False
         if response.get("type") != "pong":
             await _emit_generation(
-                host.io, state, "protocol",
+                host.io,
+                state,
+                "protocol",
                 note="unexpected message during EOF pong probe",
                 type=response.get("type"),
             )
             continue
         if response.get("request_id") != pong_rid:
             await _emit_generation(
-                host.io, state, "protocol",
+                host.io,
+                state,
+                "protocol",
                 note="pong request_id mismatch",
                 expected=pong_rid,
                 got=response.get("request_id"),
@@ -855,7 +868,9 @@ async def _probe_after_eof(host: GenerationHost, state: GenerationState) -> bool
             continue
         if claimed_identity_mismatch(response, state.task_id, state.generation) is not None:
             await _emit_generation(
-                host.io, state, "protocol",
+                host.io,
+                state,
+                "protocol",
                 note="pong rejected: identity mismatch",
             )
             continue
@@ -863,7 +878,9 @@ async def _probe_after_eof(host: GenerationHost, state: GenerationState) -> bool
         return True
     state.timeout_phase = "pong"
     await _emit_generation(
-        host.io, state, "protocol",
+        host.io,
+        state,
+        "protocol",
         note="missing correlated pong after EOF",
         expected=pong_rid,
     )
@@ -901,13 +918,17 @@ async def _handle_generation_eof(host: GenerationHost, state: GenerationState) -
                 )
             except TimeoutError:
                 await _emit_generation(
-                    host.io, state, "log",
+                    host.io,
+                    state,
+                    "log",
                     message="EOF survivor did not exit after correlated pong",
                 )
                 await host.io.kill_worker(state.proc)
         else:
             await _emit_generation(
-                host.io, state, "log",
+                host.io,
+                state,
+                "log",
                 message="EOF survivor has no correlated pong; killing process group",
             )
             await host.io.kill_worker(state.proc)
@@ -956,7 +977,9 @@ async def _handle_ready_message(
     if msg.get("request_id") != state.init_rid:
         state.protocol_reason = "ready_request_id_mismatch"
         await _emit_generation(
-            host.io, state, "protocol",
+            host.io,
+            state,
+            "protocol",
             request_id=msg.get("request_id"),
             code=PROTO_UNKNOWN_REQUEST_ID,
             note="ready request_id mismatch",
@@ -968,7 +991,9 @@ async def _handle_ready_message(
     if claimed_identity_mismatch(msg, state.task_id, state.generation) is not None:
         state.protocol_reason = "ready_identity_mismatch"
         await _emit_generation(
-            host.io, state, "protocol",
+            host.io,
+            state,
+            "protocol",
             request_id=msg.get("request_id"),
             note="ready identity mismatch",
             expected_task_id=state.task_id,
@@ -979,7 +1004,9 @@ async def _handle_ready_message(
     if state.phase != "ready":
         state.protocol_reason = "duplicate_ready"
         await _emit_generation(
-            host.io, state, "protocol",
+            host.io,
+            state,
+            "protocol",
             request_id=msg.get("request_id"),
             note="ready received outside ready phase",
         )
@@ -989,7 +1016,9 @@ async def _handle_ready_message(
     state.last_heartbeat = state.loop.time()
     state.handle.state = "RUNNING"
     await _emit_generation(
-        host.io, state, "ready",
+        host.io,
+        state,
+        "ready",
         request_id=msg.get("request_id"),
         pid=msg.get("pid"),
         proto=msg.get("proto"),
@@ -1028,9 +1057,7 @@ async def _reject_response_chunk(
     response: ResponseHost, state: GenerationState, note: str, *, kill: bool = True, **payload: Any
 ) -> bool:
     """Reject a response chunk and fail the generation closed."""
-    state.protocol_failure = (
-        getattr(state, "protocol_failure", None) or "INVALID_RESPONSE_CHUNK"
-    )
+    state.protocol_failure = getattr(state, "protocol_failure", None) or "INVALID_RESPONSE_CHUNK"
     await _emit_generation(response.io, state, "protocol", note=note, **payload)
     proc = getattr(state, "proc", None)
     if kill and proc is not None:
@@ -1052,8 +1079,7 @@ async def handle_response_chunk_message(
         or getattr(state, "envelope", None) is not None
     ):
         return await _reject_response_chunk(
-            response,
-            state, "response_chunk rejected: generation is already terminal"
+            response, state, "response_chunk rejected: generation is already terminal"
         )
     parsed = response_chunk_values(msg, state.task_id, state.generation, state.run_rid)
     if isinstance(parsed, str):
@@ -1069,7 +1095,9 @@ async def handle_response_chunk_message(
     if index < state.response_next_index:
         if previous == (text, final):
             await _emit_generation(
-                response.io, state, "protocol",
+                response.io,
+                state,
+                "protocol",
                 request_id=state.run_rid,
                 note="duplicate response_chunk ignored",
                 chunk_index=index,
@@ -1146,8 +1174,7 @@ async def _flush_response_chunks(response: ResponseHost, state: GenerationState)
         )
     except (TypeError, ValueError, UnicodeError) as exc:
         return await _reject_response_chunk(
-            response,
-            state, f"response rejected: chunking failed ({exc})"
+            response, state, f"response rejected: chunking failed ({exc})"
         )
     durable_bytes = len(raw.encode("utf-8"))
     raw_complete = state.response_final_index == state.response_next_index - 1
@@ -1170,7 +1197,9 @@ async def _flush_response_chunks(response: ResponseHost, state: GenerationState)
     for index in range(start, len(durable_chunks)):
         chunk, final = state.response_durable_chunks[index]
         await _emit_generation(
-            response.io, state, "response_chunk",
+            response.io,
+            state,
+            "response_chunk",
             request_id=state.run_rid,
             chunk_index=index,
             text=chunk,
@@ -1233,9 +1262,7 @@ def _check_result_identity(
     # EventStore treats result.request_id as replay correlation. Preserve
     # only the supervisor's trusted id. A stale, malformed, or otherwise
     # untrusted worker id must not be copied into the replay marker.
-    event_request_id = (
-        state.run_rid if type(state.run_rid) is str and bool(state.run_rid) else None
-    )
+    event_request_id = state.run_rid if type(state.run_rid) is str and bool(state.run_rid) else None
     return identity_note, protocol_request_id, event_request_id
 
 
@@ -1296,7 +1323,9 @@ async def _enforce_result_protocol(
     if invalid_fields:
         state.protocol_failure = state.protocol_failure or "INVALID_RESULT_ENVELOPE"
         await _emit_generation(
-            response.io, state, "protocol",
+            response.io,
+            state,
+            "protocol",
             note="result rejected: invalid field(s)",
             fields=invalid_fields,
         )
@@ -1307,7 +1336,9 @@ async def _enforce_result_protocol(
     if completion_error is not None:
         state.protocol_failure = state.protocol_failure or "INCOMPLETE_RESPONSE"
         await _emit_generation(
-            response.io, state, "protocol",
+            response.io,
+            state,
+            "protocol",
             note=f"result rejected: {completion_error}",
         )
         if proc is not None:
@@ -1318,12 +1349,12 @@ async def handle_result_message(
     response: ResponseHost, state: GenerationState, msg: dict[str, Any]
 ) -> None:
     ensure_response_state(state)
-    identity_note, protocol_request_id, event_request_id = _check_result_identity(
-        state, msg
-    )
+    identity_note, protocol_request_id, event_request_id = _check_result_identity(state, msg)
     if identity_note is not None:
         await _emit_generation(
-            response.io, state, "protocol",
+            response.io,
+            state,
+            "protocol",
             error_type=state.protocol_failure,
             note=identity_note,
             expected=state.run_rid,
@@ -1333,7 +1364,9 @@ async def handle_result_message(
         # One accepted terminal envelope per run request; a stale or
         # duplicate result never triggers lifecycle side effects a second time.
         await _emit_generation(
-            response.io, state, "protocol",
+            response.io,
+            state,
+            "protocol",
             note="duplicate result envelope ignored",
         )
     invalid_fields = invalid_result_envelope_fields(msg)
@@ -1372,7 +1405,9 @@ async def handle_result_message(
         identity_note=identity_note,
     )
     await _emit_generation(
-        response.io, state, "result",
+        response.io,
+        state,
+        "result",
         request_id=event_request_id,
         **result_payload,
     )
@@ -1414,7 +1449,9 @@ async def _handle_context_checkpoint_message(
     invalid = invalid_context_checkpoint_fields(msg)
     if invalid:
         await _emit_generation(
-            host.io, state, "protocol",
+            host.io,
+            state,
+            "protocol",
             note="context_checkpoint rejected: invalid field(s)",
             fields=invalid,
         )
@@ -1425,7 +1462,9 @@ async def _handle_context_checkpoint_message(
         or msg.get("generation") != state.generation
     ):
         await _emit_generation(
-            host.io, state, "protocol",
+            host.io,
+            state,
+            "protocol",
             note="context_checkpoint rejected: identity mismatch",
             expected_task_id=state.task_id,
             expected_generation=state.generation,
@@ -1433,7 +1472,9 @@ async def _handle_context_checkpoint_message(
         return
     host.task_epochs[state.task_id] = dict(msg)
     await _emit_generation(
-        host.io, state, "context_checkpoint",
+        host.io,
+        state,
+        "context_checkpoint",
         epoch=msg.get("epoch"),
         turn=msg.get("turn"),
         checkpoint_ref=msg.get("checkpoint_ref"),
@@ -1447,14 +1488,18 @@ async def _handle_context_epoch_advanced_message(
     invalid = invalid_context_epoch_advanced_fields(msg)
     if invalid:
         await _emit_generation(
-            host.io, state, "protocol",
+            host.io,
+            state,
+            "protocol",
             note="context_epoch_advanced rejected: invalid field(s)",
             fields=invalid,
         )
         return
     if msg.get("task_id") != state.task_id or msg.get("generation") != state.generation:
         await _emit_generation(
-            host.io, state, "protocol",
+            host.io,
+            state,
+            "protocol",
             note="context_epoch_advanced rejected: identity mismatch",
             expected_task_id=state.task_id,
             expected_generation=state.generation,
@@ -1467,7 +1512,9 @@ async def _handle_context_epoch_advanced_message(
         or msg["epoch"] != msg["folded_from_epoch"] + 1
     ):
         await _emit_generation(
-            host.io, state, "protocol",
+            host.io,
+            state,
+            "protocol",
             note="context_epoch_advanced rejected: stale transition",
         )
         return
@@ -1481,13 +1528,17 @@ async def _handle_context_epoch_advanced_message(
         )
     except (OSError, TypeError, ValueError):
         await _emit_generation(
-            host.io, state, "protocol",
+            host.io,
+            state,
+            "protocol",
             note="context_epoch_advanced rejected: invalid checkpoint",
             fields=["checkpoint_ref"],
         )
         return
     await _emit_generation(
-        host.io, state, "context_epoch_advanced",
+        host.io,
+        state,
+        "context_epoch_advanced",
         request_id=msg["request_id"],
         epoch=msg["epoch"],
         turn=msg["turn"],
@@ -1505,21 +1556,27 @@ async def _handle_compaction_notice_message(
     invalid = invalid_compaction_notice_fields(msg, event_type)
     if invalid:
         await _emit_generation(
-            host.io, state, "protocol",
+            host.io,
+            state,
+            "protocol",
             note=f"{event_type} rejected: invalid field(s)",
             fields=invalid,
         )
         return
     if msg.get("task_id") != state.task_id or msg.get("generation") != state.generation:
         await _emit_generation(
-            host.io, state, "protocol",
+            host.io,
+            state,
+            "protocol",
             note=f"{event_type} rejected: identity mismatch",
             expected_task_id=state.task_id,
             expected_generation=state.generation,
         )
         return
     await _emit_generation(
-        host.io, state, event_type,
+        host.io,
+        state,
+        event_type,
         request_id=msg["request_id"],
         epoch=msg["epoch"],
         reason=msg["reason"],
@@ -1532,21 +1589,27 @@ async def _handle_provider_boundary_degraded_message(
     invalid = invalid_provider_boundary_degraded_fields(msg)
     if invalid:
         await _emit_generation(
-            host.io, state, "protocol",
+            host.io,
+            state,
+            "protocol",
             note="provider_boundary_degraded rejected: invalid field(s)",
             fields=invalid,
         )
         return
     if msg.get("task_id") != state.task_id or msg.get("generation") != state.generation:
         await _emit_generation(
-            host.io, state, "protocol",
+            host.io,
+            state,
+            "protocol",
             note="provider_boundary_degraded rejected: identity mismatch",
             expected_task_id=state.task_id,
             expected_generation=state.generation,
         )
         return
     await _emit_generation(
-        host.io, state, "provider_boundary_degraded",
+        host.io,
+        state,
+        "provider_boundary_degraded",
         request_id=msg.get("request_id"),
         error_type=msg["error_type"],
     )
@@ -1558,14 +1621,18 @@ async def _handle_propose_child_message(
     invalid_fields = invalid_propose_child_fields(msg)
     if invalid_fields:
         await _emit_generation(
-            host.io, state, "protocol",
+            host.io,
+            state,
+            "protocol",
             note="propose_child rejected: invalid field(s)",
             fields=invalid_fields,
         )
         return
     if msg.get("parent_task_id") != state.task_id:
         await _emit_generation(
-            host.io, state, "protocol",
+            host.io,
+            state,
+            "protocol",
             note="propose_child parent_task_id mismatch",
             parent_task_id=msg.get("parent_task_id"),
             child_task_id=msg.get("child_task_id"),
@@ -1587,7 +1654,9 @@ async def _handle_reuse_ready_message(
     if state.envelope is None or not state.correlated:
         state.protocol_reason = "reuse_ready_without_result"
         await _emit_generation(
-            host.io, state, "protocol",
+            host.io,
+            state,
+            "protocol",
             error_type=state.protocol_reason,
             note="reuse_ready before a correlated terminal result",
         )
@@ -1664,7 +1733,9 @@ async def _handle_usage_event_message(
     )
     if not identity_valid:
         await _emit_generation(
-            host.io, state, "protocol",
+            host.io,
+            state,
+            "protocol",
             note="usage_event rejected: identity mismatch",
             expected_task_id=state.task_id,
             expected_generation=state.generation,
@@ -1673,7 +1744,9 @@ async def _handle_usage_event_message(
     invalid_fields = invalid_usage_event_fields(msg)
     if invalid_fields:
         await _emit_generation(
-            host.io, state, "protocol",
+            host.io,
+            state,
+            "protocol",
             note="usage_event rejected: invalid field(s)",
             fields=invalid_fields,
         )
@@ -1811,7 +1884,9 @@ async def handle_tool_lifecycle_message(
         # accepted as a valid result after the kill.
         state.protocol_failure = "TOOL_LIFECYCLE_INVALID"
         await _emit_generation(
-            io, state, "protocol",
+            io,
+            state,
+            "protocol",
             note="tool lifecycle rejected: invalid identity or field(s)",
             fields=sorted(set(invalid_fields + ([identity_note] if identity_note else []))),
         )
@@ -1867,7 +1942,9 @@ async def _handle_error_message(
     host: GenerationHost, state: GenerationState, msg: dict[str, Any]
 ) -> None:
     await _emit_generation(
-        host.io, state, "log",
+        host.io,
+        state,
+        "log",
         stream="worker-error",
         error_type=msg.get("error_type"),
         message=str(msg.get("message", ""))[:512],
@@ -1897,7 +1974,9 @@ async def _handle_generation_protocol_message(
             error_type if isinstance(error_type, str) and error_type else "fatal_error"
         )
         await _emit_generation(
-            host.io, state, "protocol",
+            host.io,
+            state,
+            "protocol",
             error_type=state.protocol_failure,
             note="worker fatal_error",
         )
@@ -1964,7 +2043,9 @@ async def _handle_generation_event_message(
         # The worker reports agent-loop strikes diagnostically; the
         # turn outcome itself arrives via the result envelope.
         await _emit_generation(
-            host.io, state, "log",
+            host.io,
+            state,
+            "log",
             message=f"invalid_action: {str(msg.get('error', ''))[:384]} "
             f"(strike {msg.get('consecutive_invalid_actions')})",
         )
@@ -1976,7 +2057,9 @@ async def _handle_generation_event_message(
         # visible as protocol evidence instead of being silently trusted.
         if msg.get("task_id") != state.task_id or msg.get("generation") != state.generation:
             await _emit_generation(
-                host.io, state, "protocol",
+                host.io,
+                state,
+                "protocol",
                 note="ok rejected: identity mismatch",
             )
         return False
@@ -1990,7 +2073,9 @@ async def _handle_generation_message(
     if protocol_version_mismatch(msg):
         state.protocol_failure = "PROTO_VERSION_MISMATCH"
         await _emit_generation(
-            host.io, state, "protocol",
+            host.io,
+            state,
+            "protocol",
             error_type=state.protocol_failure,
             expected=PROTO,
             got=msg.get("proto"),
@@ -2005,7 +2090,9 @@ async def _handle_generation_message(
         identity_field = claimed_identity_mismatch(msg, state.task_id, state.generation)
         if identity_field is not None:
             await _emit_generation(
-                host.io, state, "protocol",
+                host.io,
+                state,
+                "protocol",
                 note=f"{mtype} rejected: identity mismatch",
             )
             return False
@@ -2019,7 +2106,9 @@ async def _handle_generation_message(
     if handled is not None:
         return handled
     await _emit_generation(
-        host.io, state, "protocol",
+        host.io,
+        state,
+        "protocol",
         type=mtype,
         note=f"unhandled message type {mtype!r}",
     )
@@ -2081,10 +2170,7 @@ async def _finalize_generation(host: GenerationHost, state: GenerationState) -> 
         and state.correlated
         and state.envelope.get("status")
         in ("succeeded", "failed", "cancelled", "suspended", "unresolvable")
-        and (
-            "response_valid" not in state.envelope
-            or state.envelope.get("response_valid") is True
-        )
+        and ("response_valid" not in state.envelope or state.envelope.get("response_valid") is True)
         and _response_completion_error(state, state.envelope.get("status")) is None
     )
     protocol_failed = state.protocol_failure is not None or state.protocol_reason is not None
@@ -2112,9 +2198,7 @@ async def _finalize_generation(host: GenerationHost, state: GenerationState) -> 
         not protocol_failed
         and state.exit_reason is not None
         and terminal_verdict
-        and (
-            exit_code == 0 or cast(dict[str, Any], state.envelope).get("status") != "succeeded"
-        )
+        and (exit_code == 0 or cast(dict[str, Any], state.envelope).get("status") != "succeeded")
     )
     reason: str | None
     if state.message_too_long:
