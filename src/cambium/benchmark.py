@@ -288,172 +288,152 @@ def _restrict_case_providers(
     return narrowed, narrowed_env
 
 
-def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact checking
-    case: dict,
-    policy: dict[str, str],
-    *,
-    output: Path,
-    budget: ExperimentBudget,
-    provider: str | None = None,
-    model: str | None = None,
-    reasoning_effort: str | None = None,
-    max_turns: int = 12,
-    max_wall_s: float = 300,
-    max_workers: int = 3,
-    rolling_compact_threshold_high: int | None = None,
-    cast_policy: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Run, check and retain one real trajectory; never change the source repo."""
-    budget.check()
-    policy = validate_policy(policy)
-    output.mkdir(parents=True, exist_ok=True)
-    root = Path(tempfile.mkdtemp(prefix="task-", dir=output)).resolve()
-    repo = _repository(case, root)
-    base = _git(repo, "rev-parse", "HEAD")
-    events: list[dict] = []
-    turn_heads: list[str] = []
-    user_summaries: list[str] = []
-    started = time.monotonic()
-    rollout_calls = 0
-    rollout_tokens = 0
-    rollout_cost = 0.0
-    effective_threshold_high = (
-        rolling_compact_threshold_high
-        if rolling_compact_threshold_high is not None
-        else case.get("rolling_compact_threshold_high")
-    )
-    effective_cast_policy = cast_policy if cast_policy is not None else case.get("cast_policy")
-    config = OneShotConfig(
-        prompt=case["task"],
-        repo=repo,
-        session_root=root / "session",
-        provider=provider,
-        model=model,
-        reasoning_effort=reasoning_effort,
-        max_turns=max_turns,
-        max_wall_s=max_wall_s,
-        max_restarts=0,
-        max_tokens=budget.remaining_tokens(),
-        prompt_policy=policy,
-        rolling_compact_threshold_high=effective_threshold_high,
-        cast_policy=effective_cast_policy,
-    )
+@dataclass
+class _RolloutUsageTracker:
+    budget: ExperimentBudget
+    events: list[dict] = field(default_factory=list)
+    abort_reason: str | None = None
+    rollout_calls: int = 0
+    rollout_tokens: int = 0
+    rollout_cost: float = 0.0
+    owner: asyncio.Task | None = None
 
-    async def execute() -> tuple[int, str]:
-        owner = asyncio.current_task()
-
-        def observe(event: dict) -> None:
-            nonlocal abort_reason, rollout_calls, rollout_tokens, rollout_cost
-            events.append(event)
-            if abort_reason is None and _breaker_strike(event):
-                # The worker has already decided the rollout failed. Cancel the
-                # remaining harness work instead of burning provider quota.
-                abort_reason = (
-                    f"agent emitted {MAX_CONSECUTIVE_INVALID_ACTIONS} consecutive invalid actions"
-                )
-                if owner is not None:
-                    owner.cancel()
-            if event.get("kind") != "usage_event":
-                return
-            data = event.get("payload", {})
-            delta_tokens, delta_cost = budget.record(
-                data.get("usage") or {}, data.get("estimated_cost_usd", 0.0) or 0.0
+    def observe(self, event: dict) -> None:
+        self.events.append(event)
+        if self.abort_reason is None and _breaker_strike(event):
+            # The worker has already decided the rollout failed.
+            self.abort_reason = (
+                f"agent emitted {MAX_CONSECUTIVE_INVALID_ACTIONS} consecutive invalid actions"
             )
-            rollout_calls += 1
-            rollout_tokens += delta_tokens
-            rollout_cost += delta_cost
-            try:
-                budget.check()
-            except ExperimentBudgetExceeded:
-                if owner is not None:
-                    owner.cancel()
+            if self.owner is not None:
+                self.owner.cancel()
+        if event.get("kind") != "usage_event":
+            return
+        data = event.get("payload", {})
+        delta_tokens, delta_cost = self.budget.record(
+            data.get("usage") or {}, data.get("estimated_cost_usd", 0.0) or 0.0
+        )
+        self.rollout_calls += 1
+        self.rollout_tokens += delta_tokens
+        self.rollout_cost += delta_cost
+        try:
+            self.budget.check()
+        except ExperimentBudgetExceeded:
+            if self.owner is not None:
+                self.owner.cancel()
 
+
+async def _execute_interactive(
+    case: dict,
+    resolved: OneShotConfig,
+    repo: Path,
+    root: Path,
+    tracker: _RolloutUsageTracker,
+    max_workers: int,
+    turn_heads: list[str],
+    user_summaries: list[str],
+) -> Any:
+    from .interactive import InteractiveSession
+
+    session_config = replace(resolved, routing_state_path=root / "routing.json")
+    session = InteractiveSession(session_config)
+    session.acquire()
+    try:
+        for number, prompt in enumerate([case["task"], *case["followups"]], 1):
+            tracker.budget.check()
+            turn = session.prepare_turn(prompt)
+
+            def live(event: dict, current=turn, owner=session) -> None:
+                owner.observe_event(current, event)
+                tracker.observe(event)
+
+            result = await session.run_turn(
+                turn,
+                on_event=live,
+                max_concurrent_tasks=max_workers,
+            )
+            user_summaries.extend(_root_summaries(result, turn.config.task_id))
+            session.complete_turn(turn, succeeded=result.exit_code == 0)
+            turn_heads.append(_git(repo, "rev-parse", "main"))
+            if result.exit_code:
+                break
+            if number in case.get("compact_after_turns", []):
+                session.compact()
+            if case.get("reconnect_between_turns"):
+                session.release()
+                session = InteractiveSession(session_config)
+                session.acquire()
+    finally:
+        session.release()
+    return result
+
+
+async def _execute_single_turn(
+    resolved: OneShotConfig,
+    environment: dict[str, str],
+    repo: Path,
+    root: Path,
+    tracker: _RolloutUsageTracker,
+    max_workers: int,
+    turn_heads: list[str],
+    user_summaries: list[str],
+) -> Any:
+    plan = build_plan(resolved, repo, root / "session")
+    result = await run_plan(
+        root / "session",
+        plan,
+        provider_environment=environment,
+        routing_state_path=root / "routing.json",
+        on_event=tracker.observe,
+        max_concurrent_tasks=max_workers,
+        context_reuse=True,
+    )
+    user_summaries.extend(_root_summaries(result, plan["tasks"][0]["task_id"]))
+    turn_heads.append(_git(repo, "rev-parse", "main"))
+    return result
+
+
+async def _execute_rollout(
+    case: dict,
+    config: OneShotConfig,
+    repo: Path,
+    root: Path,
+    tracker: _RolloutUsageTracker,
+    max_workers: int,
+    turn_heads: list[str],
+    user_summaries: list[str],
+) -> tuple[int, str]:
+    tracker.owner = asyncio.current_task()
+    # One wall budget covers the whole case, including follow-ups and reconnects.
+    async with asyncio.timeout(config.max_wall_s):
         resolved, environment = resolve_provider(config, repo)
         resolved, environment = _restrict_case_providers(
             resolved,
             environment,
             case,
-            strict_pin=provider is not None or model is not None,
+            strict_pin=config.provider is not None or config.model is not None,
         )
         if case.get("followups"):
-            from .interactive import InteractiveSession
-
-            session = InteractiveSession(
-                replace(
-                    resolved,
-                    routing_state_path=root / "routing.json",
-                )
+            result = await _execute_interactive(
+                case, resolved, repo, root, tracker, max_workers, turn_heads, user_summaries,
             )
-            session.acquire()
-            try:
-                for number, prompt in enumerate([case["task"], *case["followups"]], 1):
-                    budget.check()
-                    turn = session.prepare_turn(prompt)
-
-                    def live(event: dict, current=turn, owner=session) -> None:
-                        owner.observe_event(current, event)
-                        observe(event)
-
-                    result = await session.run_turn(
-                        turn,
-                        on_event=live,
-                        max_concurrent_tasks=max_workers,
-                    )
-                    user_summaries.extend(_root_summaries(result, turn.config.task_id))
-                    session.complete_turn(turn, succeeded=result.exit_code == 0)
-                    turn_heads.append(_git(repo, "rev-parse", "main"))
-                    if result.exit_code:
-                        break
-                    if number in case.get("compact_after_turns", []):
-                        session.compact()
-                    if case.get("reconnect_between_turns"):
-                        session.release()
-                        session = InteractiveSession(
-                            replace(
-                                resolved,
-                                routing_state_path=root / "routing.json",
-                            )
-                        )
-                        session.acquire()
-            finally:
-                session.release()
         else:
-            plan = build_plan(resolved, repo, root / "session")
-            result = await run_plan(
-                root / "session",
-                plan,
-                provider_environment=environment,
-                routing_state_path=root / "routing.json",
-                on_event=observe,
-                max_concurrent_tasks=max_workers,
-                context_reuse=True,
+            result = await _execute_single_turn(
+                resolved, environment, repo, root, tracker, max_workers, turn_heads, user_summaries,
             )
-            user_summaries.extend(_root_summaries(result, plan["tasks"][0]["task_id"]))
-            turn_heads.append(_git(repo, "rev-parse", "main"))
         return result.exit_code, "; ".join(r.reason for r in result.results if r.reason)
 
-    async def bounded_execute() -> tuple[int, str]:
-        # One existing wall budget covers the whole case, including follow-ups,
-        # child joins and reconnects; it must not restart on each operator turn.
-        async with asyncio.timeout(max_wall_s):
-            return await execute()
 
-    error = ""
-    abort_reason: str | None = None
-    try:
-        exit_code, error = asyncio.run(bounded_execute())
-    except TimeoutError:
-        exit_code, error = 1, f"rollout wall budget exhausted ({max_wall_s:g}s)"
-    except asyncio.CancelledError:
-        exit_code = 1
-        error = abort_reason or "experiment budget exhausted; rollout cancelled"
-    elapsed = time.monotonic() - started
-    from .branch_history import session_event_stores
-    from .store import read_events_file
+@dataclass(frozen=True)
+class _AcceptedVerification:
+    accepted: str
+    changed: list[str]
+    checked: bool
+    diagnostic: str
+    scope_ok: bool
 
-    stores = session_event_stores(root / "session")
-    if stores:
-        events = [event for store in stores for event in read_events_file(store)]
+
+def _verify_accepted(case: dict, repo: Path, root: Path, base: str) -> _AcceptedVerification:
     accepted = _git(repo, "rev-parse", "main")
     changed = _git(repo, "diff", "--name-only", base, accepted).splitlines()
     # The checker sees accepted code, never an uncommitted worker tree.
@@ -476,13 +456,35 @@ def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact che
         checked, diagnostic = False, "verification timed out"
     allowed = case.get("allowed_files")
     scope_ok = allowed is None or set(changed) <= set(allowed)
+    return _AcceptedVerification(accepted, changed, checked, diagnostic, scope_ok)
+
+
+@dataclass(frozen=True)
+class _TraceConstraints:
+    missing_tools: set[str]
+    children: int
+    peak_pending_children: int
+    peak_children: int
+    summary_call_count: int
+    rollovers: int
+    trace_ok: bool
+
+
+def _evaluate_trace(
+    case: dict,
+    events: list[dict],
+    base: str,
+    accepted: str,
+    turn_heads: list[str],
+    user_summaries: list[str],
+) -> _TraceConstraints:
     observed_tools = {
         e.get("payload", {}).get("tool")
         for e in events
         if e.get("kind") == "tool_event" and e.get("payload", {}).get("ok")
     }
     missing_tools = set(case.get("required_tools", [])) - observed_tools
-    children = [e.get("payload", {}) for e in events if e.get("kind") == "child_admitted"]
+    children = sum(e.get("kind") == "child_admitted" for e in events)
     peak_pending_children = _peak_pending_children(events)
     peak_children = _peak_executing_children(events)
     summary_call_count = sum(
@@ -492,7 +494,7 @@ def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact che
     )
     trace_ok = (
         not missing_tools
-        and len(children) >= case.get("required_children", 0)
+        and children >= case.get("required_children", 0)
         and peak_children >= case.get("required_parallel_children", 0)
         and summary_call_count >= case.get("required_summary_calls", 0)
     )
@@ -513,8 +515,35 @@ def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact che
             isinstance(sub, str) and sub.casefold() in joined_summary
             for sub in expected_summary_substrings
         )
+    return _TraceConstraints(
+        missing_tools, children, peak_pending_children, peak_children,
+        summary_call_count, rollovers, trace_ok,
+    )
+
+
+def _build_report_row(
+    case: dict,
+    root: Path,
+    base: str,
+    verification: _AcceptedVerification,
+    events: list[dict],
+    tracker: _RolloutUsageTracker,
+    turn_heads: list[str],
+    user_summaries: list[str],
+    elapsed: float,
+    exit_code: int,
+    error: str,
+) -> dict[str, Any]:
+    accepted, changed = verification.accepted, verification.changed
+    checked = verification.checked
+    diagnostic = verification.diagnostic
+    scope_ok = verification.scope_ok
+    trace = _evaluate_trace(case, events, base, accepted, turn_heads, user_summaries)
+    trace_ok, missing_tools = trace.trace_ok, trace.missing_tools
+    peak_children, peak_pending_children = trace.peak_children, trace.peak_pending_children
+    summary_call_count = trace.summary_call_count
     passed = exit_code == 0 and checked and scope_ok and trace_ok
-    calls, tokens = rollout_calls, rollout_tokens
+    calls, tokens = tracker.rollout_calls, tracker.rollout_tokens
     user_summary_chars = sum(len(text.strip()) for text in user_summaries)
     user_summary_lines = sum(
         len(text.strip().splitlines()) for text in user_summaries if text.strip()
@@ -542,13 +571,13 @@ def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact che
                 event.get("payload", {}).get("provider", "unknown")
             )
 
-    def reported_tokens(key: str, alternate: str = "") -> int:
+    def reported_tokens(key: str, alternate: str) -> int:
         return sum(
             (item.get("usage") or {}).get(key, (item.get("usage") or {}).get(alternate, 0)) or 0
             for item in usage
         )
 
-    row = {
+    return {
         "id": case["id"],
         "split": case["split"],
         "passed": passed,
@@ -556,12 +585,12 @@ def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact che
         "elapsed_s": round(elapsed, 3),
         "calls": calls,
         "tokens": tokens,
-        "cost_usd": rollout_cost,
+        "cost_usd": tracker.rollout_cost,
         "head": accepted,
         "base": base,
         "changed": changed,
         "providers": sorted({name for names in task_providers.values() for name in names}),
-        "children": len(children),
+        "children": trace.children,
         "peak_pending_children": peak_pending_children,
         "peak_executing_children": peak_children,
         "directory": str(root),
@@ -569,7 +598,7 @@ def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact che
         "turn_heads": turn_heads,
         "source": case.get("source"),
         "family": case.get("family"),
-        "rollovers": rollovers,
+        "rollovers": trace.rollovers,
         "summary_calls": summary_call_count,
         "user_summary_chars": user_summary_chars,
         "user_summary_lines": user_summary_lines,
@@ -615,6 +644,82 @@ def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact che
             f"{diagnostic}\n{json.dumps(json_finite(failures), allow_nan=False)[-3000:]}"
         ),
     }
+
+
+def run_case(
+    case: dict,
+    policy: dict[str, str],
+    *,
+    output: Path,
+    budget: ExperimentBudget,
+    provider: str | None = None,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
+    max_turns: int = 12,
+    max_wall_s: float = 300,
+    max_workers: int = 3,
+    rolling_compact_threshold_high: int | None = None,
+    cast_policy: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run, check and retain one real trajectory; never change the source repo."""
+    budget.check()
+    policy = validate_policy(policy)
+    output.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix="task-", dir=output)).resolve()
+    repo = _repository(case, root)
+    base = _git(repo, "rev-parse", "HEAD")
+    tracker = _RolloutUsageTracker(budget)
+    turn_heads: list[str] = []
+    user_summaries: list[str] = []
+    started = time.monotonic()
+    effective_threshold_high = (
+        rolling_compact_threshold_high
+        if rolling_compact_threshold_high is not None
+        else case.get("rolling_compact_threshold_high")
+    )
+    effective_cast_policy = cast_policy if cast_policy is not None else case.get("cast_policy")
+    config = OneShotConfig(
+        prompt=case["task"],
+        repo=repo,
+        session_root=root / "session",
+        provider=provider,
+        model=model,
+        reasoning_effort=reasoning_effort,
+        max_turns=max_turns,
+        max_wall_s=max_wall_s,
+        max_restarts=0,
+        max_tokens=budget.remaining_tokens(),
+        prompt_policy=policy,
+        rolling_compact_threshold_high=effective_threshold_high,
+        cast_policy=effective_cast_policy,
+    )
+
+    try:
+        exit_code, error = asyncio.run(
+            _execute_rollout(
+                case, config, repo, root, tracker, max_workers, turn_heads, user_summaries
+            )
+        )
+    except TimeoutError:
+        exit_code, error = 1, f"rollout wall budget exhausted ({max_wall_s:g}s)"
+    except asyncio.CancelledError:
+        exit_code = 1
+        error = tracker.abort_reason or "experiment budget exhausted; rollout cancelled"
+    elapsed = time.monotonic() - started
+    from .branch_history import session_event_stores
+    from .store import read_events_file
+
+    stores = session_event_stores(root / "session")
+    events = (
+        [event for store in stores for event in read_events_file(store)]
+        if stores
+        else tracker.events
+    )
+    verification = _verify_accepted(case, repo, root, base)
+    row = _build_report_row(
+        case, root, base, verification, events, tracker, turn_heads, user_summaries,
+        elapsed, exit_code, error,
+    )
     budget.append_row(row)
     write_json_report(root / "report.json", row)
     return row

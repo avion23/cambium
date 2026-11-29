@@ -35,6 +35,110 @@ def _write_events(db_path: Path, events: list[dict[str, Any]]) -> None:
         store.close()
 
 
+def test_benchmark_trace_and_report_preserve_rollover_and_usage(tmp_path: Path) -> None:
+    case = {
+        "id": "interactive",
+        "split": "test",
+        "required_tools": ["read_batch"],
+        "required_summary_calls": 1,
+        "required_rollovers": 1,
+        "read_only_followups": True,
+        "expected_summary_substrings": ["LEDGER.py"],
+        "required_children": 2,
+        "required_parallel_children": 2,
+    }
+    events = [
+        {"kind": "tool_event", "task_id": "root",
+         "payload": {"tool": "read_batch", "ok": True}},
+        {"kind": "child_admitted", "task_id": "root", "payload": {"child_task_id": "a"}},
+        {"kind": "child_admitted", "task_id": "root", "payload": {"child_task_id": "b"}},
+        {"kind": "run_task", "task_id": "a", "generation": 1},
+        {"kind": "run_task", "task_id": "b", "generation": 1},
+        {"kind": "usage_event", "task_id": "root", "payload": {
+            "call_kind": "agent", "provider": "primary",
+            "usage": {"input_tokens": 100, "output_tokens": 20, "cached_tokens": 40},
+        }},
+        {"kind": "usage_event", "task_id": "a", "payload": {
+            "call_kind": "summary", "provider": "secondary",
+            "usage": {"prompt_tokens": 50, "completion_tokens": 10,
+                      "cache_read_input_tokens": 20},
+        }},
+        {"kind": "context_epoch_advanced", "payload": {"reason": "manual K0 rollover"}},
+        {"kind": "context_epoch_advanced", "payload": {"reason": "automatic fold"}},
+        {"kind": "child_result", "task_id": "a", "payload": {"parent_task_id": "root"}},
+        {"kind": "child_result", "task_id": "b", "payload": {"parent_task_id": "root"}},
+    ]
+    heads = ["accepted", "accepted"]
+    summaries = ["Updated ledger.py", "Confirmed"]
+    trace = benchmark._evaluate_trace(case, events, "base", "accepted", heads, summaries)
+    assert trace.trace_ok
+    assert trace.summary_call_count == trace.rollovers == 1
+    assert trace.children == trace.peak_children == trace.peak_pending_children == 2
+
+    tracker = benchmark._RolloutUsageTracker(benchmark.ExperimentBudget(100, 1000, 10))
+    for event in events:
+        tracker.observe(event)
+    verification = benchmark._AcceptedVerification("accepted", ["ledger.py"], True, "", True)
+    row = benchmark._build_report_row(
+        case, tmp_path, "base", verification, events, tracker, heads, summaries, 60, 0, ""
+    )
+    assert row["passed"]
+    assert row["calls"] == 2
+    assert row["tokens"] == 180
+    assert row["output_tokens"] == 30
+    assert row["cached_tokens"] == 60
+    assert row["task_providers"] == {"root": ["primary"], "a": ["secondary"]}
+    assert row["summary_calls"] == row["rollovers"] == 1
+    assert row["score"] == 0.9 + 0.1 / (1 + 1 + 180 / 10000 + 2 / 10 + 26 / 1000)
+    _write_events(tmp_path / "session" / ".cambium" / "events.db", events)
+    metrics = inspect_session(tmp_path / "session")
+    assert metrics["effective_tokens_d10"] == 1260
+
+    assert not benchmark._evaluate_trace(
+        case, events, "base", "accepted", ["accepted", "changed"], summaries
+    ).trace_ok
+    assert not benchmark._evaluate_trace(
+        case, [e for e in events if e["kind"] != "context_epoch_advanced"],
+        "base", "accepted", heads, summaries,
+    ).trace_ok
+    assert not benchmark._evaluate_trace(
+        {**case, "required_summary_calls": 2}, events, "base", "accepted", heads, summaries
+    ).trace_ok
+    assert not benchmark._evaluate_trace(
+        {**case, "required_tools": ["write_file"]}, events, "base", "accepted", heads, summaries
+    ).trace_ok
+
+
+def test_benchmark_accepted_verification_rejects_out_of_scope_commit(tmp_path: Path) -> None:
+    case = {
+        "id": "scope",
+        "split": "test",
+        "files": {"allowed.txt": "original"},
+        "allowed_files": ["allowed.txt"],
+        "check": ["{python}", "-c",
+                  "from pathlib import Path; assert Path('allowed.txt').read_text() == 'fixed'"],
+    }
+    repo = benchmark._repository(case, tmp_path)
+    base = benchmark._git(repo, "rev-parse", "HEAD")
+    (repo / "allowed.txt").write_text("fixed")
+    (repo / "unexpected.txt").write_text("unexpected")
+    benchmark._git(repo, "add", ".")
+    benchmark._git(repo, "commit", "-qm", "accepted changes")
+    (repo / "allowed.txt").write_text("uncommitted")
+    verified = benchmark._verify_accepted(case, repo, tmp_path, base)
+    assert verified.checked
+    assert verified.changed == ["allowed.txt", "unexpected.txt"]
+    assert not verified.scope_ok
+    assert (tmp_path / "accepted" / "allowed.txt").read_text() == "fixed"
+    tracker = benchmark._RolloutUsageTracker(benchmark.ExperimentBudget(100, 1000, 10))
+    row = benchmark._build_report_row(
+        case, tmp_path, base, verified, [], tracker, [verified.accepted], [], 1, 0, ""
+    )
+    assert not row["passed"]
+    assert row["score"] == 0.0
+    assert "check=True; scope=False; trace=True" in row["feedback"]
+
+
 def test_inspect_session_single_pass_all_metrics_and_turns(tmp_path: Path) -> None:
     session_dir = tmp_path / "session"
     db_path = session_dir / ".cambium" / "events.db"
