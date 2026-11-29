@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Any, cast
+from typing import Any, TypeGuard, cast
 
 
 def _parameters(properties: dict[str, dict[str, Any]], required: list[str]) -> dict[str, Any]:
@@ -385,8 +385,13 @@ def _expected_type(schema: dict[str, Any]) -> str:
 
 
 def _check_count_bounds(
-    schema: dict[str, Any], length: int, label: str, min_key: str, max_key: str,
-    singular: str, plural: str,
+    schema: dict[str, Any],
+    length: int,
+    label: str,
+    min_key: str,
+    max_key: str,
+    singular: str,
+    plural: str,
 ) -> list[str]:
     errors: list[str] = []
     low = schema.get(min_key)
@@ -419,7 +424,7 @@ def _validate_string_value(schema: dict[str, Any], value: str, label: str) -> li
     return errors
 
 
-def _is_num(val: Any) -> bool:
+def _is_num(val: Any) -> TypeGuard[int | float]:
     return isinstance(val, int | float) and not isinstance(val, bool)
 
 

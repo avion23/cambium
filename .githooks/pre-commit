@@ -1,0 +1,67 @@
+#!/bin/sh
+# Fast pre-commit gate (target well under 150 ms). Checks only what is staged:
+# whitespace/conflict markers, ruff lint + format check on staged *.py, and the
+# architecture checker when package code or docs change. Never rewrites files.
+# Install with scripts/install_hooks.sh. Missing optional tools are skipped,
+# so scrubbed environments (PATH=/usr/bin:/bin, no HOME) still commit.
+set -u
+set -f
+
+REPO_ROOT=$(git rev-parse --show-toplevel) || exit 1
+cd "$REPO_ROOT" || exit 1
+
+if ! git diff --cached --check; then
+    echo "pre-commit: whitespace errors or conflict markers in staged changes (see above)" >&2
+    exit 1
+fi
+
+NL='
+'
+STAGED_PY=$(git diff --cached --name-only --diff-filter=ACMR -- '*.py')
+ARCH_INPUTS=$(git diff --cached --name-only --diff-filter=ACMRD -- \
+    src/cambium scripts/check_architecture.py docs README.md)
+if [ -z "$STAGED_PY" ] && [ -z "$ARCH_INPUTS" ]; then
+    exit 0
+fi
+
+status=0
+ARCH_PID=
+if [ -n "$ARCH_INPUTS" ] && [ -f scripts/check_architecture.py ]; then
+    PYTHON=/usr/bin/python3
+    [ -x "$PYTHON" ] || PYTHON=$(command -v python3 2>/dev/null) || PYTHON=
+    if [ -z "$PYTHON" ]; then
+        echo "pre-commit: python3 not found; architecture check skipped" >&2
+    else
+        # Runs beside ruff. -S: the checker is stdlib-only, and skipping
+        # site-packages saves ~20 ms of interpreter startup.
+        "$PYTHON" -S "$REPO_ROOT/scripts/check_architecture.py" &
+        ARCH_PID=$!
+    fi
+fi
+
+if [ -n "$STAGED_PY" ]; then
+    RUFF=$(command -v ruff 2>/dev/null) || RUFF=
+    if [ -z "$RUFF" ] && [ -x "${HOME:-/nonexistent}/.local/bin/ruff" ]; then
+        RUFF="$HOME/.local/bin/ruff"
+    fi
+    if [ -z "$RUFF" ]; then
+        echo "pre-commit: ruff not found on PATH or in ~/.local/bin; lint skipped" >&2
+    else
+        OLD_IFS=$IFS
+        IFS=$NL
+        # shellcheck disable=SC2086  # one argument per staged path
+        "$RUFF" check --quiet -- $STAGED_PY || status=1
+        # shellcheck disable=SC2086
+        if ! "$RUFF" format --check --quiet -- $STAGED_PY; then
+            echo "pre-commit: unformatted files; run: ruff format" $STAGED_PY >&2
+            status=1
+        fi
+        IFS=$OLD_IFS
+    fi
+fi
+
+if [ -n "$ARCH_PID" ]; then
+    wait "$ARCH_PID" || status=1
+fi
+
+exit $status

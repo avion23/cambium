@@ -133,9 +133,7 @@ class PlanResult:
         if any(result.timeout_phase is not None for result in results):
             return EXIT_CODES["timeout"]
         # All remaining results are succeeded or suspended, without timeouts.
-        return EXIT_CODES[
-            "suspended" if any(r.status == "suspended" for r in results) else "done"
-        ]
+        return EXIT_CODES["suspended" if any(r.status == "suspended" for r in results) else "done"]
 
 
 class DuplicateTaskIDError(ValueError):
@@ -662,9 +660,7 @@ def task_requirements(spec: Mapping[str, Any]) -> dict[str, Any]:
     return validate_requirements(merged)
 
 
-def _validate_task_identity_and_paths(
-    session_root: Path, spec: dict[str, Any]
-) -> str:
+def _validate_task_identity_and_paths(session_root: Path, spec: dict[str, Any]) -> str:
     task_id = spec.get("task_id")
     if not isinstance(task_id, str) or not task_id:
         raise ValueError("plan task requires 'task_id'")
@@ -931,6 +927,9 @@ def _earliest_lane_reset(
         ready = max(retry_at or 0.0, blocked or 0.0)
         lane = lanes[provider.name]
         if lane.request_slots is not None and lane.request_slots < 1:
+            if lane.requests_per_minute is None:
+                # Explicit slots without a rate never refill: no lane reset exists.
+                continue
             ready = max(
                 ready,
                 timestamp + (1 - lane.request_slots) * 60 / lane.requests_per_minute,
@@ -1230,9 +1229,10 @@ def fork_cache_compatible_supervisor(
             configured,
             provider_config_path=Path(config_path),
         )
-        checkpoint_boundary = validate_provider_boundary(
-            dict(cache_key.get("provider_boundary"))
-        )
+        boundary = cache_key.get("provider_boundary")
+        if not isinstance(boundary, Mapping):
+            raise TypeError("checkpoint provider boundary is missing")
+        checkpoint_boundary = validate_provider_boundary(dict(boundary))
     except (AttributeError, TypeError, ValueError):
         return False, "provider boundary is unavailable"
 
@@ -1274,9 +1274,7 @@ def _inherit_parent_fields(
                     fanout.pop(field_name, None)
 
 
-def _narrow_child_env_keys(
-    child_data: dict[str, Any], parent_spec: Mapping[str, Any]
-) -> set[str]:
+def _narrow_child_env_keys(child_data: dict[str, Any], parent_spec: Mapping[str, Any]) -> set[str]:
     parent_keys = set(parent_spec.get("provider_env_keys") or ())
     raw_keys = child_data.get("provider_env_keys")
     if raw_keys is None:
@@ -1343,9 +1341,9 @@ def _validate_child_provider_config_path(
 
 def _provider_entry_names(entries: Any) -> set[str]:
     return {
-        entry.get("name")
+        name
         for entry in entries
-        if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+        if isinstance(entry, dict) and isinstance(name := entry.get("name"), str)
     }
 
 
@@ -1412,9 +1410,7 @@ def _narrow_child_fanout_config(
         raise ValueError("child fanout_config.provider_env_keys must contain names")
     if not nested_key_set.issubset(parent_keys | parent_nested_keys):
         raise ValueError("child fanout_config.provider_env_keys would widen parent authorization")
-    child_fanout["provider_env_keys"] = sorted(
-        nested_key_set & (parent_keys | parent_nested_keys)
-    )
+    child_fanout["provider_env_keys"] = sorted(nested_key_set & (parent_keys | parent_nested_keys))
     _narrow_child_fanout_providers(
         child_fanout, parent_fanout, parent_spec, parent_authorized, parent_authorized_explicit
     )
@@ -1435,9 +1431,7 @@ def _apply_parent_provider_pin(
                 pinned = parent_fanout.get(field_name)
                 requested = child_fanout.get(field_name)
                 if pinned is not None and requested is not None and requested != pinned:
-                    raise ValueError(
-                        f"child fanout_config.{field_name} conflicts with the run pin"
-                    )
+                    raise ValueError(f"child fanout_config.{field_name} conflicts with the run pin")
                 if pinned is not None:
                     child_fanout[field_name] = pinned
 
@@ -1583,9 +1577,7 @@ def aggregate_suspended_progress(results: Sequence[TaskResult]) -> dict[str, Any
     return {
         "turns_used": turns_used,
         "tokens_used": tokens_used if tokens_known else None,
-        "commits_so_far": [
-            cap_utf8(commit, 80) for commit in commits[-MAX_ENVELOPE_ITEMS:]
-        ],
+        "commits_so_far": [cap_utf8(commit, 80) for commit in commits[-MAX_ENVELOPE_ITEMS:]],
         "next_action": "resume_from_checkpoint",
     }
 
@@ -1599,17 +1591,17 @@ def _aggregate_session_status(
     if cancelled:
         return "cancelled", "cancelled", None, None, None
     if len(results) == 1:
-        task_result = results[0]
-        status = task_canonical_status(task_result)
-        failure_reason = None if status == "done" else task_result.reason
-        return status, failure_reason, last_envelope, task_result, task_result.progress
+        only = results[0]
+        status = task_canonical_status(only)
+        failure_reason = None if status == "done" else only.reason
+        return status, failure_reason, last_envelope, only, only.progress
 
     canonical = {task_canonical_status(result) for result in results}
     status = next(
         (item for item in ("failed", "timeout", "suspended") if item in canonical), "done"
     )
     failure_reason = None if status == "done" else aggregate_reason(results)
-    task_result = None
+    task_result: TaskResult | None = None
     task_progress: Mapping[str, Any] | None = None
     if status == "suspended":
         paused_results = sorted(
@@ -1683,9 +1675,7 @@ def _aggregate_multi_task_payload(
             if result.unified_diff:
                 diff_parts.append(f"# task {result.task_id} retained work\n{result.unified_diff}")
             diff_truncated = diff_truncated or result.diff_truncated
-    files_changed = tuple(
-        dict.fromkeys(cap_utf8(path, MAX_ENVELOPE_FIELD_CHARS) for path in paths)
-    )
+    files_changed = tuple(dict.fromkeys(cap_utf8(path, MAX_ENVELOPE_FIELD_CHARS) for path in paths))
     unified_diff = ""
     if diff_parts:
         combined_diff = "\n".join(diff_parts)
@@ -1834,9 +1824,7 @@ def build_session_result(
             task_result.checkpoint_ref if recovery_claim and task_result is not None else None
         ),
         salvage_ref=(projection_result.salvage_ref if projection_result is not None else None),
-        worktree_path=(
-            projection_result.worktree_path if projection_result is not None else None
-        ),
+        worktree_path=(projection_result.worktree_path if projection_result is not None else None),
         progress=task_progress if recovery_claim else None,
         resume_command=(
             task_result.resume_command if recovery_claim and task_result is not None else None

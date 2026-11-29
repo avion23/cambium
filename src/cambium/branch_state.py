@@ -74,6 +74,12 @@ _RESULT_LIFECYCLES = {
     "timeout": Lifecycle.FAILED,
     "unresolvable": Lifecycle.FAILED,
 }
+
+
+def _status_lifecycle(status: str | None) -> Lifecycle | None:
+    return None if status is None else _RESULT_LIFECYCLES.get(status)
+
+
 _TERMINAL_RESULT_STATUSES = frozenset(
     status for status, lifecycle in _RESULT_LIFECYCLES.items() if lifecycle in _FAILED_LIFECYCLES
 )
@@ -376,7 +382,7 @@ def _progress(
     provider, model = (None, None)
     if values.get("kind") == "usage_event":
         provider, model = _provider_values(values)
-    changes = {
+    changes: dict[str, Any] = {
         "generation": current.generation if generation is None else generation,
         "turn": current.turn if turn is None else turn,
         "lifecycle": lifecycle,
@@ -447,10 +453,7 @@ def _failure_result(
             status=status, summary=summary, failure_reason=reason, failure_source=failure_source
         )
     failure_reason = reason or result.failure_reason
-    if (
-        result.status in _TERMINAL_RESULT_STATUSES
-        and failure_source is FailureSource.MERGE_FAILED
-    ):
+    if result.status in _TERMINAL_RESULT_STATUSES and failure_source is FailureSource.MERGE_FAILED:
         # A merge diagnostic after another terminal failure must not hide the
         # earlier non-recoverable verdict from a later merge acceptance.
         failure_source = (
@@ -661,7 +664,7 @@ def _result_lifecycle(
 def _reduce_root_result(
     state: BranchState, values: Mapping[str, Any], result: ResultEnvelope, failed: bool
 ) -> BranchState:
-    lifecycle = _result_lifecycle(state.lifecycle, _RESULT_LIFECYCLES.get(result.status), failed)
+    lifecycle = _result_lifecycle(state.lifecycle, _status_lifecycle(result.status), failed)
     if lifecycle is None:
         return state
     result = _inherit_failure_evidence(result, state.result)
@@ -700,7 +703,8 @@ def _reduce_result(state: BranchState, values: Mapping[str, Any]) -> BranchState
             state, _ = _ensure_child(state, task_id, _parent_id(values) or owner_task_id)
         values = {**values, "task_id": task_id}
     result = _result_from_values(values)
-    failed = _RESULT_LIFECYCLES.get(result.status) in _FAILED_LIFECYCLES
+    result_lifecycle = _status_lifecycle(result.status)
+    failed = result_lifecycle is not None and result_lifecycle in _FAILED_LIFECYCLES
     if failed:
         source = FailureSource.CHILD_RESULT if child_result else FailureSource.RESULT
         result = replace(result, failure_source=source)
@@ -709,7 +713,7 @@ def _reduce_result(state: BranchState, values: Mapping[str, Any]) -> BranchState
         return _reduce_root_result(state, values, result, failed)
     if child is None:
         return state
-    lifecycle = _result_lifecycle(child.lifecycle, _RESULT_LIFECYCLES.get(result.status), failed)
+    lifecycle = _result_lifecycle(child.lifecycle, result_lifecycle, failed)
     if lifecycle is None:
         return state
     result = _inherit_failure_evidence(result, child.result)
@@ -912,9 +916,7 @@ def _reduce_context_fork(state: BranchState, values: Mapping[str, Any]) -> Branc
 def _reduce_root_context(
     state: BranchState, values: Mapping[str, Any], kind: Any, cache_key: CacheDescriptor | None
 ) -> BranchState:
-    state = _progress(
-        state, values, Lifecycle.ACTIVE, allow_regression=kind == "context_resume"
-    )
+    state = _progress(state, values, Lifecycle.ACTIVE, allow_regression=kind == "context_resume")
     checkpoint_ref = optional_string(values.get("checkpoint_ref"))
     if kind == "checkpoint" and checkpoint_ref is None:
         checkpoint_ref = optional_string(values.get("state_ref"))
@@ -986,8 +988,10 @@ def _recover_merge_failure(state: BranchState, task_id: str, generation: int | N
     blockers = tuple(item for item in state.control.blockers if not item.startswith(prefix))
     state = replace(state, control=replace(state.control, blockers=blockers))
     branch = _branch(state, task_id)
-    result = branch.result if branch is not None else None
-    if result is None or result.failure_source is not FailureSource.MERGE_FAILED:
+    if branch is None or branch.result is None:
+        return state
+    result = branch.result
+    if result.failure_source is not FailureSource.MERGE_FAILED:
         return state
     result = replace(
         result,
@@ -1001,7 +1005,7 @@ def _recover_merge_failure(state: BranchState, task_id: str, generation: int | N
 def _progress_artifact(
     state: BranchState, values: Mapping[str, Any], task_id: str, reason: Any
 ) -> BranchState:
-    kind = values.get("kind")
+    kind: Any = values.get("kind")
     merge_failure = kind == "merge_failed"
     recoverable_diagnostic = (
         merge_failure and values.get("internal") is True and values.get("recoverable") is True
@@ -1144,7 +1148,7 @@ def _reduce_child_failure(state: BranchState, values: Mapping[str, Any]) -> Bran
 
 
 def _reduce_generic_lifecycle(state: BranchState, values: Mapping[str, Any]) -> BranchState:
-    kind = values.get("kind")
+    kind: Any = values.get("kind")
     desired = _LIFECYCLE_EVENTS.get(kind)
     state = _prepare_identity(state, values)
     terminal_failure = kind in _AUTHORITATIVE_FAILURE_KINDS

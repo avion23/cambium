@@ -369,16 +369,14 @@ def _tool_exchange(
     return "", ""
 
 
-def _artifact_page(
-    root: Path, event: _Event, *, offset: int, limit: int
-) -> tuple[str, int | None]:
+def _artifact_page(root: Path, event: _Event, *, offset: int, limit: int) -> tuple[str, int | None]:
     """Read one byte page from a verified artifact snapshot."""
     payload = event.payload
-    output_ref = payload.get("output_ref")
+    output_ref = _name(payload.get("output_ref"))
     output_sha256 = payload.get("output_sha256")
     output_bytes = payload.get("output_bytes")
     if (
-        not _name(output_ref)
+        output_ref is None
         or not isinstance(output_sha256, str)
         or re.fullmatch(r"[0-9a-f]{64}", output_sha256) is None
         or type(output_bytes) is not int
@@ -512,9 +510,7 @@ def _read_tool(
     ]
     artifact = latest.get("tool_output_artifact")
     if artifact is not None:
-        page, next_offset = _artifact_page(
-            root, artifact, offset=output_offset, limit=output_limit
-        )
+        page, next_offset = _artifact_page(root, artifact, offset=output_offset, limit=output_limit)
         payload = artifact.payload
         lines += [
             "tool_output_artifact:",
@@ -552,7 +548,7 @@ def _latest_transcript(events: Iterable[_Event], task_id: str, offset: int, limi
 def query_branch_history(session_dir: Path | str, arguments: Mapping[str, Any]) -> str:
     """Read existing branch, tool and transcript history; never reruns a tool."""
     try:
-        action = HistoryAction(arguments.get("action"))
+        action = HistoryAction(arguments.get("action", ""))
     except (TypeError, ValueError):
         choices = ", ".join(action.value for action in HistoryAction)
         raise BranchHistoryError(f"action must be one of: {choices}") from None

@@ -40,6 +40,7 @@ from urllib.parse import quote
 
 from . import auth
 from .auth import AuthError, AuthStore
+from .diffundo_types import ProviderConfig
 from .oauth import (
     DEFAULT_ISSUER,
     DEFAULT_REFRESH_MARGIN_S,
@@ -66,10 +67,6 @@ from .textutil import format_cache_percentage
 MIN_PYTHON = (3, 12)  # pyproject.toml ``requires-python``
 MIN_GIT = (2, 40)
 EVENTS_DB_REL = ".cambium/events.db"
-CONVERSATIONS_DB_REL = ".cambium/conversations.db"
-_CONVERSATION_COLUMNS = frozenset(
-    {"id", "node_id", "parent_id", "turn", "role", "content", "ts", "seq", "tokens", "kind", "meta"}
-)
 
 
 class Status(enum.StrEnum):
@@ -233,22 +230,8 @@ def _event_count(db: Path, conn: sqlite3.Connection) -> tuple[Status, str]:
     return Status.PASS, f"{db}: integrity ok, {count} events"
 
 
-def _conversation_schema(db: Path, conn: sqlite3.Connection) -> tuple[Status, str]:
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(conversations)")}
-    if not columns:
-        return Status.FAIL, f"{db}: schema check: missing conversations table"
-    missing = ", ".join(sorted(_CONVERSATION_COLUMNS - columns))
-    if missing:
-        return Status.FAIL, f"{db}: schema check: missing conversations column(s): {missing}"
-    return Status.PASS, f"{db}: integrity ok"
-
-
 def check_event_store(session_dir: Path | None) -> tuple[Status, str]:
     return _check_session_db(session_dir, EVENTS_DB_REL, _event_count)
-
-
-def check_conversation_store(session_dir: Path | None) -> tuple[Status, str]:
-    return _check_session_db(session_dir, CONVERSATIONS_DB_REL, _conversation_schema)
 
 
 def _scan_cache_report(session_dir: Path) -> tuple[Status, str, dict[str, CacheProviderStats]]:
@@ -305,6 +288,7 @@ def _provider_config_path(cwd: Path) -> tuple[Path, bool]:
 def _doctor_providers(cwd: Path) -> tuple[str, tuple[_DoctorProvider, ...]]:
     """Return (source, providers); raises OSError/ValueError on invalid configuration."""
     path, explicit = _provider_config_path(cwd)
+    configured: list[ProviderConfig] | list[SimpleNamespace]
     if path.exists():
         if not path.is_file():
             raise ValueError(f"{path}: provider config path is not a file")
@@ -466,7 +450,7 @@ def check_auth_coverage(cwd: Path) -> tuple[Status, str]:
         ready = _ready(providers, lambda p: p.name in auth_names)
     except OAuthError as exc:
         return Status.FAIL, f"{source}: OAuth store unavailable: {exc}"
-    labels = {AuthMode.CODEX_CHATGPT: "oauth", AuthMode.NONE: "none"}
+    labels: dict[AuthMode | None, str] = {AuthMode.CODEX_CHATGPT: "oauth", AuthMode.NONE: "none"}
     present = [f"{p.name}={labels.get(p.auth, p.api_key_env)}" for p in providers if ready[p.name]]
     covered = f"; covered: {', '.join(present)}" if present else ""
     states = ", ".join(f"{p.name}={'covered' if ready[p.name] else 'missing'}" for p in providers)
@@ -619,7 +603,6 @@ def run_checks(session_dir: Path | None, cwd: Path, *, oauth_live: bool = False)
         Check("Auth schema", *check_auth_schema()),
         Check("Auth coverage", *check_auth_coverage(cwd)),
         Check("Provider runnable", *check_provider_runnable(cwd)),
-        Check("Conversation store", *check_conversation_store(session_dir)),
         Check("System health", *check_system_health(cwd)),
     ]
     if oauth_live:

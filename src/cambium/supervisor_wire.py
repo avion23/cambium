@@ -340,7 +340,12 @@ def parent_budget_limits(
             value = snapshot.get(field_name)
             if field_name == "max_turns" and value is None:
                 limits[field_name] = None
-            elif type(value) in (int, float) and math.isfinite(value) and value >= 0:
+            elif (
+                isinstance(value, int | float)
+                and not isinstance(value, bool)
+                and math.isfinite(value)
+                and value >= 0
+            ):
                 limits[field_name] = value
     return limits
 
@@ -454,8 +459,10 @@ def _invalid_cache_key_fields(cache_key: Mapping[str, Any]) -> list[str]:
     invalid.extend(_invalid_cache_key_strings(cache_key))
     for field_name in _CACHE_KEY_DIGEST_FIELDS:
         value = cache_key.get(field_name)
-        if field_name not in cache_key or not isinstance(value, str) or not SHA256_HEX_RE.match(
-            value
+        if (
+            field_name not in cache_key
+            or not isinstance(value, str)
+            or not SHA256_HEX_RE.match(value)
         ):
             invalid.append(f"cache_key.{field_name}")
     if type(cache_key.get("redacted")) is not bool:
@@ -472,9 +479,7 @@ def _invalid_fields(
     optional: bool = False,
 ) -> list[str]:
     return [
-        field
-        for field in fields
-        if (not optional or field in msg) and not valid(msg.get(field))
+        field for field in fields if (not optional or field in msg) and not valid(msg.get(field))
     ]
 
 
@@ -609,8 +614,7 @@ def _valid_checkpoint_message(message: Any) -> bool:
     if message.get("role") not in {"system", "user", "assistant", "tool"}:
         return False
     if "phase" in message and (
-        message.get("role") != "assistant"
-        or message["phase"] not in {"commentary", "final_answer"}
+        message.get("role") != "assistant" or message["phase"] not in {"commentary", "final_answer"}
     ):
         return False
     return isinstance(message.get("content"), str)
@@ -1319,8 +1323,10 @@ def _invalid_usage_scalars(msg: Mapping[str, Any]) -> list[str]:
     )
     invalid.extend(
         _invalid_fields(
-            msg, (*_USAGE_EVENT_STR_FIELDS, "fork_of"),
-            lambda value: type(value) is str and bool(value), optional=True,
+            msg,
+            (*_USAGE_EVENT_STR_FIELDS, "fork_of"),
+            lambda value: type(value) is str and bool(value),
+            optional=True,
         )
     )
     if "call_kind" in msg and msg["call_kind"] not in {"agent", "summary"}:
@@ -1635,9 +1641,7 @@ def _record_tool_lifecycle_event(
     return True
 
 
-def tool_lifecycle_recovery_reason(
-    events: Sequence[Mapping[str, Any]], task_id: str
-) -> str | None:
+def tool_lifecycle_recovery_reason(events: Sequence[Mapping[str, Any]], task_id: str) -> str | None:
     """Return a fail-closed reason for an effectful lifecycle past a checkpoint.
 
     A finished operation is replay-safe only when a later durable turn

@@ -66,9 +66,15 @@ target-version = "py314"
 # Existing offenders are frozen in per-file-ignores below; prune an entry
 # whenever that file is refactored under the limit. Measured baseline
 # (2026-08-26): 26 files, longest tail worker.py/supervisor.py/diffundo.py.
-select = ["E", "F", "I", "UP", "B", "C90"]
+select = ["E", "F", "I", "UP", "B", "C90", "PLE", "RUF100", "PIE", "T10"]
 
 [tool.ruff.lint.mccabe]
 max-complexity = 15
 
 [tool.ruff.lint.per-file-ignores]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+check_untyped_defs = true
+warn_unused_ignores = true

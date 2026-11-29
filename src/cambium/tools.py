@@ -54,19 +54,63 @@ _ALLOWED_TASK_KINDS = frozenset(member.value for member in TaskKind)
 _ALLOWED_TASK_KINDS_TEXT = ", ".join(member.value for member in TaskKind)
 _SCHEMA_BY_NAME: dict[str, dict[str, Any]] = {s["name"]: s for s in TOOL_SCHEMAS}
 
-_PARALLEL_CHECK_EXECUTABLES = frozenset({
-    "pytest", "py.test", "ruff", "mypy", "pyright", "flake8", "pylint",
-    "black", "isort", "eslint", "shellcheck", "clang-tidy", "go", "cargo", "git",
-})
+_PARALLEL_CHECK_EXECUTABLES = frozenset(
+    {
+        "pytest",
+        "py.test",
+        "ruff",
+        "mypy",
+        "pyright",
+        "flake8",
+        "pylint",
+        "black",
+        "isort",
+        "eslint",
+        "shellcheck",
+        "clang-tidy",
+        "go",
+        "cargo",
+        "git",
+    }
+)
 _PARALLEL_CHECK_MODULES = frozenset({"pytest", "unittest", "ruff", "mypy", "pyright"})
-_PARALLEL_MUTATION_FLAGS = frozenset({
-    "--accept", "--basetemp", "--cache", "--cache-clear", "--cache-dir", "--cache-location",
-    "--createstub", "--deploy", "--exec", "--export-fixes", "--ext-diff", "--fix",
-    "--fix-errors", "--fix-only", "--html", "--in-place", "--init", "--install",
-    "--install-types", "--junit-xml", "--junitxml", "--json-report-file", "--out-dir",
-    "--output", "--output-file", "--push", "--sqlite-cache", "--snapshot-update",
-    "--target-dir", "--textconv", "--update-snapshots", "--upload", "--write",
-})
+_PARALLEL_MUTATION_FLAGS = frozenset(
+    {
+        "--accept",
+        "--basetemp",
+        "--cache",
+        "--cache-clear",
+        "--cache-dir",
+        "--cache-location",
+        "--createstub",
+        "--deploy",
+        "--exec",
+        "--export-fixes",
+        "--ext-diff",
+        "--fix",
+        "--fix-errors",
+        "--fix-only",
+        "--html",
+        "--in-place",
+        "--init",
+        "--install",
+        "--install-types",
+        "--junit-xml",
+        "--junitxml",
+        "--json-report-file",
+        "--out-dir",
+        "--output",
+        "--output-file",
+        "--push",
+        "--sqlite-cache",
+        "--snapshot-update",
+        "--target-dir",
+        "--textconv",
+        "--update-snapshots",
+        "--upload",
+        "--write",
+    }
+)
 _PARALLEL_CONTROL_TOKENS = frozenset({";", "&&", "||", "|", ">", ">>", "<", "<<"})
 _PARALLEL_EXECUTABLE_RULES: dict[str, Callable[[tuple[str, ...]], bool]] = {
     "git": lambda a: len(a) >= 2 and a[0] == "diff" and "--check" in a,
@@ -285,7 +329,10 @@ def _line_window(text: str, start_line: int, max_lines: int) -> str:
 
 
 def _read_file_sync(
-    path: Path, display_path: str, offset: int | None = None, limit: int | None = None,
+    path: Path,
+    display_path: str,
+    offset: int | None = None,
+    limit: int | None = None,
 ) -> ToolResult:
     try:
         _ensure_regular_file(path, display_path)
@@ -347,7 +394,8 @@ def _lint_feedback(ctx: ToolContext, path: Path) -> str:
     try:
         raw_diags = ctx.lint.lint_file(path)
         diagnostics = [
-            item for item in (raw_diags if isinstance(raw_diags, list) else list(raw_diags))
+            item
+            for item in (raw_diags if isinstance(raw_diags, list) else list(raw_diags))
             if isinstance(item, dict)
         ]
         if not diagnostics:
@@ -441,7 +489,9 @@ def _bounded_process_delta(raw: bytes) -> str:
 
 
 async def _notify_progress(
-    progress: ToolProgressSink | None, stream_name: str, raw: bytes,
+    progress: ToolProgressSink | None,
+    stream_name: str,
+    raw: bytes,
 ) -> None:
     if progress is None or not (delta := _bounded_process_delta(raw)):
         return
@@ -462,8 +512,13 @@ def _spill_directory(ctx: ToolContext) -> Path:
 
 
 def _read_logical_slice(
-    stdout: Any, stdout_size: int, separator: bytes, stderr: Any, stderr_size: int,
-    start: int, length: int,
+    stdout: Any,
+    stdout_size: int,
+    separator: bytes,
+    stderr: Any,
+    stderr_size: int,
+    start: int,
+    length: int,
 ) -> bytes:
     if length <= 0:
         return b""
@@ -484,7 +539,10 @@ def _read_logical_slice(
 
 
 def _write_spill(
-    stdout: Any, stderr: Any, separator: bytes, directory: Path,
+    stdout: Any,
+    stderr: Any,
+    separator: bytes,
+    directory: Path,
 ) -> tuple[Path, str] | None:
     try:
         directory.mkdir(parents=True, exist_ok=True)
@@ -525,7 +583,10 @@ def _write_spill(
 
 
 def _shell_output(
-    stdout: Any, stderr: Any, ctx: ToolContext, output_limit: int = SHELL_OUTPUT_MAX_BYTES,
+    stdout: Any,
+    stderr: Any,
+    ctx: ToolContext,
+    output_limit: int = SHELL_OUTPUT_MAX_BYTES,
 ) -> tuple[str, str | None, str | None, int | None]:
     stdout.seek(0, os.SEEK_END)
     stdout_size = stdout.tell()
@@ -553,8 +614,13 @@ def _shell_output(
         stdout, stdout_size, separator, stderr, stderr_size, 0, SHELL_OUTPUT_HEAD_BYTES
     )
     tail = _read_logical_slice(
-        stdout, stdout_size, separator, stderr, stderr_size,
-        total - SHELL_OUTPUT_TAIL_BYTES, SHELL_OUTPUT_TAIL_BYTES,
+        stdout,
+        stdout_size,
+        separator,
+        stderr,
+        stderr_size,
+        total - SHELL_OUTPUT_TAIL_BYTES,
+        SHELL_OUTPUT_TAIL_BYTES,
     )
     marker = f"\n[... {total} bytes truncated, full output: {output_ref or 'unavailable'} ...]\n"
     output = (
@@ -580,7 +646,11 @@ def _timeout_expired(
 
 
 def _cap_timeout(
-    command: list[str], timeout: float, ctx: ToolContext, *, raise_immediately: bool,
+    command: list[str],
+    timeout: float,
+    ctx: ToolContext,
+    *,
+    raise_immediately: bool,
 ) -> tuple[float, bool]:
     if ctx.hard_deadline is None:
         return timeout, False
@@ -633,11 +703,18 @@ async def _run_shell_process(
             await _bounded_process_drain(completion)
             stdout.flush()
             stderr.flush()
-            output, *meta = _shell_output(stdout, stderr, ctx, output_limit)
+            output, output_ref, output_sha256, output_bytes = _shell_output(
+                stdout, stderr, ctx, output_limit
+            )
             if isinstance(exc, asyncio.CancelledError):
                 raise
-            raise _timeout_expired(  # type: ignore[arg-type]
-                command, timeout, ctx, hard_limited, output, tuple(meta)
+            raise _timeout_expired(
+                command,
+                timeout,
+                ctx,
+                hard_limited,
+                output,
+                (output_ref, output_sha256, output_bytes),
             ) from exc
 
         stdout.flush()
@@ -652,7 +729,10 @@ async def _run_shell_process(
 
 
 async def _capture_process_stream(
-    stream: Any, target: Any, stream_name: str, progress: ToolProgressSink | None,
+    stream: Any,
+    target: Any,
+    stream_name: str,
+    progress: ToolProgressSink | None,
 ) -> None:
     while chunk := await stream.read(_PROCESS_READ_CHUNK_BYTES):
         target.write(chunk)
@@ -676,7 +756,8 @@ def _process_artifacts(source: Any) -> dict[str, Any]:
 
 
 GIT_OPS: frozenset[str] = frozenset(
-    v for v in _SCHEMA_BY_NAME["git_op"]["parameters"]["properties"]["op"]["enum"]
+    v
+    for v in _SCHEMA_BY_NAME["git_op"]["parameters"]["properties"]["op"]["enum"]
     if isinstance(v, str)
 )
 
@@ -866,7 +947,8 @@ def is_parallel_shell_call(call: Mapping[str, Any]) -> bool:
 
 
 async def run_shell_batch(
-    calls: Sequence[Mapping[str, Any]], ctx: ToolContext,
+    calls: Sequence[Mapping[str, Any]],
+    ctx: ToolContext,
 ) -> tuple[ToolResult, ...]:
     """Execute an explicitly eligible shell-check batch concurrently."""
     batch = tuple(calls)
@@ -899,7 +981,7 @@ async def _read_batch(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     if not paths:
         raise _ToolFailure("read_batch requires at least one path")
     semaphore = asyncio.Semaphore(BATCH_READ_MAX_CONCURRENCY)
-    window_args = {key: args[key] for key in ("offset", "limit") if key in args}
+    window_args: dict[str, Any] = {key: args[key] for key in ("offset", "limit") if key in args}
 
     async def _bounded_read(path: str) -> ToolResult:
         async with semaphore:
@@ -961,8 +1043,7 @@ async def _delegate(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         return ToolResult(
             ok=False,
             error=(
-                f"validation failed: unknown task kind {kind} "
-                f"(allowed: {_ALLOWED_TASK_KINDS_TEXT})"
+                f"validation failed: unknown task kind {kind} (allowed: {_ALLOWED_TASK_KINDS_TEXT})"
             ),
         )
     from .child_policy import complete_child_policy

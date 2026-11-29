@@ -172,8 +172,9 @@ class ProviderDebt:
         return None
 
     def _record_failure_and_retry(self, event: Mapping[str, Any], timestamp: float) -> None:
-        failure_reason = event.get("failure_reason")
-        failure_present = isinstance(failure_reason, str) and bool(failure_reason)
+        reported_reason = event.get("failure_reason")
+        failure_reason = reported_reason if isinstance(reported_reason, str) else ""
+        failure_present = bool(failure_reason)
         if failure_present:
             self.failed_requests += 1
             if failure_reason.startswith(("config_error:", "auth_error:")):
@@ -506,7 +507,7 @@ class DebtStore:
                         handle.write(content)
                         handle.flush()
                         os.fsync(handle.fileno())
-                    os.replace(temporary_path, self._path)
+                    os.replace(temporary_name, self._path)
                     temporary_path = None
                 finally:
                     if temporary_path is not None:
@@ -688,9 +689,7 @@ def resolve_assignment(
     if not pool and exclusions:
         raise ValueError("no eligible provider; excluded " + ", ".join(exclusions))
     timestamp = time.time()
-    pool = [
-        p for p in pool if not _is_temporarily_blocked(p.name, debt, quota_windows, timestamp)
-    ]
+    pool = [p for p in pool if not _is_temporarily_blocked(p.name, debt, quota_windows, timestamp)]
     if not pool:
         return None
     try:

@@ -1,0 +1,28 @@
+#!/bin/sh
+# Pre-push gate: full architecture check (including docs) and, when available,
+# mypy over src/cambium with the pyproject.toml configuration.
+set -u
+
+REPO_ROOT=$(git rev-parse --show-toplevel) || exit 1
+cd "$REPO_ROOT" || exit 1
+
+status=0
+PYTHON=/usr/bin/python3
+[ -x "$PYTHON" ] || PYTHON=$(command -v python3 2>/dev/null) || PYTHON=
+if [ -z "$PYTHON" ]; then
+    echo "pre-push: python3 not found; architecture check skipped" >&2
+elif [ -f scripts/check_architecture.py ]; then
+    "$PYTHON" -S "$REPO_ROOT/scripts/check_architecture.py" || status=1
+fi
+
+MYPY=$(command -v mypy 2>/dev/null) || MYPY=
+if [ -z "$MYPY" ] && [ -x "${HOME:-/nonexistent}/.local/bin/mypy" ]; then
+    MYPY="$HOME/.local/bin/mypy"
+fi
+if [ -z "$MYPY" ]; then
+    echo "pre-push: mypy not found on PATH or in ~/.local/bin; type check skipped" >&2
+else
+    "$MYPY" --config-file "$REPO_ROOT/pyproject.toml" src/cambium || status=1
+fi
+
+exit $status
