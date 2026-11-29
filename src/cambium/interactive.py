@@ -26,11 +26,12 @@ from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass, replace
 from dataclasses import field as dataclass_field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import oneshot, supervisor
 from .jsonutil import reject_duplicate_keys, reject_json_constant
 from .oneshot import OneShotConfig, SessionMode
+from .provider_config import load_providers
 from .results import ROOT_RESULT_KEYS, Result
 from .store import EventStore, StoreError, iter_event_pages
 from .summary_trunk import (
@@ -40,6 +41,9 @@ from .summary_trunk import (
     rollover_summary_trunk,
     summary_entries,
 )
+
+if TYPE_CHECKING:
+    from .diffundo import ProviderConfig
 
 fcntl: Any
 try:
@@ -518,7 +522,7 @@ def _validate_turn_repo_binding(
             return False
         if Path(task["worktree_path"]).resolve() != (turn_dir / "wt").resolve():
             return False
-        if task["branch"] != oneshot._default_branch(turn_dir):
+        if task["branch"] != oneshot.default_session_branch(turn_dir):
             return False
     except (OSError, TypeError, ValueError):
         return False
@@ -923,9 +927,9 @@ class InteractiveSession:
             and cls._has_durable_state(root)
         )
 
-    @staticmethod
-    def _has_durable_state(root: Path) -> bool:
-        for _number, turn_dir in InteractiveSession._listed_turn_dirs(root):
+    @classmethod
+    def _has_durable_state(cls, root: Path) -> bool:
+        for _number, turn_dir in cls._listed_turn_dirs(root):
             state_dir = turn_dir / ".cambium"
             if (state_dir / "events.db").is_file():
                 return True
@@ -1239,8 +1243,9 @@ class InteractiveSession:
         parent_task_id = payload.get("parent_task_id")
         return parent_task_id is None
 
-    @staticmethod
+    @classmethod
     def _durable_turn_evidence(
+        cls,
         turn_dir: Path,
         *,
         branch_generation: int | None = None,
@@ -1269,7 +1274,7 @@ class InteractiveSession:
         if not event_db.is_file() or not plan_path.is_file():
             return False, None
 
-        parsed_plan = InteractiveSession._interactive_plan_task(
+        parsed_plan = cls._interactive_plan_task(
             plan_path,
             branch_generation=branch_generation,
             branch_start_turn=branch_start_turn,
@@ -1303,8 +1308,9 @@ class InteractiveSession:
             return False, None
         return True, tracker.latest_context
 
-    @staticmethod
+    @classmethod
     def _successful_orphan_seed(
+        cls,
         turn_dir: Path,
         *,
         branch_generation: int,
@@ -1313,7 +1319,7 @@ class InteractiveSession:
         expected_repo: Path | None = None,
     ) -> tuple[bool, ContextSeed | None]:
         """Validate one crashed-after-success turn using existing durable facts."""
-        return InteractiveSession._durable_turn_evidence(
+        return cls._durable_turn_evidence(
             turn_dir,
             branch_generation=branch_generation,
             branch_start_turn=branch_start_turn,
@@ -1469,7 +1475,7 @@ class InteractiveSession:
         heads: list[BranchHead] = []
         for turn, turn_dir in self._listed_turn_dirs(self.root):
             plan_path = turn_dir / "plan.json"
-            parsed_plan = InteractiveSession._interactive_plan_task(
+            parsed_plan = self._interactive_plan_task(
                 plan_path,
                 turn=turn,
             )
@@ -1478,7 +1484,7 @@ class InteractiveSession:
             task, _requires_context = parsed_plan
             generation = task[_BRANCH_GENERATION_FIELD]
             branch_start = task[_BRANCH_START_TURN_FIELD]
-            valid, seed = InteractiveSession._durable_turn_evidence(
+            valid, seed = self._durable_turn_evidence(
                 turn_dir,
                 branch_generation=generation,
                 branch_start_turn=branch_start,
@@ -1506,19 +1512,18 @@ class InteractiveSession:
             )
         return tuple(heads)
 
+    def _load_configured_providers(self) -> list[ProviderConfig]:
+        return load_providers(oneshot.provider_config_path(self._base_config, self.repo))
+
     def eligible_provider_models(self) -> tuple[tuple[str, str], ...]:
         """Return enabled, credential-ready provider/model pairs.
 
         Credential readiness delegates to the same helper used by
-        :func:`oneshot._resolve_provider`. This method only exposes provider
+        :func:`oneshot.resolve_provider`. This method only exposes provider
         names and configured model ids, never credential values or environment
         variable names.
         """
-        from .provider_config import load_providers
-
-        provider_path = oneshot._provider_config_path(self._base_config, self.repo)
-        providers = load_providers(provider_path)
-        authorized = oneshot._authorized_provider_names(providers, oneshot.AuthStore())
+        authorized = oneshot.authorized_providers(self._load_configured_providers())
         return tuple(
             (candidate.name, candidate.model)
             for candidate in authorized
@@ -1531,10 +1536,7 @@ class InteractiveSession:
     def _configured_model(self, provider: str) -> str | None:
         """Return a provider's declared model without checking credentials."""
         try:
-            from .provider_config import load_providers
-
-            provider_path = oneshot._provider_config_path(self._base_config, self.repo)
-            for candidate in load_providers(provider_path):
+            for candidate in self._load_configured_providers():
                 if candidate.name == provider and isinstance(candidate.model, str):
                     return candidate.model or None
         except (OSError, ValueError):
@@ -1583,10 +1585,7 @@ class InteractiveSession:
         if provider is None:
             return
         try:
-            from .provider_config import load_providers
-
-            provider_path = oneshot._provider_config_path(self._base_config, self.repo)
-            configured = load_providers(provider_path)
+            configured = self._load_configured_providers()
             configured_names = {
                 candidate.name
                 for candidate in configured
@@ -1699,12 +1698,9 @@ class InteractiveSession:
 
         try:
             options = self.eligible_provider_models()
-            from .provider_config import load_providers
-
-            provider_path = oneshot._provider_config_path(self._base_config, self.repo)
             configured = tuple(
                 (candidate.name, candidate.model)
-                for candidate in load_providers(provider_path)
+                for candidate in self._load_configured_providers()
                 if candidate.enabled
                 and isinstance(candidate.name, str)
                 and candidate.name
@@ -1716,7 +1712,7 @@ class InteractiveSession:
 
         provider_config_path = "~/.config/cambium/providers.json"
         try:
-            provider_config_path = str(oneshot._provider_config_path(self._base_config, self.repo))
+            provider_config_path = str(oneshot.provider_config_path(self._base_config, self.repo))
         except Exception:  # noqa: BLE001 - refusal guidance must never raise
             pass
 
@@ -2028,7 +2024,7 @@ class InteractiveSession:
         repo = self.repo
         oneshot.preflight(turn.config, repo, session_dir)
         oneshot.admit_session(turn.config, session_dir)
-        resolved, provider_environment = oneshot._resolve_provider(turn.config, repo)
+        resolved, provider_environment = oneshot.resolve_provider(turn.config, repo)
         task = oneshot.build_plan(resolved, repo, session_dir)["tasks"][0]
         task[_BRANCH_GENERATION_FIELD] = turn.branch_generation
         task[_BRANCH_START_TURN_FIELD] = turn.branch_start_turn

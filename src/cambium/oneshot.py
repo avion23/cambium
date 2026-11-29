@@ -22,7 +22,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import supervisor
 from .auth import (
@@ -49,6 +49,10 @@ from .supervisor import (
     PlanResult,
     reject_reused_session,
 )
+
+if TYPE_CHECKING:
+    from .diffundo import ProviderConfig
+
 
 # User-facing agent-loop budget. The supervisor's own DEFAULT_MAX_TURNS (2000)
 # stays the fallback for plans that omit the field; build_plan always writes an
@@ -89,8 +93,11 @@ __all__ = [
     "SessionMode",
     "admit_session",
     "allocate_session_dir",
+    "authorized_providers",
     "build_plan",
+    "default_session_branch",
     "default_session_root",
+    "interactive_wall_budget_s",
     "preflight",
     "provider_config_path",
     "provider_credential_ready",
@@ -334,9 +341,6 @@ def provider_config_path(config: OneShotConfig, repo: Path) -> Path:
     return path.resolve()
 
 
-_provider_config_path = provider_config_path
-
-
 def _interactive_history_dirs(session_dir: str | Path | None) -> tuple[Path, ...]:
     """Return completed turn leaves for the current interactive branch.
 
@@ -462,7 +466,7 @@ def _interactive_observed_metrics(
     return rate, largest_turn_output
 
 
-def _interactive_wall_budget_s(
+def interactive_wall_budget_s(
     config: OneShotConfig,
     providers: list[Any] | tuple[Any, ...] = (),
     *,
@@ -546,7 +550,7 @@ def _apply_interactive_wall_budget(
         return config
     return replace(
         config,
-        max_wall_s=_interactive_wall_budget_s(
+        max_wall_s=interactive_wall_budget_s(
             config,
             providers,
             session_dir=config.session_root,
@@ -634,20 +638,20 @@ def provider_credential_ready(provider: Any, auth_store: AuthStore) -> bool:
     return bool(has_provider(provider.name))
 
 
-_provider_credential_ready = provider_credential_ready
-
-
-def _authorized_provider_names(providers: list[Any], auth_store: AuthStore) -> list[Any]:
+def authorized_providers(
+    providers: Sequence[ProviderConfig], auth_store: AuthStore | None = None
+) -> list[ProviderConfig]:
     """Return the enabled providers with a usable credential, in config order.
 
     This is the single place that decides which provider identities a run may
     route to; the names are carried (not env-key names) so OAuth providers are
     never dropped and the supervisor/worker agree on the candidate set.
     """
+    store = auth_store if auth_store is not None else AuthStore()
     return [
         provider
         for provider in providers
-        if getattr(provider, "enabled", True) and _provider_credential_ready(provider, auth_store)
+        if getattr(provider, "enabled", True) and provider_credential_ready(provider, store)
     ]
 
 
@@ -686,7 +690,7 @@ def _eligible_authorized_providers(
 
     authorized = [
         provider
-        for provider in _authorized_provider_names(providers, store)
+        for provider in authorized_providers(providers, store)
         if provider_exclusion_reason(provider, routing_debt) is None
     ]
     if allowed_names:
@@ -733,7 +737,7 @@ def _resolve_pool_provider(
 ) -> tuple[OneShotConfig, dict[str, str]]:
     from .routing import provider_exclusion_reason
 
-    config_path = _provider_config_path(config, repo)
+    config_path = provider_config_path(config, repo)
     try:
         providers = load_providers(config_path)
     except (OSError, ProviderSelectionError, ValueError) as exc:
@@ -861,7 +865,7 @@ def _resolve_pinned_provider(
     auth_store: AuthStore | None,
     routing_debt: Mapping[str, Any],
 ) -> tuple[OneShotConfig, dict[str, str]]:
-    config_path = _provider_config_path(config, repo)
+    config_path = provider_config_path(config, repo)
     try:
         providers = load_providers(config_path)
         _report_provider_quarantine(providers)
@@ -967,9 +971,6 @@ def resolve_provider(
     return _resolve_pinned_provider(config, repo, auth_store, routing_debt)
 
 
-_resolve_provider = resolve_provider
-
-
 def allocate_session_dir(repo: str | Path) -> Path:
     """Allocate a fresh session leaf under the repository's session root."""
     root = default_session_root(repo)
@@ -979,7 +980,7 @@ def allocate_session_dir(repo: str | Path) -> Path:
     return Path(tempfile.mkdtemp(prefix="run-", dir=root))
 
 
-def _default_branch(session_dir: Path) -> str:
+def default_session_branch(session_dir: Path) -> str:
     """Return a stable, private branch name for one concrete session leaf."""
     suffix = sha256(str(session_dir).encode("utf-8")).hexdigest()[:16]
     return f"cambium-oneshot-{suffix}"
@@ -998,7 +999,7 @@ def _oneshot_branch_for_cleanup(
     if not isinstance(task, dict):
         return None
     branch = task.get("branch")
-    if branch != _default_branch(session_dir):
+    if branch != default_session_branch(session_dir):
         return None
     return branch
 
@@ -1096,7 +1097,7 @@ def build_plan(
     )
     if config.session_mode is SessionMode.RESUME:
         admit_session(config, target_session)
-    effective_wall_s = _interactive_wall_budget_s(
+    effective_wall_s = interactive_wall_budget_s(
         config,
         session_dir=target_session,
     )
@@ -1109,7 +1110,7 @@ def build_plan(
         if config.worktree_path is not None
         else target_session / "wt"
     )
-    branch = config.branch if config.branch is not None else _default_branch(target_session)
+    branch = config.branch if config.branch is not None else default_session_branch(target_session)
     spec: dict[str, Any] = {
         "task_id": task_id,
         "task": config.prompt,
