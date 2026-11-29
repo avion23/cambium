@@ -10,13 +10,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import getpass
-import hashlib
 import importlib
 import math
 import os
 import sqlite3
 import sys
-import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
@@ -27,9 +25,25 @@ from .auth import (
     AuthSchemaError,
     AuthStore,
     read_stdin_key,
-    validate_provider_id,
 )
-from .cli_support import ExitCode, SafeArgumentParser
+from .cli_support import (
+    ExitCode,
+    SafeArgumentParser,
+    agent_model_argument,
+    agent_provider_argument,
+    budget_or_default,
+    failure_reason,
+    non_negative_int,
+    oauth_status_text,
+    positive_float,
+    positive_int,
+    prompt_text,
+    provider_argument,
+    reasoning_effort_argument,
+    session_target_path,
+    split_provider_model,
+    task_provider_argument,
+)
 from .oauth import (
     DEFAULT_ISSUER,
     DeviceFlow,
@@ -40,121 +54,6 @@ from .oauth import (
     import_codex_cli_session,
     resolve_codex_client_id,
 )
-
-
-def _provider_argument(value: str) -> str:
-    try:
-        return validate_provider_id(value)
-    except AuthSchemaError as exc:
-        raise argparse.ArgumentTypeError(str(exc)) from exc
-
-
-def _split_provider_model(provider: str | None, model: str | None) -> tuple[str | None, str | None]:
-    """Resolve combined ``--provider NAME:MODEL`` / ``--model NAME/MODEL`` CLI
-    forms into separate provider and model values.
-
-    A model named through either form wins; naming conflicting models or
-    providers across both forms is an error.
-    """
-    provider_name: str | None = None
-    provider_model: str | None = None
-    if provider is not None:
-        if ":" in provider:
-            provider_name, provider_model = provider.split(":", 1)
-            if not provider_name or not provider_model:
-                raise ValueError("--provider must be NAME or NAME:MODEL")
-        else:
-            provider_name = provider
-            if not provider_name:
-                raise ValueError("--provider must be NAME or NAME:MODEL")
-    model_provider: str | None = None
-    model_name: str | None = None
-    if model is not None:
-        if "/" in model:
-            model_provider, model_name = model.split("/", 1)
-            if not model_provider or not model_name:
-                raise ValueError("--model must be MODEL or PROVIDER/MODEL")
-        else:
-            model_name = model
-            if not model_name:
-                raise ValueError("--model must be MODEL or PROVIDER/MODEL")
-    if provider_model is not None and model_name is not None and provider_model != model_name:
-        raise ValueError("--provider and --model specify conflicting models")
-    if provider_name is not None and model_provider is not None and provider_name != model_provider:
-        raise ValueError("--provider and --model specify conflicting providers")
-    return (
-        provider_name if provider_name is not None else model_provider,
-        provider_model if provider_model is not None else model_name,
-    )
-
-
-def _agent_provider_argument(value: str) -> str:
-    """``--provider`` accepts ``NAME`` or ``NAME:MODEL`` (returns the raw value;
-    the handler splits it via :func:`_split_provider_model`)."""
-    try:
-        provider, _ = _split_provider_model(value, None)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(str(exc)) from exc
-    try:
-        validate_provider_id(provider)
-    except AuthSchemaError as exc:
-        raise argparse.ArgumentTypeError(str(exc)) from exc
-    return value
-
-
-def _agent_model_argument(value: str) -> str:
-    """``--model`` accepts ``MODEL`` or ``PROVIDER/MODEL`` (returns the raw
-    value; the handler splits it via :func:`_split_provider_model`)."""
-    try:
-        provider, model = _split_provider_model(None, value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(str(exc)) from exc
-    if not model:
-        raise argparse.ArgumentTypeError("model name is invalid")
-    if provider is not None:
-        try:
-            validate_provider_id(provider)
-        except AuthSchemaError as exc:
-            raise argparse.ArgumentTypeError(str(exc)) from exc
-    return value
-
-
-def _reasoning_effort_argument(value: str) -> str:
-    effort = value.strip()
-    if not effort:
-        raise argparse.ArgumentTypeError("reasoning effort must not be blank")
-    return effort
-
-
-def _task_provider_argument(explicit: str | None) -> str | None:
-    """Use the task-provider environment default when the CLI flag is absent."""
-    if explicit is not None:
-        return explicit
-    return os.environ.get("CAMBIUM_TASK_PROVIDER") or None
-
-
-def _positive_int(value: str, *, allow_zero: bool = False) -> int:
-    try:
-        parsed = int(value)
-    except ValueError:
-        parsed = None
-    if parsed is None or parsed < (0 if allow_zero else 1):
-        raise argparse.ArgumentTypeError("must be a positive integer")
-    return parsed
-
-
-def _non_negative_int(value: str) -> int:
-    return _positive_int(value, allow_zero=True)
-
-
-def _positive_float(value: str) -> float:
-    try:
-        parsed = float(value)
-    except ValueError:
-        parsed = None
-    if parsed is None or not math.isfinite(parsed) or parsed <= 0:
-        raise argparse.ArgumentTypeError("must be a positive number")
-    return parsed
 
 
 def _add_supervisor_arguments(parser: argparse.ArgumentParser) -> None:
@@ -185,7 +84,7 @@ def _add_supervisor_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--max-workers",
-        type=_non_negative_int,
+        type=non_negative_int,
         default=0,
         metavar="N",
         help="maximum concurrent worker processes (default: unlimited)",
@@ -202,19 +101,19 @@ def _add_agent_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--session-dir", metavar="DIR", help="session directory")
     parser.add_argument(
         "--provider",
-        type=_agent_provider_argument,
+        type=agent_provider_argument,
         metavar="PROVIDER[:MODEL]",
         help="provider id, optionally with a model (NAME:MODEL)",
     )
     parser.add_argument(
         "--model",
-        type=_agent_model_argument,
+        type=agent_model_argument,
         metavar="[PROVIDER/]MODEL",
         help="model name, optionally with a provider (PROVIDER/MODEL)",
     )
     parser.add_argument(
         "--reasoning-effort",
-        type=_reasoning_effort_argument,
+        type=reasoning_effort_argument,
         metavar="EFFORT",
         help="override provider reasoning_effort (e.g. none, low, medium, high, max)",
     )
@@ -224,25 +123,25 @@ def _add_routing_budget_arguments(parser: argparse.ArgumentParser) -> None:
     _add_agent_arguments(parser)
     parser.add_argument(
         "--max-wall-s",
-        type=_positive_float,
+        type=positive_float,
         metavar="SECONDS",
         help="per-task wall-clock budget in seconds (default 18000)",
     )
     parser.add_argument(
         "--max-tokens",
-        type=lambda value: _positive_int(value, allow_zero=True),
+        type=lambda value: positive_int(value, allow_zero=True),
         metavar="N",
         help="total token budget across the run (default 10000000; 0 disables the budget)",
     )
     parser.add_argument(
         "--max-turns",
-        type=lambda value: _positive_int(value, allow_zero=True),
+        type=lambda value: positive_int(value, allow_zero=True),
         metavar="N",
         help="maximum agent-loop turns (default 2000; 0 disables the budget)",
     )
     parser.add_argument(
         "--max-restarts",
-        type=lambda value: _positive_int(value, allow_zero=True),
+        type=lambda value: positive_int(value, allow_zero=True),
         default=None,
         metavar="N",
         help="maximum worker restarts (default 1)",
@@ -258,7 +157,7 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
     _add_routing_budget_arguments(parser)
     parser.add_argument(
         "--max-workers",
-        type=_non_negative_int,
+        type=non_negative_int,
         default=0,
         metavar="N",
         help="maximum concurrent worker processes (default: unlimited)",
@@ -300,7 +199,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="set one provider API key",
         description="Set one provider API key without placing it in argv.",
     )
-    auth_set.add_argument("provider", type=_provider_argument, metavar="PROVIDER")
+    auth_set.add_argument("provider", type=provider_argument, metavar="PROVIDER")
     auth_set.add_argument(
         "--stdin",
         action="store_true",
@@ -311,7 +210,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "remove",
         help="remove one provider API key",
     )
-    auth_remove.add_argument("provider", type=_provider_argument, metavar="PROVIDER")
+    auth_remove.add_argument("provider", type=provider_argument, metavar="PROVIDER")
 
     auth_oauth = auth_commands.add_parser(
         "oauth",
@@ -322,7 +221,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     oauth_commands = auth_oauth.add_subparsers(dest="oauth_command", required=True)
     oauth_login = oauth_commands.add_parser("login", help="start a device-flow login")
-    oauth_login.add_argument("provider", type=_provider_argument, metavar="PROVIDER")
+    oauth_login.add_argument("provider", type=provider_argument, metavar="PROVIDER")
     oauth_login.add_argument(
         "--client-id",
         metavar="ID",
@@ -330,7 +229,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     for operation in ("status", "logout"):
         operation_parser = oauth_commands.add_parser(operation)
-        operation_parser.add_argument("provider", type=_provider_argument, metavar="PROVIDER")
+        operation_parser.add_argument("provider", type=provider_argument, metavar="PROVIDER")
     oauth_commands.add_parser(
         "import-codex-cli",
         help="import the existing codex CLI session as provider 'codex'",
@@ -380,7 +279,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_routing_budget_arguments(tui)
     tui.add_argument(
         "--max-workers",
-        type=_non_negative_int,
+        type=non_negative_int,
         default=0,
         metavar="N",
         help="maximum concurrent worker processes (default: unlimited)",
@@ -602,32 +501,32 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     eval_cmd.add_argument(
         "--provider",
-        type=_agent_provider_argument,
+        type=agent_provider_argument,
         metavar="PROVIDER[:MODEL]",
         help="provider id, optionally with a model (NAME:MODEL)",
     )
     eval_cmd.add_argument(
         "--model",
-        type=_agent_model_argument,
+        type=agent_model_argument,
         metavar="[PROVIDER/]MODEL",
         help="model name, optionally with a provider (PROVIDER/MODEL)",
     )
     eval_cmd.add_argument(
         "--reasoning-effort",
-        type=_reasoning_effort_argument,
+        type=reasoning_effort_argument,
         metavar="EFFORT",
         help="override provider reasoning_effort (e.g. none, low, medium, high, max)",
     )
     eval_cmd.add_argument(
         "--concurrency",
-        type=_positive_int,
+        type=positive_int,
         default=1,
         metavar="N",
         help="maximum concurrent rollouts (default: 1)",
     )
     eval_cmd.add_argument(
         "--repeats",
-        type=_positive_int,
+        type=positive_int,
         default=1,
         metavar="N",
         help="trials per case (default: 1)",
@@ -642,42 +541,42 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     eval_cmd.add_argument(
         "--max-turns",
-        type=_positive_int,
+        type=positive_int,
         default=20,
         metavar="N",
         help="maximum turns per rollout",
     )
     eval_cmd.add_argument(
         "--max-wall-s",
-        type=_positive_float,
+        type=positive_float,
         default=300.0,
         metavar="S",
         help="wall budget per rollout (seconds)",
     )
     eval_cmd.add_argument(
         "--max-workers",
-        type=_positive_int,
+        type=positive_int,
         default=3,
         metavar="N",
         help="maximum concurrent workers",
     )
     eval_cmd.add_argument(
         "--max-calls",
-        type=_positive_int,
+        type=positive_int,
         default=None,
         metavar="N",
         help="total experiment provider calls (default: auto-scaled by trial count)",
     )
     eval_cmd.add_argument(
         "--max-tokens",
-        type=_positive_int,
+        type=positive_int,
         default=None,
         metavar="N",
         help="total experiment tokens (default: auto-scaled by trial count)",
     )
     eval_cmd.add_argument(
         "--budget-usd",
-        type=_positive_float,
+        type=positive_float,
         default=None,
         metavar="F",
         help="total experiment USD budget (default: auto-scaled by trial count)",
@@ -806,33 +705,9 @@ def _run_auth_supervisor(args: argparse.Namespace) -> int:
     return 0
 
 
-def _oauth_fingerprint(account_id: str | None) -> str:
-    """A stable account fingerprint (first 8 hex of SHA-256), never the id."""
-    if not account_id:
-        return "unknown"
-    return hashlib.sha256(account_id.encode("utf-8")).hexdigest()[:8]
-
-
-def _oauth_status_text(store: OAuthStore, provider: str) -> str:
-    """Local-only status: usability, expiry and account fingerprint; no secrets."""
-    record = store.read_provider(provider)
-    if record is None:
-        return f"provider {provider}: no oauth session stored"
-    doc = record.doc
-    if record.disabled:
-        state = "disabled; re-login required"
-    else:
-        remaining = doc.expires_at - time.time()
-        state = "expired" if remaining <= 0 else f"{remaining:.0f}s remaining"
-    return (
-        f"provider {provider}: oauth session {state}; "
-        f"account fingerprint {_oauth_fingerprint(doc.account_id)}"
-    )
-
-
 def _run_auth_oauth_status(store: OAuthStore, provider: str) -> int:
     try:
-        text = _oauth_status_text(store, provider)
+        text = oauth_status_text(store, provider)
     except OAuthError as exc:
         print(f"cambium auth: oauth status unavailable: {exc}", file=sys.stderr)
         return 1
@@ -974,16 +849,6 @@ def _import_or_fail(module_name: str, command: str):
         raise
 
 
-def _prompt_text(value: str | list[str]) -> str:
-    if isinstance(value, str):
-        return value
-    return " ".join(value)
-
-
-def _budget_or_default(value: float | int | None, default: float | int) -> float | int:
-    return default if value is None else value
-
-
 async def _run_oneshot(args: argparse.Namespace) -> int:
     oneshot = _import_or_fail("cambium.oneshot", "run")
     if oneshot is None:
@@ -994,21 +859,21 @@ async def _run_oneshot(args: argparse.Namespace) -> int:
     from .supervisor import SessionAlreadyRunningError
 
     try:
-        provider, model = _split_provider_model(_task_provider_argument(args.provider), args.model)
+        provider, model = split_provider_model(task_provider_argument(args.provider), args.model)
         config = oneshot.OneShotConfig(
-            prompt=_prompt_text(args.prompt),
+            prompt=prompt_text(args.prompt),
             repo=args.repo,
             session_root=args.session_dir,
             provider=provider,
             model=model,
             reasoning_effort=getattr(args, "reasoning_effort", None),
-            max_wall_s=_budget_or_default(
+            max_wall_s=budget_or_default(
                 getattr(args, "max_wall_s", None), oneshot.DEFAULT_WALL_BUDGET_S
             ),
-            max_tokens=_budget_or_default(
+            max_tokens=budget_or_default(
                 getattr(args, "max_tokens", None), oneshot.DEFAULT_MAX_TOKENS
             ),
-            max_turns=_budget_or_default(
+            max_turns=budget_or_default(
                 getattr(args, "max_turns", None), oneshot.DEFAULT_MAX_TURNS
             ),
             max_restarts=getattr(args, "max_restarts", None),
@@ -1079,6 +944,11 @@ async def _run_oneshot(args: argparse.Namespace) -> int:
                 "accepted_commit": accepted_commit,
                 "summary": "\n\n".join(summaries) if summaries else None,
                 "metrics": metrics,
+                **(
+                    {"failure_reason": failure_reason(primary, resolved_session)}
+                    if status != "succeeded"
+                    else {}
+                ),
             }
             print(json.dumps(json_finite(payload), indent=2, allow_nan=False))
         else:
@@ -1100,7 +970,7 @@ async def _run_tui(args: argparse.Namespace) -> int:
     from . import oneshot
 
     try:
-        provider, model = _split_provider_model(_task_provider_argument(args.provider), args.model)
+        provider, model = split_provider_model(task_provider_argument(args.provider), args.model)
         session_root = args.session_dir
         continue_session = getattr(args, "continue_session", None)
         if continue_session is not None:
@@ -1121,8 +991,8 @@ async def _run_tui(args: argparse.Namespace) -> int:
         # ``None`` lets InteractiveSession resolve the throughput-aware
         # interactive deadline; an explicit CLI value remains authoritative.
         max_wall_s=args.max_wall_s,
-        max_tokens=cast(int, _budget_or_default(args.max_tokens, oneshot.DEFAULT_MAX_TOKENS)),
-        max_turns=cast(int, _budget_or_default(args.max_turns, oneshot.DEFAULT_MAX_TURNS)),
+        max_tokens=cast(int, budget_or_default(args.max_tokens, oneshot.DEFAULT_MAX_TOKENS)),
+        max_turns=cast(int, budget_or_default(args.max_turns, oneshot.DEFAULT_MAX_TURNS)),
     )
     return await tui.run_tui(
         config,
@@ -1173,11 +1043,6 @@ def _run_optimize(args: argparse.Namespace) -> int:
         return 2
 
 
-def _session_target_path(root: Path, session_id: str) -> Path:
-    candidate = Path(session_id).expanduser()
-    return candidate if candidate.is_absolute() else root / candidate
-
-
 def _run_session_list(session: Any, root: Path) -> int:
     try:
         paths = session.list_sessions(root)
@@ -1203,7 +1068,7 @@ def _run_session_latest(session: Any, root: Path) -> int:
 
 
 def _run_session_show(session: Any, render: Any, root: Path, session_id: str) -> int:
-    path = _session_target_path(root, session_id)
+    path = session_target_path(root, session_id)
     try:
         view = session.show_session(path)
         rendered = render.render_json_result(view.result)
@@ -1218,7 +1083,7 @@ def _run_session_status(render: Any, root: Path, session_id: str) -> int:
     from . import supervisor
     from .store import StoreError
 
-    path = _session_target_path(root, session_id)
+    path = session_target_path(root, session_id)
     try:
         events = supervisor.read_status_events(path)
     except (OSError, StoreError, ValueError, sqlite3.Error) as exc:
@@ -1238,7 +1103,7 @@ def _run_session_usage(render: Any, root: Path, session_id: str) -> int:
     from . import stats as stats_module
     from .store import StoreError
 
-    path = _session_target_path(root, session_id)
+    path = session_target_path(root, session_id)
     try:
         breakdown = stats_module.session_usage_breakdown(path)
     except (OSError, StoreError, ValueError, sqlite3.Error) as exc:
@@ -1333,7 +1198,7 @@ def _run_eval(args: argparse.Namespace) -> int:
     from . import eval_harness
 
     try:
-        provider, model = _split_provider_model(
+        provider, model = split_provider_model(
             getattr(args, "provider", None),
             getattr(args, "model", None),
         )
