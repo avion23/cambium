@@ -657,7 +657,7 @@ def _normalized_utilization(provider: Any, debt: Mapping[str, ProviderDebt] | No
     return tokens / _window_allowance(provider)
 
 
-def _retry_at(entry: Any) -> float | None:
+def retry_at(entry: Any) -> float | None:
     """Read a persisted cooldown deadline from either debt representation."""
     value = (
         entry.get("retry_at") if isinstance(entry, Mapping) else getattr(entry, "retry_at", None)
@@ -667,7 +667,7 @@ def _retry_at(entry: Any) -> float | None:
     return float(value)
 
 
-def _provider_is_quarantined(
+def provider_is_quarantined(
     provider_name: str, debt: Mapping[str, Any] | None, *, now: float | None = None
 ) -> bool:
     """Return whether routing debt carries a recent auth/config quarantine.
@@ -694,11 +694,11 @@ def _provider_is_quarantined(
     return current - disabled_at < QUARANTINE_RETRY_S
 
 
-def _provider_exclusion_reason(provider: Any, debt: Mapping[str, Any] | None) -> str | None:
+def provider_exclusion_reason(provider: Any, debt: Mapping[str, Any] | None) -> str | None:
     """Explain the durable admission exclusions shared by every selector."""
     if not getattr(provider, "enabled", True):
         return "provider config has enabled=false"
-    if not _provider_is_quarantined(provider.name, debt):
+    if not provider_is_quarantined(provider.name, debt):
         return None
     entry = debt.get(provider.name) if debt is not None else None
     reason = (
@@ -708,6 +708,10 @@ def _provider_exclusion_reason(provider: Any, debt: Mapping[str, Any] | None) ->
     )
     classification = reason.partition(":")[0] if isinstance(reason, str) else "provider"
     return f"active {classification} quarantine"
+
+
+_retry_at = retry_at
+_provider_exclusion_reason = provider_exclusion_reason
 
 
 @dataclass(frozen=True)
@@ -808,12 +812,12 @@ def resolve_assignment(
     exclusions = [
         f"{provider.name}: {reason}"
         for provider in matching
-        if (reason := _provider_exclusion_reason(provider, debt)) is not None
+        if (reason := provider_exclusion_reason(provider, debt)) is not None
     ]
     pool = [
         provider
         for provider in matching
-        if _provider_exclusion_reason(provider, debt) is None
+        if provider_exclusion_reason(provider, debt) is None
     ]
     if not pool and exclusions:
         raise ValueError("no eligible provider; excluded " + ", ".join(exclusions))
@@ -823,7 +827,7 @@ def resolve_assignment(
         for p in pool
         if (
             quota_status(p.name, quota_windows, now=timestamp)[1] is None
-            and not (_retry_at((debt or {}).get(p.name)) or 0) > timestamp
+            and not (retry_at((debt or {}).get(p.name)) or 0) > timestamp
         )
     ]
     if not pool:
@@ -1117,12 +1121,12 @@ def select_lane(
         if not (isinstance(model, str) and model in candidates):
             continue
         model_matches.append(provider)
-        if _provider_exclusion_reason(provider, debt) is not None:
+        if provider_exclusion_reason(provider, debt) is not None:
             continue
         matching = True
         current = debt.get(provider.name) if debt is not None else None
         if (
-            (_retry_at(current) or 0) > time.time()
+            (retry_at(current) or 0) > time.time()
             or quota_status(provider.name, quota_windows)[1] is not None
         ):
             continue
@@ -1142,7 +1146,7 @@ def select_lane(
         exclusions = [
             f"{provider.name}: {reason}"
             for provider in model_matches
-            if (reason := _provider_exclusion_reason(provider, debt)) is not None
+            if (reason := provider_exclusion_reason(provider, debt)) is not None
         ]
         details = "; excluded " + ", ".join(exclusions) if exclusions else ""
         raise ValueError(
@@ -1339,7 +1343,7 @@ def score_providers(
         model = getattr(provider, "model", "")
         if not (isinstance(model, str) and model in candidates):
             continue
-        reason = _provider_exclusion_reason(provider, debt)
+        reason = provider_exclusion_reason(provider, debt)
         if reason is not None:
             exclusions.append(f"{provider.name}: {reason}")
             continue
@@ -1348,7 +1352,7 @@ def score_providers(
         capability_matches += 1
         current = (debt or {}).get(provider.name)
         if (
-            (_retry_at(current) or 0) > timestamp
+            (retry_at(current) or 0) > timestamp
             or quota_status(provider.name, quota_windows, now=timestamp)[1] is not None
         ):
             continue
@@ -1410,7 +1414,10 @@ __all__ = [
     "QualityWeights",
     "RoutingRequest",
     "context_window_satisfies",
+    "provider_exclusion_reason",
+    "provider_is_quarantined",
     "provider_satisfies_request",
+    "retry_at",
     "score_providers",
     "select_lane",
     "resolve_assignment",

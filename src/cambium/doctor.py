@@ -61,7 +61,7 @@ from .provider_config import (
     load_providers,
     validate_provider_specs,
 )
-from .routing import DebtStore, _provider_is_quarantined
+from .routing import DebtStore, provider_is_quarantined
 from .system_health import format_health, health
 from .terminal import format_cache_percentage
 
@@ -531,7 +531,7 @@ def check_provider_env(cwd: Path) -> tuple[Status, str]:
             name: debt.disable_reason
             for name, debt in debt_store.as_mapping().items()
             if debt.disable_reason is not None
-            and _provider_is_quarantined(name, debt_store.as_mapping())
+            and provider_is_quarantined(name, debt_store.as_mapping())
         }
     except (OSError, ValueError):
         # Advisory only: a missing/corrupt/unreadable routing ledger never

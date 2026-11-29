@@ -32,13 +32,13 @@ from .store import StoreError, iter_event_pages
 from .supervisor import reconstruct_response
 from .terminal import SynchronizedOutput, sanitize_terminal_text, terminal_capabilities
 from .tui_screen import (
-    _ASSISTANT_STREAM_KINDS,
-    _CHILD_RESULT_KINDS,
-    _CHILD_START_KINDS,
-    _FAILURE_EVENT_KINDS,
-    _PARENT_RESUME_KINDS,
-    _PARENT_WAIT_KINDS,
-    _TOOL_STREAM_KINDS,
+    ASSISTANT_STREAM_KINDS,
+    CHILD_RESULT_KINDS,
+    CHILD_START_KINDS,
+    FAILURE_EVENT_KINDS,
+    PARENT_RESUME_KINDS,
+    PARENT_WAIT_KINDS,
+    TOOL_STREAM_KINDS,
     ActivityState,
     LinearTimeline,
     Transcript,
@@ -732,13 +732,13 @@ class _BoundedRestoreEvents:
     _RESULT_EVENT_LIMIT = 32
     _LIFECYCLE_EVENT_LIMIT = 64
     _TIMELINE_EVENT_KINDS = (
-        _ASSISTANT_STREAM_KINDS
-        | _TOOL_STREAM_KINDS
-        | _CHILD_START_KINDS
-        | _CHILD_RESULT_KINDS
-        | _PARENT_WAIT_KINDS
-        | _PARENT_RESUME_KINDS
-        | _FAILURE_EVENT_KINDS
+        ASSISTANT_STREAM_KINDS
+        | TOOL_STREAM_KINDS
+        | CHILD_START_KINDS
+        | CHILD_RESULT_KINDS
+        | PARENT_WAIT_KINDS
+        | PARENT_RESUME_KINDS
+        | FAILURE_EVENT_KINDS
         | frozenset(
             {
                 "child_admitted",

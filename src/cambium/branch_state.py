@@ -71,7 +71,7 @@ _LIFECYCLE_RANK = {
     Lifecycle.CANCELLED: 8,
     Lifecycle.REJECTED: 8,
 }
-_TERMINAL_LIFECYCLES = frozenset(
+TERMINAL_LIFECYCLES = frozenset(
     {
         Lifecycle.SUCCEEDED,
         Lifecycle.FAILED,
@@ -1284,9 +1284,9 @@ def _transition(
 ) -> Lifecycle:
     if restart and desired is not None:
         return desired
-    if terminal_authoritative and desired in _TERMINAL_LIFECYCLES:
+    if terminal_authoritative and desired in TERMINAL_LIFECYCLES:
         return desired
-    if current in _TERMINAL_LIFECYCLES and not restart:
+    if current in TERMINAL_LIFECYCLES and not restart:
         return current
     if allow_regression or _LIFECYCLE_RANK[desired] >= _LIFECYCLE_RANK[current]:
         return desired
@@ -1828,7 +1828,7 @@ def _reduce_result(state: BranchState, values: Mapping[str, Any]) -> BranchState
         if (
             lifecycle is not None
             and next_lifecycle is not lifecycle
-            and (child.lifecycle in _TERMINAL_LIFECYCLES)
+            and (child.lifecycle in TERMINAL_LIFECYCLES)
         ):
             return _replace_child(state, task_id, child)
         child = replace(
@@ -1854,7 +1854,7 @@ def _reduce_result(state: BranchState, values: Mapping[str, Any]) -> BranchState
     if (
         lifecycle is not None
         and next_lifecycle is not lifecycle
-        and (state.lifecycle in _TERMINAL_LIFECYCLES)
+        and (state.lifecycle in TERMINAL_LIFECYCLES)
     ):
         return state
     result = _inherit_failure_evidence(result, state.result)
@@ -2868,6 +2868,7 @@ def from_json(document: str | bytes | bytearray | Mapping[str, Any]) -> BranchSt
 
 __all__ = [
     "SCHEMA_VERSION",
+    "TERMINAL_LIFECYCLES",
     "Lifecycle",
     "FailureSource",
     "Identity",

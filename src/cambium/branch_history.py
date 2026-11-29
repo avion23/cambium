@@ -148,7 +148,7 @@ def _artifact_limit(value: Any) -> int:
     return value
 
 
-def _session_event_stores(session_dir: Path) -> tuple[Path, ...]:
+def session_event_stores(session_dir: Path) -> tuple[Path, ...]:
     """Return the root/turn event stores that form one visible session."""
     selected = session_dir.expanduser().resolve()
     root = selected.parent if re.fullmatch(r"turn-[0-9]+", selected.name) else selected
@@ -177,6 +177,9 @@ def _session_event_stores(session_dir: Path) -> tuple[Path, ...]:
     return tuple(candidates)
 
 
+_session_event_stores = session_event_stores
+
+
 def _event_payload(event: Mapping[str, Any]) -> dict[str, Any]:
     payload = event.get("payload")
     return dict(payload) if isinstance(payload, Mapping) else {}
@@ -190,7 +193,7 @@ def _events(session_dir: Path) -> Iterable[_Event]:
     in-memory copy of the complete event log.
     """
 
-    stores = _session_event_stores(session_dir)
+    stores = session_event_stores(session_dir)
     for store_index, path in enumerate(stores):
         try:
             pages = iter_event_pages(path, page_size=_EVENT_PAGE_SIZE)
@@ -797,5 +800,6 @@ __all__ = [
     "HistoryAction",
     "branch_ref",
     "query_branch_history",
+    "session_event_stores",
     "tool_ref",
 ]

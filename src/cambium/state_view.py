@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from .branch_history import _session_event_stores
+from .branch_history import session_event_stores
 from .branch_state import BranchState, Identity, reduce
 from .situation import render_situation_frame
 from .store import iter_event_pages
@@ -91,7 +91,7 @@ def _project_child_admission(
 
 def load_state(session_dir: str | Path, task_id: str | None = None) -> BranchState:
     """Replay the latest relevant turn, never interleave turn-local sequence IDs."""
-    for store in reversed(_session_event_stores(Path(session_dir))):
+    for store in reversed(session_event_stores(Path(session_dir))):
         if task_id is None:
             state = BranchState()
             for event in _iter_store_events(store):

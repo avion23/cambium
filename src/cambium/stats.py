@@ -48,7 +48,7 @@ def _row_turn(payload: Mapping[str, Any]) -> int | None:
     return turn
 
 
-def _row_input(usage: Mapping[str, Any]) -> int:
+def row_input(usage: Mapping[str, Any]) -> int:
     for key in ("input_tokens", "prompt_tokens"):
         value = usage.get(key)
         if _is_count(value):
@@ -56,7 +56,7 @@ def _row_input(usage: Mapping[str, Any]) -> int:
     return 0
 
 
-def _row_output(usage: Mapping[str, Any]) -> int:
+def row_output(usage: Mapping[str, Any]) -> int:
     for key in ("output_tokens", "completion_tokens"):
         value = usage.get(key)
         if _is_count(value):
@@ -68,10 +68,10 @@ def _row_total(usage: Mapping[str, Any]) -> int:
     value = usage.get("total_tokens")
     if _is_count(value):
         return int(value)
-    return _row_input(usage) + _row_output(usage)
+    return row_input(usage) + row_output(usage)
 
 
-def _row_cached(usage: Mapping[str, Any]) -> int:
+def row_cached(usage: Mapping[str, Any]) -> int:
     """Normalize provider cache-read token counters without double counting.
 
     OpenAI-compatible APIs report the value either directly or below prompt /
@@ -90,6 +90,11 @@ def _row_cached(usage: Mapping[str, Any]) -> int:
         if _is_count(value):
             return int(value)
     return 0
+
+
+_row_input = row_input
+_row_output = row_output
+_row_cached = row_cached
 
 
 def _row_cost(payload: Mapping[str, Any]) -> float:
@@ -122,12 +127,12 @@ def _accumulate(acc: _UsageAccumulator, payload: Mapping[str, Any]) -> None:
     if not isinstance(usage, Mapping):
         usage = {}
     acc.calls += 1
-    row_input = _row_input(usage)
-    row_output = _row_output(usage)
+    input_tokens = row_input(usage)
+    output_tokens = row_output(usage)
     row_total = _row_total(usage)
-    acc.input_tokens += row_input
-    acc.output_tokens += row_output
-    acc.cached_tokens += _row_cached(usage)
+    acc.input_tokens += input_tokens
+    acc.output_tokens += output_tokens
+    acc.cached_tokens += row_cached(usage)
     acc.total_tokens += row_total
     acc.estimated_cost_usd += _row_cost(payload)
     turn = _row_turn(payload)
@@ -275,7 +280,7 @@ def _paired_values(results_a: Sequence[bool], results_b: Sequence[bool]) -> list
     return [int(b) - int(a) for a, b in zip(results_a, results_b, strict=True)]
 
 
-def _percentile(values: Sequence[float], quantile: float) -> float:
+def percentile(values: Sequence[float], quantile: float) -> float:
     ordered = sorted(values)
     position = (len(ordered) - 1) * quantile
     lower = math.floor(position)
@@ -283,6 +288,9 @@ def _percentile(values: Sequence[float], quantile: float) -> float:
     if lower == upper:
         return ordered[lower]
     return ordered[lower] + (ordered[upper] - ordered[lower]) * (position - lower)
+
+
+_percentile = percentile
 
 
 def _bootstrap(
@@ -305,7 +313,7 @@ def _bootstrap(
             opposite += sample <= 0
     tail = (1.0 - confidence) / 2.0
     p_value = 1.0 if observed == 0 else (opposite + 1) / (iterations + 1)
-    return _percentile(samples, tail), _percentile(samples, 1.0 - tail), p_value
+    return percentile(samples, tail), percentile(samples, 1.0 - tail), p_value
 
 
 def paired_bootstrap(
@@ -379,6 +387,10 @@ __all__ = [
     "mcnemar_pvalue",
     "paired_bootstrap",
     "paired_significance",
+    "percentile",
+    "row_cached",
+    "row_input",
+    "row_output",
     "usage_breakdown_from_events",
     "usage_stats_from_events",
 ]

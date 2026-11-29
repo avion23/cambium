@@ -680,7 +680,7 @@ def _validate_resume_command(value: str, session_id: str | None = None) -> None:
         raise ValueError("resume_command session does not match session_id")
 
 
-def _final_diff(value: str) -> str:
+def final_diff(value: str) -> str:
     try:
         size = len(value.encode("utf-8", errors="surrogateescape"))
     except UnicodeEncodeError as exc:
@@ -701,7 +701,7 @@ def _trusted_recovery(value: Mapping[str, Any] | None) -> Mapping[str, Any]:
     return value
 
 
-def _validate_recovery_fields(
+def validate_recovery_fields(
     *,
     status: Any,
     suspension_reason: Any,
@@ -848,7 +848,7 @@ class Result:
                 raise ValueError(f"{field_name} must be a non-empty string or None")
         if status == "done" and self.failure_reason is not None:
             raise ValueError("done results must not have a failure_reason")
-        progress = _validate_recovery_fields(
+        progress = validate_recovery_fields(
             status=status,
             suspension_reason=self.suspension_reason,
             resumable=self.resumable,
@@ -861,7 +861,7 @@ class Result:
         )
         if not isinstance(self.diff_truncated, bool):
             raise TypeError("diff_truncated must be a boolean")
-        _final_diff(self.unified_diff)
+        final_diff(self.unified_diff)
         started_at = _final_timestamp(self.started_at)
         ended_at = _final_timestamp(self.ended_at)
         object.__setattr__(self, "status", status)
@@ -1141,9 +1141,11 @@ __all__ = [
     "EXIT_CODES",
     "ROOT_RESULT_KEYS",
     "Result",
+    "final_diff",
     "result_to_dict",
     "root_result_from_wire",
     "status_from_wire",
+    "validate_recovery_fields",
     "wire_to_child_result",
     "write_result",
 ]

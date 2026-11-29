@@ -19,7 +19,7 @@ class ExitCode(IntEnum):
 _NamespaceT = TypeVar("_NamespaceT")
 
 
-class _SafeArgumentParser(argparse.ArgumentParser):
+class SafeArgumentParser(argparse.ArgumentParser):
     """Do not echo arbitrary rejected tokens, which may be credentials."""
 
     @overload
@@ -59,3 +59,6 @@ class _SafeArgumentParser(argparse.ArgumentParser):
         if "unrecognized arguments" in message or "invalid choice" in message:
             message = "invalid command arguments"
         super().error(message)
+
+
+_SafeArgumentParser = SafeArgumentParser

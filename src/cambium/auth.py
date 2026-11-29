@@ -61,7 +61,7 @@ class AuthSchemaError(AuthError, ValueError):
     """The auth file does not satisfy the exact schema."""
 
 
-class _JSONObject(dict[str, Any]):
+class JSONObject(dict[str, Any]):
     """JSON object that remembers duplicate keys before dict conversion hides them."""
 
     __slots__ = ("duplicate_keys",)
@@ -228,7 +228,7 @@ def _validate_api_key(provider: str, value: object) -> str:
 
 
 def _check_duplicate_object(value: object, context: str) -> None:
-    if isinstance(value, _JSONObject) and value.duplicate_keys:
+    if isinstance(value, JSONObject) and value.duplicate_keys:
         if context == "auth store providers":
             duplicate = next(
                 (key for key in value.duplicate_keys if _PROVIDER_ID_RE.fullmatch(key)),
@@ -278,7 +278,7 @@ def parse_document(data: bytes) -> AuthDocument:
     try:
         raw = json.loads(
             text,
-            object_pairs_hook=_JSONObject,
+            object_pairs_hook=JSONObject,
             parse_constant=reject_json_constant(
                 lambda _value: AuthSchemaError("auth store contains an invalid JSON constant")
             ),
@@ -325,7 +325,7 @@ def _validate_directory_stat(value: os.stat_result) -> None:
         raise AuthStoreError("auth store directory permissions are invalid")
 
 
-def _validate_file_stat(value: os.stat_result) -> None:
+def validate_file_stat(value: os.stat_result) -> None:
     if not stat.S_ISREG(value.st_mode):
         raise AuthStoreError("auth store file is not a regular file")
     if value.st_uid != os.geteuid():
@@ -336,7 +336,7 @@ def _validate_file_stat(value: os.stat_result) -> None:
         raise AuthStoreError("auth store file has an invalid link count")
 
 
-def _open_directory(path: Path, *, create: bool) -> int | None:
+def open_directory(path: Path, *, create: bool) -> int | None:
     """Open ``path`` without resolving or releasing an intermediate component."""
     target = Path(path)
     if not target.is_absolute():
@@ -398,9 +398,9 @@ def _open_directory(path: Path, *, create: bool) -> int | None:
             os.close(fd)
 
 
-def _verify_directory_path(path: Path, expected_fd: int) -> None:
+def verify_directory_path(path: Path, expected_fd: int) -> None:
     """Require a fresh traversal of ``path`` to reach ``expected_fd``'s inode."""
-    current_fd = _open_directory(path, create=False)
+    current_fd = open_directory(path, create=False)
     if current_fd is None:
         raise AuthStoreError("auth store directory path changed during validation")
     try:
@@ -412,7 +412,7 @@ def _verify_directory_path(path: Path, expected_fd: int) -> None:
         os.close(current_fd)
 
 
-def _open_secure_file(dir_fd: int, name: str) -> int:
+def open_secure_file(dir_fd: int, name: str) -> int:
     try:
         fd = os.open(name, _file_read_flags(), dir_fd=dir_fd)
     except FileNotFoundError:
@@ -423,7 +423,7 @@ def _open_secure_file(dir_fd: int, name: str) -> int:
         raise AuthStoreError("could not open the auth store file") from exc
     valid = False
     try:
-        _validate_file_stat(os.fstat(fd))
+        validate_file_stat(os.fstat(fd))
         valid = True
     finally:
         if not valid:
@@ -465,7 +465,7 @@ def _read_fd(fd: int) -> bytes:
 
 def _read_document_from_directory(dir_fd: int, name: str) -> AuthDocument:
     try:
-        fd = _open_secure_file(dir_fd, name)
+        fd = open_secure_file(dir_fd, name)
     except FileNotFoundError as exc:
         raise AuthStoreMissing("auth store file is not present") from exc
     try:
@@ -481,7 +481,7 @@ def _read_document_if_present(dir_fd: int, name: str) -> AuthDocument:
         return AuthDocument.empty()
 
 
-def _write_all(fd: int, data: bytes) -> None:
+def write_all(fd: int, data: bytes) -> None:
     view = memoryview(data)
     while view:
         try:
@@ -515,8 +515,8 @@ def _atomic_write(dir_fd: int, name: str, document: AuthDocument) -> None:
         fd, temp_name = _new_temp_file(dir_fd)
         try:
             os.fchmod(fd, AUTH_FILE_MODE)
-            _validate_file_stat(os.fstat(fd))
-            _write_all(fd, data)
+            validate_file_stat(os.fstat(fd))
+            write_all(fd, data)
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -524,7 +524,7 @@ def _atomic_write(dir_fd: int, name: str, document: AuthDocument) -> None:
 
         os.replace(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         temp_name = None
-        check_fd = _open_secure_file(dir_fd, name)
+        check_fd = open_secure_file(dir_fd, name)
         os.close(check_fd)
         os.fsync(dir_fd)
     except AuthError:
@@ -554,7 +554,7 @@ def inspect_metadata(path: Path | None = None) -> StoreMetadata:
     file_nlink: int | None = None
 
     try:
-        directory_fd = _open_directory(directory, create=False)
+        directory_fd = open_directory(directory, create=False)
     except AuthError as exc:
         return StoreMetadata(
             path=target,
@@ -589,7 +589,7 @@ def inspect_metadata(path: Path | None = None) -> StoreMetadata:
 
     try:
         try:
-            file_fd = _open_secure_file(directory_fd, target.name)
+            file_fd = open_secure_file(directory_fd, target.name)
         except FileNotFoundError:
             return StoreMetadata(
                 path=target,
@@ -659,7 +659,7 @@ class AuthStore:
         return self._path
 
     def read(self) -> AuthDocument:
-        directory_fd = _open_directory(self._path.parent, create=False)
+        directory_fd = open_directory(self._path.parent, create=False)
         if directory_fd is None:
             return AuthDocument.empty()
         try:
@@ -670,12 +670,12 @@ class AuthStore:
     def save(self, document: AuthDocument) -> None:
         if not isinstance(document, AuthDocument):
             raise AuthSchemaError("auth store document is invalid")
-        directory_fd = _open_directory(self._path.parent, create=True)
+        directory_fd = open_directory(self._path.parent, create=True)
         if directory_fd is None:
             raise AuthStoreError("auth store directory is unavailable")
         try:
             with _exclusive_lock(directory_fd):
-                _verify_directory_path(self._path.parent, directory_fd)
+                verify_directory_path(self._path.parent, directory_fd)
                 _atomic_write(directory_fd, self._path.name, document)
         finally:
             os.close(directory_fd)
@@ -683,7 +683,7 @@ class AuthStore:
     def set_provider(self, provider: str, api_key: str) -> None:
         provider = validate_provider_id(provider)
         _validate_api_key(provider, api_key)
-        directory_fd = _open_directory(self._path.parent, create=True)
+        directory_fd = open_directory(self._path.parent, create=True)
         if directory_fd is None:
             raise AuthStoreError("auth store directory is unavailable")
         try:
@@ -697,7 +697,7 @@ class AuthStore:
 
     def remove_provider(self, provider: str) -> bool:
         provider = validate_provider_id(provider)
-        directory_fd = _open_directory(self._path.parent, create=False)
+        directory_fd = open_directory(self._path.parent, create=False)
         if directory_fd is None:
             return False
         try:
@@ -718,7 +718,7 @@ class AuthStore:
         """Serialize ``values`` while the caller owns the directory lock."""
         raw = {"version": AUTH_VERSION, "providers": dict(values)}
         document = _validate_raw_document(raw)
-        _verify_directory_path(self._path.parent, directory_fd)
+        verify_directory_path(self._path.parent, directory_fd)
         _atomic_write(directory_fd, self._path.name, document)
 
     def launch_environment(self, base: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -822,6 +822,7 @@ __all__ = [
     "AuthStore",
     "AuthStoreError",
     "AuthStoreMissing",
+    "JSONObject",
     "ProviderCredential",
     "StoreMetadata",
     "auth_store_path",
@@ -830,10 +831,15 @@ __all__ = [
     "effective_home",
     "inspect_metadata",
     "is_provider_env_name",
+    "open_directory",
+    "open_secure_file",
     "parse_document",
     "read_stdin_key",
     "serialize_document",
     "scrub_environment",
     "validate_derived_env_name",
+    "validate_file_stat",
     "validate_provider_id",
+    "verify_directory_path",
+    "write_all",
 ]

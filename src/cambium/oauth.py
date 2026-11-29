@@ -41,14 +41,14 @@ from urllib.parse import urlencode, urlparse
 from .auth import (
     AUTH_FILE_MODE,
     AuthStoreError,
-    _JSONObject,
-    _open_directory,
-    _open_secure_file,
-    _validate_file_stat,
-    _verify_directory_path,
-    _write_all,
+    JSONObject,
     effective_home,
+    open_directory,
+    open_secure_file,
+    validate_file_stat,
     validate_provider_id,
+    verify_directory_path,
+    write_all,
 )
 from .jsonutil import reject_json_constant
 from .provider_config import CODEX_CHATGPT_PROFILE, is_loopback_host
@@ -291,7 +291,7 @@ def validate_issuer(value: str) -> str:
 
 
 def _check_duplicate_object(value: object, context: str) -> None:
-    if isinstance(value, _JSONObject) and value.duplicate_keys:
+    if isinstance(value, JSONObject) and value.duplicate_keys:
         raise OAuthSchemaError(f"{context} contains duplicate JSON fields")
 
 
@@ -380,7 +380,7 @@ def parse_document(data: bytes) -> OAuthDocument:
     try:
         raw = json.loads(
             text,
-            object_pairs_hook=_JSONObject,
+            object_pairs_hook=JSONObject,
             parse_constant=reject_json_constant(
                 lambda _value: OAuthSchemaError("oauth store contains an invalid JSON constant")
             ),
@@ -433,8 +433,8 @@ def _atomic_write(dir_fd: int, name: str, data: bytes) -> None:
         fd, temp_name = _new_temp_file(dir_fd)
         try:
             os.fchmod(fd, AUTH_FILE_MODE)
-            _validate_file_stat(os.fstat(fd))
-            _write_all(fd, data)
+            validate_file_stat(os.fstat(fd))
+            write_all(fd, data)
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -442,7 +442,7 @@ def _atomic_write(dir_fd: int, name: str, data: bytes) -> None:
 
         os.replace(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         temp_name = None
-        check_fd = _open_secure_file(dir_fd, name)
+        check_fd = open_secure_file(dir_fd, name)
         os.close(check_fd)
         os.fsync(dir_fd)
     except OAuthStoreError:
@@ -480,7 +480,7 @@ class OAuthStore:
     def _read_locked_directory(self, directory_fd: int) -> OAuthDocument:
         try:
             try:
-                fd = _open_secure_file(directory_fd, self._path.name)
+                fd = open_secure_file(directory_fd, self._path.name)
             except FileNotFoundError:
                 return OAuthDocument.empty()
             try:
@@ -492,7 +492,7 @@ class OAuthStore:
 
     def _open_directory_locked(self, *, create: bool) -> int:
         try:
-            directory_fd = _open_directory(self._path.parent, create=create)
+            directory_fd = open_directory(self._path.parent, create=create)
         except AuthStoreError as exc:
             raise OAuthStoreError(str(exc)) from exc
         if directory_fd is None:
@@ -503,7 +503,7 @@ class OAuthStore:
             os.close(directory_fd)
             raise OAuthStoreError("could not lock the oauth store") from exc
         try:
-            _verify_directory_path(self._path.parent, directory_fd)
+            verify_directory_path(self._path.parent, directory_fd)
         except AuthStoreError as exc:
             try:
                 fcntl.flock(directory_fd, fcntl.LOCK_UN)
@@ -524,7 +524,7 @@ class OAuthStore:
     def read(self) -> OAuthDocument:
         """Read the whole store; empty when the file is absent, fail closed otherwise."""
         try:
-            directory_fd = _open_directory(self._path.parent, create=False)
+            directory_fd = open_directory(self._path.parent, create=False)
         except AuthStoreError as exc:
             raise OAuthStoreError(str(exc)) from exc
         if directory_fd is None:
@@ -696,7 +696,7 @@ class OAuthStore:
         directory_fd = self._open_directory_locked(create=True)
         try:
             try:
-                fd = _open_secure_file(directory_fd, self._path.name)
+                fd = open_secure_file(directory_fd, self._path.name)
             except FileNotFoundError:
                 return
             except AuthStoreError:
@@ -822,7 +822,7 @@ def _read_response(response: Any) -> bytes:
 
 def _parse_json_object(data: bytes) -> dict[str, Any]:
     try:
-        value = json.loads(data.decode("utf-8"), object_pairs_hook=_JSONObject)
+        value = json.loads(data.decode("utf-8"), object_pairs_hook=JSONObject)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise OAuthError("oauth endpoint returned invalid JSON") from exc
     if not isinstance(value, Mapping):
@@ -1183,7 +1183,7 @@ def import_codex_cli_session(path: str | Path | None = None) -> OAuthDoc:
     try:
         raw = json.loads(
             raw_text,
-            object_pairs_hook=_JSONObject,
+            object_pairs_hook=JSONObject,
             parse_constant=reject_json_constant(
                 lambda _value: OAuthError("codex cli session contains an invalid JSON constant")
             ),
@@ -1312,7 +1312,7 @@ class TokenManager:
         never deleted or recreated afterwards.
         """
         try:
-            directory_fd = _open_directory(self._store.path.parent, create=True)
+            directory_fd = open_directory(self._store.path.parent, create=True)
         except AuthStoreError as exc:
             raise OAuthStoreError(str(exc)) from exc
         if directory_fd is None:

@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from .branch_state import _TERMINAL_LIFECYCLES, BranchState, Child
+from .branch_state import TERMINAL_LIFECYCLES, BranchState, Child
 
 SITUATION_PROJECTION_VERSION = 2
 SECTION_ORDER = (
@@ -309,7 +309,7 @@ def _children_rows(state: BranchState) -> list[str]:
     children = sorted(
         state.children,
         key=lambda child: (
-            child.lifecycle in _TERMINAL_LIFECYCLES,
+            child.lifecycle in TERMINAL_LIFECYCLES,
             child.admission_index,
             child.branch_id,
         ),

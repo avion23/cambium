@@ -29,9 +29,9 @@ from .results import (
     CHILD_RESULT_KEYS,
     ROOT_RESULT_KEYS,
     Result,
-    _final_diff,
-    _validate_recovery_fields,
+    final_diff,
     result_to_dict,
+    validate_recovery_fields,
 )
 from .stats import usage_stats_from_events
 from .terminal import (
@@ -153,14 +153,14 @@ def _result_record(result: Any) -> dict[str, Any]:
         if diff is not None:
             if not isinstance(diff, str):
                 raise TypeError("unified_diff must be a string")
-            _final_diff(diff)
+            final_diff(diff)
         if "diff_truncated" in value and type(value["diff_truncated"]) is not bool:
             raise TypeError("diff_truncated must be a boolean")
         if set(value) == set(CHILD_RESULT_KEYS):
             return
         if value.get("status") == "suspended" or _RECOVERY_RESULT_FIELDS.intersection(value):
             session_id = value.get("session_id")
-            _validate_recovery_fields(
+            validate_recovery_fields(
                 status=value.get("status"),
                 suspension_reason=value.get("suspension_reason"),
                 resumable=value.get("resumable"),

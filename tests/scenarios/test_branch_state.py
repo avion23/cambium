@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
+import cambium
 from cambium.branch_state import (
     BranchState,
     FailureSource,
@@ -191,3 +196,37 @@ def test_situation_frame_emits_provider_lease_once() -> None:
     frame = render_situation_frame(state)
     assert frame.count("provider_lease") == 1
     assert "  provider_lease: openai/gpt-5" in frame
+
+
+def test_public_api_exports_and_lazy_imports() -> None:
+    expected = [
+        "__version__",
+        "OneShotConfig",
+        "run_oneshot",
+        "run_plan",
+        "InteractiveSession",
+        "inspect_state",
+        "inspect_session",
+        "compare_runs",
+    ]
+    assert cambium.__all__ == expected
+    for name in expected:
+        assert getattr(cambium, name) is not None
+    with pytest.raises(AttributeError):
+        _ = cambium.nonexistent_public_symbol
+
+    src_root = str(Path(__file__).resolve().parents[2] / "src")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (
+        f"{src_root}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else src_root
+    )
+    script = (
+        "import sys, cambium; "
+        "assert 'cambium.tui' not in sys.modules; "
+        "assert 'dspy' not in sys.modules; "
+        "from cambium import OneShotConfig, run_oneshot, run_plan, InteractiveSession, "
+        "inspect_state, inspect_session, compare_runs, __version__; "
+        "assert all([OneShotConfig, run_oneshot, run_plan, InteractiveSession, "
+        "inspect_state, inspect_session, compare_runs, __version__])"
+    )
+    subprocess.run([sys.executable, "-c", script], env=env, check=True)

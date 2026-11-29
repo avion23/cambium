@@ -39,7 +39,7 @@ from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any
 
-from .cli_support import _SafeArgumentParser
+from .cli_support import SafeArgumentParser
 
 # Build-time per-parent fan-out bound (I2.3). This is NOT the session-wide
 # parallel-worker cap of the same name: per architecture §3.7 I2.3 that cap
@@ -50,7 +50,7 @@ MAX_DEPTH = 3
 MAX_WIDTH = 8
 
 # Upward result envelope: the current arch §3.4/§3.7 I2.7 field set, exactly.
-_ENVELOPE_KEYS = (
+ENVELOPE_KEYS = (
     "parent_task_id",
     "unified_diff",
     "diff_truncated",
@@ -61,6 +61,7 @@ _ENVELOPE_KEYS = (
     "files_changed",
     "status",
 )
+_ENVELOPE_KEYS = ENVELOPE_KEYS
 
 
 class TaskKind(Enum):
@@ -430,7 +431,7 @@ def upward_result(node: TaskNode) -> dict[str, Any]:
     ``status`` comes from the node's :class:`NodeStatus`. There is no
     scratchpad/reasoning/trajectory field to send, so a parent can never
     receive one — structural info hiding, enforced by the key set itself
-    (:data:`_ENVELOPE_KEYS` drives the returned dict).
+    (:data:`ENVELOPE_KEYS` drives the returned dict).
     """
     spec = node.spec
     unified_diff = spec.get("unified_diff", "")
@@ -458,12 +459,12 @@ def upward_result(node: TaskNode) -> dict[str, Any]:
         "files_changed": files_changed,
         "status": node.status,
     }
-    return {key: copy.deepcopy(values[key]) for key in _ENVELOPE_KEYS}
+    return {key: copy.deepcopy(values[key]) for key in ENVELOPE_KEYS}
 
 
 def _build_cli_parser() -> argparse.ArgumentParser:
     """Build the standalone tasktree argument parser."""
-    parser = _SafeArgumentParser(
+    parser = SafeArgumentParser(
         prog="python -m cambium.tasktree",
         description=(
             "Read a task plan JSON object from PLAN or stdin and print its topological order."

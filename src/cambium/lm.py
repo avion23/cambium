@@ -32,7 +32,6 @@ from .diffundo import (
     ProviderError,
     ProviderOutcome,
     ProviderTier,
-    _tool_call_arguments,
 )
 
 from .provider_config import AuthMode, Protocol
@@ -991,6 +990,25 @@ class _CambiumLMMixin(_DspyLMType):
         )
 
     @staticmethod
+    def _parse_tool_call_arguments(raw: Any) -> dict[str, Any] | None:
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            return None
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+            except (json.JSONDecodeError, RecursionError) as exc:
+                raise ValueError(f"tool call arguments are not valid JSON: {raw[:80]!r}") from exc
+        elif isinstance(raw, Mapping):
+            parsed = dict(raw)
+        else:
+            raise ValueError(f"tool call arguments must be a JSON object, got {type(raw).__name__}")
+        if not isinstance(parsed, dict):
+            raise ValueError(
+                f"tool call arguments must be a JSON object, got {type(parsed).__name__}"
+            )
+        return parsed
+
+    @staticmethod
     def _tool_call_part(tool_call: Any, *, provider: str) -> dict[str, Any]:
         """Convert an OpenAI-shaped tool call into an ``LMToolCallPart`` dict.
 
@@ -1003,8 +1021,9 @@ class _CambiumLMMixin(_DspyLMType):
         function = function if isinstance(function, Mapping) else {}
         if "arguments" not in function and "arguments" not in tool_call:
             raise ValueError("tool call has no arguments object")
+        raw = function.get("arguments", tool_call.get("arguments", ""))
         try:
-            args = _tool_call_arguments(tool_call)
+            args = _CambiumLMMixin._parse_tool_call_arguments(raw)
         except ValueError as exc:
             raise ProviderError(
                 provider,

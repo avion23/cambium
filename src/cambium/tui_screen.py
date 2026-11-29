@@ -115,7 +115,7 @@ _ROLE_LABELS = {
 # The supervisor currently exposes lifecycle/tool events rather than a
 # provider-specific token stream.  Keep the accepted presentation events
 # explicit: arbitrary log payloads must never become terminal prose.
-_ASSISTANT_STREAM_KINDS = frozenset(
+ASSISTANT_STREAM_KINDS = frozenset(
     {
         "assistant_delta",
         "assistant_message",
@@ -134,7 +134,7 @@ _ASSISTANT_STREAM_KINDS = frozenset(
         "text_delta",
     }
 )
-_TOOL_STREAM_KINDS = frozenset(
+TOOL_STREAM_KINDS = frozenset(
     {
         "tool_message",
         "tool_message_delta",
@@ -182,7 +182,7 @@ _TOOL_DETAIL_KEYS = (
 )
 _FAILURE_CONTEXT_PREFIX = "↳ "
 _FAILURE_BLOCK_LIMIT = 64
-_FAILURE_EVENT_KINDS = frozenset(
+FAILURE_EVENT_KINDS = frozenset(
     {
         "child_failed",
         "compaction_failed",
@@ -315,7 +315,7 @@ _TOOL_PHASE_ENDS = frozenset(
 
 # Durable lifecycle events are concise timeline facts.  Heartbeats remain
 # status-only and are intentionally absent from this set.
-_CHILD_START_KINDS = frozenset(
+CHILD_START_KINDS = frozenset(
     {
         "child_started",
         "child_start",
@@ -326,11 +326,11 @@ _CHILD_START_KINDS = frozenset(
         "run_task",
     }
 )
-_CHILD_RESULT_KINDS = frozenset({"child_result", "child_succeeded", "child_completed"})
-_PARENT_WAIT_KINDS = frozenset(
+CHILD_RESULT_KINDS = frozenset({"child_result", "child_succeeded", "child_completed"})
+PARENT_WAIT_KINDS = frozenset(
     {"parent_wait", "parent_waiting", "suspended_parent", "context_suspend"}
 )
-_PARENT_RESUME_KINDS = frozenset({"parent_resume", "parent_resumed", "context_resume"})
+PARENT_RESUME_KINDS = frozenset({"parent_resume", "parent_resumed", "context_resume"})
 _PRIVATE_PAYLOAD_KEYS = frozenset(
     {
         "analysis",
@@ -542,9 +542,9 @@ def _message_role(kind: str, data: Mapping[str, Any]) -> str | None:
             role = message.get("role")
     if role in {"assistant", "tool"}:
         return role
-    if kind == "tool_event" or kind in _TOOL_STREAM_KINDS:
+    if kind == "tool_event" or kind in TOOL_STREAM_KINDS:
         return "tool"
-    if kind in _ASSISTANT_STREAM_KINDS and kind != "message":
+    if kind in ASSISTANT_STREAM_KINDS and kind != "message":
         return "assistant"
     return None
 
@@ -654,7 +654,7 @@ def _stream_update(
         if text is None or _is_private_runtime_text(text):
             return None
         return "assistant", text, False, None
-    if kind in _ASSISTANT_STREAM_KINDS or kind in _TOOL_STREAM_KINDS:
+    if kind in ASSISTANT_STREAM_KINDS or kind in TOOL_STREAM_KINDS:
         tool_status = _tool_status(data)
         if kind == "tool_event" and tool_status is not None and not tool_status:
             return None
@@ -1611,7 +1611,7 @@ class Transcript:
             self.system(_clip(message, 320))
             return
 
-        if kind in _CHILD_START_KINDS and (
+        if kind in CHILD_START_KINDS and (
             data.get("child_task_id") is not None
             or data.get("parent_task_id") is not None
             or kind.startswith("child")
@@ -1620,7 +1620,7 @@ class Transcript:
             self.system(_clip(message, 320))
             return
 
-        if kind in _CHILD_RESULT_KINDS:
+        if kind in CHILD_RESULT_KINDS:
             status = _event_field(data, "status") or "done"
             message = f"child {_child_id(record, data)}: {status}"
             summary = _event_field(data, "summary", "failure_reason", "reason", limit=160)
@@ -1638,7 +1638,7 @@ class Transcript:
             self._remember_failure_context(task_id, turn, _sanitize(message))
             return
 
-        if kind in _PARENT_WAIT_KINDS or (
+        if kind in PARENT_WAIT_KINDS or (
             kind == "result" and (_event_field(data, "status") or "").casefold() == "suspended"
         ):
             child_count = _event_field(data, "child_count")
@@ -1650,7 +1650,7 @@ class Transcript:
             self.system(_clip(message, 240))
             return
 
-        if kind in _PARENT_RESUME_KINDS:
+        if kind in PARENT_RESUME_KINDS:
             child_count = _event_field(data, "child_count")
             message = "parent resumed"
             if task_id:
@@ -1677,7 +1677,7 @@ class Transcript:
             self._remember_failure_context(task_id, turn, context_line)
 
         failed_result = kind == "result" and data.get("status") in _FAILURE_STATUSES
-        if kind in _FAILURE_EVENT_KINDS or failed_result:
+        if kind in FAILURE_EVENT_KINDS or failed_result:
             self._record_failure(task_id, turn, _failure_cause(kind, data))
             return
 
@@ -2021,7 +2021,7 @@ class ActivityState:
 
         if (
             kind in _TURN_ERROR_KINDS
-            or kind in _FAILURE_EVENT_KINDS
+            or kind in FAILURE_EVENT_KINDS
             or data.get("status") in _FAILURE_STATUSES
         ):
             self._state = "ERROR"
@@ -3645,6 +3645,13 @@ class LinearTimeline:
 
 
 __all__ = [
+    "ASSISTANT_STREAM_KINDS",
+    "CHILD_RESULT_KINDS",
+    "CHILD_START_KINDS",
+    "FAILURE_EVENT_KINDS",
+    "PARENT_RESUME_KINDS",
+    "PARENT_WAIT_KINDS",
+    "TOOL_STREAM_KINDS",
     "ActivityState",
     "LinearTimeline",
     "Transcript",
