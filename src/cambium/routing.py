@@ -117,6 +117,17 @@ class RoutingRequest:
     lease: Any | None = None
 
 
+def _finite_non_negative(value: Any) -> float | None:
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        try:
+            parsed = float(value)
+        except (OverflowError, ValueError):
+            return None
+        if math.isfinite(parsed) and parsed >= 0:
+            return parsed
+    return None
+
+
 @dataclass
 class ProviderDebt:
     """Per-provider rolling usage state, folded from redacted usage events.
@@ -174,41 +185,29 @@ class ProviderDebt:
         usage = event.get("usage")
         output_tokens: float | None = None
         if isinstance(usage, Mapping):
-            total = usage.get("total_tokens")
-            valid_total = False
-            if isinstance(total, int | float) and not isinstance(total, bool):
-                try:
-                    parsed_total = float(total)
-                except (OverflowError, ValueError):
-                    parsed_total = -1.0
-                if math.isfinite(parsed_total) and parsed_total >= 0:
-                    self.tokens += int(total)
-                    valid_total = True
+            parsed_total = _finite_non_negative(usage.get("total_tokens"))
+            valid_total = parsed_total is not None
+            if parsed_total is not None:
+                self.tokens += int(parsed_total)
             if not valid_total:
-                inputs = usage.get("input_tokens", usage.get("prompt_tokens"))
-                outputs = usage.get("output_tokens", usage.get("completion_tokens"))
-                if (
-                    isinstance(inputs, int | float)
-                    and not isinstance(inputs, bool)
-                    and isinstance(outputs, int | float)
-                    and not isinstance(outputs, bool)
-                ):
-                    self.tokens += int(inputs) + int(outputs)
+                parsed_inputs = _finite_non_negative(
+                    usage.get("input_tokens", usage.get("prompt_tokens"))
+                )
+                parsed_outputs = _finite_non_negative(
+                    usage.get("output_tokens", usage.get("completion_tokens"))
+                )
+                if parsed_inputs is not None and parsed_outputs is not None:
+                    self.tokens += int(parsed_inputs) + int(parsed_outputs)
             # Total tokens include the prompt, not just generated output.
             # Missing output counts are unknown throughput, not a fast lane.
             for key in ("output_tokens", "completion_tokens"):
-                value = usage.get(key)
-                if isinstance(value, int | float) and not isinstance(value, bool):
-                    try:
-                        parsed = float(value)
-                    except (OverflowError, ValueError):
-                        continue
-                    if math.isfinite(parsed) and parsed >= 0:
-                        output_tokens = parsed
-                        break
-        cost = event.get("estimated_cost_usd")
-        if isinstance(cost, int | float) and not isinstance(cost, bool):
-            self.cost += float(cost)
+                parsed = _finite_non_negative(usage.get(key))
+                if parsed is not None:
+                    output_tokens = parsed
+                    break
+        parsed_cost = _finite_non_negative(event.get("estimated_cost_usd"))
+        if parsed_cost is not None:
+            self.cost += parsed_cost
         failure_reason = event.get("failure_reason")
         failure_present = isinstance(failure_reason, str) and bool(failure_reason)
         if failure_present:
@@ -426,16 +425,51 @@ class DebtStore:
             before = getattr(baseline, field_name, 0) if baseline is not None else 0
             updates[field_name] = getattr(base, field_name) + getattr(local, field_name) - before
 
-        # Quarantine record: the most recent event wins. A config/auth error
-        # this session sets it; a success this session clears it (a success
-        # never increments ``failed_requests``, so ``failed < requests`` proves
-        # one occurred); any other failure leaves the on-disk record intact.
-        if local.disable_reason is not None:
-            updates["disable_reason"] = local.disable_reason
-            updates["disable_at"] = local.disable_at
-        elif local.failed_requests < local.requests:
-            updates["disable_reason"] = None
-            updates["disable_at"] = None
+        # Quarantine record: a newer quarantine set by this session wins unless
+        # another session already superseded or cleared it more recently; a
+        # success observed in this session clears an older quarantine, while a
+        # stale loaded quarantine or transient failure leaves disk intact.
+        baseline_reason = baseline.disable_reason if baseline is not None else None
+        baseline_at = baseline.disable_at if baseline is not None else None
+        local_recorded_quarantine = local.disable_reason is not None and (
+            baseline is None
+            or local.disable_reason != baseline_reason
+            or (
+                local.disable_at is not None
+                and (baseline_at is None or local.disable_at > baseline_at)
+            )
+        )
+        baseline_requests = baseline.requests if baseline is not None else 0
+        baseline_failed = baseline.failed_requests if baseline is not None else 0
+        local_successes = (local.requests - baseline_requests) - (
+            local.failed_requests - baseline_failed
+        )
+        if local_recorded_quarantine:
+            base_superseded = (
+                base.disable_at is not None
+                and local.disable_at is not None
+                and local.disable_at < base.disable_at
+            )
+            base_cleared_newer = (
+                base.disable_reason is None
+                and base.last_seen is not None
+                and local.disable_at is not None
+                and local.disable_at < base.last_seen
+                and (baseline_reason is not None or base.failed_requests < base.requests)
+            )
+            if not base_superseded and not base_cleared_newer:
+                updates["disable_reason"] = local.disable_reason
+                updates["disable_at"] = local.disable_at
+        elif local.disable_reason is None and local_successes > 0:
+            base_quarantine_newer = (
+                base.disable_reason is not None
+                and base.disable_at is not None
+                and local.last_seen is not None
+                and local.last_seen < base.disable_at
+            )
+            if not base_quarantine_newer:
+                updates["disable_reason"] = None
+                updates["disable_at"] = None
 
         last_seen = base.last_seen
         if local.last_seen is not None and (last_seen is None or local.last_seen > last_seen):

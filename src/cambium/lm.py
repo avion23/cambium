@@ -994,21 +994,25 @@ class _CambiumLMMixin(_DspyLMType):
     def _tool_call_part(tool_call: Any, *, provider: str) -> dict[str, Any]:
         """Convert an OpenAI-shaped tool call into an ``LMToolCallPart`` dict.
 
-        Malformed arguments raise ``ProviderError``; only genuinely empty or
-        missing arguments map to ``{}``.
+        Missing or empty arguments raise ``ValueError``; malformed arguments
+        raise ``ProviderError``.
         """
         if not isinstance(tool_call, Mapping):
             raise TypeError("Diffundo tool_calls must be OpenAI-shaped mappings")
         function = tool_call.get("function", {})
         function = function if isinstance(function, Mapping) else {}
+        if "arguments" not in function and "arguments" not in tool_call:
+            raise ValueError("tool call has no arguments object")
         try:
-            args = _tool_call_arguments(tool_call) or {}
+            args = _tool_call_arguments(tool_call)
         except ValueError as exc:
             raise ProviderError(
                 provider,
                 ProviderOutcome.ERROR,
                 f"malformed tool call arguments: {exc}",
             ) from exc
+        if args is None:
+            raise ValueError("tool call has no arguments object")
         name = function.get("name") or tool_call.get("name") or ""
         if type(name) is not str or not name.strip():
             raise TypeError("Diffundo tool_calls must carry a non-empty function name")

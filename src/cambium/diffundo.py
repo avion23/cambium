@@ -157,7 +157,6 @@ _URL_CREDENTIALS_RE = re.compile(
 _REDACTED = "[REDACTED]"
 MAX_PROVIDER_RESPONSE_BYTES = 4 * 1024 * 1024
 DEFAULT_SUMMARY_CALL_BUDGET_S = 120.0
-MAX_CONSECUTIVE_ALL_PROVIDER_FAILURES = 3
 _REASONING_EFFORT_MULTIPLIERS = {"max": 2.0}
 _CLOUDFLARE_1010_RE = re.compile(
     r"(?=.*\b1010\b)(?=.*(?:cloudflare|cf[- ]error|"
@@ -254,11 +253,6 @@ _HTTP_403_REFUSAL_MARKERS = (
     "responsible ai",
     "acceptable use",
 )
-_REAL_DEATH_ENDPOINT_RE = re.compile(
-    r"(?:endpoint\s*(?:is\s*)?unavailable|service\s*unavailable|"
-    r"server[_ -]?error|temporarily\s+unavailable)",
-    re.IGNORECASE,
-)
 _REAL_DEATH_TRANSPORT_RE = re.compile(
     r"(?:connection\s+refused|name\s+or\s+service\s+not\s+known|"
     r"temporary\s+failure\s+in\s+name\s+resolution|"
@@ -346,10 +340,8 @@ _STRUCTURED_POLICY_REFUSAL_CODES = frozenset(
     {
         "content_policy",
         "content_policy_error",
-        "content_policy_violation",
         "content_filter",
         "content_filter_error",
-        "content_filter_violation",
     }
 )
 _INVALID_PROMPT_POLICY_TYPES = frozenset(
@@ -598,8 +590,6 @@ def _structured_error_outcome(
                 return ProviderOutcome.CONTENT_FLAGGED
             if token in _STRUCTURED_POLICY_FLAG_CODES:
                 return ProviderOutcome.CONTENT_FLAGGED
-            if token in _STRUCTURED_POLICY_REFUSAL_CODES:
-                return policy_outcome
             continue
         outcome = _STRUCTURED_CODEX_OUTCOMES.get(token)
         if outcome is not None:
@@ -916,18 +906,18 @@ class ProviderError(DiffundoError):
                     cause = reason
                     continue
             cause = cause.__cause__
-        if self.outcome is ProviderOutcome.AUTH_ERROR and status in (401, 403):
+        if self.outcome in (ProviderOutcome.AUTH_ERROR, ProviderOutcome.CONFIG_ERROR):
             return True
         if self.outcome is ProviderOutcome.SANDBOX_RESTRICTED:
             return False
         if type(status) is int and 500 <= status <= 599:
+            return False
+        if type(status) is int and status in (404, 410):
             return True
         if self.outcome is not ProviderOutcome.ERROR:
             return False
         if "malformed response" in self.message.casefold():
             return False
-        if _REAL_DEATH_ENDPOINT_RE.search(self.message):
-            return True
         cause = self.cause
         seen.clear()
         while cause is not None and id(cause) not in seen:
@@ -1445,16 +1435,6 @@ class _CodexRawResponse(_RawResponse):
                 if _tool_call_name(call) is None:
                     raise ValueError("function call has no name")
                 _tool_call_arguments(call)
-            if (
-                provider.supports_native_tools
-                and _codex_native_action_required(prompt)
-                and not calls
-            ):
-                raise ProviderError(
-                    provider.name,
-                    ProviderOutcome.CONFIG_ERROR,
-                    "codex response omitted the required native action",
-                )
             model = provider.model
             if isinstance(response, dict) and isinstance(response.get("model"), str):
                 model = response["model"]
@@ -1564,22 +1544,54 @@ def _account_quota_owner(body: str, api_key: str) -> str | None:
     return None
 
 
+def _usage_token_count(value: Any, key: str) -> float:
+    if value is None:
+        return 0.0
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError(f"usage.{key} must be numeric")
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"usage.{key} must be finite and non-negative")
+    return float(value)
+
+
 def _estimate_cost(provider: ProviderConfig, usage: dict[str, Any] | None) -> float:
     if not usage:
         return 0.0
-    values: list[float] = []
-    for key in ("prompt_tokens", "completion_tokens"):
-        value = usage.get(key, 0)
-        if value is None:
-            value = 0
-        if isinstance(value, bool) or not isinstance(value, int | float):
-            raise ValueError(f"usage.{key} must be numeric")
-        if not math.isfinite(value) or value < 0:
-            raise ValueError(f"usage.{key} must be finite and non-negative")
-        values.append(float(value))
+    prompt = 0.0
+    for key in ("prompt_tokens", "input_tokens"):
+        if key in usage and usage[key] is not None:
+            prompt = _usage_token_count(usage[key], key)
+            break
+    completion = 0.0
+    for key in ("completion_tokens", "output_tokens"):
+        if key in usage and usage[key] is not None:
+            completion = _usage_token_count(usage[key], key)
+            break
+    cached = 0.0
+    raw_cached: tuple[str, Any] | None = None
+    for key in ("cached_tokens", "cached_input_tokens"):
+        if key in usage and usage[key] is not None:
+            raw_cached = (key, usage[key])
+            break
+    if raw_cached is None:
+        details = usage.get("prompt_tokens_details")
+        if (
+            isinstance(details, Mapping)
+            and "cached_tokens" in details
+            and details["cached_tokens"] is not None
+        ):
+            raw_cached = ("prompt_tokens_details.cached_tokens", details["cached_tokens"])
+    if raw_cached is not None:
+        cached = min(_usage_token_count(raw_cached[1], raw_cached[0]), prompt)
+    if provider.price_per_1m_cached_in > 0 and cached > 0:
+        return (
+            (prompt - cached) / 1_000_000 * provider.price_per_1m_in
+            + cached / 1_000_000 * provider.price_per_1m_cached_in
+            + completion / 1_000_000 * provider.price_per_1m_out
+        )
     return (
-        values[0] / 1_000_000 * provider.price_per_1m_in
-        + values[1] / 1_000_000 * provider.price_per_1m_out
+        prompt / 1_000_000 * provider.price_per_1m_in
+        + completion / 1_000_000 * provider.price_per_1m_out
     )
 
 
@@ -1614,7 +1626,7 @@ def _tool_call_arguments(tool_call: Any) -> dict[str, Any] | None:
     if isinstance(raw, str):
         try:
             parsed = json.loads(raw)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, RecursionError) as exc:
             raise ValueError(f"tool call arguments are not valid JSON: {raw[:80]!r}") from exc
     elif isinstance(raw, Mapping):
         parsed = dict(raw)
@@ -1652,7 +1664,7 @@ def _parse_retry_after(headers: Any) -> float | None:
         return None
     if value.isascii() and value.isdecimal():
         delay = float(value)
-        if math.isfinite(delay) and delay >= 0:
+        if math.isfinite(delay):
             return delay
         return None
     comma_count = value.count(",")
@@ -1967,14 +1979,6 @@ def _codex_agent_tools(tools: list[dict[str, Any]]) -> bool:
     """
     names = frozenset(tool.get("name") for tool in tools)
     return names in {_CODEX_AGENT_TOOL_NAMES, _CODEX_AGENT_TOOL_NAMES | {"run_shell"}}
-
-
-def _codex_native_action_required(prompt: dict[str, Any]) -> bool:
-    """Return whether this Cambium worker request requires one native action."""
-    tools = _codex_tools(prompt.get("tools"))
-    return bool(
-        tools and _codex_agent_tools(tools) and prompt.get("tool_choice", "required") == "required"
-    )
 
 
 def _codex_request_body(provider: ProviderConfig, prompt: dict[str, Any]) -> dict[str, Any]:
@@ -3029,8 +3033,6 @@ class Diffundo:
         self._pinned_provider = self._primary_provider
         self._fallback_origin: str | None = None
         self._active_tier: ProviderTier | None = None
-        self._all_provider_failure_lock = threading.Lock()
-        self._consecutive_all_provider_failures = 0
         # Endpoint-death evidence is stronger than ordinary cooldown state for
         # routing order. Keep it local to this router/process: a fresh Diffundo
         # instance is the explicit recovery/probe boundary.
@@ -3147,18 +3149,6 @@ class Diffundo:
             requirements=requirements,
         )
         selection_tier = self._active_tier or tier
-        if self._all_provider_failure_limit_reached():
-            raise self._all_providers_failed(
-                (),
-                None,
-                reason=(
-                    "all providers failed for "
-                    f"{MAX_CONSECUTIVE_ALL_PROVIDER_FAILURES} consecutive calls; "
-                    "provider failure circuit is open"
-                ),
-                tier=selection_tier,
-                model=model,
-            )
         deadline = time.monotonic() + float(effective_call_budget_s)
         tried: list[str] = []
         last_error: BaseException | None = None
@@ -3247,12 +3237,12 @@ class Diffundo:
                     incumbent_timeout = exc.outcome is ProviderOutcome.TIMEOUT and (
                         provider.name == self._pinned_provider or lease_matches_provider
                     )
-                    if exc.is_real_death or incumbent_timeout:
-                        # Once a hard failure or real attempted timeout moves
-                        # this semantic branch away from a provider, do not
-                        # bounce back to it merely because its local cooldown
-                        # later expires. A fresh router remains the recovery
-                        # boundary for reconsidering that lane.
+                    if exc.is_real_death:
+                        # Once terminal death moves this semantic branch away
+                        # from a provider, do not bounce back to it merely
+                        # because its local cooldown later expires. A fresh
+                        # router remains the recovery boundary for
+                        # reconsidering that lane.
                         self._terminal_death_providers = self._terminal_death_providers | {
                             provider.name
                         }
@@ -3288,7 +3278,6 @@ class Diffundo:
                             tried, last_error, tier=selection_tier, model=selection_model
                         ) from exc
                     continue
-                self._record_provider_success()
                 _notify_observer(
                     on_status,
                     {
@@ -3335,10 +3324,6 @@ class Diffundo:
         summary._fallback_origin = None
         summary._active_tier = None
         summary._terminal_death_providers = frozenset()
-        # Summary exhaustion is local to this semantic branch. Do not let
-        # summary-only failures trip or reset the coding branch's circuit.
-        summary._all_provider_failure_lock = threading.Lock()
-        summary._consecutive_all_provider_failures = 0
         summary._summary_parent = self
         return summary
 
@@ -3425,12 +3410,6 @@ class Diffundo:
         target.probe_in_flight = False
         return target
 
-    def _all_provider_failure_limit_reached(self) -> bool:
-        with self._all_provider_failure_lock:
-            return self._consecutive_all_provider_failures >= (
-                MAX_CONSECUTIVE_ALL_PROVIDER_FAILURES
-            )
-
     def _all_providers_failed(
         self,
         providers_tried: Sequence[str],
@@ -3440,16 +3419,7 @@ class Diffundo:
         tier: ProviderTier | None = None,
         model: str | None = None,
     ) -> AllProvidersFailed:
-        """Record an exhausted provider call without counting empty selection."""
-        if providers_tried:
-            with self._all_provider_failure_lock:
-                self._consecutive_all_provider_failures += 1
-                count = self._consecutive_all_provider_failures
-            if count >= MAX_CONSECUTIVE_ALL_PROVIDER_FAILURES:
-                reason = (
-                    "all providers failed for "
-                    f"{count} consecutive calls; provider failure circuit is open"
-                )
+        """Build an AllProvidersFailed error with configured exclusion details."""
         return AllProvidersFailed(
             providers_tried,
             last_error,
@@ -3473,10 +3443,6 @@ class Diffundo:
             and (model is None or provider.model == model)
             and (reason := _provider_exclusion_reason(provider, debt)) is not None
         ]
-
-    def _record_provider_success(self) -> None:
-        with self._all_provider_failure_lock:
-            self._consecutive_all_provider_failures = 0
 
     def health(self, name: str) -> HealthState:
         """Current circuit-breaker health state for a provider."""
@@ -4368,7 +4334,9 @@ class Diffundo:
                             "call budget exhausted",
                             budget_exhausted=True,
                         )
-                    timeout_s = provider.timeout_s
+                    timeout_s = _attempt_budget(provider.timeout_s, provider)
+                    if getattr(self, "_summary_parent", None) is not None:
+                        timeout_s = max(timeout_s, 120.0)
                     if remaining is not None:
                         timeout_s = min(timeout_s, remaining)
                     # Summary calls already have their own logical deadline.
@@ -4708,7 +4676,7 @@ class Diffundo:
                 structured_http=structured_http,
                 content_flagged=content_flagged,
             )
-        if status in (401, 403):
+        if status == 401:
             return ProviderError(
                 provider.name, ProviderOutcome.AUTH_ERROR, f"HTTP {status}: {message}", cause
             )
