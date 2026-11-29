@@ -56,6 +56,11 @@ if str(SRC) not in sys.path:
 
 import cambium.diffundo as diffundo_module  # noqa: E402
 import cambium.ui.tui_screen as tui_screen  # noqa: E402
+from cambium.checkpoints import (  # noqa: E402
+    CHECKPOINT_EPOCH_SCHEMA,
+    canonical_json_bytes,
+    write_epoch_checkpoint,
+)
 from cambium.diffundo import (  # noqa: E402
     AuthMode,
     CredentialSource,
@@ -70,13 +75,8 @@ from cambium.prompts import CODING_AGENT  # noqa: E402
 from cambium.schemas import TOOL_SCHEMAS, validate_tool_call  # noqa: E402
 from cambium.store import EventStore  # noqa: E402
 from cambium.ui.tui_screen import LinearTimeline, Transcript  # noqa: E402
-from cambium.worker import (  # noqa: E402
-    CHECKPOINT_EPOCH_SCHEMA,
-    AgentConfig,
-    _build_agent_prompt,
-    _canonical_json_bytes,
-    _write_epoch_checkpoint,
-)
+from cambium.worker_actions import build_agent_prompt  # noqa: E402
+from cambium.worker_config import AgentConfig  # noqa: E402
 
 DEFAULT_ITERATIONS = 12
 DEFAULT_WARMUPS = 2
@@ -264,7 +264,7 @@ def _representative_prompt() -> dict[str, Any]:
         },
         {"role": "user", "content": "tool run_shell: tests passed"},
     ]
-    prompt = _build_agent_prompt(
+    prompt = build_agent_prompt(
         "Measure the existing overhead paths without changing production behavior.",
         tools,
         transcript,
@@ -459,11 +459,11 @@ def _checkpoint_measurements(
 ) -> list[Measurement]:
     """Measure pure canonical encoding and the immutable epoch-file path."""
     payload = _checkpoint_fixture(prompt)
-    encoded_size = len(_canonical_json_bytes(payload))
+    encoded_size = len(canonical_json_bytes(payload))
 
     serialization = _measure(
         "checkpoint serialization (canonical JSON)",
-        lambda: _canonical_json_bytes(payload),
+        lambda: canonical_json_bytes(payload),
         iterations=iterations,
         warmups=warmups,
         load=f"{encoded_size:,} canonical bytes; {len(payload['provider_messages'])} messages",
@@ -493,7 +493,7 @@ def _checkpoint_measurements(
         def write_checkpoint() -> None:
             turn = next_turn[0]
             next_turn[0] += 1
-            checkpoint = _write_epoch_checkpoint(
+            checkpoint = write_epoch_checkpoint(
                 config,
                 turn=turn,
                 epoch=turn,
@@ -1066,7 +1066,7 @@ def _cprofile_hot_paths(prompt: dict[str, Any], schema: dict[str, Any], snapshot
         profile.enable()
         for _ in range(100):
             _codex_request_body(provider, prompt)
-            _canonical_json_bytes(_checkpoint_fixture(prompt))
+            canonical_json_bytes(_checkpoint_fixture(prompt))
             validate_tool_call(schema, call)
             _tui_draw(timeline, snapshot, transcript)
         profile.disable()

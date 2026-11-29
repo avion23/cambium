@@ -1,6 +1,6 @@
 # Context branches and automatic delegation
 
-**Status:** current worker/supervisor behavior (`child_policy.py`, `worker.py`, `supervisor.py`).
+**Status:** current worker/supervisor behavior (`child_policy.py`, `worker_actions.py`, `supervisor_plan.py`).
 [CAST](context-engine.md) owns context representation; [the reference](../reference/context-branches.md) owns exact arguments; [child lifecycle](subagents.md) owns admission and joins.
 
 ## Two orthogonal axes
@@ -21,7 +21,7 @@ An exact KV-cache prefix (`H + M + S1..Sn + R`) is bound to a specific `(provide
 
 ## Three canonical delegation patterns
 
-`worker._complete_delegates` and `child_policy.complete_child_policy` fill omitted fields deterministically from the batch shape:
+`worker_actions.py` and `child_policy.complete_child_policy` fill omitted fields deterministically from the batch shape:
 
 | Canonical pattern | Policy | Default when | Behavior & resource trade-off |
 | --- | --- | --- | --- |

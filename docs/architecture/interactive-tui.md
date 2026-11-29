@@ -54,7 +54,8 @@ writable ledger retry.
 
 ## Observation
 
-`ObservabilityState` reduces the current turn's events. Session history status
+`ObservabilityState` reduces the current turn's events; `event_replay.py` owns
+durable replay, cursor paging and status projection. Session history status
 projects the newest interactive root lifecycle while retaining completed-turn
 child states and cumulative root usage. The TUI combines its snapshot with
 completed-turn cumulative usage without double counting.

@@ -1203,7 +1203,9 @@ def test_worker_read_edit_fenced_finish_streams_shell_to_supervisor_and_tui(
             sys.executable,
             "-u",
             "-c",
-            "for i in range(20): print(f'delta-{i}', flush=True)",
+            # Emit each short logical record with one pipe write: progress
+            # is advisory and may drop intermediate read chunks.
+            "import os\nfor i in range(20): os.write(1, f'delta-{i}\\n'.encode())",
         ]
         _enqueue(
             '{"type":"tool_call","name":"read_batch","arguments":{"paths":["notes.txt"]}}',
@@ -1363,7 +1365,10 @@ def test_worker_read_edit_fenced_finish_streams_shell_to_supervisor_and_tui(
         # and every delta precedes the terminal result.
         result_event = next(event for event in events if event["kind"] == "result")
         assert all(event["seq"] < result_event["seq"] for event in deltas)
-        assert deltas[-1]["payload"]["delta"].splitlines()[-1] == "delta-19"
+        # Progress is a lossy tail, not a complete transcript. Chunk boundaries
+        # need not coincide with line boundaries, and a tail can omit a newline.
+        streamed = "".join(event["payload"]["delta"] for event in deltas)
+        assert streamed.rstrip("\n").endswith("delta-19")
         # Live output stays in normal scrollback; no fixed frame or operator
         # rail is painted around the timeline.
         assert "┌ Cambium · conversation" not in output
