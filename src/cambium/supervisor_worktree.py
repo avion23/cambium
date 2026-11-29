@@ -37,7 +37,7 @@ from .supervisor_plan import (
     WorktreeRecoveryError,
     strip_sensitive_env,
 )
-from .worker import MAX_ENVELOPE_FIELD_CHARS
+from .worker_config import MAX_ENVELOPE_FIELD_CHARS
 
 _SALVAGE_TRUNCATION_MARKER = b"\n... [salvage truncated]\n"
 _GIT_OP_MARKERS = (

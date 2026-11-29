@@ -34,7 +34,7 @@ from .checkpoints import (
 from .ipc import MAX_LINE_BYTES
 from .jsonutil import reject_duplicate_keys, reject_json_constant
 from .situation import SECTION_ORDER
-from .worker import MAX_ENVELOPE_FIELD_CHARS, MAX_REJECTION_FEEDBACK_CHARS
+from .worker_config import MAX_ENVELOPE_FIELD_CHARS, MAX_REJECTION_FEEDBACK_CHARS
 
 PROTO = 1
 DEFAULT_WALL_BUDGET_S = 18_000.0

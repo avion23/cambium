@@ -58,7 +58,7 @@ from .tasktree import (
     build_tree,
     topological_order,
 )
-from .worker import MAX_ENVELOPE_FIELD_CHARS
+from .worker_config import MAX_ENVELOPE_FIELD_CHARS
 
 MAX_SALVAGE_BYTES = 1_000_000
 
