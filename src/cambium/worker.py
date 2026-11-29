@@ -109,27 +109,22 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
-import inspect
 import json
 import logging
 import os
 import secrets
-import stat
 import subprocess
 import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import replace
 from itertools import count
 from pathlib import Path
 from typing import Any, cast
 
 from cambium.auth import scrub_environment
-from cambium.branch_state import BranchState, Usage, inspect_state
 from cambium.checkpoints import (
-    CHECKPOINT_EPOCH_SCHEMA,
-    CHECKPOINT_SCHEMA,
     MAX_CONTEXT_MESSAGES,
     MAX_ENVELOPE_ITEMS,
     MAX_OBSERVATION_BYTES,
@@ -137,16 +132,11 @@ from cambium.checkpoints import (
     MAX_RESPONSE_TOTAL_BYTES,
     ContextCheckpoint,
     ContextForkError,
-    atomic_json_write,
-    budget_window_descriptor,
     cap_utf8,
-    create_epoch_checkpoint,
-    fit_checkpoint_messages,
     load_epoch_checkpoint,
     load_turn_checkpoint,
     messages_sha256,
     provider_boundary,
-    provider_boundary_supports_cache_identity,
     safe_task_id,
     sha256_hex,
     split_response_chunks,
@@ -164,10 +154,8 @@ from cambium.checkpoints import (
 )
 from cambium.diffundo import (
     AllProvidersFailed,
-    CallResult,
     Diffundo,
     ProviderError,
-    ProviderOutcome,
     ProviderTier,
 )
 from cambium.fencing import is_cache_artifact_path
@@ -181,26 +169,10 @@ from cambium.ipc import (
 from cambium.lint_diag import LintDiag
 from cambium.prompts import FINISH_ACTION_EXAMPLE
 from cambium.provider_config import load_providers
-from cambium.situation import (
-    SECTION_ORDER,
-    SITUATION_PROJECTION_VERSION,
-    SituationFrameLimits,
-    render_situation_frame,
-)
 from cambium.summary_trunk import (
-    InvalidVerbatimEvidence,
-    SummaryEntry,
     SummaryTrunkError,
-    append_summary_entry,
-    build_summary_request,
-    entry_mapping,
-    parse_summary_response,
     partition_summary_trunk,
-    rollover_summary_trunk,
     semantic_summary_messages,
-    summary_contract_reason,
-    summary_entries,
-    summary_trunk_tokens,
 )
 from cambium.tools import (
     ToolContext,
@@ -222,21 +194,16 @@ from cambium.worker_actions import (
     attempt_failure_usage_events,
     build_agent_prompt,
     canonical_action_message,
-    canonical_message_list_bytes,
     child_result_lines,
-    correct_summary_contract_prompt,
     cumulative_provider_metadata,
     exposed_tool_schemas,
     failure_usage_event,
     final_synthesis_message,
     fork_prompt,
     invalid_usage_fields,
-    is_content_flagged,
     is_evidence_read_call,
     native_tool_action,
     normalize_tool_calls,
-    omit_verbatim_evidence_item,
-    parse_agent_action,
     parse_provider_action,
     permission_denied,
     phase_failure,
@@ -246,7 +213,6 @@ from cambium.worker_actions import (
     success_usage_event,
     summarize_transcript,
     tool_observation,
-    transcript_chars,
     usage_budget_charge,
     usage_prompt_tokens,
     usage_total,
@@ -277,7 +243,6 @@ from cambium.worker_config import (
     INIT_TIMEOUT_S,
     MAX_ACTION_CONTENT_BYTES,
     MAX_CMD_BYTES,
-    MAX_CONSECUTIVE_COMPACTION_DEFERRALS,
     MAX_CONSECUTIVE_PROVIDER_BOUNDARY_DEGRADATIONS,
     MAX_SUMMARY_CHARS,
     PHASE_HEARTBEAT_INTERVAL_S,
@@ -316,9 +281,40 @@ from cambium.worker_config import (
 from cambium.worker_config import (
     WALL_STOP_GRACE_S as WALL_STOP_GRACE_S,
 )
+from cambium.worker_context import (
+    AgentProgress,
+    CompactionPause,
+    WallPause,
+    append_context_message,
+    append_resume_situation_events,
+    append_situation_event,
+    arm_finalization,
+    bind_router_checkpoint_lineage,
+    bind_router_provider,
+    bound_context_continuation,
+    call_provider,
+    context_state_message,
+    drop_finalization_directive,
+    emit_checkpoint,
+    emit_context_checkpoint,
+    emit_provider_boundary_degraded,
+    emit_usage_event,
+    finalization_due,
+    initial_situation_events,
+    maybe_restore_turn_context,
+    persist_checkpoint,
+    record_situation_tool,
+    record_situation_usage,
+    router_cache_identity,
+    situation_frame_provenance,
+    situation_git_identity,
+    situation_message,
+    sync_context_transcript,
+    worker_situation_state,
+    write_checkpoint_file,
+)
 
 _HEARTBEAT_DRAIN_TIMEOUT_S = 0.25
-SITUATION_FRAME_LIMITS = SituationFrameLimits()
 
 # Re-exports retained for existing test callers.
 _workspace_hash = workspace_hash
@@ -332,6 +328,7 @@ _parse_provider_action = parse_provider_action
 _ProgressDetector = ProgressDetector
 _phase_failure = phase_failure
 _normalize_tool_calls = normalize_tool_calls
+_write_checkpoint_file = write_checkpoint_file
 
 
 logger = logging.getLogger(__name__)
@@ -369,594 +366,6 @@ def _cancel_control_message(msg: Any) -> bool:
         return True
     payload = msg.get("payload")
     return mtype == "steer" and isinstance(payload, dict) and payload.get("action") == "cancel"
-
-
-class AgentProgress:
-    """Current turn/tool/status shared with the heartbeat loop."""
-
-    __slots__ = (
-        "turn",
-        "tool",
-        "status",
-        "phase",
-        "tail",
-        "provider",
-        "model",
-        "provider_cache_hit",
-        "_phase_lock",
-        "_phase_revision",
-    )
-
-    def __init__(self) -> None:
-        self.turn = 0
-        self.tool: str | None = None
-        self.status = "working"
-        self.phase: str | None = None
-        self.tail: str | None = None
-        self.provider: str | None = None
-        self.model: str | None = None
-        self.provider_cache_hit: bool | None = None
-        self._phase_lock = threading.Lock()
-        self._phase_revision = 0
-
-    def begin_provider_call(self) -> None:
-        """Publish routing before the concrete provider attempt is known."""
-        with self._phase_lock:
-            self.provider = None
-            self.model = None
-            self.provider_cache_hit = None
-            self.phase = "waiting"
-            self.tail = "selecting provider"
-            self._phase_revision += 1
-
-    def observe_delta(self, phase: str, fragment: str) -> None:
-        """Publish provider activity without exposing the internal JSON action stream."""
-        del fragment
-        if phase in {"thinking", "streaming"}:
-            self._set_phase(phase, None)
-
-    def observe_provider_status(self, event: Mapping[str, Any]) -> None:
-        """Track the concrete provider attempt without waiting for the final usage event."""
-        kind = event.get("kind")
-        provider = event.get("provider")
-        model = event.get("model")
-        if kind not in {
-            "provider_attempt",
-            "provider_failed",
-            "provider_succeeded",
-            "provider_backoff",
-        }:
-            return
-        with self._phase_lock:
-            if isinstance(provider, str) and provider:
-                self.provider = provider
-            if isinstance(model, str) and model:
-                self.model = model
-            cache_hit = event.get("provider_cache_hit")
-            if type(cache_hit) is bool:
-                self.provider_cache_hit = cache_hit
-            identity = "/".join(part for part in (self.provider, self.model) if part)
-            outcome = event.get("outcome")
-            if kind == "provider_backoff":
-                delay = event.get("retry_after_s")
-                self.tail = (
-                    f"{identity} · retry in {delay:.1f}s"
-                    if isinstance(delay, int | float)
-                    else identity
-                )
-            elif kind == "provider_failed" and isinstance(outcome, str) and outcome:
-                self.tail = f"{identity} · {outcome}" if identity else outcome
-            elif identity:
-                self.tail = identity
-            self.phase = "waiting"
-            self._phase_revision += 1
-
-    def phase_snapshot(
-        self,
-    ) -> tuple[str | None, str | None, int, str | None, str | None, bool | None]:
-        """Return provider phase state for the heartbeat publisher."""
-        with self._phase_lock:
-            return (
-                self.phase,
-                self.tail,
-                self._phase_revision,
-                self.provider,
-                self.model,
-                self.provider_cache_hit,
-            )
-
-    def _set_phase(self, phase: str, tail: str | None) -> None:
-        with self._phase_lock:
-            self.phase = phase
-            self.tail = tail
-            self._phase_revision += 1
-
-
-def _delta_phase(value: Any) -> str | None:
-    if not isinstance(value, str):
-        return None
-    kind = value.casefold().replace("-", "_")
-    if "reason" in kind or "think" in kind:
-        return "thinking"
-    if kind in {"text", "content", "output", "output_text", "streaming"} or (
-        "text" in kind and "delta" in kind
-    ):
-        return "streaming"
-    return None
-
-
-def _progress_delta_callback(progress: AgentProgress) -> Callable[..., None]:
-    """Adapt common provider delta callback shapes to ``AgentProgress``."""
-
-    def _on_delta(*args: Any, **kwargs: Any) -> None:
-        event_type: Any = kwargs.get("type") or kwargs.get("kind") or kwargs.get("phase")
-        fragment: Any = kwargs.get("delta") or kwargs.get("text") or kwargs.get("content")
-        values = list(args)
-        if values and isinstance(values[0], Mapping):
-            event = values[0]
-            event_type = event.get("type") or event.get("kind") or event_type
-            fragment = event.get("delta") or event.get("text") or event.get("content")
-        elif values:
-            if len(values) > 1 and _delta_phase(values[0]) is not None:
-                event_type, fragment = values[0], values[1]
-            elif len(values) > 1 and _delta_phase(values[1]) is not None:
-                event_type, fragment = values[1], values[0]
-            elif len(values) == 1:
-                fragment = values[0]
-            else:
-                event_type, fragment = values[0], values[1]
-        phase = "thinking" if kwargs.get("reasoning") is True else _delta_phase(event_type)
-        if phase is None and event_type is None:
-            phase = "streaming"
-        if phase is not None and isinstance(fragment, str):
-            progress.observe_delta(phase, fragment)
-
-    return _on_delta
-
-
-def _progress_status_callback(progress: AgentProgress) -> Callable[[Mapping[str, Any]], None]:
-    return progress.observe_provider_status
-
-
-def _callback_keyword(caller: Callable[..., Any], name: str) -> str | None:
-    try:
-        parameters = inspect.signature(caller).parameters.values()
-    except (TypeError, ValueError):
-        return None
-    names = {parameter.name for parameter in parameters}
-    if name in names:
-        return name
-    if any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters):
-        return name
-    return None
-
-
-def _delta_callback_keyword(caller: Callable[..., Any]) -> str | None:
-    for name in ("on_delta", "on_stream_delta", "delta_callback"):
-        if keyword := _callback_keyword(caller, name):
-            return keyword
-    return None
-
-
-async def _call_provider(
-    caller: Callable[..., Any],
-    progress: AgentProgress,
-    *args: Any,
-    remaining_wall_s: float | None = None,
-    admission_deadline: float | None = None,
-    provider_errors: list[ProviderError] | None = None,
-    **kwargs: Any,
-) -> Any:
-    progress.begin_provider_call()
-    callback_keyword = _delta_callback_keyword(caller)
-    if callback_keyword is not None:
-        kwargs[callback_keyword] = _progress_delta_callback(progress)
-    status_keyword = _callback_keyword(caller, "on_status")
-    if status_keyword is not None:
-        kwargs[status_keyword] = _progress_status_callback(progress)
-    provider_error_keyword = _callback_keyword(caller, "on_provider_error")
-    if provider_error_keyword is not None and provider_errors is not None:
-        kwargs[provider_error_keyword] = provider_errors.append
-    max_budget_keyword = _callback_keyword(caller, "max_call_budget_s")
-    if max_budget_keyword is not None and remaining_wall_s is not None:
-        kwargs[max_budget_keyword] = remaining_wall_s
-    admission_keyword = _callback_keyword(caller, "admission_deadline")
-    if admission_keyword is not None and admission_deadline is not None:
-        kwargs[admission_keyword] = admission_deadline
-    return await caller(*args, **kwargs)
-
-
-def _bind_router_provider(router: Any, result: CallResult, task_id: str) -> None:
-    """Bind provider continuity when the concrete router exposes the lease port."""
-
-    binder = getattr(router, "bind_provider", None)
-    if callable(binder):
-        cache_identity = getattr(router, "cache_identity", "")
-        if not isinstance(cache_identity, str):
-            cache_identity = ""
-        binder(
-            result.provider,
-            result.model,
-            root_task_id=task_id,
-            cache_identity=cache_identity,
-        )
-
-
-def _bind_router_checkpoint_lineage(
-    router: Any, checkpoint: ContextCheckpoint, task_id: str
-) -> None:
-    """Bind a validated exact checkpoint before its first provider request."""
-
-    if checkpoint.schema != CHECKPOINT_EPOCH_SCHEMA:
-        raise ContextForkError("legacy checkpoint cannot preserve provider cache lineage")
-    binder = getattr(router, "bind_provider", None)
-    if not callable(binder):
-        return
-    cache_key = checkpoint.cache_key
-    provider = cache_key.provider
-    if not isinstance(provider, str) or not provider:
-        raise ContextForkError("exact checkpoint has no provider identity")
-    if not cache_key.cache_identity and provider_boundary_supports_cache_identity(
-        cache_key.provider_boundary
-    ):
-        raise ContextForkError("exact checkpoint has no provider cache identity")
-    try:
-        binder(
-            provider,
-            cache_key.model,
-            root_task_id=task_id,
-            cache_identity=cache_key.cache_identity,
-        )
-    except (RuntimeError, ValueError) as exc:
-        raise ContextForkError(f"exact checkpoint provider lineage unavailable: {exc}") from exc
-
-
-def _router_cache_identity(router: Any) -> str:
-    """Read the active provider lease identity without requiring a concrete router."""
-
-    value = getattr(router, "cache_identity", "")
-    return value if isinstance(value, str) else ""
-
-
-def _context_state_message(
-    *,
-    code_changed: bool,
-    verified_after_change: bool,
-    verification_failed: bool,
-    no_progress_actions: int,
-    budget_new_tokens: int,
-    previous_prompt_tokens: int,
-    turn: int,
-    context_epoch: int = 0,
-    max_tokens: int = 1,
-    situation_frame: str | None = None,
-) -> dict[str, str]:
-    """Render one deterministic loop-status line as user-role tail data."""
-    if max_tokens > 0:
-        budget_remaining_pct = max(
-            0, 100 - min(100, budget_new_tokens * 100 // max_tokens)
-        )
-        budget_status = f"{budget_remaining_pct}%"
-    else:
-        # max_tokens == 0 means "no token limit"; say so instead of 0%.
-        budget_status = "unlimited"
-    content = (
-        "<cambium-loop-state>"
-        f"budget={budget_status} turn={turn} epoch={context_epoch} "
-        f"code_changed={str(code_changed).lower()} "
-        f"verified_after_change={str(verified_after_change).lower()} "
-        f"verification_failed={str(verification_failed).lower()} "
-        f"no_progress={no_progress_actions} budget_new_tokens={budget_new_tokens} "
-        f"previous_prompt_tokens={previous_prompt_tokens}"
-    )
-    if situation_frame:
-        frame = situation_frame.rstrip("\n")
-        content += f"\n{frame}\n"
-    return {"role": "user", "content": content + "</cambium-loop-state>"}
-
-
-def _situation_git_snapshot(worktree: Path) -> tuple[str | None, bool | None]:
-    """Read the validated Git facts used by the worker's current projection."""
-    head_rc, head, _head_error = git("rev-parse", "--verify", "HEAD^{commit}", cwd=worktree)
-    status_rc, status, _status_error = git(
-        "status", "--porcelain=v1", "--untracked-files=all", cwd=worktree
-    )
-    return (head if head_rc == 0 else None, bool(status) if status_rc == 0 else None)
-
-
-def _situation_git_identity(worktree: Path) -> tuple[Path | None, str | None]:
-    """Read the repository root and branch once at the worker boundary."""
-    repo_rc, repository, _repo_error = git("rev-parse", "--show-toplevel", cwd=worktree)
-    branch_rc, branch, _branch_error = git("symbolic-ref", "--short", "HEAD", cwd=worktree)
-    return (
-        Path(repository) if repo_rc == 0 and repository else None,
-        branch if branch_rc == 0 and branch else None,
-    )
-
-
-def _append_situation_event(
-    events: list[dict[str, Any]], kind: str, task_id: str, **payload: Any
-) -> None:
-    """Append one bounded local prefix record with deterministic sequence order."""
-    events.append(
-        {
-            "seq": len(events) + 1,
-            "kind": kind,
-            "task_id": task_id,
-            "payload": payload,
-        }
-    )
-
-
-def _initial_situation_events(
-    config: AgentConfig,
-    worktree: Path,
-    repository: Path | None,
-    branch: str | None,
-    tools: Sequence[Mapping[str, Any]],
-) -> list[dict[str, Any]]:
-    """Seed the worker projection with the admitted task and ready boundary."""
-    events: list[dict[str, Any]] = []
-    _append_situation_event(
-        events,
-        "task_assigned",
-        config.task_id,
-        session_id=os.environ.get("CAMBIUM_SESSION_ID"),
-        task=config.task,
-        repo=str(repository) if repository is not None else None,
-        worktree=str(worktree),
-        branch=branch,
-        base_commit=config.base_commit,
-        tools=[tool["name"] for tool in tools if isinstance(tool.get("name"), str)],
-        authorized_providers=list(config.authorized_providers),
-    )
-    _append_situation_event(
-        events,
-        "ready",
-        config.task_id,
-        generation=config.generation,
-        turn=0,
-    )
-    return events
-
-
-def _resume_child_task_ids(messages: Sequence[Mapping[str, Any]]) -> list[str]:
-    """Recover proposed child identities from the immutable delegate actions.
-
-    The supervisor owns admission; these transcript-derived identities only
-    seed checkpoint bookkeeping and never attribute resume results.
-    """
-    child_ids: list[str] = []
-    for message in messages:
-        if message.get("role") != "assistant" or not isinstance(message.get("content"), str):
-            continue
-        try:
-            action = parse_agent_action(message["content"])
-            calls = normalize_tool_calls(action) if action.get("type") == "tool_call" else []
-        except ValueError:
-            continue
-        for call in calls:
-            if call["name"] != "delegate":
-                continue
-            child_task_id = call["arguments"].get("child_task_id")
-            if isinstance(child_task_id, str) and child_task_id:
-                child_ids.append(child_task_id)
-    return child_ids
-
-
-def _append_resume_situation_events(
-    events: list[dict[str, Any]],
-    config: AgentConfig,
-    child_results: Sequence[Mapping[str, Any]],
-    admitted_child_task_ids: Sequence[str],
-) -> None:
-    """Project bounded resume results into the local child-state event prefix.
-
-    The supervisor owns admission identity: ``admitted_child_task_ids``
-    arrives in the resume payload parallel to ``child_results``, and each
-    result is attributed to the admitted child at the same index. A result
-    beyond the admitted ids is a producer bug and fails loudly instead of
-    inventing a fallback identity.
-    """
-    child_ids = list(admitted_child_task_ids)
-    if len(child_ids) < len(child_results):
-        raise ContextForkError("resume child results exceed admitted child ids")
-    for index, child_result in enumerate(child_results):
-        child_id = child_ids[index]
-        _append_situation_event(
-            events,
-            "child_admitted",
-            config.task_id,
-            parent_task_id=config.task_id,
-            child_task_id=child_id,
-            child_kind="resumed",
-        )
-        _append_situation_event(
-            events,
-            "child_result",
-            child_id,
-            **{
-                **dict(child_result),
-                "parent_task_id": config.task_id,
-            },
-        )
-
-
-def _worker_situation_state(
-    *,
-    config: AgentConfig,
-    worktree: Path,
-    repository: Path | None,
-    branch: str | None,
-    tools: Sequence[Mapping[str, Any]],
-    events: list[dict[str, Any]],
-    model: str,
-    last_provider: str | None,
-    turn: int,
-    epoch_count: int,
-    current_epoch_checkpoint: ContextCheckpoint | None,
-    base_messages: tuple[dict[str, Any], ...] | None,
-    context_continuation: Sequence[Mapping[str, Any]],
-    wall_deadline: float,
-) -> BranchState:
-    """Project the latest local event prefix plus the validated Git snapshot."""
-    state = inspect_state(events)
-    if config.resume is not None:
-        # Snapshots are supervisor-correlated child facts, not new calls or
-        # charges against this parent's usage/budget. Replacing is idempotent.
-        child_usage = dict(
-            zip(config.resume["child_ids"], config.resume["child_usage"], strict=True)
-        )
-        state = replace(
-            state,
-            children=tuple(
-                replace(child, usage=Usage.from_dict(child_usage[child.branch_id]))
-                if child_usage.get(child.branch_id) is not None
-                else child
-                for child in state.children
-            ),
-        )
-    head, dirty = _situation_git_snapshot(worktree)
-    checkpoint_ref = (
-        current_epoch_checkpoint.checkpoint_ref if current_epoch_checkpoint is not None else None
-    )
-    lineage = "exact" if current_epoch_checkpoint is not None else state.context.lineage
-    tool_names = tuple(
-        tool["name"] for tool in tools if isinstance(tool.get("name"), str) and tool["name"]
-    )
-    provider_lease = (
-        f"{last_provider}/{model}" if last_provider is not None else state.resources.provider_lease
-    )
-    anchors = list(state.anchors)
-    if head is not None:
-        anchors.append(f"commit:{head}")
-    if current_epoch_checkpoint is not None:
-        anchors.append(f"checkpoint:{config.task_id}:{epoch_count}")
-    anchors = list(dict.fromkeys(anchors))
-    summary_segment_count: int | None = None
-    raw_tail = list(context_continuation)
-    if base_messages is not None:
-        summary_trunk, checkpoint_raw_tail = partition_summary_trunk(base_messages)
-        summary_segment_count = len(summary_trunk) - 2
-        raw_tail = [*checkpoint_raw_tail, *raw_tail]
-    context = replace(
-        state.context,
-        epoch=epoch_count,
-        checkpoint_ref=checkpoint_ref,
-        lineage=lineage,
-        summary_segments=summary_segment_count,
-        raw_tail_messages=len(raw_tail),
-        raw_tail_bytes=canonical_message_list_bytes(raw_tail),
-    )
-    authority = replace(
-        state.authority,
-        repo=str(repository) if repository is not None else state.authority.repo,
-        worktree=str(worktree),
-        branch=branch or state.authority.branch,
-        tools=tool_names,
-        authorized_providers=config.authorized_providers,
-    )
-    artifacts = replace(
-        state.artifacts,
-        base_head=config.base_commit or state.artifacts.base_head,
-        worktree_head=head if head is not None else state.artifacts.worktree_head,
-        accepted_integration_head=(config.base_commit or state.artifacts.accepted_integration_head),
-        dirty=dirty if dirty is not None else state.artifacts.dirty,
-    )
-    resources = replace(
-        state.resources,
-        remaining_turns=(
-            max(0, config.max_turns - turn + 1) if config.max_turns > 0 else None
-        ),
-        remaining_wall_s=max(0.0, wall_deadline - time.monotonic()),
-        provider=last_provider or state.resources.provider,
-        model=model,
-        provider_lease=provider_lease,
-    )
-    return replace(
-        state,
-        identity=replace(
-            state.identity,
-            session_id=os.environ.get("CAMBIUM_SESSION_ID") or state.identity.session_id,
-            branch_id=config.task_id,
-            generation=config.generation,
-            lifecycle=state.lifecycle,
-            turn=turn,
-        ),
-        mission=replace(state.mission, objective=config.task),
-        authority=authority,
-        context=context,
-        artifacts=artifacts,
-        resources=resources,
-        anchors=tuple(anchors),
-    )
-
-
-def _situation_message(state: BranchState) -> dict[str, str]:
-    return {"role": "user", "content": render_situation_frame(state, SITUATION_FRAME_LIMITS)}
-
-
-def _situation_frame_provenance(state: BranchState, frame: str) -> dict[str, Any]:
-    """Return bounded identity facts for the frame delivered to the provider."""
-    frame = frame.rstrip("\n")
-    lines = frame.splitlines()
-    payload_lines = lines[1:-1] if len(lines) >= 2 else []
-    truncated_sections = [
-        section
-        for section in SECTION_ORDER
-        if any(line.startswith(f"  [truncated {section};") for line in payload_lines)
-    ]
-    return {
-        "situation_frame_version": SITUATION_PROJECTION_VERSION,
-        "situation_frame_source_watermark": state.source_watermark,
-        "situation_frame_sha256": sha256_hex("\n".join(payload_lines).encode("utf-8")),
-        "situation_frame_bytes": len(frame.encode("utf-8")),
-        "situation_frame_truncated_sections": truncated_sections,
-    }
-
-
-def _record_situation_usage(
-    events: list[dict[str, Any]],
-    config: AgentConfig,
-    result: Any,
-    turn: int,
-    situation_provenance: Mapping[str, Any] | None = None,
-) -> None:
-    usage = result.usage if isinstance(result.usage, Mapping) else {}
-    _append_situation_event(
-        events,
-        "usage_event",
-        config.task_id,
-        turn=turn,
-        provider=result.provider,
-        model=result.model,
-        usage=dict(usage),
-        estimated_cost_usd=max(0.0, float(result.estimated_cost_usd)),
-        latency_s=max(0.0, float(result.latency_s)),
-        provider_cache_hit=result.provider_cache_hit,
-        call_kind="agent",
-        **(dict(situation_provenance) if situation_provenance is not None else {}),
-    )
-
-
-def _record_situation_tool(
-    events: list[dict[str, Any]],
-    config: AgentConfig,
-    name: str,
-    result: ToolResult,
-    turn: int,
-    batch_index: int = 0,
-) -> None:
-    _append_situation_event(
-        events,
-        "tool_event",
-        config.task_id,
-        tool=name,
-        turn=turn,
-        batch_index=batch_index,
-        ok=result.ok,
-        duration_ms=result.duration_ms,
-    )
 
 
 def _display_cmd(name: str, args: dict[str, Any]) -> str:
@@ -1222,360 +631,6 @@ def _tool_progress_callback(
     return _progress
 
 
-async def _emit_usage_event(
-    writer: asyncio.StreamWriter,
-    config: AgentConfig,
-    event: dict[str, Any],
-    *,
-    epoch: int | None = None,
-    fork_of: str | None = None,
-) -> None:
-    payload: dict[str, Any] = {
-        "type": "usage_event",
-        "task_id": config.task_id,
-        "generation": config.generation,
-        **event,
-    }
-    if epoch is not None:
-        payload["epoch"] = epoch
-    if fork_of is not None:
-        payload["fork_of"] = fork_of
-    await send(writer, payload)
-
-
-def _write_checkpoint_file(
-    config: AgentConfig,
-    turn: int,
-    transcript: list[dict[str, Any]],
-    usage: dict[str, int],
-    commits_so_far: list[str],
-    *,
-    compaction_deferred: bool = False,
-    consecutive_compaction_deferrals: int = 0,
-    suspension_reason: str | None = None,
-    code_changed: bool = False,
-    no_progress_actions: int,
-    budget_new_tokens: int | None = None,
-    previous_prompt_tokens: int | None = None,
-    previous_usage_source: tuple[str, str] | None = None,
-) -> Path | None:
-    if config.checkpoint_root is None:
-        return None
-    if (
-        isinstance(no_progress_actions, bool)
-        or not isinstance(no_progress_actions, int)
-        or no_progress_actions < 0
-    ):
-        raise ValueError("invalid no-progress action count")
-    if (
-        isinstance(consecutive_compaction_deferrals, bool)
-        or not isinstance(consecutive_compaction_deferrals, int)
-        or consecutive_compaction_deferrals < 0
-        or consecutive_compaction_deferrals > MAX_CONSECUTIVE_COMPACTION_DEFERRALS
-    ):
-        raise ValueError("invalid consecutive compaction deferral count")
-    if (budget_new_tokens is None) != (previous_prompt_tokens is None):
-        raise ValueError("incomplete token budget state")
-    if budget_new_tokens is not None and any(
-        isinstance(value, bool) or not isinstance(value, int) or value < 0
-        for value in (budget_new_tokens, previous_prompt_tokens)
-    ):
-        raise ValueError("invalid token budget state")
-    if previous_usage_source is not None and (
-        len(previous_usage_source) != 2
-        or any(not isinstance(value, str) or not value for value in previous_usage_source)
-    ):
-        raise ValueError("invalid token usage source")
-    budget_window = (
-        budget_window_descriptor(config.budget_window, "config")
-        if config.budget_window is not None
-        else None
-    )
-    if suspension_reason is not None and (
-        not isinstance(suspension_reason, str)
-        or suspension_reason not in ("compaction", "token_budget", "turn_limit", "wall_clock")
-        or (suspension_reason == "compaction" and not compaction_deferred)
-    ):
-        raise ValueError("invalid checkpoint suspension reason")
-    if (
-        compaction_deferred
-        and consecutive_compaction_deferrals == 0
-        and suspension_reason not in ("token_budget", "turn_limit")
-    ):
-        consecutive_compaction_deferrals = 1
-    directory = config.checkpoint_root / safe_task_id(config.task_id)
-    path = directory / f"turn-{turn:03d}.json"
-    payload: dict[str, Any] = {
-        "schema": CHECKPOINT_SCHEMA,
-        "task_id": config.task_id,
-        "task": config.task,
-        "generation": config.generation,
-        "turn": turn,
-        "transcript": fit_checkpoint_messages(strip_finalization_directive(transcript)),
-        "usage": usage,
-        "commits_so_far": commits_so_far,
-        "workspace_hash": workspace_hash(config.worktree),
-        "compaction_deferred": compaction_deferred,
-        "consecutive_compaction_deferrals": consecutive_compaction_deferrals,
-        "code_changed": code_changed,
-        "no_progress_actions": no_progress_actions,
-    }
-    if (
-        budget_window is not None
-        and budget_new_tokens is not None
-        and previous_prompt_tokens is not None
-    ):
-        payload["budget_window"] = {
-            **budget_window,
-            "new_tokens": budget_new_tokens,
-            "previous_prompt_tokens": previous_prompt_tokens,
-            "usage_source": (
-                list(previous_usage_source) if previous_usage_source is not None else None
-            ),
-        }
-    if suspension_reason is not None:
-        payload["suspension_reason"] = suspension_reason
-    content = json.dumps(payload, sort_keys=True, indent=2)
-    if len(content.encode("utf-8")) > MAX_LINE_BYTES * 4:
-        raise ContextForkError("checkpoint exceeds the size cap")
-    atomic_json_write(path, content)
-    return path
-
-
-async def _emit_checkpoint(
-    writer: asyncio.StreamWriter,
-    config: AgentConfig,
-    turn: int,
-    state_ref: Path,
-    commits_so_far: list[str],
-) -> None:
-    await send(
-        writer,
-        {
-            "type": "checkpoint",
-            "task_id": config.task_id,
-            "generation": config.generation,
-            "turn": turn,
-            "state_ref": str(state_ref),
-            "commits_so_far": commits_so_far,
-        },
-    )
-
-
-async def _persist_checkpoint(
-    writer: asyncio.StreamWriter,
-    config: AgentConfig,
-    turn: int,
-    transcript: list[dict[str, Any]],
-    usage: dict[str, int],
-    commits_so_far: list[str],
-    *,
-    compaction_deferred: bool = False,
-    consecutive_compaction_deferrals: int = 0,
-    suspension_reason: str | None = None,
-    code_changed: bool = False,
-    no_progress_actions: int,
-    budget_new_tokens: int,
-    previous_prompt_tokens: int,
-    previous_usage_source: tuple[str, str] | None,
-) -> Path | None:
-    path = await asyncio.to_thread(
-        _write_checkpoint_file,
-        config,
-        turn,
-        transcript,
-        usage,
-        commits_so_far,
-        compaction_deferred=compaction_deferred,
-        consecutive_compaction_deferrals=consecutive_compaction_deferrals,
-        suspension_reason=suspension_reason,
-        code_changed=code_changed,
-        no_progress_actions=no_progress_actions,
-        budget_new_tokens=budget_new_tokens,
-        previous_prompt_tokens=previous_prompt_tokens,
-        previous_usage_source=previous_usage_source,
-    )
-    if path is not None:
-        await _emit_checkpoint(writer, config, turn, path, commits_so_far)
-    return path
-
-
-def _write_cast_rollover_manifest(
-    config: AgentConfig,
-    k0: SummaryEntry,
-    source_entries: Sequence[SummaryEntry],
-) -> Path | None:
-    """Durably retain the exact source projection before publishing K0.
-
-    K0 is a materialized read view, not the authority. The manifest is written
-    first with exclusive-create semantics so a crash cannot publish a compacted
-    checkpoint whose source projection never became durable.
-    """
-    if config.checkpoint_root is None:
-        return None
-    payload: dict[str, Any] = {
-        "schema": "cambium.cast-rollover.v1",
-        "task_id": config.task_id,
-        "generation": config.generation,
-        "source_sha256": k0.source_sha256,
-        "through_turn": k0.through_turn,
-        "entries": [entry_mapping(entry) for entry in source_entries],
-        "redacted": False,
-    }
-    content = json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    )
-    content_digest = sha256_hex(content.encode("utf-8"))[:16]
-    safe_task = safe_task_id(config.task_id)
-    path = (
-        config.checkpoint_root
-        / safe_task
-        / "rollovers"
-        / (f"k0-{k0.through_turn:06d}-{k0.source_sha256[:16]}-{content_digest}.json")
-    )
-    try:
-        create_epoch_checkpoint(path, content)
-    except ContextForkError:
-        try:
-            info = path.lstat()
-            existing = path.read_text(encoding="utf-8")
-        except (FileNotFoundError, OSError, UnicodeDecodeError):
-            raise
-        if stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode) and existing == content:
-            return path
-        raise
-    return path
-
-
-async def _emit_context_checkpoint(
-    writer: asyncio.StreamWriter,
-    config: AgentConfig,
-    checkpoint: ContextCheckpoint,
-    request_id: str | None = None,
-) -> None:
-    cache_key = checkpoint.cache_key
-    await send(
-        writer,
-        {
-            "type": "context_checkpoint",
-            "request_id": request_id,
-            "task_id": config.task_id,
-            "generation": config.generation,
-            "epoch": checkpoint.epoch,
-            "turn": checkpoint.turn,
-            "checkpoint_ref": checkpoint.checkpoint_ref,
-            "cache_key": {
-                "provider": cache_key.provider,
-                "model": cache_key.model,
-                "cache_identity": cache_key.cache_identity,
-                "protocol": cache_key.protocol,
-                "reasoning_effort": cache_key.reasoning_effort,
-                "system_sha256": cache_key.system_sha256,
-                "tools_sha256": cache_key.tools_sha256,
-                "prefix_sha256": cache_key.prefix_sha256,
-                "suffix_sha256": cache_key.suffix_sha256,
-                "full_sha256": cache_key.full_sha256,
-                "prefix_bytes": cache_key.prefix_bytes,
-                "message_count": cache_key.message_count,
-                "redacted": cache_key.redacted,
-                "provider_boundary": cache_key.provider_boundary,
-            },
-        },
-    )
-
-
-async def _emit_context_epoch_advanced(
-    writer: asyncio.StreamWriter,
-    config: AgentConfig,
-    *,
-    request_id: str,
-    checkpoint: ContextCheckpoint,
-    folded_from_epoch: int,
-    reason: str | None,
-) -> None:
-    await send(
-        writer,
-        {
-            "type": "context_epoch_advanced",
-            "request_id": request_id,
-            "task_id": config.task_id,
-            "generation": config.generation,
-            "epoch": checkpoint.epoch,
-            "turn": checkpoint.turn,
-            "checkpoint_ref": checkpoint.checkpoint_ref,
-            "cache_key": asdict(checkpoint.cache_key),
-            "folded_from_epoch": folded_from_epoch,
-            "reason": reason,
-        },
-    )
-
-
-async def _emit_compaction_failed(
-    writer: asyncio.StreamWriter,
-    config: AgentConfig,
-    *,
-    request_id: str,
-    epoch: int,
-    reason: str,
-) -> None:
-    safe_reason = cap_utf8(reason, MAX_ENVELOPE_FIELD_CHARS)
-    await send(
-        writer,
-        {
-            "type": "compaction_failed",
-            "request_id": request_id,
-            "task_id": config.task_id,
-            "generation": config.generation,
-            "epoch": epoch,
-            "reason": safe_reason,
-        },
-    )
-
-
-async def _emit_compaction_deferred(
-    writer: asyncio.StreamWriter,
-    config: AgentConfig,
-    *,
-    request_id: str,
-    epoch: int,
-    reason: str,
-) -> None:
-    safe_reason = cap_utf8(reason, MAX_ENVELOPE_FIELD_CHARS)
-    await send(
-        writer,
-        {
-            "type": "compaction_deferred",
-            "request_id": request_id,
-            "task_id": config.task_id,
-            "generation": config.generation,
-            "epoch": epoch,
-            "reason": safe_reason,
-        },
-    )
-
-
-async def _emit_provider_boundary_degraded(
-    writer: asyncio.StreamWriter,
-    config: AgentConfig,
-    run: Mapping[str, Any],
-    exc: BaseException,
-) -> None:
-    await send(
-        writer,
-        {
-            "type": "provider_boundary_degraded",
-            "request_id": run.get("request_id"),
-            "task_id": config.task_id,
-            "generation": config.generation,
-            "error_type": exc.__class__.__name__,
-        },
-    )
-
-
 def _loop_failure_outcome(loop_outcome: dict[str, Any]) -> dict[str, Any]:
     outcome = {
         "status": loop_outcome.get("status", "failed"),
@@ -1678,170 +733,6 @@ def _terminal_action_record(action: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _sync_context_transcript(
-    base_messages: tuple[dict[str, Any], ...] | None,
-    context_continuation: list[dict[str, Any]],
-    transcript: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    if base_messages is not None:
-        return copy.deepcopy([*base_messages[1:], *context_continuation])
-    return transcript
-
-
-def _restore_turn_context(
-    transcript_snapshot: list[dict[str, Any]],
-    config: AgentConfig,
-    tools: list[dict[str, Any]],
-    model_identity: str,
-) -> tuple[tuple[dict[str, Any], ...], list[dict[str, Any]], list[dict[str, Any]]]:
-    initial_prompt = build_agent_prompt(
-        config.task,
-        tools,
-        [],
-        model_identity,
-        parent_envelope=config.parent_envelope,
-        prompt_policy=config.prompt_policy,
-    )
-    initial_trunk, _initial_tail = partition_summary_trunk(initial_prompt["messages"])
-    context_continuation = copy.deepcopy(transcript_snapshot)
-    if (
-        len(initial_trunk) > 1
-        and context_continuation
-        and context_continuation[0] == initial_trunk[1]
-    ):
-        context_continuation = context_continuation[1:]
-    return (
-        tuple(copy.deepcopy(initial_trunk)),
-        context_continuation,
-        copy.deepcopy([*initial_trunk[1:], *context_continuation]),
-    )
-
-
-async def _maybe_restore_turn_context(
-    *,
-    turn_checkpoint_resumed: bool,
-    compaction_deferred: bool,
-    base_messages: tuple[dict[str, Any], ...] | None,
-    context_continuation: list[dict[str, Any]],
-    transcript: list[dict[str, Any]],
-    config: AgentConfig,
-    tools: list[dict[str, Any]],
-    model_identity: str,
-) -> tuple[tuple[dict[str, Any], ...] | None, list[dict[str, Any]], list[dict[str, Any]]]:
-    if (
-        turn_checkpoint_resumed
-        and compaction_deferred
-        and base_messages is None
-        and config.context_reuse
-        and config.checkpoint_root is not None
-    ):
-        return await asyncio.to_thread(
-            _restore_turn_context,
-            transcript,
-            config,
-            tools,
-            model_identity,
-        )
-    return base_messages, context_continuation, transcript
-
-
-def _append_context_message(
-    message: dict[str, str],
-    base_messages: tuple[dict[str, Any], ...] | None,
-    context_continuation: list[dict[str, Any]],
-    transcript: list[dict[str, Any]],
-    config: AgentConfig,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    if base_messages is None:
-        transcript.append(message)
-        if message.get("content") == FINAL_SYNTHESIS_DIRECTIVE:
-            transcript = summarize_transcript(
-                transcript, config.max_transcript_chars
-            )
-        return context_continuation, transcript
-    context_continuation.append(message)
-    return context_continuation, _sync_context_transcript(
-        base_messages, context_continuation, transcript
-    )
-
-
-def _finalization_due(
-    turn: int,
-    finalized: bool,
-    budget_new_tokens: int,
-    soft_cap: int | None,
-    config: AgentConfig,
-) -> bool:
-    return (
-        finalized
-        or (soft_cap is not None and budget_new_tokens >= soft_cap)
-        or (config.max_turns > 0 and turn >= config.max_turns - 1)
-    )
-
-
-def _arm_finalization(
-    turn: int,
-    *,
-    turn_limit: bool = True,
-    base_messages: tuple[dict[str, Any], ...] | None,
-    context_continuation: list[dict[str, Any]],
-    transcript: list[dict[str, Any]],
-    config: AgentConfig,
-    budget_new_tokens: int,
-    soft_cap: int | None,
-    finalized: bool,
-    forced_finalization: bool,
-    finalization_grace_used: bool,
-) -> tuple[bool, bool, bool, list[dict[str, Any]], list[dict[str, Any]]]:
-    if finalized:
-        return (
-            finalized,
-            forced_finalization,
-            finalization_grace_used,
-            context_continuation,
-            transcript,
-        )
-    # Reserve one final answer, not two: small tasks still need room to verify.
-    if (soft_cap is None or budget_new_tokens < soft_cap) and (
-        not turn_limit or config.max_turns == 0 or turn < config.max_turns - 1
-    ):
-        return (
-            finalized,
-            forced_finalization,
-            finalization_grace_used,
-            context_continuation,
-            transcript,
-        )
-    finalized = True
-    forced_finalization = True
-    finalization_grace_used = False
-    context_continuation, transcript = _append_context_message(
-        final_synthesis_message(),
-        base_messages,
-        context_continuation,
-        transcript,
-        config,
-    )
-    return (
-        finalized,
-        forced_finalization,
-        finalization_grace_used,
-        context_continuation,
-        transcript,
-    )
-
-
-def _drop_finalization_directive(
-    context_continuation: list[dict[str, Any]],
-    transcript: list[dict[str, Any]],
-    base_messages: tuple[dict[str, Any], ...] | None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    context_continuation = strip_finalization_directive(context_continuation)
-    transcript = strip_finalization_directive(transcript)
-    transcript = _sync_context_transcript(base_messages, context_continuation, transcript)
-    return context_continuation, transcript
-
-
 def _observe_progress(
     progress_detector: ProgressDetector,
     content: str | None = None,
@@ -1849,813 +740,6 @@ def _observe_progress(
     tool_results: Sequence[tuple[Mapping[str, Any], bool, str]] | None = None,
 ) -> None:
     progress_detector.observe(content, action, tool_results)
-
-
-@dataclass(frozen=True)
-class _CompactionPause:
-    reason: str
-    checkpoint_ref: str
-    turn: int
-
-
-@dataclass(frozen=True)
-class _WallPause:
-    turn: int
-
-
-
-async def _bound_context_continuation(
-    turn: int,
-    *,
-    force: bool = False,
-    config: AgentConfig,
-    router: Diffundo,
-    tier: ProviderTier,
-    model: str,
-    writer: asyncio.StreamWriter | None,
-    progress: AgentProgress,
-    run_request_id: str | None,
-    outcome: dict[str, Any],
-    tools: list[dict[str, Any]],
-    budget_usd: float | None,
-    absolute_wall_deadline: float,
-    admission_deadline: float,
-    wall_deadline: float,
-    base_messages: tuple[dict[str, Any], ...] | None,
-    context_continuation: list[dict[str, Any]],
-    current_epoch_checkpoint: ContextCheckpoint | None,
-    inherited_redacted: bool,
-    epoch_count: int,
-    compaction_deferred: bool,
-    consecutive_compaction_deferrals: int,
-    usage_epoch: int | None,
-    usage_fork_of: str | None,
-    cumulative_usage: dict[str, int],
-    budget_new_tokens: int,
-    previous_prompt_tokens: int,
-    previous_usage_source: tuple[str, str] | None,
-    no_progress_actions: int,
-    code_changed: bool,
-    verified_after_change: bool,
-    verification_failed: bool,
-    provider_compat: Mapping[str, tuple[str, str | None]],
-    provider_boundaries: Mapping[str, Mapping[str, Any]],
-    finalization_cap: int | None,
-    soft_cap: int | None,
-    finalized: bool,
-    forced_finalization: bool,
-    finalization_grace_used: bool,
-    last_turn_checkpoint: int | None,
-    transcript: list[dict[str, Any]],
-) -> tuple[bool, str | _CompactionPause | _WallPause | None, tuple[Any, ...]]:
-    """Flush only the raw tail into one immutable semantic summary entry.
-
-    Existing summary entries remain byte-identical and are never model
-    input to the summarized range. Legacy checkpoint transcript material
-    is treated as raw tail once, then replaced by the first summary entry.
-    """
-    def continuation_state() -> tuple[Any, ...]:
-        return (
-            base_messages,
-            context_continuation,
-            current_epoch_checkpoint,
-            epoch_count,
-            compaction_deferred,
-            usage_epoch,
-            cumulative_usage,
-            budget_new_tokens,
-            previous_prompt_tokens,
-            previous_usage_source,
-            consecutive_compaction_deferrals,
-            finalized,
-            forced_finalization,
-            finalization_grace_used,
-            transcript,
-        )
-
-    if base_messages is None:
-        return (
-            False,
-            None,
-            (
-                base_messages,
-                context_continuation,
-                current_epoch_checkpoint,
-                epoch_count,
-                compaction_deferred,
-                usage_epoch,
-                cumulative_usage,
-                budget_new_tokens,
-                previous_prompt_tokens,
-                previous_usage_source,
-                consecutive_compaction_deferrals,
-                finalized,
-                forced_finalization,
-                finalization_grace_used,
-                transcript,
-            ),
-        )
-    try:
-        trunk_messages, legacy_tail = partition_summary_trunk(base_messages)
-    except SummaryTrunkError as exc:
-        return (
-            False,
-            str(exc),
-            (
-                base_messages,
-                context_continuation,
-                current_epoch_checkpoint,
-                epoch_count,
-                compaction_deferred,
-                usage_epoch,
-                cumulative_usage,
-                budget_new_tokens,
-                previous_prompt_tokens,
-                previous_usage_source,
-                consecutive_compaction_deferrals,
-                finalized,
-                forced_finalization,
-                finalization_grace_used,
-                transcript,
-            ),
-        )
-    raw_tail = [*legacy_tail, *copy.deepcopy(context_continuation)]
-    rolling_gate = (
-        config.rolling_compact and config.context_reuse and config.checkpoint_root is not None
-    )
-    raw_size = transcript_chars(raw_tail)
-    if not force:
-        if not rolling_gate:
-            bounded = summarize_transcript(
-                context_continuation,
-                config.max_transcript_chars,
-                max_messages=MAX_CONTEXT_MESSAGES,
-            )
-            if bounded == context_continuation:
-                return (
-                    False,
-                    None,
-                    (
-                        base_messages,
-                        context_continuation,
-                        current_epoch_checkpoint,
-                        epoch_count,
-                        compaction_deferred,
-                        usage_epoch,
-                        cumulative_usage,
-                        budget_new_tokens,
-                        previous_prompt_tokens,
-                        previous_usage_source,
-                        consecutive_compaction_deferrals,
-                        finalized,
-                        forced_finalization,
-                        finalization_grace_used,
-                        transcript,
-                    ),
-                )
-            context_continuation = bounded
-            transcript = _sync_context_transcript(base_messages, context_continuation, transcript)
-            return (
-                True,
-                None,
-                (
-                    base_messages,
-                    context_continuation,
-                    current_epoch_checkpoint,
-                    epoch_count,
-                    compaction_deferred,
-                    usage_epoch,
-                    cumulative_usage,
-                    budget_new_tokens,
-                    previous_prompt_tokens,
-                    previous_usage_source,
-                    consecutive_compaction_deferrals,
-                    finalized,
-                    forced_finalization,
-                    finalization_grace_used,
-                    transcript,
-                ),
-            )
-        if not (
-            raw_size > config.rolling_compact_threshold_high
-            or len(trunk_messages) + len(raw_tail) >= MAX_CONTEXT_MESSAGES
-        ):
-            return (
-                False,
-                None,
-                (
-                    base_messages,
-                    context_continuation,
-                    current_epoch_checkpoint,
-                    epoch_count,
-                    compaction_deferred,
-                    usage_epoch,
-                    cumulative_usage,
-                    budget_new_tokens,
-                    previous_prompt_tokens,
-                    previous_usage_source,
-                    consecutive_compaction_deferrals,
-                    finalized,
-                    forced_finalization,
-                    finalization_grace_used,
-                    transcript,
-                ),
-            )
-    elif not config.context_reuse or config.checkpoint_root is None:
-        return (
-            False,
-            None,
-            (
-                base_messages,
-                context_continuation,
-                current_epoch_checkpoint,
-                epoch_count,
-                compaction_deferred,
-                usage_epoch,
-                cumulative_usage,
-                budget_new_tokens,
-                previous_prompt_tokens,
-                previous_usage_source,
-                consecutive_compaction_deferrals,
-                finalized,
-                forced_finalization,
-                finalization_grace_used,
-                transcript,
-            ),
-        )
-    if not raw_tail:
-        return (
-            False,
-            None,
-            (
-                base_messages,
-                context_continuation,
-                current_epoch_checkpoint,
-                epoch_count,
-                compaction_deferred,
-                usage_epoch,
-                cumulative_usage,
-                budget_new_tokens,
-                previous_prompt_tokens,
-                previous_usage_source,
-                consecutive_compaction_deferrals,
-                finalized,
-                forced_finalization,
-                finalization_grace_used,
-                transcript,
-            ),
-        )
-
-    request_id = (
-        run_request_id
-        if isinstance(run_request_id, str) and run_request_id
-        else make_request_id("run")
-    )
-    prior_epoch = epoch_count
-    local_checkpoint = (
-        current_epoch_checkpoint is not None
-        and current_epoch_checkpoint.task_id == config.task_id
-        and current_epoch_checkpoint.generation == config.generation
-    )
-    rollover_reason: str | None = None
-    try:
-        summary_through_turn = turn
-        existing_entries = summary_entries(trunk_messages)
-        if existing_entries:
-            summary_through_turn = max(
-                summary_through_turn,
-                existing_entries[-1].through_turn + 1,
-            )
-        summary_prompt, expectation = build_summary_request(
-            trunk_messages,
-            [
-                message for message in raw_tail
-                if not (
-                    message.get("role") == "user"
-                    and isinstance(message.get("content"), str)
-                    and message["content"].startswith("<cambium-loop-state>")
-                )
-            ],
-            through_turn=summary_through_turn,
-            summary_policy=(config.prompt_policy or {}).get("summary"),
-        )
-        summary_result: CallResult | None = None
-        summary_entry: SummaryEntry | None = None
-        deferred_reason: str | None = None
-        for summary_attempt in range(2):
-            sent_summary_prompt = summary_prompt
-            provider_errors: list[ProviderError] = []
-            if time.monotonic() >= wall_deadline:
-                raise ContextForkError("wall hard deadline exceeded during summary flush")
-            if time.monotonic() >= admission_deadline:
-                return False, _WallPause(turn), continuation_state()
-            remaining_wall_s = wall_deadline - time.monotonic()
-            if remaining_wall_s <= 0:
-                raise ContextForkError("wall hard deadline exceeded during summary flush")
-            try:
-                summary_caller = getattr(router, "summary_call", None)
-                if callable(summary_caller):
-                    assert summary_caller is not None
-                    summary_result = await _call_provider(
-                        cast(Callable[..., Any], summary_caller),
-                        progress,
-                        tier,
-                        summary_prompt,
-                        model=model,
-                        budget_usd=budget_usd,
-                        remaining_wall_s=remaining_wall_s,
-                        admission_deadline=admission_deadline,
-                        provider_errors=provider_errors,
-                        # Summary entries are provider-neutral semantic state;
-                        # unlike the agent transcript, they may be generated
-                        # by a configured sibling when the pinned endpoint is
-                        # unavailable.
-                        allow_model_substitution=True,
-                    )
-                else:
-                    summary_result = await _call_provider(
-                        router.call,
-                        progress,
-                        tier,
-                        summary_prompt,
-                        model=model,
-                        budget_usd=budget_usd,
-                        remaining_wall_s=remaining_wall_s,
-                        admission_deadline=admission_deadline,
-                        provider_errors=provider_errors,
-                        allow_model_substitution=True,
-                    )
-            except Exception as exc:
-                failure_events = attempt_failure_usage_events(
-                    provider_errors,
-                    turn=turn,
-                    router=router,
-                    prompt=sent_summary_prompt,
-                    call_kind="summary",
-                )
-                if not failure_events:
-                    failure_events = [
-                        failure_usage_event(
-                            exc,
-                            turn=turn,
-                            model=model,
-                            router=router,
-                            prompt=sent_summary_prompt,
-                            call_kind="summary",
-                        )
-                    ]
-                if writer is not None:
-                    for failure_event in failure_events:
-                        await _emit_usage_event(
-                            writer,
-                            config,
-                            failure_event,
-                            epoch=usage_epoch,
-                            fork_of=usage_fork_of,
-                        )
-                if time.monotonic() >= wall_deadline:
-                    raise ContextForkError(
-                        "wall hard deadline exceeded during summary flush"
-                    ) from exc
-                if time.monotonic() >= admission_deadline:
-                    return False, _WallPause(turn), continuation_state()
-                content_flagged = is_content_flagged(exc)
-                if content_flagged and summary_attempt == 0:
-                    continue
-                if content_flagged:
-                    raise ContextForkError("summary flagged by provider content filter") from exc
-                detail = exc.__class__.__name__
-                provider_error = exc.last_error if isinstance(exc, AllProvidersFailed) else exc
-                if isinstance(provider_error, ProviderError):
-                    inner = provider_error
-                    inner_message = str(inner).strip() or "<no message>"
-                    detail = (
-                        f"{detail}: {inner.__class__.__name__}: "
-                        f"{cap_utf8(inner_message, MAX_ENVELOPE_FIELD_CHARS)}"
-                    )
-                deferred_reason = f"summary provider call failed: {detail}"
-                # Only ordinary folds may retain the unchanged raw range
-                # after a transport failure. Mandatory semantic folds and
-                # policy/quota/configuration failures remain fail-closed.
-                if (
-                    not force
-                    and isinstance(provider_error, ProviderError)
-                    and provider_error.outcome in (ProviderOutcome.TIMEOUT, ProviderOutcome.ERROR)
-                    and (
-                        provider_error.http_status is None
-                        or provider_error.http_status == 408
-                        or provider_error.http_status >= 500
-                    )
-                ):
-                    break
-                raise ContextForkError(deferred_reason) from exc
-            if writer is not None:
-                for failure_event in attempt_failure_usage_events(
-                    provider_errors,
-                    turn=turn,
-                    router=router,
-                    prompt=sent_summary_prompt,
-                    call_kind="summary",
-                ):
-                    await _emit_usage_event(
-                        writer,
-                        config,
-                        failure_event,
-                        epoch=usage_epoch,
-                        fork_of=usage_fork_of,
-                    )
-            try:
-                if summary_result is None:  # narrowing aid: captured by closures below
-                    raise ContextForkError("summary provider call returned no result")
-                # A served call was paid for even when its content is about to
-                # be rejected: validate, emit, and accumulate this attempt's
-                # usage before the semantic parse, or a retried first
-                # attempt's cost would never be recorded (conservation of
-                # provider calls).
-                bad_usage_fields = invalid_usage_fields(summary_result.usage)
-                if bad_usage_fields:
-                    raise ContextForkError("summary usage contains invalid token counts")
-                if usage_total(summary_result.usage) is None:
-                    raise ContextForkError("summary usage missing usable token counts")
-                if writer is not None:
-                    await _emit_usage_event(
-                        writer,
-                        config,
-                        success_usage_event(
-                            summary_result,
-                            turn,
-                            prompt=sent_summary_prompt,
-                            call_kind="summary",
-                        ),
-                        epoch=usage_epoch,
-                        fork_of=usage_fork_of,
-                    )
-                cumulative_usage = accumulate_usage(cumulative_usage, summary_result.usage)
-                summary_source = (summary_result.provider, summary_result.model)
-                if previous_usage_source != summary_source:
-                    previous_prompt_tokens = 0
-                summary_charge, previous_prompt_tokens = usage_budget_charge(
-                    summary_result.usage, previous_prompt_tokens
-                )
-                previous_usage_source = summary_source
-                budget_new_tokens += summary_charge
-                (
-                    finalized,
-                    forced_finalization,
-                    finalization_grace_used,
-                    context_continuation,
-                    transcript,
-                ) = _arm_finalization(
-                    turn,
-                    turn_limit=False,
-                    base_messages=base_messages,
-                    context_continuation=context_continuation,
-                    transcript=transcript,
-                    config=config,
-                    budget_new_tokens=budget_new_tokens,
-                    soft_cap=soft_cap,
-                    finalized=finalized,
-                    forced_finalization=forced_finalization,
-                    finalization_grace_used=finalization_grace_used,
-                )
-                if (
-                    finalization_cap is not None
-                    and finalized
-                    and budget_new_tokens > finalization_cap
-                ):
-                    raise ContextForkError(
-                        phase_failure(
-                            "token budget exceeded during summary flush", final_synthesis=True
-                        )
-                    )
-                declared_summary_model = router.declared_model(summary_result.provider)
-                if declared_summary_model and summary_result.model != declared_summary_model:
-                    raise ContextForkError("summary response model mismatch")
-                summary_entry = parse_summary_response(summary_result.content, expectation)
-                break
-            except SummaryTrunkError as exc:
-                if isinstance(exc, InvalidVerbatimEvidence) and summary_result is not None:
-                    evidence_content = summary_result.content
-                    try:
-                        original_response = json.loads(evidence_content)
-                    except (json.JSONDecodeError, RecursionError):
-                        original_response = None
-                    original_evidence = (
-                        original_response.get("verbatim_evidence")
-                        if isinstance(original_response, dict)
-                        else None
-                    )
-                    original_indices = (
-                        list(range(len(original_evidence)))
-                        if isinstance(original_evidence, list)
-                        else []
-                    )
-                    omitted_indices: list[int] = []
-                    evidence_error: SummaryTrunkError = exc
-                    while isinstance(evidence_error, InvalidVerbatimEvidence):
-                        if not 0 <= evidence_error.index < len(original_indices):
-                            break
-                        corrected_content = omit_verbatim_evidence_item(
-                            evidence_content, evidence_error.index
-                        )
-                        if corrected_content is None:
-                            break
-                        omitted_indices.append(original_indices.pop(evidence_error.index))
-                        evidence_content = corrected_content
-                        try:
-                            summary_entry = parse_summary_response(
-                                evidence_content, expectation
-                            )
-                        except SummaryTrunkError as next_error:
-                            evidence_error = next_error
-                        else:
-                            if writer is not None:
-                                safe_omission = bounded_text(
-                                    "summary_optional_evidence_omitted: "
-                                    "field=verbatim_evidence; original_item_indices="
-                                    + ",".join(map(str, omitted_indices))
-                                    + "; reason=not present in raw tail",
-                                    256,
-                                )
-                                await send(
-                                    writer,
-                                    {
-                                        "type": "log",
-                                        "task_id": config.task_id,
-                                        "generation": config.generation,
-                                        "message": safe_omission,
-                                    },
-                                )
-                            break
-                    if summary_entry is not None:
-                        break
-                    exc = evidence_error
-                # Share the validator's allowlisted schema/rule diagnosis with
-                # durable logging and the existing one-correction retry. Never
-                # expose raw exception text or rejected model content.
-                reason = summary_contract_reason(exc)
-                safe_reason = bounded_text(reason, 256)
-                if writer is not None:
-                    await send(
-                        writer,
-                        {
-                            "type": "log",
-                            "task_id": config.task_id,
-                            "generation": config.generation,
-                            "message": f"summary_contract_failure: attempt={summary_attempt + 1}; "
-                            f"{safe_reason}",
-                        },
-                    )
-                if time.monotonic() >= wall_deadline:
-                    raise ContextForkError(
-                        "wall hard deadline exceeded during summary flush"
-                    ) from exc
-                if time.monotonic() >= admission_deadline:
-                    return False, _WallPause(turn), continuation_state()
-                if summary_attempt == 0:
-                    summary_prompt = correct_summary_contract_prompt(summary_prompt, reason)
-                    continue
-                deferred_reason = safe_reason
-                break
-        if time.monotonic() >= wall_deadline:
-            raise ContextForkError("wall hard deadline exceeded during summary flush")
-        if summary_entry is None:
-            assert deferred_reason is not None
-            if force:
-                # A semantic delegate cannot use the unflushed raw range.
-                raise ContextForkError(deferred_reason)
-            compaction_deferred = True
-            consecutive_compaction_deferrals = min(
-                consecutive_compaction_deferrals + 1, MAX_CONSECUTIVE_COMPACTION_DEFERRALS
-            )
-            should_pause = (
-                consecutive_compaction_deferrals >= MAX_CONSECUTIVE_COMPACTION_DEFERRALS
-                or len(trunk_messages) + len(raw_tail) >= MAX_CONTEXT_MESSAGES
-            )
-            checkpoint_turn = last_turn_checkpoint if last_turn_checkpoint is not None else turn
-            state_ref = await asyncio.to_thread(
-                _write_checkpoint_file,
-                config,
-                checkpoint_turn,
-                transcript,
-                cumulative_usage,
-                outcome["commits_so_far"],
-                compaction_deferred=True,
-                consecutive_compaction_deferrals=consecutive_compaction_deferrals,
-                suspension_reason="compaction" if should_pause else None,
-                code_changed=code_changed,
-                no_progress_actions=no_progress_actions,
-                budget_new_tokens=budget_new_tokens,
-                previous_prompt_tokens=previous_prompt_tokens,
-                previous_usage_source=previous_usage_source,
-            )
-            pause = None
-            if should_pause:
-                if state_ref is None or config.checkpoint_root is None:
-                    raise ContextForkError("compaction pause has no checkpoint")
-                pause = _CompactionPause(
-                    deferred_reason,
-                    state_ref.relative_to(config.checkpoint_root).as_posix(),
-                    checkpoint_turn,
-                )
-            if writer is not None:
-                await _emit_compaction_deferred(
-                    writer,
-                    config,
-                    request_id=request_id,
-                    epoch=max(1, prior_epoch),
-                    reason=deferred_reason,
-                )
-            return (
-                False,
-                pause,
-                (
-                    base_messages,
-                    context_continuation,
-                    current_epoch_checkpoint,
-                    epoch_count,
-                    compaction_deferred,
-                    usage_epoch,
-                    cumulative_usage,
-                    budget_new_tokens,
-                    previous_prompt_tokens,
-                    previous_usage_source,
-                    consecutive_compaction_deferrals,
-                    finalized,
-                    forced_finalization,
-                    finalization_grace_used,
-                    transcript,
-                ),
-            )
-        new_trunk = append_summary_entry(trunk_messages, summary_entry)
-        before_entries = summary_entries(new_trunk)
-        before_tokens = summary_trunk_tokens(new_trunk)
-        if config.cast_policy.rollover_due(len(before_entries), before_tokens):
-            rolled_trunk, _projection, source_entries = rollover_summary_trunk(new_trunk)
-            after_entries = summary_entries(rolled_trunk)
-            after_tokens = summary_trunk_tokens(rolled_trunk)
-            config.cast_policy.validate_rollover(
-                before_segments=len(before_entries),
-                before_tokens=before_tokens,
-                after_segments=len(after_entries),
-                after_tokens=after_tokens,
-            )
-            k0 = after_entries[0]
-            await asyncio.to_thread(
-                _write_cast_rollover_manifest,
-                config,
-                k0,
-                source_entries,
-            )
-            new_trunk = rolled_trunk
-            # K0 starts a new cache lineage. The next provider call must
-            # account its complete prompt instead of subtracting the old
-            # lineage's prompt length.
-            previous_prompt_tokens = 0
-            rollover_reason = "cast_k0_rollover"
-            rotate_cache_identity = getattr(router, "rotate_cache_identity", None)
-            if callable(rotate_cache_identity):
-                rotate_cache_identity()
-        # The summary result is provider-neutral semantic state.  Preserve
-        # the coding route's cache affinity in the checkpoint instead of
-        # persisting a sibling that only served this summary.  A concrete
-        # router lease is authoritative; a prior checkpoint is the fallback
-        # for resumed workers that have not made their first call yet.  When
-        # neither exists, leave the provider unset rather than inventing a
-        # coding pin from the summary provider.
-        coding_lease = getattr(router, "provider_lease", None)
-        coding_provider = getattr(coding_lease, "provider", None)
-        coding_model = getattr(coding_lease, "model", None)
-        coding_cache_identity = getattr(coding_lease, "cache_identity", "")
-        if not isinstance(coding_cache_identity, str):
-            coding_cache_identity = ""
-        if not isinstance(coding_provider, str) or not coding_provider:
-            coding_provider = None
-        if not isinstance(coding_model, str) or not coding_model:
-            coding_model = None
-        if coding_provider is None and current_epoch_checkpoint is not None:
-            prior_cache_key = current_epoch_checkpoint.cache_key
-            prior_provider = prior_cache_key.provider
-            if isinstance(prior_provider, str) and prior_provider:
-                coding_provider = prior_provider
-                if coding_model is None and isinstance(prior_cache_key.model, str):
-                    coding_model = prior_cache_key.model
-                if rollover_reason is None:
-                    coding_cache_identity = prior_cache_key.cache_identity
-        checkpoint_model = coding_model or model
-        checkpoint_boundary = (
-            provider_boundaries.get(coding_provider) if coding_provider is not None else None
-        )
-        checkpoint = await asyncio.to_thread(
-            write_epoch_checkpoint,
-            config,
-            turn=turn,
-            epoch=prior_epoch + 1,
-            provider_messages=copy.deepcopy(new_trunk),
-            continuation_suffix=[],
-            admitted_child_task_ids=_resume_child_task_ids(raw_tail),
-            provider=coding_provider,
-            model=checkpoint_model,
-            tools_sha256=sha256_hex(json.dumps(tools, sort_keys=True).encode("utf-8")),
-            cache_identity=coding_cache_identity,
-            provider_compat=provider_compat,
-            provider_boundary=checkpoint_boundary,
-            inherited_redacted=inherited_redacted,
-            code_changed=code_changed,
-            verified_after_change=verified_after_change,
-            verification_failed=verification_failed,
-            no_progress_actions=no_progress_actions,
-            budget_new_tokens=budget_new_tokens,
-            previous_prompt_tokens=previous_prompt_tokens,
-            cumulative_usage=cumulative_usage,
-            wall_deadline=absolute_wall_deadline,
-        )
-        if checkpoint is None:
-            raise ContextForkError("summary flush has no checkpoint root")
-        checkpoint = load_epoch_checkpoint(config, checkpoint.checkpoint_ref, expect_task_id=True)
-    except Exception as exc:
-        failure_reason = str(exc).strip() or exc.__class__.__name__
-        failure_reason = cap_utf8(failure_reason, MAX_ENVELOPE_FIELD_CHARS)
-        if writer is not None:
-            await _emit_compaction_failed(
-                writer,
-                config,
-                request_id=request_id,
-                epoch=max(1, prior_epoch),
-                reason=failure_reason,
-            )
-        return (
-            False,
-            failure_reason,
-            (
-                base_messages,
-                context_continuation,
-                current_epoch_checkpoint,
-                epoch_count,
-                compaction_deferred,
-                usage_epoch,
-                cumulative_usage,
-                budget_new_tokens,
-                previous_prompt_tokens,
-                previous_usage_source,
-                consecutive_compaction_deferrals,
-                finalized,
-                forced_finalization,
-                finalization_grace_used,
-                transcript,
-            ),
-        )
-
-    # Publish only after durable checkpoint creation. Prior summary bytes
-    # are shared verbatim; the raw tail disappears from the active prompt.
-    # Continue with the live raw trunk held in memory. The checkpoint object
-    # and its cache descriptor remain the validated persisted view.
-    base_messages = tuple(copy.deepcopy(new_trunk))
-    context_continuation = []
-    current_epoch_checkpoint = checkpoint
-    epoch_count = checkpoint.epoch
-    usage_epoch = checkpoint.epoch
-    compaction_deferred = False
-    consecutive_compaction_deferrals = 0
-    transcript = _sync_context_transcript(base_messages, context_continuation, transcript)
-    if writer is not None:
-        if local_checkpoint:
-            await _emit_context_epoch_advanced(
-                writer,
-                config,
-                request_id=request_id,
-                checkpoint=checkpoint,
-                folded_from_epoch=prior_epoch,
-                reason=rollover_reason,
-            )
-        else:
-            await _emit_context_checkpoint(
-                writer,
-                config,
-                checkpoint,
-                request_id=request_id,
-            )
-    return (
-        True,
-        None,
-        (
-            base_messages,
-            context_continuation,
-            current_epoch_checkpoint,
-            epoch_count,
-            compaction_deferred,
-            usage_epoch,
-            cumulative_usage,
-            budget_new_tokens,
-            previous_prompt_tokens,
-            previous_usage_source,
-            consecutive_compaction_deferrals,
-            finalized,
-            forced_finalization,
-            finalization_grace_used,
-            transcript,
-        ),
-    )
 
 
 async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
@@ -2737,8 +821,8 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
     final_synthesis_call = False
     transcript: list[dict[str, Any]] = []
     tools = exposed_tool_schemas(config)
-    repository, branch = _situation_git_identity(worktree)
-    situation_events = _initial_situation_events(config, worktree, repository, branch, tools)
+    repository, branch = situation_git_identity(worktree)
+    situation_events = initial_situation_events(config, worktree, repository, branch, tools)
     lint_diag = LintDiag()
     budget_usd = fanout_budget_usd(config.fanout_config)
     progress_detector = ProgressDetector(
@@ -2795,7 +879,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
             isinstance(commit, str) for commit in commits_so_far
         ):
             return None
-        path = await _persist_checkpoint(
+        path = await persist_checkpoint(
             writer,
             config,
             completed_turn,
@@ -2922,7 +1006,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
             first_turn = turn_checkpoint["turn"] + 1
             last_turn_checkpoint = turn_checkpoint["turn"]
             turn_checkpoint_resumed = True
-            _append_resume_situation_events(
+            append_resume_situation_events(
                 situation_events,
                 config,
                 resume["child_results"],
@@ -2964,7 +1048,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             f"redacted checkpoint cache lineage unavailable: {exc}"
                         ) from exc
             else:
-                _bind_router_checkpoint_lineage(router, resume_checkpoint, config.task_id)
+                bind_router_checkpoint_lineage(router, resume_checkpoint, config.task_id)
         except ContextForkError as exc:
             return _loop_result(
                 outcome,
@@ -3026,8 +1110,8 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
         first_turn = resume_checkpoint.turn + 1
         epoch_count = resume_checkpoint.epoch
         usage_epoch = resume_checkpoint.epoch
-        transcript = _sync_context_transcript(base_messages, context_continuation, transcript)
-        _append_resume_situation_events(
+        transcript = sync_context_transcript(base_messages, context_continuation, transcript)
+        append_resume_situation_events(
             situation_events,
             config,
             resume["child_results"],
@@ -3140,7 +1224,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 fork_skip = str(exc)
             else:
                 try:
-                    _bind_router_checkpoint_lineage(router, fork_checkpoint, config.task_id)
+                    bind_router_checkpoint_lineage(router, fork_checkpoint, config.task_id)
                 except ContextForkError as exc:
                     fork_skip = str(exc)
                 else:
@@ -3150,7 +1234,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     epoch_count = fork_checkpoint.epoch
                     usage_epoch = fork_checkpoint.epoch
                     usage_fork_of = fork_checkpoint.checkpoint_ref
-                    transcript = _sync_context_transcript(
+                    transcript = sync_context_transcript(
                         base_messages, context_continuation, transcript
                     )
         if required_context_mode == "trunk" and fork_skip is not None:
@@ -3203,7 +1287,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
             epoch_count = semantic_checkpoint.epoch
             usage_epoch = semantic_checkpoint.epoch
             usage_fork_of = config.summary_trunk_ref
-            transcript = _sync_context_transcript(base_messages, context_continuation, transcript)
+            transcript = sync_context_transcript(base_messages, context_continuation, transcript)
         except (ContextForkError, SummaryTrunkError) as exc:
             if required_context_mode == "semantic":
                 return _loop_result(
@@ -3245,12 +1329,12 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
         initial_trunk, initial_tail = partition_summary_trunk(initial_prompt["messages"])
         base_messages = tuple(copy.deepcopy(initial_trunk))
         context_continuation = copy.deepcopy(initial_tail)
-        transcript = _sync_context_transcript(base_messages, context_continuation, transcript)
+        transcript = sync_context_transcript(base_messages, context_continuation, transcript)
 
     wall_deadline = hard_deadline
     # A deferred turn checkpoint owns the whole raw range. Restore it before
     # the first call, rather than truncating it through the legacy prompt path.
-    base_messages, context_continuation, transcript = await _maybe_restore_turn_context(
+    base_messages, context_continuation, transcript = await maybe_restore_turn_context(
         turn_checkpoint_resumed=turn_checkpoint_resumed,
         compaction_deferred=compaction_deferred,
         base_messages=base_messages,
@@ -3338,7 +1422,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 transcript = bounded_transcript
             else:
                 if finalized:
-                    context_continuation, transcript = _drop_finalization_directive(
+                    context_continuation, transcript = drop_finalization_directive(
                         context_continuation, transcript, base_messages
                     )
                 # The tuple is immutable and every message is deep-copied at
@@ -3365,7 +1449,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             finalization_grace_used,
                             transcript,
                         ),
-                    ) = await _bound_context_continuation(
+                    ) = await bound_context_continuation(
                         turn,
                         config=config,
                         router=router,
@@ -3406,10 +1490,11 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         finalization_grace_used=finalization_grace_used,
                         last_turn_checkpoint=last_turn_checkpoint,
                         transcript=transcript,
+                        max_context_messages=MAX_CONTEXT_MESSAGES,
                     )
                     if _folded:
                         progress_detector.clear_read_evidence()
-                    if isinstance(compaction_failure, _CompactionPause):
+                    if isinstance(compaction_failure, CompactionPause):
                         return _loop_result(
                             {
                                 **outcome,
@@ -3424,7 +1509,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             cumulative_usage,
                             transcript,
                         )
-                    if isinstance(compaction_failure, _WallPause):
+                    if isinstance(compaction_failure, WallPause):
                         paused = await suspended_budget_checkpoint(
                             "wall_clock", last_turn_checkpoint or turn - 1
                         )
@@ -3468,7 +1553,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     message.get("content") == FINAL_SYNTHESIS_DIRECTIVE
                     for message in context_continuation
                 ):
-                    context_continuation, transcript = _append_context_message(
+                    context_continuation, transcript = append_context_message(
                         final_synthesis_message(),
                         base_messages,
                         context_continuation,
@@ -3481,7 +1566,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 finalization_grace_used,
                 context_continuation,
                 transcript,
-            ) = _arm_finalization(
+            ) = arm_finalization(
                 turn,
                 turn_limit=False,
                 base_messages=base_messages,
@@ -3505,7 +1590,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 )
             else:
                 prompt = fork_prompt(base_messages, context_continuation, tools)
-            situation_state = _worker_situation_state(
+            situation_state = worker_situation_state(
                 config=config,
                 worktree=worktree,
                 repository=repository,
@@ -3521,11 +1606,11 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 context_continuation=context_continuation,
                 wall_deadline=wall_deadline,
             )
-            situation_frame = _situation_message(situation_state)["content"]
-            situation_provenance = _situation_frame_provenance(
+            situation_frame = situation_message(situation_state)["content"]
+            situation_provenance = situation_frame_provenance(
                 situation_state, situation_frame
             )
-            state_message = _context_state_message(
+            state_message = context_state_message(
                 code_changed=code_changed,
                 verified_after_change=verified_after_change,
                 verification_failed=verification_failed,
@@ -3541,7 +1626,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
             # Keep everything already sent until the raw range is folded.
             # Removing the old frame breaks Codex growing-prefix caching even
             # when the messages preceding that frame remain byte-identical.
-            context_continuation, transcript = _append_context_message(
+            context_continuation, transcript = append_context_message(
                 state_message,
                 base_messages,
                 context_continuation,
@@ -3581,7 +1666,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 )
             provider_errors: list[ProviderError] = []
             try:
-                result = await _call_provider(
+                result = await call_provider(
                     router.call,
                     progress,
                     tier,
@@ -3628,7 +1713,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 )
                 if writer is not None:
                     for durable_failure in failure_events:
-                        await _emit_usage_event(
+                        await emit_usage_event(
                             writer,
                             config,
                             durable_failure,
@@ -3636,7 +1721,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             fork_of=usage_fork_of,
                         )
                 for durable_failure in failure_events:
-                    _append_situation_event(
+                    append_situation_event(
                         situation_events,
                         "usage_event",
                         config.task_id,
@@ -3685,7 +1770,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     cumulative_usage,
                     transcript,
                 )
-            _bind_router_provider(router, result, config.task_id)
+            bind_router_provider(router, result, config.task_id)
             fallback_origin = getattr(result, "fell_back_from", None)
             if isinstance(fallback_origin, str) and result.provider != last_provider:
                 outcome["fell_back_from"] = fallback_origin
@@ -3703,7 +1788,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     post_call_messages.append(copy.deepcopy(correction))
                 else:
                     context_continuation.append(correction)
-                    transcript = _sync_context_transcript(
+                    transcript = sync_context_transcript(
                         base_messages, context_continuation, transcript
                     )
             bad_usage_fields = invalid_usage_fields(result.usage)
@@ -3742,14 +1827,14 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
             )
             if writer is not None:
                 for failure_event in attempt_failure_events:
-                    await _emit_usage_event(
+                    await emit_usage_event(
                         writer,
                         config,
                         failure_event,
                         epoch=usage_epoch,
                         fork_of=usage_fork_of,
                     )
-                await _emit_usage_event(
+                await emit_usage_event(
                     writer,
                     config,
                     success_usage_event(
@@ -3763,13 +1848,13 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     fork_of=usage_fork_of,
                 )
             for failure_event in attempt_failure_events:
-                _append_situation_event(
+                append_situation_event(
                     situation_events,
                     "usage_event",
                     config.task_id,
                     **failure_event,
                 )
-            _record_situation_usage(
+            record_situation_usage(
                 situation_events,
                 config,
                 result,
@@ -3820,14 +1905,14 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 if phase in {"commentary", "final_answer"}:
                     invalid_messages[0]["phase"] = phase
                 for invalid_message in invalid_messages:
-                    context_continuation, transcript = _append_context_message(
+                    context_continuation, transcript = append_context_message(
                         invalid_message,
                         base_messages,
                         context_continuation,
                         transcript,
                         config,
                     )
-                base_messages, context_continuation, transcript = await _maybe_restore_turn_context(
+                base_messages, context_continuation, transcript = await maybe_restore_turn_context(
                     turn_checkpoint_resumed=turn_checkpoint_resumed,
                     compaction_deferred=compaction_deferred,
                     base_messages=base_messages,
@@ -3843,7 +1928,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     finalization_grace_used,
                     context_continuation,
                     transcript,
-                ) = _arm_finalization(
+                ) = arm_finalization(
                     turn,
                     base_messages=base_messages,
                     context_continuation=context_continuation,
@@ -3863,7 +1948,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     # Preserve the failed response and repair feedback too, not
                     # only the last valid tool call. This is existing history,
                     # not a new trace store or another model request.
-                    await _persist_checkpoint(
+                    await persist_checkpoint(
                         writer,
                         config,
                         turn,
@@ -3929,10 +2014,10 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     transcript.append(action_message)
                 else:
                     context_continuation.append(action_message)
-                    transcript = _sync_context_transcript(
+                    transcript = sync_context_transcript(
                         base_messages, context_continuation, transcript
                     )
-                base_messages, context_continuation, transcript = await _maybe_restore_turn_context(
+                base_messages, context_continuation, transcript = await maybe_restore_turn_context(
                     turn_checkpoint_resumed=turn_checkpoint_resumed,
                     compaction_deferred=compaction_deferred,
                     base_messages=base_messages,
@@ -3967,7 +2052,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 # Tool exit status is evidence, not a proof of task correctness.
                 # Keep it in the transcript; do not require a ritual shell call.
                 if finalized:
-                    context_continuation, transcript = _drop_finalization_directive(
+                    context_continuation, transcript = drop_finalization_directive(
                         context_continuation, transcript, base_messages
                     )
 
@@ -3995,7 +2080,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         "continuation_suffix": terminal_suffix,
                         "provider": terminal_provider,
                         "model": result.model,
-                        "cache_identity": _router_cache_identity(router),
+                        "cache_identity": router_cache_identity(router),
                         "tools_sha256": sha256_hex(
                             json.dumps(tools, sort_keys=True).encode("utf-8")
                         ),
@@ -4018,7 +2103,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             write_epoch_checkpoint, config, **terminal_epoch
                         )
                         if terminal_checkpoint is not None and writer is not None:
-                            await _emit_context_checkpoint(
+                            await emit_context_checkpoint(
                                 writer,
                                 config,
                                 terminal_checkpoint,
@@ -4080,7 +2165,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         transcript.extend(batch_messages)
                     else:
                         context_continuation.extend(copy.deepcopy(batch_messages))
-                        transcript = _sync_context_transcript(
+                        transcript = sync_context_transcript(
                             base_messages, context_continuation, transcript
                         )
                     if any(not is_evidence_read_call(call) for call in tool_calls):
@@ -4102,7 +2187,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         base_messages,
                         context_continuation,
                         transcript,
-                ) = await _maybe_restore_turn_context(
+                ) = await maybe_restore_turn_context(
                         turn_checkpoint_resumed=turn_checkpoint_resumed,
                         compaction_deferred=compaction_deferred,
                         base_messages=base_messages,
@@ -4118,7 +2203,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         finalization_grace_used,
                         context_continuation,
                         transcript,
-                    ) = _arm_finalization(
+                    ) = arm_finalization(
                         turn,
                         base_messages=base_messages,
                         context_continuation=context_continuation,
@@ -4131,7 +2216,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         finalization_grace_used=finalization_grace_used,
                     )
                     if writer is not None and time.monotonic() < wall_deadline:
-                        await _persist_checkpoint(
+                        await persist_checkpoint(
                             writer,
                             config,
                             turn,
@@ -4346,7 +2431,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     for _, _, tool_result in batch_results
                 )
                 for batch_index, (name, _arguments, tool_result) in enumerate(batch_results):
-                    _record_situation_tool(
+                    record_situation_tool(
                         situation_events,
                         config,
                         name,
@@ -4387,7 +2472,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     transcript.extend(batch_messages)
                 else:
                     context_continuation.extend(copy.deepcopy(batch_messages))
-                    transcript = _sync_context_transcript(
+                    transcript = sync_context_transcript(
                         base_messages, context_continuation, transcript
                     )
                 _observe_progress(
@@ -4397,7 +2482,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 )
                 no_progress_actions = progress_detector.no_progress_actions
                 outcome["no_progress_actions"] = no_progress_actions
-                base_messages, context_continuation, transcript = await _maybe_restore_turn_context(
+                base_messages, context_continuation, transcript = await maybe_restore_turn_context(
                     turn_checkpoint_resumed=turn_checkpoint_resumed,
                     compaction_deferred=compaction_deferred,
                     base_messages=base_messages,
@@ -4410,12 +2495,12 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                 if progress_detector.repeated_evidence:
                     repeat_directive = (
                         REPEATED_EVIDENCE_FINALIZATION_DIRECTIVE
-                        if _finalization_due(
+                        if finalization_due(
                             turn, finalized, budget_new_tokens, soft_cap, config
                         )
                         else REPEATED_EVIDENCE_DIRECTIVE
                     )
-                    context_continuation, transcript = _append_context_message(
+                    context_continuation, transcript = append_context_message(
                         {"role": "user", "content": repeat_directive},
                         base_messages,
                         context_continuation,
@@ -4429,7 +2514,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     finalization_grace_used,
                     context_continuation,
                     transcript,
-                ) = _arm_finalization(
+                ) = arm_finalization(
                     turn,
                     base_messages=base_messages,
                     context_continuation=context_continuation,
@@ -4466,7 +2551,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         time.monotonic() >= wall_deadline
                     )
                     if (batch_results or batch_cancelled) and not batch_deadline_exceeded:
-                        await _persist_checkpoint(
+                        await persist_checkpoint(
                             writer,
                             config,
                             turn,
@@ -4560,7 +2645,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                                 finalization_grace_used,
                                 transcript,
                             ),
-                        ) = await _bound_context_continuation(
+                        ) = await bound_context_continuation(
                             turn,
                             force=True,
                             config=config,
@@ -4602,6 +2687,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             finalization_grace_used=finalization_grace_used,
                             last_turn_checkpoint=last_turn_checkpoint,
                             transcript=transcript,
+                            max_context_messages=MAX_CONTEXT_MESSAGES,
                         )
                         if _folded:
                             progress_detector.clear_read_evidence()
@@ -4617,7 +2703,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                                 cumulative_usage,
                                 transcript,
                             )
-                        if isinstance(compaction_failure, _WallPause):
+                        if isinstance(compaction_failure, WallPause):
                             paused = await suspended_budget_checkpoint("wall_clock", turn)
                             if paused is not None:
                                 return paused
@@ -4669,7 +2755,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         if base_messages is None:
                             continuation_suffix = [
                                 *continuation_suffix,
-                                _context_state_message(
+                                context_state_message(
                                     code_changed=code_changed,
                                     verified_after_change=verified_after_change,
                                     verification_failed=verification_failed,
@@ -4701,7 +2787,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             tools_sha256=sha256_hex(
                                 json.dumps(tools, sort_keys=True).encode("utf-8")
                             ),
-                            cache_identity=_router_cache_identity(router),
+                            cache_identity=router_cache_identity(router),
                             provider_compat=provider_compat,
                             provider_boundary=provider_boundaries.get(result.provider),
                             inherited_redacted=inherited_redacted,
@@ -4719,7 +2805,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         # had to fit the content; exact fork/cache paths keep
                         # rejecting that flag independently.
                         if writer is not None and not batch_checkpoint_was_emitted:
-                            await _emit_context_checkpoint(
+                            await emit_context_checkpoint(
                                 writer, config, batch_checkpoint, request_id=run_request_id
                             )
                         return {
@@ -4739,7 +2825,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
 
         if config.max_turns > 0:
             if writer is not None and config.checkpoint_root is not None:
-                await _persist_checkpoint(
+                await persist_checkpoint(
                     writer,
                     config,
                     turn,
@@ -4855,7 +2941,7 @@ async def _do_provider_work(
             provider_compat = {}
             provider_boundaries = {}
             if writer is not None:
-                await _emit_provider_boundary_degraded(writer, config, run, exc)
+                await emit_provider_boundary_degraded(writer, config, run, exc)
             if consecutive_degradations >= MAX_CONSECUTIVE_PROVIDER_BOUNDARY_DEGRADATIONS:
                 return _loop_failure_outcome(
                     {
@@ -4875,7 +2961,7 @@ async def _do_provider_work(
             except Exception as exc:
                 consecutive_degradations += 1
                 if writer is not None:
-                    await _emit_provider_boundary_degraded(writer, config, run, exc)
+                    await emit_provider_boundary_degraded(writer, config, run, exc)
                 if consecutive_degradations >= MAX_CONSECUTIVE_PROVIDER_BOUNDARY_DEGRADATIONS:
                     return _loop_failure_outcome(
                         {
@@ -4966,7 +3052,7 @@ async def _do_provider_work(
     final_checkpoint = outcome.pop("_checkpoint_path", None)
     terminal_checkpoint = outcome.pop("_context_checkpoint", None)
     if writer is not None and final_checkpoint is not None:
-        await _emit_checkpoint(
+        await emit_checkpoint(
             writer,
             config,
             loop_outcome.get("turn", 0),
@@ -4974,7 +3060,7 @@ async def _do_provider_work(
             outcome.get("commits", []),
         )
     if writer is not None and terminal_checkpoint is not None:
-        await _emit_context_checkpoint(
+        await emit_context_checkpoint(
             writer, config, terminal_checkpoint, request_id=run.get("request_id")
         )
     if stop.is_set() and outcome.get("status") in {
@@ -5192,7 +3278,7 @@ def _finalize_worktree(
         _rc, diff, _err = git("diff", f"{resolved_base}..HEAD", cwd=worktree)
         diff, diff_truncated = cap_diff(diff)
         require_generation(worktree, generation)
-        final_checkpoint = _write_checkpoint_file(
+        final_checkpoint = write_checkpoint_file(
             config,
             loop_outcome.get("turn", 0),
             loop_outcome.get("transcript", []),
