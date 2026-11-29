@@ -16,7 +16,7 @@ import stat
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, fields, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -1019,35 +1019,27 @@ async def emit_context_checkpoint(
     checkpoint: ContextCheckpoint,
     request_id: str | None = None,
 ) -> None:
-    cache_key = checkpoint.cache_key
     await send_wire(
         writer,
         {
             "type": "context_checkpoint",
             "request_id": request_id,
-            "task_id": config.task_id,
-            "generation": config.generation,
-            "epoch": checkpoint.epoch,
-            "turn": checkpoint.turn,
-            "checkpoint_ref": checkpoint.checkpoint_ref,
-            "cache_key": {
-                "provider": cache_key.provider,
-                "model": cache_key.model,
-                "cache_identity": cache_key.cache_identity,
-                "protocol": cache_key.protocol,
-                "reasoning_effort": cache_key.reasoning_effort,
-                "system_sha256": cache_key.system_sha256,
-                "tools_sha256": cache_key.tools_sha256,
-                "prefix_sha256": cache_key.prefix_sha256,
-                "suffix_sha256": cache_key.suffix_sha256,
-                "full_sha256": cache_key.full_sha256,
-                "prefix_bytes": cache_key.prefix_bytes,
-                "message_count": cache_key.message_count,
-                "redacted": cache_key.redacted,
-                "provider_boundary": cache_key.provider_boundary,
-            },
+            **_checkpoint_event_fields(config, checkpoint),
         },
     )
+
+
+def _checkpoint_event_fields(
+    config: AgentConfig, checkpoint: ContextCheckpoint
+) -> dict[str, Any]:
+    return {
+        "task_id": config.task_id,
+        "generation": config.generation,
+        "epoch": checkpoint.epoch,
+        "turn": checkpoint.turn,
+        "checkpoint_ref": checkpoint.checkpoint_ref,
+        "cache_key": asdict(checkpoint.cache_key),
+    }
 
 
 async def emit_context_epoch_advanced(
@@ -1064,58 +1056,31 @@ async def emit_context_epoch_advanced(
         {
             "type": "context_epoch_advanced",
             "request_id": request_id,
-            "task_id": config.task_id,
-            "generation": config.generation,
-            "epoch": checkpoint.epoch,
-            "turn": checkpoint.turn,
-            "checkpoint_ref": checkpoint.checkpoint_ref,
-            "cache_key": asdict(checkpoint.cache_key),
+            **_checkpoint_event_fields(config, checkpoint),
             "folded_from_epoch": folded_from_epoch,
             "reason": reason,
         },
     )
 
 
-async def emit_compaction_failed(
+async def _emit_compaction_event(
     writer: asyncio.StreamWriter,
     config: AgentConfig,
+    event_type: str,
     *,
     request_id: str,
     epoch: int,
     reason: str,
 ) -> None:
-    safe_reason = cap_utf8(reason, MAX_ENVELOPE_FIELD_CHARS)
     await send_wire(
         writer,
         {
-            "type": "compaction_failed",
+            "type": event_type,
             "request_id": request_id,
             "task_id": config.task_id,
             "generation": config.generation,
             "epoch": epoch,
-            "reason": safe_reason,
-        },
-    )
-
-
-async def emit_compaction_deferred(
-    writer: asyncio.StreamWriter,
-    config: AgentConfig,
-    *,
-    request_id: str,
-    epoch: int,
-    reason: str,
-) -> None:
-    safe_reason = cap_utf8(reason, MAX_ENVELOPE_FIELD_CHARS)
-    await send_wire(
-        writer,
-        {
-            "type": "compaction_deferred",
-            "request_id": request_id,
-            "task_id": config.task_id,
-            "generation": config.generation,
-            "epoch": epoch,
-            "reason": safe_reason,
+            "reason": cap_utf8(reason, MAX_ENVELOPE_FIELD_CHARS),
         },
     )
 
@@ -1182,34 +1147,6 @@ def restore_turn_context(
     )
 
 
-async def maybe_restore_turn_context(
-    *,
-    turn_checkpoint_resumed: bool,
-    compaction_deferred: bool,
-    base_messages: tuple[dict[str, Any], ...] | None,
-    context_continuation: list[dict[str, Any]],
-    transcript: list[dict[str, Any]],
-    config: AgentConfig,
-    tools: list[dict[str, Any]],
-    model_identity: str,
-) -> tuple[tuple[dict[str, Any], ...] | None, list[dict[str, Any]], list[dict[str, Any]]]:
-    if (
-        turn_checkpoint_resumed
-        and compaction_deferred
-        and base_messages is None
-        and config.context_reuse
-        and config.checkpoint_root is not None
-    ):
-        return await asyncio.to_thread(
-            restore_turn_context,
-            transcript,
-            config,
-            tools,
-            model_identity,
-        )
-    return base_messages, context_continuation, transcript
-
-
 def append_context_message(
     message: dict[str, str],
     base_messages: tuple[dict[str, Any], ...] | None,
@@ -1245,52 +1182,25 @@ def finalization_due(
 def arm_finalization(
     turn: int,
     *,
-    turn_limit: bool = True,
-    base_messages: tuple[dict[str, Any], ...] | None,
-    context_continuation: list[dict[str, Any]],
-    transcript: list[dict[str, Any]],
+    state: ContinuationState,
     config: AgentConfig,
-    budget_new_tokens: int,
     soft_cap: int | None,
-    finalized: bool,
-    forced_finalization: bool,
-    finalization_grace_used: bool,
-) -> tuple[bool, bool, bool, list[dict[str, Any]], list[dict[str, Any]]]:
-    if finalized:
-        return (
-            finalized,
-            forced_finalization,
-            finalization_grace_used,
-            context_continuation,
-            transcript,
-        )
-    if (soft_cap is None or budget_new_tokens < soft_cap) and (
+    turn_limit: bool = True,
+) -> None:
+    if state.finalized:
+        return
+    if (soft_cap is None or state.budget_new_tokens < soft_cap) and (
         not turn_limit or config.max_turns == 0 or turn < config.max_turns - 1
     ):
-        return (
-            finalized,
-            forced_finalization,
-            finalization_grace_used,
-            context_continuation,
-            transcript,
-        )
-    finalized = True
-    forced_finalization = True
-    finalization_grace_used = False
-    context_continuation, transcript = append_context_message(
+        return
+    state.context_continuation, state.transcript = append_context_message(
         final_synthesis_message(),
-        base_messages,
-        context_continuation,
-        transcript,
+        state.base_messages,
+        state.context_continuation,
+        state.transcript,
         config,
     )
-    return (
-        finalized,
-        forced_finalization,
-        finalization_grace_used,
-        context_continuation,
-        transcript,
-    )
+    state.finalized = True
 
 
 def drop_finalization_directive(
@@ -1322,41 +1232,32 @@ class WallPause:
 
 
 @dataclass
-class _ContinuationState:
-    base_messages: tuple[dict[str, Any], ...] | None
-    context_continuation: list[dict[str, Any]]
-    current_epoch_checkpoint: ContextCheckpoint | None
-    epoch_count: int
-    compaction_deferred: bool
-    usage_epoch: int | None
-    cumulative_usage: dict[str, int]
-    budget_new_tokens: int
-    previous_prompt_tokens: int
-    previous_usage_source: tuple[str, str] | None
-    consecutive_compaction_deferrals: int
-    finalized: bool
-    forced_finalization: bool
-    finalization_grace_used: bool
-    transcript: list[dict[str, Any]]
+class ContinuationState:
+    base_messages: tuple[dict[str, Any], ...] | None = None
+    context_continuation: list[dict[str, Any]] = field(default_factory=list)
+    current_epoch_checkpoint: ContextCheckpoint | None = None
+    epoch_count: int = 0
+    compaction_deferred: bool = False
+    usage_epoch: int | None = None
+    cumulative_usage: dict[str, int] = field(default_factory=dict)
+    budget_new_tokens: int = 0
+    previous_prompt_tokens: int = 0
+    previous_usage_source: tuple[str, str] | None = None
+    consecutive_compaction_deferrals: int = 0
+    finalized: bool = False
+    transcript: list[dict[str, Any]] = field(default_factory=list)
 
-    def as_tuple(self) -> tuple[Any, ...]:
-        return (
-            self.base_messages,
-            self.context_continuation,
-            self.current_epoch_checkpoint,
-            self.epoch_count,
-            self.compaction_deferred,
-            self.usage_epoch,
-            self.cumulative_usage,
-            self.budget_new_tokens,
-            self.previous_prompt_tokens,
-            self.previous_usage_source,
-            self.consecutive_compaction_deferrals,
-            self.finalized,
-            self.forced_finalization,
-            self.finalization_grace_used,
-            self.transcript,
-        )
+
+def account_usage(state: ContinuationState, result: CallResult) -> None:
+    state.cumulative_usage = accumulate_usage(state.cumulative_usage, result.usage)
+    source = (result.provider, result.model)
+    if state.previous_usage_source != source:
+        state.previous_prompt_tokens = 0
+    charge, state.previous_prompt_tokens = usage_budget_charge(
+        result.usage, state.previous_prompt_tokens
+    )
+    state.previous_usage_source = source
+    state.budget_new_tokens += charge
 
 
 def _is_deferrable_summary_provider_error(exc: BaseException, *, force: bool) -> bool:
@@ -1528,7 +1429,7 @@ async def _record_summary_usage_and_parse(
     config: AgentConfig,
     router: Diffundo,
     writer: asyncio.StreamWriter | None,
-    state: _ContinuationState,
+    state: ContinuationState,
     usage_fork_of: str | None,
     soft_cap: int | None,
     finalization_cap: int | None,
@@ -1555,34 +1456,8 @@ async def _record_summary_usage_and_parse(
             epoch=state.usage_epoch,
             fork_of=usage_fork_of,
         )
-    state.cumulative_usage = accumulate_usage(state.cumulative_usage, summary_result.usage)
-    summary_source = (summary_result.provider, summary_result.model)
-    if state.previous_usage_source != summary_source:
-        state.previous_prompt_tokens = 0
-    summary_charge, state.previous_prompt_tokens = usage_budget_charge(
-        summary_result.usage, state.previous_prompt_tokens
-    )
-    state.previous_usage_source = summary_source
-    state.budget_new_tokens += summary_charge
-    (
-        state.finalized,
-        state.forced_finalization,
-        state.finalization_grace_used,
-        state.context_continuation,
-        state.transcript,
-    ) = arm_finalization(
-        turn,
-        turn_limit=False,
-        base_messages=state.base_messages,
-        context_continuation=state.context_continuation,
-        transcript=state.transcript,
-        config=config,
-        budget_new_tokens=state.budget_new_tokens,
-        soft_cap=soft_cap,
-        finalized=state.finalized,
-        forced_finalization=state.forced_finalization,
-        finalization_grace_used=state.finalization_grace_used,
-    )
+    account_usage(state, summary_result)
+    arm_finalization(turn, state=state, config=config, soft_cap=soft_cap, turn_limit=False)
     if (
         finalization_cap is not None
         and state.finalized
@@ -1657,7 +1532,7 @@ async def _run_summary_attempts(
     budget_usd: float | None,
     admission_deadline: float,
     wall_deadline: float,
-    state: _ContinuationState,
+    state: ContinuationState,
     usage_fork_of: str | None,
     soft_cap: int | None,
     finalization_cap: int | None,
@@ -1777,7 +1652,7 @@ async def _defer_compaction(
     writer: asyncio.StreamWriter | None,
     request_id: str,
     prior_epoch: int,
-    state: _ContinuationState,
+    state: ContinuationState,
 ) -> CompactionPause | None:
     state.compaction_deferred = True
     state.consecutive_compaction_deferrals = min(
@@ -1814,9 +1689,10 @@ async def _defer_compaction(
             checkpoint_turn,
         )
     if writer is not None:
-        await emit_compaction_deferred(
+        await _emit_compaction_event(
             writer,
             config,
+            "compaction_deferred",
             request_id=request_id,
             epoch=max(1, prior_epoch),
             reason=deferred_reason,
@@ -1858,7 +1734,7 @@ async def _apply_cast_rollover_if_due(
     new_trunk: list[dict[str, Any]],
     config: AgentConfig,
     router: Diffundo,
-    state: _ContinuationState,
+    state: ContinuationState,
 ) -> tuple[list[dict[str, Any]], str | None]:
     before_entries = summary_entries(new_trunk)
     before_tokens = summary_trunk_tokens(new_trunk)
@@ -1890,7 +1766,7 @@ def _check_compaction_gate(
     trunk_messages: list[dict[str, Any]],
     raw_tail: list[dict[str, Any]],
     max_context_messages: int,
-    state: _ContinuationState,
+    state: ContinuationState,
 ) -> tuple[bool, bool]:
     """Return ``(proceed_with_flush, legacy_trimmed)`` before calling the summary model."""
     rolling_gate = (
@@ -2011,6 +1887,7 @@ def _fold_tail_ready(
 async def bound_context_continuation(
     turn: int,
     *,
+    state: ContinuationState,
     force: bool = False,
     config: AgentConfig,
     router: Diffundo,
@@ -2025,19 +1902,8 @@ async def bound_context_continuation(
     absolute_wall_deadline: float,
     admission_deadline: float,
     wall_deadline: float,
-    base_messages: tuple[dict[str, Any], ...] | None,
-    context_continuation: list[dict[str, Any]],
-    current_epoch_checkpoint: ContextCheckpoint | None,
     inherited_redacted: bool,
-    epoch_count: int,
-    compaction_deferred: bool,
-    consecutive_compaction_deferrals: int,
-    usage_epoch: int | None,
     usage_fork_of: str | None,
-    cumulative_usage: dict[str, int],
-    budget_new_tokens: int,
-    previous_prompt_tokens: int,
-    previous_usage_source: tuple[str, str] | None,
     no_progress_actions: int,
     code_changed: bool,
     verified_after_change: bool,
@@ -2046,37 +1912,18 @@ async def bound_context_continuation(
     provider_boundaries: Mapping[str, Mapping[str, Any]],
     finalization_cap: int | None,
     soft_cap: int | None,
-    finalized: bool,
-    forced_finalization: bool,
-    finalization_grace_used: bool,
     last_turn_checkpoint: int | None,
-    transcript: list[dict[str, Any]],
     max_context_messages: int = MAX_CONTEXT_MESSAGES,
-) -> tuple[bool, str | CompactionPause | WallPause | None, tuple[Any, ...]]:
+) -> tuple[bool, str | CompactionPause | WallPause | None, ContinuationState]:
     """Flush only the raw tail into one immutable semantic summary entry."""
-    state = _ContinuationState(
-        base_messages=base_messages,
-        context_continuation=context_continuation,
-        current_epoch_checkpoint=current_epoch_checkpoint,
-        epoch_count=epoch_count,
-        compaction_deferred=compaction_deferred,
-        usage_epoch=usage_epoch,
-        cumulative_usage=cumulative_usage,
-        budget_new_tokens=budget_new_tokens,
-        previous_prompt_tokens=previous_prompt_tokens,
-        previous_usage_source=previous_usage_source,
-        consecutive_compaction_deferrals=consecutive_compaction_deferrals,
-        finalized=finalized,
-        forced_finalization=forced_finalization,
-        finalization_grace_used=finalization_grace_used,
-        transcript=transcript,
-    )
+    # Keep field reassignment local until the fold returns; preserve shared message objects.
+    state = replace(state)
     if state.base_messages is None:
-        return False, None, state.as_tuple()
+        return False, None, state
     try:
         trunk_messages, legacy_tail = partition_summary_trunk(state.base_messages)
     except SummaryTrunkError as exc:
-        return False, str(exc), state.as_tuple()
+        return False, str(exc), state
     raw_tail = [*legacy_tail, *copy.deepcopy(state.context_continuation)]
     proceed, legacy_trimmed = _check_compaction_gate(
         force=force,
@@ -2087,7 +1934,7 @@ async def bound_context_continuation(
         state=state,
     )
     if not proceed:
-        return legacy_trimmed, None, state.as_tuple()
+        return legacy_trimmed, None, state
 
     fold_tail, kept_tail = _select_fold_range(
         raw_tail,
@@ -2104,7 +1951,7 @@ async def bound_context_continuation(
         max_context_messages=max_context_messages,
         config=config,
     ):
-        return False, None, state.as_tuple()
+        return False, None, state
 
     request_id = (
         run_request_id
@@ -2149,7 +1996,7 @@ async def bound_context_continuation(
             finalization_cap=finalization_cap,
         )
         if wall_pause is not None:
-            return False, wall_pause, state.as_tuple()
+            return False, wall_pause, state
         if time.monotonic() >= wall_deadline:
             raise ContextForkError("wall hard deadline exceeded during summary flush")
         if summary_entry is None:
@@ -2172,7 +2019,7 @@ async def bound_context_continuation(
                 prior_epoch=prior_epoch,
                 state=state,
             )
-            return False, pause, state.as_tuple()
+            return False, pause, state
         new_trunk, rollover_reason = await _apply_cast_rollover_if_due(
             new_trunk=append_summary_entry(trunk_messages, summary_entry),
             config=config,
@@ -2217,14 +2064,15 @@ async def bound_context_continuation(
             str(exc).strip() or exc.__class__.__name__, MAX_ENVELOPE_FIELD_CHARS
         )
         if writer is not None:
-            await emit_compaction_failed(
+            await _emit_compaction_event(
                 writer,
                 config,
+                "compaction_failed",
                 request_id=request_id,
                 epoch=max(1, prior_epoch),
                 reason=failure_reason,
             )
-        return False, failure_reason, state.as_tuple()
+        return False, failure_reason, state
 
     state.base_messages = tuple(copy.deepcopy(new_trunk))
     state.context_continuation = copy.deepcopy(kept_tail)
@@ -2248,4 +2096,4 @@ async def bound_context_continuation(
             )
         else:
             await emit_context_checkpoint(writer, config, checkpoint, request_id=request_id)
-    return True, None, state.as_tuple()
+    return True, None, state

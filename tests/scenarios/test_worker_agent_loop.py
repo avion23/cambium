@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -20,6 +21,20 @@ from cambium.diffundo import (
 from cambium.fencing import write_generation
 from cambium.store import EventStore
 from cambium.supervisor import _Runtime
+
+
+def test_worker_stdio_closes_cleanly_on_initial_eof() -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "cambium.worker"],
+        input="",
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    # Missing init is a protocol failure, not a shutdown traceback.
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == ""
 
 
 @pytest.mark.parametrize("ambiguous", [False, True])

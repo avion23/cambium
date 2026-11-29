@@ -789,43 +789,22 @@ async def _emit_proposed_children(
             raise ChildProposalError(f"proposed_children[{index}].kind must be a non-empty string")
         if not isinstance(child_spec, dict):
             raise ChildProposalError(f"proposed_children[{index}].spec must be an object")
-        await send(
-            writer,
-            {
-                "type": "propose_child",
-                "request_id": make_request_id("propose"),
-                "parent_task_id": task_id,
-                "child_task_id": child_task_id,
-                "kind": kind,
-                "spec": child_spec,
-            },
-        )
+        await emit_child_proposal(writer, task_id, proposal)
 
 
-async def emit_delegated_child(
-    writer: asyncio.StreamWriter,
-    config: AgentConfig,
-    arguments: dict[str, Any],
-    *,
-    request_id: str | None = None,
+async def emit_child_proposal(
+    writer: asyncio.StreamWriter, task_id: str, proposal: dict[str, Any]
 ) -> None:
-    """Emit the ``propose_child`` wire message for one model ``delegate`` call.
-
-    Mirrors ``_emit_proposed_children``'s message shape exactly (type,
-    fresh ``request_id``, parent_task_id, child_task_id, kind, spec). The
-    supervisor buffers the proposal per parent and validates/admits it at
-    this task's terminal envelope; the tool result is emitted before this
-    message so the model's observation stays bounded and independent.
-    """
+    """Emit a validated plan or model child proposal with a fresh request ID."""
     await send(
         writer,
         {
             "type": "propose_child",
             "request_id": make_request_id("propose"),
-            "parent_task_id": config.task_id,
-            "child_task_id": arguments["child_task_id"],
-            "kind": arguments["kind"],
-            "spec": arguments["spec"],
+            "parent_task_id": task_id,
+            "child_task_id": proposal["child_task_id"],
+            "kind": proposal["kind"],
+            "spec": proposal["spec"],
         },
     )
 
@@ -1546,6 +1525,7 @@ class _WriterProtocol(asyncio.streams.FlowControlMixin):
         super().connection_lost(exc)
 
     def _get_close_waiter(self, stream: asyncio.StreamWriter) -> asyncio.Future:
+        # Called by asyncio.StreamWriter.wait_closed() in worker._amain.
         return self._closed
 
 
