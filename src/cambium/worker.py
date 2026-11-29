@@ -119,10 +119,8 @@ import secrets
 import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import time
-import uuid
 import zlib
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
@@ -135,9 +133,52 @@ from typing import Any, TypeGuard, cast
 
 from cambium.auth import oauth_env_suffix, scrub_environment
 from cambium.branch_state import BranchState, Usage, inspect_state
+from cambium.checkpoints import (
+    CHECKPOINT_EPOCH_SCHEMA,
+    CHECKPOINT_SCHEMA,
+    INSPECTION_GIT_OPS,
+    MAX_CONTEXT_MESSAGES,
+    MAX_ENVELOPE_ITEMS,
+    MAX_OBSERVATION_BYTES,
+    MAX_RESPONSE_CHUNKS,
+    MAX_RESPONSE_TOTAL_BYTES,
+    MAX_TOOL_CALLS_PER_BATCH,
+    SHA256_HEX_RE,
+    ContextCheckpoint,
+    ContextForkError,
+    atomic_json_write,
+    budget_window_descriptor,
+    canonical_json_bytes,
+    cap_utf8,
+    create_epoch_checkpoint,
+    exposed_tool_schemas,
+    fit_checkpoint_messages,
+    load_epoch_checkpoint,
+    load_turn_checkpoint,
+    messages_sha256,
+    provider_boundary,
+    provider_boundary_supports_cache_identity,
+    safe_task_id,
+    sha256_hex,
+    split_response_chunks,
+    task_message,
+    validate_checkpoint_ref_shape,
+    validate_provider_boundary,
+    validate_turn_checkpoint_ref_shape,
+    workspace_hash,
+    write_epoch_checkpoint,
+)
+from cambium.checkpoints import (
+    MAX_RESPONSE_CHUNK_BYTES as MAX_RESPONSE_CHUNK_BYTES,
+)
+from cambium.checkpoints import (
+    MAX_RESPONSE_DURABLE_CHUNKS as MAX_RESPONSE_DURABLE_CHUNKS,
+)
+from cambium.checkpoints import (
+    MAX_RESPONSE_DURABLE_TOTAL_BYTES as MAX_RESPONSE_DURABLE_TOTAL_BYTES,
+)
 from cambium.context_policy import CastPolicy
 from cambium.diffundo import (
-    MAX_PROVIDER_RESPONSE_BYTES,
     AllProvidersFailed,
     CallResult,
     CredentialSource,
@@ -145,13 +186,10 @@ from cambium.diffundo import (
     ProviderError,
     ProviderOutcome,
     ProviderTier,
-    _is_opencode_destination,
     prompt_prefix_bytes,
     validate_prompt_structure,
 )
 from cambium.fencing import (
-    FENCE_FILE,
-    GENERATION_LOCK_FILE,
     is_cache_artifact_path,
     read_generation,
     validate_worker_generation,
@@ -163,7 +201,6 @@ from cambium.ipc import (
     read_message,
     write_message,
 )
-from cambium.jsonutil import reject_duplicate_keys, reject_json_constant
 from cambium.lint_diag import LintDiag
 from cambium.prompts import FINISH_ACTION_EXAMPLE, coding_prompt, validate_policy
 from cambium.provider_config import AuthMode, load_providers
@@ -250,77 +287,25 @@ DEFAULT_MAX_TURNS = 2000
 DEFAULT_MAX_TOKENS = 10_000_000
 DEFAULT_MAX_WALL_S = 18_000.0
 WALL_STOP_GRACE_S = 120.0
-CHECKPOINT_SCHEMA = 2
 MAX_ACTION_CONTENT_BYTES = 16 * 1024
-# A chunk is deliberately far below the 1 MiB IPC line cap.  The provider's
-# response ingress cap is the resource guard for one finish response; it is
-# not a product answer-size ceiling.
-MAX_RESPONSE_CHUNK_BYTES = 32 * 1024
-MAX_RESPONSE_TOTAL_BYTES = MAX_PROVIDER_RESPONSE_BYTES
-# A UTF-8 boundary can move a nominal chunk edge back by at most three bytes
-# (the longest encoded code point). Size the count guard for that worst case so
-# every response at the provider limit remains representable.
-_RESPONSE_CHUNK_WORST_CASE_BYTES = MAX_RESPONSE_CHUNK_BYTES - 3
-MAX_RESPONSE_CHUNKS = (
-    MAX_RESPONSE_TOTAL_BYTES + _RESPONSE_CHUNK_WORST_CASE_BYTES - 1
-) // _RESPONSE_CHUNK_WORST_CASE_BYTES
-# Budget for durably published response bytes per generation.
-MAX_RESPONSE_DURABLE_TOTAL_BYTES = MAX_RESPONSE_TOTAL_BYTES * 4
-MAX_RESPONSE_DURABLE_CHUNKS = (
-    MAX_RESPONSE_DURABLE_TOTAL_BYTES + _RESPONSE_CHUNK_WORST_CASE_BYTES - 1
-) // _RESPONSE_CHUNK_WORST_CASE_BYTES
-MAX_TOOL_CALLS_PER_BATCH = 16
-MAX_OBSERVATION_BYTES = 64 * 1024
 MAX_CMD_BYTES = 512
 MAX_TRANSCRIPT_CHARS = 120_000
 TRANSCRIPT_KEEP_TURNS = 6
 MAX_ENVELOPE_FIELD_CHARS = 2_000
 # User-facing completion text can use the full existing result-envelope field.
 MAX_SUMMARY_CHARS = MAX_ENVELOPE_FIELD_CHARS
-MAX_ENVELOPE_ITEMS = 16
 # Supervisor-authored correction appended to a resumed parent's context when
 # every child of one delegate batch was rejected before spawn. Bounded so a
 # pathological reject-retry loop cannot bloat the parent context.
 MAX_REJECTION_FEEDBACK_CHARS = 1_200
-MAX_CONTEXT_MESSAGES = 512
-CHECKPOINT_EPOCH_SCHEMA = 6
-_LEGACY_CHECKPOINT_EPOCH_SCHEMA = 4
-_CHECKPOINT_CONTENT_KEYS = frozenset({"provider_messages", "continuation_suffix"})
 SITUATION_FRAME_LIMITS = SituationFrameLimits()
 
-
-def _split_checkpoint_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Nest a flat checkpoint payload into {schema, content, meta} for disk.
-
-    ``content`` is the only LLM-visible portion; everything else is harness
-    metadata (identity, cache addressing, loop counters, budget state).
-    """
-    content = {key: payload[key] for key in ("provider_messages", "continuation_suffix")}
-    meta = {
-        key: value
-        for key, value in payload.items()
-        if key != "schema" and key not in _CHECKPOINT_CONTENT_KEYS
-    }
-    return {
-        "schema": payload.get("schema", CHECKPOINT_EPOCH_SCHEMA),
-        "content": content,
-        "meta": meta,
-    }
-
-
-def _join_checkpoint_payload(data: dict[str, Any]) -> dict[str, Any]:
-    """Flatten a disk checkpoint into the flat internal layout.
-
-    Accepts both the nested {schema, content, meta} layout and the legacy
-    flat layout (top-level ``provider_messages``); legacy files are
-    structurally identical and resume transparently.
-    """
-    if "provider_messages" in data:
-        return dict(data)
-    joined = dict(data.get("meta") or {})
-    joined["schema"] = data.get("schema", CHECKPOINT_EPOCH_SCHEMA)
-    joined.update(data.get("content") or {})
-    return joined
+# Re-exports retained for existing test callers.
+_workspace_hash = workspace_hash
+_load_turn_checkpoint = load_turn_checkpoint
+_write_epoch_checkpoint = write_epoch_checkpoint
+_load_epoch_checkpoint = load_epoch_checkpoint
+_messages_sha256 = messages_sha256
 
 
 # Start synthesis before the token budget edge so a bounded terminal response
@@ -392,86 +377,6 @@ def _exit_code_for(status: str) -> int:
     return code if code is not None else WorkerExitCode.FAILED
 
 
-@dataclass(frozen=True, slots=True)
-class CacheKeyDescriptor:
-    """Compatibility contract for forking one epoch checkpoint (plan §5.2).
-
-    ``provider`` is the served provider of the turn that cut the epoch; the
-    model is the configured slug, never a response slug. ``prefix_sha256``
-    hashes the exact provider-sent message list at the boundary;
-    ``suffix_sha256`` hashes the post-response continuation kept separately;
-    and ``full_sha256`` hashes their concatenation. A fork appends another
-    user message, so its full hash is different from this checkpoint hash.
-    ``cache_identity`` is the opaque provider transport/session lineage; it is
-    empty when the selected provider exposes no supported identity field.
-    ``redacted`` (historical field name) records that the persisted messages
-    differ from the bytes sent to the provider because an oversized message was
-    fitted to the checkpoint caps. Such a checkpoint may supply semantic context
-    continuity, but exact cache-compatible fork/reuse remains disallowed.
-    """
-
-    provider: str | None
-    model: str
-    cache_identity: str
-    protocol: str
-    reasoning_effort: str | None
-    system_sha256: str
-    tools_sha256: str
-    prefix_sha256: str
-    suffix_sha256: str
-    full_sha256: str
-    prefix_bytes: int
-    message_count: int
-    redacted: bool
-    provider_boundary: dict[str, Any]
-
-
-@dataclass(frozen=True, slots=True)
-class ContextCheckpoint:
-    """Immutable content-addressed epoch checkpoint (plan §5.2).
-
-    Holds the exact message list the parent sent at a safe provider-turn
-    boundary and a separate post-response continuation suffix. Fork and resume
-    builders append that suffix before their child/result envelope.
-    """
-
-    schema: int
-    task_id: str
-    generation: int
-    epoch: int
-    turn: int
-    created_at: float
-    cache_key: CacheKeyDescriptor
-    provider_messages: list[dict[str, Any]]
-    continuation_suffix: list[dict[str, Any]]
-    admitted_child_task_ids: list[str]
-    checkpoint_ref: str
-    code_changed: bool
-    verified_after_change: bool
-    verification_failed: bool
-    no_progress_actions: int
-    budget_new_tokens: int
-    # Historical wire name; stores the previous uncached prompt baseline.
-    previous_prompt_tokens: int
-    cumulative_usage: dict[str, int]
-    wall_deadline: float
-
-    @property
-    def system_message(self) -> dict[str, Any]:
-        """First-pass compatibility view of the provider message list."""
-        return self.provider_messages[0]
-
-    @property
-    def transcript(self) -> list[dict[str, Any]]:
-        """First-pass compatibility view without the continuation suffix."""
-        return self.provider_messages[1:]
-
-    @property
-    def full_messages(self) -> list[dict[str, Any]]:
-        """The immutable checkpoint context before a fork/resume envelope."""
-        return [*self.provider_messages, *self.continuation_suffix]
-
-
 _FORK_DESCRIPTOR_KEYS = frozenset(
     {
         "checkpoint_ref",
@@ -499,116 +404,6 @@ _RESUME_KEYS = frozenset(
         "rejection_feedback",
     }
 )
-_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}\Z")
-_PROVIDER_BOUNDARY_KEYS = frozenset(
-    {
-        "provider",
-        "endpoint",
-        "authmode",
-        "api_key_env",
-        "provider_env_keys",
-        "authorized_providers",
-        "authorized_providers_explicit",
-        "protocol",
-        "model",
-        "tier",
-        "reasoning_effort",
-        "provider_config_path",
-    }
-)
-
-
-def _validate_provider_boundary(value: Any) -> dict[str, Any]:
-    """Validate the non-secret provider boundary carried by a context fork."""
-    if not isinstance(value, dict):
-        raise ContextForkError("provider_boundary must be an object")
-    if set(value) != _PROVIDER_BOUNDARY_KEYS:
-        missing = sorted(_PROVIDER_BOUNDARY_KEYS - set(value))
-        unknown = sorted(set(value) - _PROVIDER_BOUNDARY_KEYS)
-        details: list[str] = []
-        if missing:
-            details.append(f"missing keys: {missing}")
-        if unknown:
-            details.append(f"unknown keys: {unknown}")
-        suffix = f" ({'; '.join(details)})" if details else ""
-        raise ContextForkError("provider_boundary has an invalid key set" + suffix)
-    required_strings = (
-        "provider",
-        "endpoint",
-        "authmode",
-        "protocol",
-        "model",
-        "tier",
-        "provider_config_path",
-    )
-    for key in required_strings:
-        item = value.get(key)
-        if not isinstance(item, str) or not item:
-            raise ContextForkError(f"provider_boundary {key!r} must be a non-empty string")
-    api_key_env = value.get("api_key_env")
-    if not isinstance(api_key_env, str):
-        raise ContextForkError("provider_boundary 'api_key_env' must be a string")
-    env_keys = value.get("provider_env_keys")
-    if (
-        not isinstance(env_keys, list)
-        or not all(isinstance(item, str) and item for item in env_keys)
-        or len(set(env_keys)) != len(env_keys)
-    ):
-        raise ContextForkError("provider_boundary 'provider_env_keys' must be unique strings")
-    authorized = value.get("authorized_providers")
-    if authorized is not None and (
-        not isinstance(authorized, list)
-        or not all(isinstance(item, str) and item for item in authorized)
-        or len(set(authorized)) != len(authorized)
-        or len(authorized) > MAX_ENVELOPE_ITEMS
-    ):
-        raise ContextForkError(
-            "provider_boundary 'authorized_providers' must be a string list or null"
-        )
-    explicit = value.get("authorized_providers_explicit")
-    if type(explicit) is not bool:
-        raise ContextForkError(
-            "provider_boundary 'authorized_providers_explicit' must be a boolean"
-        )
-    reasoning = value.get("reasoning_effort")
-    if reasoning is not None and (not isinstance(reasoning, str) or not reasoning):
-        raise ContextForkError("provider_boundary 'reasoning_effort' must be a string or null")
-    return {
-        "provider": value["provider"],
-        "endpoint": value["endpoint"],
-        "authmode": value["authmode"],
-        "api_key_env": api_key_env,
-        "provider_env_keys": list(env_keys),
-        "authorized_providers": None if authorized is None else list(authorized),
-        "authorized_providers_explicit": explicit,
-        "protocol": value["protocol"],
-        "model": value["model"],
-        "tier": value["tier"],
-        "reasoning_effort": reasoning,
-        "provider_config_path": value["provider_config_path"],
-    }
-
-
-def _provider_boundary_supports_cache_identity(boundary: Mapping[str, Any]) -> bool:
-    """Return whether the provider transport exposes a reusable session identity."""
-
-    return boundary.get("authmode") == AuthMode.CODEX_CHATGPT.value or _is_opencode_destination(
-        str(boundary.get("endpoint", ""))
-    )
-
-
-def _new_cache_identity_for_boundary(boundary: Mapping[str, Any]) -> str:
-    """Mint a fresh provider-specific identity for a semantic lineage boundary."""
-
-    if boundary.get("authmode") == AuthMode.CODEX_CHATGPT.value:
-        return str(uuid.uuid4())
-    if _is_opencode_destination(str(boundary.get("endpoint", ""))):
-        return f"cambium-{uuid.uuid4().hex}"
-    return ""
-
-
-class ContextForkError(ValueError):
-    """A context fork or resume could not be constructed safely."""
 
 
 def _validate_context_fork(value: Any) -> dict[str, Any] | None:
@@ -636,7 +431,7 @@ def _validate_context_fork(value: Any) -> dict[str, Any] | None:
     checkpoint_ref = value.get("checkpoint_ref")
     if not isinstance(checkpoint_ref, str) or not checkpoint_ref:
         raise ContextForkError("context_fork 'checkpoint_ref' must be a non-empty string")
-    _validate_checkpoint_ref_shape(checkpoint_ref)
+    validate_checkpoint_ref_shape(checkpoint_ref)
     provider = value.get("provider")
     if provider is not None and not (isinstance(provider, str) and provider):
         raise ContextForkError("context_fork 'provider' must be a string or null")
@@ -654,13 +449,13 @@ def _validate_context_fork(value: Any) -> dict[str, Any] | None:
         "full_sha256",
     ):
         digest = value.get(key)
-        if not isinstance(digest, str) or _SHA256_HEX_RE.match(digest) is None:
+        if not isinstance(digest, str) or SHA256_HEX_RE.match(digest) is None:
             raise ContextForkError(f"context_fork {key!r} must be a sha256 hex digest")
     prefix_bytes = value.get("prefix_bytes")
     if isinstance(prefix_bytes, bool) or not isinstance(prefix_bytes, int) or prefix_bytes < 0:
         raise ContextForkError("context_fork 'prefix_bytes' must be a non-negative integer")
-    boundary = _validate_provider_boundary(value.get("provider_boundary"))
-    if not cache_identity and _provider_boundary_supports_cache_identity(boundary):
+    boundary = validate_provider_boundary(value.get("provider_boundary"))
+    if not cache_identity and provider_boundary_supports_cache_identity(boundary):
         raise ContextForkError("context_fork 'cache_identity' is required for this provider")
     validated = {
         "checkpoint_ref": checkpoint_ref,
@@ -684,7 +479,7 @@ def _validate_summary_trunk_ref(value: Any) -> str | None:
         return None
     if not isinstance(value, str) or not value:
         raise ContextForkError("summary_trunk_ref must be a non-empty string")
-    _validate_checkpoint_ref_shape(value)
+    validate_checkpoint_ref_shape(value)
     return value
 
 
@@ -797,7 +592,6 @@ def _validate_resume(value: Any) -> dict[str, Any] | None:
     }
 
 
-INSPECTION_GIT_OPS = frozenset({"status", "diff", "log"})
 _USAGE_COUNT_FIELDS = frozenset(
     {
         "prompt_tokens",
@@ -1034,82 +828,6 @@ def git(*args: str, cwd: str | Path | None = None) -> tuple[int, str, str]:
         env=scrub_environment(),
     )
     return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
-
-
-def _workspace_hash(worktree: Path | str | None) -> str | None:
-    """Return a versioned identity for all non-ignored workspace content."""
-    if worktree is None:
-        return None
-
-    def git_bytes(*args: str) -> bytes | None:
-        try:
-            proc = subprocess.run(
-                ["git", "-c", "core.hooksPath=/dev/null", *args],
-                cwd=worktree,
-                capture_output=True,
-                env=scrub_environment(),
-            )
-        except OSError:
-            return None
-        return proc.stdout if proc.returncode == 0 else None
-
-    head = git_bytes("rev-parse", "--verify", "HEAD")
-    diff = git_bytes(
-        "diff", "HEAD", "--no-ext-diff", "--no-color", "--binary", "--full-index"
-    )
-    untracked = git_bytes("ls-files", "--others", "--exclude-standard", "-z")
-    if head is None or diff is None or untracked is None:
-        return None
-    head = head.strip()
-    if len(head) not in {40, 64} or any(byte not in b"0123456789abcdefABCDEF" for byte in head):
-        return None
-
-    paths = untracked.split(b"\0")
-    if paths[-1:] == [b""]:
-        paths.pop()
-    paths = sorted(set(paths))
-    if any(not path for path in paths):
-        return None
-    # Generation advancement is supervisor state, not a change to task work.
-    # Keep every other untracked path (including other .cambium files) bound.
-    fence_paths = {os.fsencode(FENCE_FILE), os.fsencode(GENERATION_LOCK_FILE)}
-    paths = [path for path in paths if path not in fence_paths]
-
-    digest = hashlib.sha256()
-
-    def add_field(value: bytes) -> None:
-        digest.update(len(value).to_bytes(8, "big"))
-        digest.update(value)
-
-    add_field(b"cambium-workspace-v2")
-    add_field(head)
-    add_field(diff)
-    for raw_path in paths:
-        path = Path(worktree) / os.fsdecode(raw_path)
-        try:
-            info = path.lstat()
-            if stat.S_ISREG(info.st_mode):
-                file_type = b"regular"
-                content = hashlib.sha256()
-                with path.open("rb") as stream:
-                    while chunk := stream.read(1024 * 1024):
-                        content.update(chunk)
-                identity = content.digest()
-            elif stat.S_ISLNK(info.st_mode):
-                file_type = b"symlink"
-                identity = os.fsencode(os.readlink(path))
-            else:
-                # Git's untracked-path listing should contain files, not special
-                # filesystem objects. Fail closed rather than claim an identity.
-                return None
-        except (OSError, ValueError):
-            return None
-        add_field(raw_path)
-        add_field(file_type)
-        add_field(stat.S_IMODE(info.st_mode).to_bytes(4, "big"))
-        add_field(info.st_size.to_bytes(8, "big"))
-        add_field(identity)
-    return digest.hexdigest()
 
 
 def _fenced_git(
@@ -1405,19 +1123,6 @@ def _strict_bool(value: Any, name: str) -> bool:
     return value
 
 
-def _budget_window_descriptor(value: Any, source: str) -> dict[str, Any]:
-    """Validate an allocation identity and its absolute completed-turn ceiling."""
-    if not isinstance(value, Mapping) or set(value) != {"id", "turn_limit"}:
-        raise ValueError(f"{source} budget_window must contain id and turn_limit")
-    window_id = value["id"]
-    turn_limit = value["turn_limit"]
-    if type(window_id) is not str or not window_id:
-        raise ValueError(f"{source} budget_window id must be a non-empty string")
-    if isinstance(turn_limit, bool) or not isinstance(turn_limit, int) or turn_limit < 0:
-        raise ValueError(f"{source} budget_window turn_limit must be a non-negative integer")
-    return {"id": window_id, "turn_limit": turn_limit}
-
-
 def _positive_float(value: Any, name: str, default: float) -> float:
     if value is None:
         return default
@@ -1618,7 +1323,7 @@ class AgentConfig:
         rolling_threshold_high = _rolling_compact_threshold(init, max_transcript_chars, "init")
         progress_window = _progress_window(init, "init")
         budget_window = (
-            _budget_window_descriptor(init["budget_window"], "init")
+            budget_window_descriptor(init["budget_window"], "init")
             if "budget_window" in init
             else None
         )
@@ -2054,13 +1759,6 @@ async def _call_provider(
     return await caller(*args, **kwargs)
 
 
-def _cap_utf8(text: str, limit: int) -> str:
-    raw = text.encode("utf-8")
-    if len(raw) <= limit:
-        return text
-    return raw[:limit].decode("utf-8", errors="ignore")
-
-
 def _bounded_text(text: str, limit: int) -> str:
     raw = text.encode("utf-8")
     if len(raw) <= limit:
@@ -2080,54 +1778,6 @@ def _bounded_user_text(text: str, limit: int) -> str:
     return clipped + "…"
 
 
-def _split_response_chunks(
-    text: str,
-    *,
-    total_limit: int | None = None,
-    max_chunks: int | None = None,
-) -> tuple[str, ...]:
-    """Split one finish response into UTF-8-safe, bounded wire chunks.
-
-    ``total_limit`` defaults to the provider ingress cap. No
-    chunk can exceed ``MAX_RESPONSE_CHUNK_BYTES`` when encoded as UTF-8. The
-    returned chunks concatenate byte-for-byte to the original response.
-    """
-    if not isinstance(text, str):
-        raise TypeError("response must be a string")
-    if total_limit is None:
-        total_limit = MAX_RESPONSE_TOTAL_BYTES
-    if type(total_limit) is not int or total_limit <= 0:
-        raise ValueError("response total limit must be a positive integer")
-    if max_chunks is None:
-        max_chunks = (
-            total_limit + _RESPONSE_CHUNK_WORST_CASE_BYTES - 1
-        ) // _RESPONSE_CHUNK_WORST_CASE_BYTES
-    if type(max_chunks) is not int or max_chunks <= 0:
-        raise ValueError("response chunk limit must be a positive integer")
-    raw = text.encode("utf-8")
-    if len(raw) > total_limit:
-        raise ValueError(f"response exceeds the resource limit ({total_limit} bytes)")
-    if not raw:
-        return ()
-    chunks: list[str] = []
-    offset = 0
-    while offset < len(raw):
-        end = min(offset + MAX_RESPONSE_CHUNK_BYTES, len(raw))
-        # Do not split a multi-byte UTF-8 sequence. Continuation bytes are
-        # 10xxxxxx; moving the boundary left is sufficient because ``offset``
-        # always starts at a code-point boundary.
-        while end > offset and end < len(raw) and (raw[end] & 0xC0) == 0x80:
-            end -= 1
-        if end <= offset:
-            raise ValueError("response chunk boundary is not UTF-8 safe")
-        chunk = raw[offset:end].decode("utf-8")
-        chunks.append(chunk)
-        offset = end
-    if len(chunks) > max_chunks:
-        raise ValueError("response exceeds the chunk-count resource limit")
-    return tuple(chunks)
-
-
 def _user_summary(text: str) -> str:
     """Return the compact result/envelope summary derived from a final response."""
     return _bounded_user_text(text, MAX_SUMMARY_CHARS)
@@ -2145,106 +1795,14 @@ def _user_response(text: str) -> str:
     return clean
 
 
-def _safe_task_id(task_id: str) -> str:
-    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", task_id)
-    return safe or "task"
-
-
-_EPOCH_REF_RE = re.compile(
-    r"epoch-(?P<epoch>[0-9]{3,})-(?P<pre>[0-9a-f]{16})-"
-    r"(?P<persisted>[0-9a-f]{16})\.json\Z"
-)
-_TURN_REF_RE = re.compile(r"turn-(?P<turn>[0-9]{3,})\.json\Z")
-
-
-def _validate_checkpoint_ref_shape(checkpoint_ref: str) -> tuple[str, int, str, str]:
-    """Validate the relative two-component epoch reference without resolving it."""
-    if type(checkpoint_ref) is not str or not checkpoint_ref:
-        raise ContextForkError("invalid checkpoint_ref")
-    relative = Path(checkpoint_ref)
-    if relative.is_absolute() or any(part in {"", ".", ".."} for part in relative.parts):
-        raise ContextForkError("invalid checkpoint_ref path")
-    if len(relative.parts) != 2:
-        raise ContextForkError("invalid checkpoint_ref path")
-    task_component, filename = relative.parts
-    if task_component != _safe_task_id(task_component):
-        raise ContextForkError("invalid checkpoint_ref task path")
-    match = _EPOCH_REF_RE.fullmatch(filename)
-    if match is None:
-        raise ContextForkError("invalid checkpoint_ref filename")
-    return (
-        task_component,
-        int(match.group("epoch")),
-        match.group("pre"),
-        match.group("persisted"),
-    )
-
-
-def _validate_turn_checkpoint_ref_shape(checkpoint_ref: str) -> tuple[str, int]:
-    """Validate a relative ordinary turn checkpoint reference."""
-    if type(checkpoint_ref) is not str or not checkpoint_ref:
-        raise ContextForkError("invalid checkpoint_ref")
-    relative = Path(checkpoint_ref)
-    if relative.is_absolute() or any(part in {"", ".", ".."} for part in relative.parts):
-        raise ContextForkError("invalid checkpoint_ref path")
-    if len(relative.parts) != 2:
-        raise ContextForkError("invalid checkpoint_ref path")
-    task_component, filename = relative.parts
-    if task_component != _safe_task_id(task_component):
-        raise ContextForkError("invalid checkpoint_ref task path")
-    match = _TURN_REF_RE.fullmatch(filename)
-    if match is None:
-        raise ContextForkError("invalid checkpoint_ref filename")
-    return task_component, int(match.group("turn"))
-
-
 def _resume_checkpoint_kind(checkpoint_ref: str) -> str:
     """Return whether a resume reference names an epoch or turn checkpoint."""
     try:
-        _validate_checkpoint_ref_shape(checkpoint_ref)
+        validate_checkpoint_ref_shape(checkpoint_ref)
     except ContextForkError:
-        _validate_turn_checkpoint_ref_shape(checkpoint_ref)
+        validate_turn_checkpoint_ref_shape(checkpoint_ref)
         return "turn"
     return "epoch"
-
-
-def _canonical_json_bytes(value: Any) -> bytes:
-    """Encode JSON deterministically and reject non-finite values."""
-    return json.dumps(
-        value,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    ).encode("utf-8")
-
-
-def _checkpoint_address(payload: Mapping[str, Any]) -> str:
-    """Return the short address for a payload with its ref removed."""
-    normalized = copy.deepcopy(dict(payload))
-    normalized["checkpoint_ref"] = ""
-    return _sha256_hex(_canonical_json_bytes(normalized))[:16]
-
-
-def _atomic_json_write(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
-    )
-    temporary_path: Path | None = Path(temporary_name)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(cast(Path, temporary_path), path)
-        temporary_path = None
-    finally:
-        if temporary_path is not None:
-            try:
-                temporary_path.unlink()
-            except FileNotFoundError:
-                pass
 
 
 def _valid_usage_count(value: Any) -> TypeGuard[int | float]:
@@ -2289,23 +1847,7 @@ _NATIVE_CONTROL_SCHEMAS = {schema["name"]: schema for schema in NATIVE_CONTROL_T
 
 def _exposed_tool_schemas(config: AgentConfig) -> list[dict[str, Any]]:
     """Schemas offered to the model; shell permission is filtered."""
-    schemas: list[dict[str, Any]] = []
-    for schema in TOOL_SCHEMAS:
-        name = schema["name"]
-        if name == "run_shell":
-            if config.shell_permission:
-                schemas.append(schema)
-            continue
-        if name == "git_op":
-            restricted = copy.deepcopy(schema)
-            op_property = restricted["parameters"]["properties"]["op"]
-            op_property["enum"] = [
-                value for value in op_property.get("enum", ()) if value in INSPECTION_GIT_OPS
-            ]
-            schemas.append(restricted)
-            continue
-        schemas.append(schema)
-    return schemas
+    return exposed_tool_schemas(config.shell_permission)
 
 
 def _permission_denied(name: str, args: dict[str, Any], config: AgentConfig) -> str | None:
@@ -2753,8 +2295,8 @@ def _bound_observation(content: str, limit: int) -> str:
     reservation = f"\n[{len(body)} observation char(s) omitted]"
     room = body_budget - len(reservation)
     if room <= 0:
-        return header + _cap_utf8(body, body_budget)
-    truncated = _cap_utf8(body, room)
+        return header + cap_utf8(body, body_budget)
+    truncated = cap_utf8(body, room)
     omitted = len(body) - len(truncated)
     return header + truncated + f"\n[{omitted} observation char(s) omitted]"
 
@@ -3110,27 +2652,27 @@ def _resolve_fork_prefix(
         return None, None
     descriptor = config.context_fork
     try:
-        checkpoint = _load_epoch_checkpoint(
+        checkpoint = load_epoch_checkpoint(
             config, descriptor["checkpoint_ref"], expect_task_id=False
         )
     except ContextForkError as exc:
         return None, str(exc)
     if checkpoint.cache_key.redacted:
         return None, "checkpoint redacted"
-    tools_sha256 = _sha256_hex(json.dumps(tools, sort_keys=True).encode("utf-8"))
+    tools_sha256 = sha256_hex(json.dumps(tools, sort_keys=True).encode("utf-8"))
     cache_key = checkpoint.cache_key
     artifact_fields: dict[str, Any] = {
         "provider": cache_key.provider,
         "model": cache_key.model,
         "cache_identity": cache_key.cache_identity,
         "protocol": cache_key.protocol,
-        "system_sha256": _sha256_hex(
+        "system_sha256": sha256_hex(
             str(checkpoint.provider_messages[0]["content"]).encode("utf-8")
         ),
         "tools_sha256": cache_key.tools_sha256,
-        "prefix_sha256": _messages_sha256(checkpoint.provider_messages),
-        "suffix_sha256": _messages_sha256(checkpoint.continuation_suffix),
-        "full_sha256": _messages_sha256(checkpoint.full_messages),
+        "prefix_sha256": messages_sha256(checkpoint.provider_messages),
+        "suffix_sha256": messages_sha256(checkpoint.continuation_suffix),
+        "full_sha256": messages_sha256(checkpoint.full_messages),
         "prefix_bytes": prompt_prefix_bytes({"messages": checkpoint.provider_messages}) or 0,
         "provider_boundary": cache_key.provider_boundary,
     }
@@ -3170,13 +2712,13 @@ def _resolve_fork_prefix(
             checkpoint.cache_key.prefix_bytes
         ):
             return None, "prefix byte mismatch"
-        if _messages_sha256(checkpoint.provider_messages) != checkpoint.cache_key.prefix_sha256:
+        if messages_sha256(checkpoint.provider_messages) != checkpoint.cache_key.prefix_sha256:
             return None, "prefix hash mismatch"
-        if _messages_sha256(checkpoint.continuation_suffix) != checkpoint.cache_key.suffix_sha256:
+        if messages_sha256(checkpoint.continuation_suffix) != checkpoint.cache_key.suffix_sha256:
             return None, "suffix hash mismatch"
-        if _messages_sha256(checkpoint.full_messages) != checkpoint.cache_key.full_sha256:
+        if messages_sha256(checkpoint.full_messages) != checkpoint.cache_key.full_sha256:
             return None, "full checkpoint hash mismatch"
-        if _messages_sha256(forked["messages"]) == checkpoint.cache_key.full_sha256:
+        if messages_sha256(forked["messages"]) == checkpoint.cache_key.full_sha256:
             return None, "fork full hash unexpectedly equals checkpoint hash"
         if forked["messages"][: len(checkpoint.full_messages)] != checkpoint.full_messages:
             return None, "fork base message mismatch"
@@ -3184,104 +2726,6 @@ def _resolve_fork_prefix(
     except Exception as exc:  # noqa: BLE001  PromptStructureError and friends
         return None, f"fork prompt invalid: {exc.__class__.__name__}"
     return forked["messages"], None
-
-
-_PROVIDER_TOOLS_CONFIG = AgentConfig(
-    task_id="provider-tools",
-    generation=1,
-    task="",
-    worktree=None,
-    base_commit=None,
-    fanout_config=None,
-    max_turns=1,
-    max_tokens=1,
-    shell_permission=True,
-    network_permission=False,
-    heartbeat_interval_s=1.0,
-    max_wall_s=1.0,
-    checkpoint_root=None,
-)
-
-
-def _provider_task_tools_hash() -> str:
-    """The canonical tools-JSON hash for provider tasks.
-
-    The supervisor sends uniform permissions for provider tasks
-    (``{"shell": True, "network": False}``), so sibling schemas are identical;
-    compatibility asserts this hash, never assumes it (plan §5.5).
-    """
-    return _sha256_hex(
-        json.dumps(_exposed_tool_schemas(_PROVIDER_TOOLS_CONFIG), sort_keys=True).encode("utf-8")
-    )
-
-
-def _fork_cache_compatible(
-    child_spec: dict[str, Any],
-    epoch: Mapping[str, Any],
-    authorized_providers: frozenset[str],
-) -> tuple[bool, str | None]:
-    """Cache-key compatibility of one child with one epoch (plan §5.5).
-
-    Returns ``(compatible, reason)``. A compatible child is pinned by the
-    supervisor before admission resolution; an incompatible one runs exactly
-    today's summary-passing path with ``parent_envelope`` only.
-    """
-    cache_key = epoch.get("cache_key")
-    if not isinstance(cache_key, dict):
-        return False, "epoch has no cache_key"
-    if set(cache_key) < {
-        "provider",
-        "model",
-        "cache_identity",
-        "protocol",
-        "reasoning_effort",
-        "tools_sha256",
-        "redacted",
-        "provider_boundary",
-    }:
-        return False, "epoch cache_key is incomplete"
-    if cache_key.get("redacted") is True:
-        return False, "checkpoint redacted"
-    provider = cache_key.get("provider")
-    # An empty authorized set is the historical "unrestricted" wire value
-    # (worker routing treats it the same way); restriction applies only to a
-    # non-empty list. Rejecting on empty would downgrade every exact-fork
-    # candidate to semantic/fresh context despite matching boundaries.
-    if isinstance(provider, str) and authorized_providers and provider not in authorized_providers:
-        return False, f"provider {provider!r} not authorized"
-    if not isinstance(provider, str) or not provider:
-        return False, "epoch cache_key has no provider"
-    model = cache_key.get("model")
-    fanout = child_spec.get("fanout_config") or {}
-    if not isinstance(model, str) or model != fanout.get("model"):
-        return False, "child model differs from the epoch model"
-    if cache_key.get("tools_sha256") != _provider_task_tools_hash():
-        return False, "child tool schema differs from the epoch"
-    boundary = cache_key.get("provider_boundary")
-    if not isinstance(boundary, dict):
-        return False, "epoch provider boundary is missing"
-    if boundary.get("provider") != provider or boundary.get("model") != model:
-        return False, "provider boundary differs from the epoch"
-    child_protocol = fanout.get("protocol")
-    if child_protocol is not None and child_protocol != cache_key.get("protocol"):
-        return False, "child provider protocol differs from the epoch"
-    child_reasoning = fanout.get("reasoning_effort")
-    if child_reasoning is not None and child_reasoning != cache_key.get("reasoning_effort"):
-        return False, "child reasoning effort differs from the epoch"
-    return True, None
-
-
-def _task_message(task: str) -> dict[str, str]:
-    """Render the dynamic task text as delimited user-role data (plan §9.1.6).
-
-    The task is data, not a directive. Keeping it out of the system message
-    makes the system directive plus sorted tool schemas byte-identical
-    across tasks, so provider exact-prefix caches key on a stable head.
-    """
-    return {
-        "role": "user",
-        "content": f"<cambium-task>\nTask: {task}\n</cambium-task>",
-    }
 
 
 def _build_agent_prompt(
@@ -3302,7 +2746,7 @@ def _build_agent_prompt(
     system_lines.append(json.dumps(tools, sort_keys=True))
     messages = [
         {"role": "system", "content": "\n".join(system_lines)},
-        _task_message(task),
+        task_message(task),
     ]
     if parent_envelope:
         messages.append(_parent_envelope_message(parent_envelope))
@@ -3322,140 +2766,6 @@ def _tool_observation(name: str, result: ToolResult) -> str:
     if not result.ok and result.error:
         body = f"{result.error}\n{body}" if body else result.error
     return _bounded_text(f"tool {name} ok={result.ok}\n{body}", MAX_OBSERVATION_BYTES)
-
-
-def _map_prose_values(value: Any, transform: Callable[[str], str]) -> Any:
-    """Project data leaves, never JSON field names or container structure."""
-    if isinstance(value, str):
-        return transform(value)
-    if isinstance(value, list):
-        return [_map_prose_values(item, transform) for item in value]
-    if isinstance(value, dict):
-        return {key: _map_prose_values(item, transform) for key, item in value.items()}
-    return value
-
-
-def _map_action_prose(
-    action: Mapping[str, Any], transform: Callable[[str], str],
-) -> dict[str, Any]:
-    """Visit current action body fields, not routing policy or reference fields.
-
-    In particular, delegate.spec is not arbitrary prose: only its task is a
-    body. Its nested requirements, model/provider lists and policy are controls.
-    The same walker is used for masking and fitting, so neither can corrupt IDs.
-    """
-    result = copy.deepcopy(dict(action))
-    if isinstance(result.get("summary"), str):
-        result["summary"] = transform(result["summary"])
-    if isinstance(result.get("calls"), list):
-        result["calls"] = [_map_action_prose(call, transform) for call in result["calls"]]
-    arguments = result.get("arguments")
-    if not isinstance(arguments, dict):
-        return result
-    name = result.get("name")
-    prose_fields = {
-        "write_file": ("content",), "edit_file": ("old_string", "new_string"),
-        "run_shell": ("cmd",), "git_op": ("args",), "repo_query": ("query",),
-    }
-    for field in prose_fields.get(name, ()):
-        if field in arguments:
-            arguments[field] = _map_prose_values(arguments[field], transform)
-    if name == "delegate" and isinstance(arguments.get("spec"), dict):
-        spec = arguments["spec"]
-        if isinstance(spec.get("task"), str):
-            spec["task"] = transform(spec["task"])
-    return result
-
-
-def _map_envelope_prose(content: str, transform: Callable[[str], str]) -> str:
-    """Project the existing parent/child text renderers without touching refs."""
-    structural_prefixes = (
-        "status: ", "parent status: ", "parent: ", "commits: ", "parent commits: ",
-        "files changed: ", "parent files changed: ",
-    )
-    structural_lines = {
-        "Child task result:", "Parent task context:",
-        "<cambium-parent-context>", "</cambium-parent-context>",
-    }
-    rows = []
-    for row in content.splitlines(keepends=True):
-        text = row.removesuffix("\n")
-        if text in structural_lines or row.startswith(structural_prefixes):
-            rows.append(row)
-            continue
-        prefix = next((p for p in ("summary: ", "parent summary: ", "Child task: ")
-                       if row.startswith(p)), "")
-        rows.append(prefix + transform(text[len(prefix):]) + ("\n" if row.endswith("\n") else ""))
-    return "".join(rows)
-
-
-def _fit_checkpoint_message(message: dict[str, Any]) -> dict[str, Any]:
-    """Fit only durable prose, then enforce the reader's exact message contract."""
-    content = message["content"]
-    limit = MAX_OBSERVATION_BYTES
-    action = None
-    if message.get("role") == "assistant":
-        try:
-            decoded = json.loads(content)
-        except (ValueError, RecursionError):
-            decoded = None
-        if isinstance(decoded, dict):
-            action = decoded
-    if len(content.encode("utf-8")) <= limit:
-        return _context_message(message, "projected message")
-    # Existing live observation caps append this marker outside their source
-    # byte budget. Keep that already-valid representation byte-identical.
-    if _OBSERVATION_HEADER_RE.match(content) and content.endswith("\n... [truncated]"):
-        if len(content.encode("utf-8")) <= limit + len(b"\n... [truncated]"):
-            return _context_message(message, "projected message")
-    marker = "…[truncated]"
-
-    def render(text_limit: int) -> str:
-        def bound(text: str) -> str:
-            if len(text.encode("utf-8")) <= text_limit:
-                return text
-            return _cap_utf8(text, text_limit - len(marker.encode("utf-8"))) + marker
-
-        if action is not None:
-            return json.dumps(_map_action_prose(action, bound), ensure_ascii=False,
-                              separators=(",", ":"))
-        if match := _OBSERVATION_HEADER_RE.match(content):
-            return match[0] + bound(content[match.end():])
-        if content.startswith("<cambium-task>\nTask: ") and content.endswith("\n</cambium-task>"):
-            return _task_message(bound(
-                content[len("<cambium-task>\nTask: "):-len("\n</cambium-task>")]
-            ))["content"]
-        if content.startswith(
-            ("Child task result:\n", "Child task: ", "<cambium-parent-context>\n")
-        ):
-            return _map_envelope_prose(content, bound)
-        # Summaries and other structured wrappers have their own bounded
-        # renderers. Never make them fit by slicing their keys or closing tags.
-        if content.startswith("<cambium-"):
-            raise ContextForkError("projected structured message exceeds its rendered byte cap")
-        return bound(content)
-
-    low, high = len(marker.encode("utf-8")), limit
-    fitted = render(low)
-    if len(fitted.encode("utf-8")) > limit:
-        raise ContextForkError("projected message controls exceed the field cap")
-    while low <= high:
-        middle = (low + high) // 2
-        candidate = render(middle)
-        if len(candidate.encode("utf-8")) <= limit:
-            fitted, low = candidate, middle + 1
-        else:
-            high = middle - 1
-    return _context_message({**message, "content": fitted}, "projected message")
-
-
-def _fit_checkpoint_messages(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    return [
-        _fit_checkpoint_message(dict(message))
-        if isinstance(message.get("content"), str)
-        else dict(message)
-        for message in messages
-    ]
 
 
 def _parse_provider_action(result: CallResult) -> tuple[CallResult, dict[str, Any]]:
@@ -3561,7 +2871,7 @@ def _bind_router_checkpoint_lineage(
     provider = cache_key.provider
     if not isinstance(provider, str) or not provider:
         raise ContextForkError("exact checkpoint has no provider identity")
-    if not cache_key.cache_identity and _provider_boundary_supports_cache_identity(
+    if not cache_key.cache_identity and provider_boundary_supports_cache_identity(
         cache_key.provider_boundary
     ):
         raise ContextForkError("exact checkpoint has no provider cache identity")
@@ -3654,7 +2964,7 @@ def _progress_signature(content: str | None, action: Mapping[str, Any] | None = 
         value = content.strip()
     else:
         value = ""
-    return _cap_utf8(value, MAX_ACTION_CONTENT_BYTES)
+    return cap_utf8(value, MAX_ACTION_CONTENT_BYTES)
 
 
 def _progress_tool_calls(
@@ -4610,7 +3920,7 @@ def _situation_frame_provenance(state: BranchState, frame: str) -> dict[str, Any
     return {
         "situation_frame_version": SITUATION_PROJECTION_VERSION,
         "situation_frame_source_watermark": state.source_watermark,
-        "situation_frame_sha256": _sha256_hex("\n".join(payload_lines).encode("utf-8")),
+        "situation_frame_sha256": sha256_hex("\n".join(payload_lines).encode("utf-8")),
         "situation_frame_bytes": len(frame.encode("utf-8")),
         "situation_frame_truncated_sections": truncated_sections,
     }
@@ -4667,9 +3977,9 @@ def _display_cmd(name: str, args: dict[str, Any]) -> str:
     cmd = args.get("cmd")
     if isinstance(cmd, list):
         raw = " ".join(str(token) for token in cmd)
-        return _cap_utf8(raw, MAX_CMD_BYTES)
+        return cap_utf8(raw, MAX_CMD_BYTES)
     if isinstance(cmd, str):
-        return _cap_utf8(cmd, MAX_CMD_BYTES)
+        return cap_utf8(cmd, MAX_CMD_BYTES)
     return ""
 
 
@@ -4928,7 +4238,7 @@ def _canonical_message_list_bytes(messages: Sequence[Mapping[str, Any]]) -> int:
     if not messages:
         return 0
     try:
-        return len(_canonical_json_bytes(list(messages)))
+        return len(canonical_json_bytes(list(messages)))
     except (RecursionError, TypeError, UnicodeEncodeError, ValueError):
         return 0
 
@@ -5084,7 +4394,7 @@ def _failure_usage_event(
     prefix_bytes = prompt_prefix_bytes(prompt)
     if prefix_bytes is not None:
         event["prompt_prefix_bytes"] = prefix_bytes
-    event["failure_reason"] = _cap_utf8(failure_reason, 512)
+    event["failure_reason"] = cap_utf8(failure_reason, 512)
     return event
 
 
@@ -5178,7 +4488,7 @@ def _write_checkpoint_file(
     ):
         raise ValueError("invalid token usage source")
     budget_window = (
-        _budget_window_descriptor(config.budget_window, "config")
+        budget_window_descriptor(config.budget_window, "config")
         if config.budget_window is not None
         else None
     )
@@ -5194,7 +4504,7 @@ def _write_checkpoint_file(
         and suspension_reason not in ("token_budget", "turn_limit")
     ):
         consecutive_compaction_deferrals = 1
-    directory = config.checkpoint_root / _safe_task_id(config.task_id)
+    directory = config.checkpoint_root / safe_task_id(config.task_id)
     path = directory / f"turn-{turn:03d}.json"
     payload: dict[str, Any] = {
         "schema": CHECKPOINT_SCHEMA,
@@ -5202,10 +4512,10 @@ def _write_checkpoint_file(
         "task": config.task,
         "generation": config.generation,
         "turn": turn,
-        "transcript": _fit_checkpoint_messages(_strip_finalization_directive(transcript)),
+        "transcript": fit_checkpoint_messages(_strip_finalization_directive(transcript)),
         "usage": usage,
         "commits_so_far": commits_so_far,
-        "workspace_hash": _workspace_hash(config.worktree),
+        "workspace_hash": workspace_hash(config.worktree),
         "compaction_deferred": compaction_deferred,
         "consecutive_compaction_deferrals": consecutive_compaction_deferrals,
         "code_changed": code_changed,
@@ -5229,7 +4539,7 @@ def _write_checkpoint_file(
     content = json.dumps(payload, sort_keys=True, indent=2)
     if len(content.encode("utf-8")) > MAX_LINE_BYTES * 4:
         raise ContextForkError("checkpoint exceeds the size cap")
-    _atomic_json_write(path, content)
+    atomic_json_write(path, content)
     return path
 
 
@@ -5291,175 +4601,6 @@ async def _persist_checkpoint(
     return path
 
 
-def _sha256_hex(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def _messages_sha256(messages: list[dict[str, Any]]) -> str:
-    return _sha256_hex(_canonical_json_bytes(messages))
-
-
-def _default_provider_boundary(
-    config: AgentConfig,
-    provider: str | None,
-    model: str,
-    protocol: str,
-    reasoning_effort: str | None,
-) -> dict[str, Any]:
-    """Build a conservative boundary for in-process/test routers."""
-    return {
-        "provider": provider or "unknown-provider",
-        "endpoint": "unknown-endpoint",
-        "authmode": "unknown-auth",
-        "api_key_env": "",
-        "provider_env_keys": list(config.provider_env_keys),
-        "authorized_providers": (
-            list(config.authorized_providers) if config.authorized_providers_explicit else None
-        ),
-        "authorized_providers_explicit": config.authorized_providers_explicit,
-        "protocol": protocol or "unknown-protocol",
-        "model": model,
-        "tier": "unknown-tier",
-        "reasoning_effort": reasoning_effort,
-        "provider_config_path": "unknown-provider-config",
-    }
-
-
-def _provider_boundary(
-    config: AgentConfig,
-    provider: Any,
-    *,
-    provider_config_path: Path,
-) -> dict[str, Any]:
-    """Describe the exact provider boundary without carrying credentials."""
-    auth = getattr(provider, "auth", None)
-    protocol = getattr(provider, "protocol", None)
-    tier = getattr(provider, "tier", None)
-    auth_value = getattr(auth, "value", auth)
-    protocol_value = getattr(protocol, "value", protocol)
-    tier_value = getattr(tier, "value", tier)
-    endpoint = getattr(provider, "base_url", None)
-    api_key_env = getattr(provider, "api_key_env", None)
-    model = getattr(provider, "model", None)
-    name = getattr(provider, "name", None)
-    boundary = {
-        "provider": name,
-        "endpoint": endpoint or "codex-profile",
-        "authmode": auth_value,
-        "api_key_env": api_key_env or "",
-        "provider_env_keys": list(config.provider_env_keys),
-        "authorized_providers": (
-            list(config.authorized_providers) if config.authorized_providers_explicit else None
-        ),
-        "authorized_providers_explicit": config.authorized_providers_explicit,
-        "protocol": protocol_value,
-        "model": model,
-        "tier": tier_value,
-        "reasoning_effort": getattr(provider, "reasoning_effort", None),
-        "provider_config_path": str(provider_config_path),
-    }
-    return _validate_provider_boundary(boundary)
-
-
-def _context_message(value: Any, location: str) -> dict[str, Any]:
-    if not isinstance(value, dict) or set(value) not in (
-        {"role", "content"},
-        {"role", "content", "phase"},
-    ):
-        raise ContextForkError(f"checkpoint {location} must have role/content and optional phase")
-    role = value.get("role")
-    content = value.get("content")
-    if role not in {"system", "user", "assistant", "tool"}:
-        raise ContextForkError(f"checkpoint {location}.role is invalid")
-    if not isinstance(content, str):
-        raise ContextForkError(f"checkpoint {location}.content must be a string")
-    # _tool_observation retains MAX_OBSERVATION_BYTES source bytes and appends
-    # this marker. Accept the exact shape our live loop writes, without
-    # widening the cap for other messages or altering model-visible bytes.
-    cap = MAX_OBSERVATION_BYTES
-    if _OBSERVATION_HEADER_RE.match(content) and content.endswith("\n... [truncated]"):
-        cap += len(b"\n... [truncated]")
-    if len(content.encode("utf-8")) > cap:
-        raise ContextForkError(f"checkpoint {location}.content exceeds the field cap")
-    if "phase" in value and (
-        role != "assistant" or value["phase"] not in {"commentary", "final_answer"}
-    ):
-        raise ContextForkError(f"checkpoint {location}.phase is invalid")
-    return dict(value)
-
-
-def _ensure_private_directory(path: Path) -> None:
-    """Create a directory tree without following a symlink component."""
-    if not path.is_absolute():
-        path = path.absolute()
-    current = Path(path.anchor)
-    for component in path.parts[1:]:
-        current /= component
-        try:
-            info = current.lstat()
-        except FileNotFoundError:
-            try:
-                current.mkdir(mode=0o700)
-            except FileExistsError:
-                info = current.lstat()
-            else:
-                continue
-        if stat.S_ISLNK(info.st_mode):
-            raise ContextForkError(f"checkpoint directory is a symlink: {current}")
-        if not stat.S_ISDIR(info.st_mode):
-            raise ContextForkError(f"checkpoint directory is not a directory: {current}")
-
-
-def _fsync_directory(path: Path) -> None:
-    try:
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    except OSError as exc:
-        raise ContextForkError("checkpoint directory fsync failed") from exc
-    try:
-        os.fsync(descriptor)
-    except OSError as exc:
-        raise ContextForkError("checkpoint directory fsync failed") from exc
-    finally:
-        os.close(descriptor)
-
-
-def _create_epoch_checkpoint(path: Path, content: str) -> None:
-    """Publish one private checkpoint with an exclusive create operation."""
-    encoded = content.encode("utf-8")
-    _ensure_private_directory(path.parent)
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        info = None
-    if info is not None:
-        if stat.S_ISLNK(info.st_mode):
-            raise ContextForkError("checkpoint path is a symlink")
-        if not stat.S_ISREG(info.st_mode):
-            raise ContextForkError("checkpoint path is not a regular file")
-        raise ContextForkError("checkpoint path collision")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    try:
-        descriptor = os.open(path, flags, 0o600)
-    except FileExistsError as exc:
-        raise ContextForkError("checkpoint path collision") from exc
-    try:
-        view = memoryview(encoded)
-        while view:
-            written = os.write(descriptor, view)
-            if written <= 0:
-                raise OSError("checkpoint write made no progress")
-            view = view[written:]
-        os.fchmod(descriptor, 0o600)
-        os.fsync(descriptor)
-    except OSError as exc:
-        raise ContextForkError("checkpoint file write failed") from exc
-    finally:
-        os.close(descriptor)
-    _fsync_directory(path.parent)
-
-
 def _write_cast_rollover_manifest(
     config: AgentConfig,
     k0: SummaryEntry,
@@ -5489,8 +4630,8 @@ def _write_cast_rollover_manifest(
         ensure_ascii=False,
         allow_nan=False,
     )
-    content_digest = _sha256_hex(content.encode("utf-8"))[:16]
-    safe_task = _safe_task_id(config.task_id)
+    content_digest = sha256_hex(content.encode("utf-8"))[:16]
+    safe_task = safe_task_id(config.task_id)
     path = (
         config.checkpoint_root
         / safe_task
@@ -5498,7 +4639,7 @@ def _write_cast_rollover_manifest(
         / (f"k0-{k0.through_turn:06d}-{k0.source_sha256[:16]}-{content_digest}.json")
     )
     try:
-        _create_epoch_checkpoint(path, content)
+        create_epoch_checkpoint(path, content)
     except ContextForkError:
         try:
             info = path.lstat()
@@ -5509,225 +4650,6 @@ def _write_cast_rollover_manifest(
             return path
         raise
     return path
-
-
-def _write_epoch_checkpoint(
-    config: AgentConfig,
-    *,
-    turn: int,
-    epoch: int,
-    messages: list[dict[str, Any]] | None = None,
-    provider_messages: list[dict[str, Any]] | None = None,
-    continuation_suffix: list[dict[str, Any]] | None = None,
-    admitted_child_task_ids: Sequence[str] | None = None,
-    provider: str | None,
-    model: str,
-    tools_sha256: str,
-    cache_identity: str = "",
-    provider_compat: Mapping[str, tuple[str, str | None]] | None = None,
-    provider_boundary: Mapping[str, Any] | None = None,
-    code_changed: bool = False,
-    verified_after_change: bool = False,
-    verification_failed: bool = False,
-    no_progress_actions: int = 0,
-    budget_new_tokens: int = 0,
-    previous_prompt_tokens: int = 0,
-    cumulative_usage: Mapping[str, int] | None = None,
-    wall_deadline: float | None = None,
-    created_at: float | None = None,
-    inherited_redacted: bool = False,
-) -> ContextCheckpoint | None:
-    """Write one immutable content-addressed epoch checkpoint (plan §5.2-5.3).
-
-    The checkpoint holds the exact provider-sent messages separately from the
-    response continuation. The content address hashes the canonical
-    pre-redaction serialization, and a retry may only find identical bytes at
-    the same path. Returns ``None`` when no checkpoint root is configured
-    (suspend is then impossible and the loop continues).
-    """
-    if config.checkpoint_root is None:
-        return None
-    if provider_messages is None:
-        provider_messages = messages if messages is not None else []
-    if continuation_suffix is None:
-        continuation_suffix = []
-    provider_messages = [
-        _context_message(message, f"provider_messages[{index}]")
-        for index, message in enumerate(provider_messages)
-    ]
-    continuation_suffix = [
-        _context_message(message, f"continuation_suffix[{index}]")
-        for index, message in enumerate(continuation_suffix)
-    ]
-    if not provider_messages or provider_messages[0]["role"] != "system":
-        raise ContextForkError("checkpoint provider_messages must start with system")
-    if isinstance(turn, bool) or not isinstance(turn, int) or turn <= 0:
-        raise ContextForkError("checkpoint turn must be positive")
-    if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch <= 0:
-        raise ContextForkError("checkpoint epoch must be positive")
-    for name, value in (
-        ("budget_new_tokens", budget_new_tokens),
-        ("previous_prompt_tokens", previous_prompt_tokens),
-        ("no_progress_actions", no_progress_actions),
-    ):
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise ContextForkError(f"checkpoint {name} must be a non-negative integer")
-    if cumulative_usage is None:
-        cumulative_usage = {}
-    if not isinstance(cumulative_usage, Mapping) or any(
-        not isinstance(key, str)
-        or not isinstance(value, int)
-        or isinstance(value, bool)
-        or value < 0
-        for key, value in cumulative_usage.items()
-    ):
-        raise ContextForkError("checkpoint cumulative_usage has invalid counts")
-    if wall_deadline is None:
-        wall_deadline = time.time() + config.max_wall_s
-    if (
-        isinstance(wall_deadline, bool)
-        or not isinstance(wall_deadline, int | float)
-        or not math.isfinite(float(wall_deadline))
-        or wall_deadline <= 0
-    ):
-        raise ContextForkError("checkpoint wall_deadline must be finite and positive")
-    if provider_compat is None:
-        provider_compat = {}
-    if not isinstance(cache_identity, str):
-        raise ContextForkError("checkpoint cache_identity must be a string")
-    protocol, reasoning_effort = provider_compat.get(provider or "", ("unknown", None))
-    boundary = dict(
-        provider_boundary
-        or _default_provider_boundary(config, provider, model, protocol, reasoning_effort)
-    )
-    boundary = _validate_provider_boundary(boundary)
-    if not cache_identity and _provider_boundary_supports_cache_identity(boundary):
-        raise ContextForkError("checkpoint cache_identity is required for this provider")
-    full_messages = [*provider_messages, *continuation_suffix]
-    if admitted_child_task_ids is None:
-        admitted_child_task_ids = _resume_child_task_ids(full_messages)
-    if isinstance(admitted_child_task_ids, str) or any(
-        not isinstance(child_task_id, str) or not child_task_id
-        for child_task_id in admitted_child_task_ids
-    ):
-        raise ContextForkError("checkpoint admitted_child_task_ids invalid")
-    admitted_child_task_ids = list(admitted_child_task_ids)
-    if len(admitted_child_task_ids) > MAX_ENVELOPE_ITEMS:
-        raise ContextForkError("checkpoint admitted_child_task_ids exceeds the item cap")
-    prefix_sha256 = _messages_sha256(provider_messages)
-    suffix_sha256 = _messages_sha256(continuation_suffix)
-    full_sha256 = _messages_sha256(full_messages)
-    cache_key = CacheKeyDescriptor(
-        provider=provider,
-        model=model,
-        cache_identity=cache_identity,
-        protocol=protocol,
-        reasoning_effort=reasoning_effort,
-        system_sha256=_sha256_hex(str(provider_messages[0].get("content", "")).encode("utf-8")),
-        tools_sha256=tools_sha256,
-        prefix_sha256=prefix_sha256,
-        suffix_sha256=suffix_sha256,
-        full_sha256=full_sha256,
-        prefix_bytes=prompt_prefix_bytes({"messages": provider_messages}) or 0,
-        message_count=len(provider_messages),
-        redacted=inherited_redacted,
-        provider_boundary=boundary,
-    )
-    checkpoint = ContextCheckpoint(
-        schema=CHECKPOINT_EPOCH_SCHEMA,
-        task_id=config.task_id,
-        generation=config.generation,
-        epoch=epoch,
-        turn=turn,
-        created_at=created_at if created_at is not None else time.time(),
-        cache_key=cache_key,
-        provider_messages=copy.deepcopy(provider_messages),
-        continuation_suffix=copy.deepcopy(continuation_suffix),
-        admitted_child_task_ids=admitted_child_task_ids,
-        checkpoint_ref="",
-        code_changed=code_changed,
-        verified_after_change=verified_after_change,
-        verification_failed=verification_failed,
-        no_progress_actions=no_progress_actions,
-        budget_new_tokens=budget_new_tokens,
-        previous_prompt_tokens=previous_prompt_tokens,
-        cumulative_usage=dict(cumulative_usage),
-        wall_deadline=float(wall_deadline),
-    )
-    raw = asdict(checkpoint)
-    address_pre = _checkpoint_address(raw)
-    safe_task = _safe_task_id(config.task_id)
-    prefix = f"epoch-{epoch:03d}-{address_pre}"
-    placeholder_ref = f"{safe_task}/{prefix}-{'0' * 16}.json"
-    payload = asdict(replace(checkpoint, checkpoint_ref=placeholder_ref))
-    payload["provider_messages"] = _fit_checkpoint_messages(checkpoint.provider_messages)
-    payload["continuation_suffix"] = _fit_checkpoint_messages(checkpoint.continuation_suffix)
-    # A message that had to be fitted no longer equals the bytes sent to the
-    # provider, so the persisted checkpoint cannot claim exact prefix identity.
-    redacted = payload != asdict(replace(checkpoint, checkpoint_ref=placeholder_ref))
-    if redacted:
-        redacted_provider_messages = payload["provider_messages"]
-        redacted_continuation_suffix = payload["continuation_suffix"]
-        redacted_cache_key = payload["cache_key"]
-        redacted_cache_key.update(
-            {
-                "system_sha256": _sha256_hex(
-                    str(redacted_provider_messages[0]["content"]).encode("utf-8")
-                ),
-                "prefix_sha256": _messages_sha256(redacted_provider_messages),
-                "suffix_sha256": _messages_sha256(redacted_continuation_suffix),
-                "full_sha256": _messages_sha256(
-                    [
-                        *redacted_provider_messages,
-                        *redacted_continuation_suffix,
-                    ]
-                ),
-                "prefix_bytes": prompt_prefix_bytes({"messages": redacted_provider_messages}) or 0,
-                "message_count": len(redacted_provider_messages),
-                "redacted": True,
-            }
-        )
-        redacted_cache_key["provider_boundary"] = _validate_provider_boundary(
-            redacted_cache_key["provider_boundary"]
-        )
-        persisted_cache_key = CacheKeyDescriptor(
-            provider=redacted_cache_key["provider"],
-            model=redacted_cache_key["model"],
-            cache_identity=redacted_cache_key["cache_identity"],
-            protocol=redacted_cache_key["protocol"],
-            reasoning_effort=redacted_cache_key["reasoning_effort"],
-            system_sha256=redacted_cache_key["system_sha256"],
-            tools_sha256=redacted_cache_key["tools_sha256"],
-            prefix_sha256=redacted_cache_key["prefix_sha256"],
-            suffix_sha256=redacted_cache_key["suffix_sha256"],
-            full_sha256=redacted_cache_key["full_sha256"],
-            prefix_bytes=redacted_cache_key["prefix_bytes"],
-            message_count=redacted_cache_key["message_count"],
-            redacted=redacted_cache_key["redacted"],
-            provider_boundary=redacted_cache_key["provider_boundary"],
-        )
-    else:
-        persisted_cache_key = checkpoint.cache_key
-    address_persisted = _checkpoint_address(payload)
-    checkpoint_ref = f"{safe_task}/{prefix}-{address_persisted}.json"
-    payload["checkpoint_ref"] = checkpoint_ref
-    directory = config.checkpoint_root / safe_task
-    path = directory / f"{prefix}-{address_persisted}.json"
-    content = json.dumps(_split_checkpoint_payload(payload), sort_keys=True, indent=2)
-    try:
-        _create_epoch_checkpoint(path, content)
-    except ContextForkError:
-        # Accept an already-persisted byte-identical checkpoint; any read
-        # failure or content mismatch keeps failing the checkpoint write.
-        info = path.lstat()
-        existing = path.read_text(encoding="utf-8")
-        if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode) or existing != content:
-            raise
-    return replace(
-        checkpoint,
-        checkpoint_ref=checkpoint_ref,
-        cache_key=persisted_cache_key,
-    )
 
 
 async def _emit_context_checkpoint(
@@ -5801,7 +4723,7 @@ async def _emit_compaction_failed(
     epoch: int,
     reason: str,
 ) -> None:
-    safe_reason = _cap_utf8(reason, MAX_ENVELOPE_FIELD_CHARS)
+    safe_reason = cap_utf8(reason, MAX_ENVELOPE_FIELD_CHARS)
     await send(
         writer,
         {
@@ -5823,7 +4745,7 @@ async def _emit_compaction_deferred(
     epoch: int,
     reason: str,
 ) -> None:
-    safe_reason = _cap_utf8(reason, MAX_ENVELOPE_FIELD_CHARS)
+    safe_reason = cap_utf8(reason, MAX_ENVELOPE_FIELD_CHARS)
     await send(
         writer,
         {
@@ -5853,472 +4775,6 @@ async def _emit_provider_boundary_degraded(
             "error_type": exc.__class__.__name__,
         },
     )
-
-
-def _validate_epoch_checkpoint_data(
-    data: dict[str, Any],
-    checkpoint_ref: str,
-    *,
-    expected_task_id: str | None = None,
-    expected_generation: int | None = None,
-) -> ContextCheckpoint:
-    """Validate one flat or nested epoch checkpoint for every runtime boundary."""
-    if not isinstance(data, dict):
-        raise ContextForkError("checkpoint is not an object")
-    task_component, ref_epoch, _address_pre, address_persisted = _validate_checkpoint_ref_shape(
-        checkpoint_ref
-    )
-    if expected_task_id is not None and task_component != _safe_task_id(expected_task_id):
-        raise ContextForkError("invalid checkpoint_ref path")
-    data = _join_checkpoint_payload(data)
-    if _checkpoint_address(data) != address_persisted:
-        raise ContextForkError("checkpoint persisted-address mismatch")
-    if data.get("epoch") != ref_epoch:
-        raise ContextForkError("checkpoint epoch does not match its filename")
-    expected_keys = frozenset(
-        {
-            "schema",
-            "task_id",
-            "generation",
-            "epoch",
-            "turn",
-            "created_at",
-            "cache_key",
-            "provider_messages",
-            "continuation_suffix",
-            "admitted_child_task_ids",
-            "checkpoint_ref",
-            "code_changed",
-            "verified_after_change",
-            "verification_failed",
-            "no_progress_actions",
-            "budget_new_tokens",
-            "previous_prompt_tokens",
-            "cumulative_usage",
-            "wall_deadline",
-        }
-    )
-    if set(data) != expected_keys:
-        raise ContextForkError("checkpoint has an invalid key set")
-    schema = data.get("schema")
-    if schema not in (CHECKPOINT_EPOCH_SCHEMA, _LEGACY_CHECKPOINT_EPOCH_SCHEMA):
-        raise ContextForkError("checkpoint schema mismatch")
-    if not isinstance(data.get("task_id"), str) or not data["task_id"]:
-        raise ContextForkError("checkpoint task_id invalid")
-    if expected_task_id is not None and data.get("task_id") != expected_task_id:
-        raise ContextForkError("checkpoint task_id mismatch")
-    if data.get("checkpoint_ref") != checkpoint_ref:
-        raise ContextForkError("checkpoint_ref mismatch")
-    generation = data.get("generation")
-    if isinstance(generation, bool) or not isinstance(generation, int) or generation <= 0:
-        raise ContextForkError("checkpoint generation invalid")
-    if expected_generation is not None and generation != expected_generation:
-        raise ContextForkError("checkpoint generation mismatch")
-    epoch = data.get("epoch")
-    if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch <= 0:
-        raise ContextForkError("checkpoint epoch invalid")
-    turn = data.get("turn")
-    if isinstance(turn, bool) or not isinstance(turn, int) or turn <= 0:
-        raise ContextForkError("checkpoint turn invalid")
-    provider_messages_raw = data.get("provider_messages")
-    suffix_raw = data.get("continuation_suffix")
-    admitted_child_task_ids_raw = data.get("admitted_child_task_ids")
-    if not isinstance(provider_messages_raw, list) or not provider_messages_raw:
-        raise ContextForkError("checkpoint provider_messages invalid")
-    if not isinstance(suffix_raw, list):
-        raise ContextForkError("checkpoint continuation_suffix invalid")
-    if (
-        not isinstance(admitted_child_task_ids_raw, list)
-        or len(admitted_child_task_ids_raw) > MAX_ENVELOPE_ITEMS
-        or any(
-            not isinstance(child_task_id, str) or not child_task_id
-            for child_task_id in admitted_child_task_ids_raw
-        )
-    ):
-        raise ContextForkError("checkpoint admitted_child_task_ids invalid")
-    provider_messages = [
-        _context_message(message, f"provider_messages[{index}]")
-        for index, message in enumerate(provider_messages_raw)
-    ]
-    continuation_suffix = [
-        _context_message(message, f"continuation_suffix[{index}]")
-        for index, message in enumerate(suffix_raw)
-    ]
-    if provider_messages[0]["role"] != "system":
-        raise ContextForkError("checkpoint provider_messages must start with system")
-    messages = [*provider_messages, *continuation_suffix]
-    cache_key = data.get("cache_key")
-    if not isinstance(cache_key, dict):
-        raise ContextForkError("checkpoint cache_key missing")
-    legacy_cache_keys = frozenset(
-        {
-            "provider",
-            "model",
-            "protocol",
-            "reasoning_effort",
-            "system_sha256",
-            "tools_sha256",
-            "prefix_sha256",
-            "suffix_sha256",
-            "full_sha256",
-            "prefix_bytes",
-            "message_count",
-            "redacted",
-            "provider_boundary",
-        }
-    )
-    cache_keys = legacy_cache_keys | {"cache_identity"}
-    expected_cache_keys = cache_keys if schema == CHECKPOINT_EPOCH_SCHEMA else legacy_cache_keys
-    if set(cache_key) != expected_cache_keys:
-        raise ContextForkError("checkpoint cache_key has an invalid key set")
-    expected = {
-        "system_sha256": _sha256_hex(str(provider_messages[0]["content"]).encode("utf-8")),
-        "prefix_sha256": _messages_sha256(provider_messages),
-        "suffix_sha256": _messages_sha256(continuation_suffix),
-        "full_sha256": _messages_sha256(messages),
-        "message_count": len(provider_messages),
-        "prefix_bytes": prompt_prefix_bytes({"messages": provider_messages}),
-    }
-    for key, value in expected.items():
-        if cache_key.get(key) != value:
-            raise ContextForkError(f"checkpoint {key} mismatch")
-    try:
-        provider = cache_key.get("provider")
-        cache_identity = cache_key["cache_identity"] if schema == CHECKPOINT_EPOCH_SCHEMA else ""
-        if provider is not None and (not isinstance(provider, str) or not provider):
-            raise ContextForkError("checkpoint cache_key provider invalid")
-        if not isinstance(cache_identity, str):
-            raise ContextForkError("checkpoint cache_key cache_identity invalid")
-        for key in ("model", "protocol"):
-            if not isinstance(cache_key.get(key), str) or not cache_key[key]:
-                raise ContextForkError(f"checkpoint cache_key {key} invalid")
-        reasoning = cache_key.get("reasoning_effort")
-        if reasoning is not None and (not isinstance(reasoning, str) or not reasoning):
-            raise ContextForkError("checkpoint cache_key reasoning_effort invalid")
-        for key in (
-            "system_sha256",
-            "tools_sha256",
-            "prefix_sha256",
-            "suffix_sha256",
-            "full_sha256",
-        ):
-            digest = cache_key.get(key)
-            if not isinstance(digest, str) or _SHA256_HEX_RE.fullmatch(digest) is None:
-                raise ContextForkError(f"checkpoint cache_key {key} invalid")
-        for key in ("prefix_bytes", "message_count"):
-            item = cache_key.get(key)
-            if isinstance(item, bool) or not isinstance(item, int) or item < 0:
-                raise ContextForkError(f"checkpoint cache_key {key} invalid")
-        if type(cache_key.get("redacted")) is not bool:
-            raise ContextForkError("checkpoint cache_key redacted invalid")
-        boundary = _validate_provider_boundary(cache_key.get("provider_boundary"))
-        if (
-            schema == CHECKPOINT_EPOCH_SCHEMA
-            and not cache_identity
-            and _provider_boundary_supports_cache_identity(boundary)
-        ):
-            raise ContextForkError("checkpoint cache_identity is required for this provider")
-        cache_key_descriptor = CacheKeyDescriptor(
-            provider=provider,
-            model=cache_key["model"],
-            cache_identity=cache_identity,
-            protocol=cache_key["protocol"],
-            reasoning_effort=reasoning,
-            system_sha256=cache_key["system_sha256"],
-            tools_sha256=cache_key["tools_sha256"],
-            prefix_sha256=cache_key["prefix_sha256"],
-            suffix_sha256=cache_key["suffix_sha256"],
-            full_sha256=cache_key["full_sha256"],
-            prefix_bytes=cache_key["prefix_bytes"],
-            message_count=cache_key["message_count"],
-            redacted=cache_key["redacted"],
-            provider_boundary=boundary,
-        )
-    except (KeyError, TypeError) as exc:
-        raise ContextForkError(f"checkpoint cache_key invalid: {exc}") from exc
-    for key in ("code_changed", "verified_after_change", "verification_failed"):
-        if type(data.get(key)) is not bool:
-            raise ContextForkError(f"checkpoint {key} invalid")
-    for key in ("budget_new_tokens", "previous_prompt_tokens", "no_progress_actions"):
-        value = data.get(key)
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise ContextForkError(f"checkpoint {key} invalid")
-    usage = data.get("cumulative_usage")
-    if not isinstance(usage, dict) or any(
-        not isinstance(key, str)
-        or isinstance(value, bool)
-        or not isinstance(value, int)
-        or value < 0
-        for key, value in usage.items()
-    ):
-        raise ContextForkError("checkpoint cumulative_usage invalid")
-    created_at = data.get("created_at")
-    wall_deadline = data.get("wall_deadline")
-    if (
-        isinstance(created_at, bool)
-        or not isinstance(created_at, int | float)
-        or not math.isfinite(float(created_at))
-        or isinstance(wall_deadline, bool)
-        or not isinstance(wall_deadline, int | float)
-        or not math.isfinite(float(wall_deadline))
-        or wall_deadline <= 0
-    ):
-        raise ContextForkError("checkpoint time state invalid")
-    return ContextCheckpoint(
-        schema=CHECKPOINT_EPOCH_SCHEMA,
-        task_id=data["task_id"],
-        generation=generation,
-        epoch=epoch,
-        turn=turn,
-        created_at=float(created_at),
-        cache_key=cache_key_descriptor,
-        provider_messages=provider_messages,
-        continuation_suffix=continuation_suffix,
-        admitted_child_task_ids=list(admitted_child_task_ids_raw),
-        checkpoint_ref=checkpoint_ref,
-        code_changed=data["code_changed"],
-        verified_after_change=data["verified_after_change"],
-        verification_failed=data["verification_failed"],
-        no_progress_actions=data["no_progress_actions"],
-        budget_new_tokens=data["budget_new_tokens"],
-        previous_prompt_tokens=data["previous_prompt_tokens"],
-        cumulative_usage=dict(usage),
-        wall_deadline=float(wall_deadline),
-    )
-
-
-def _load_epoch_checkpoint(
-    config: AgentConfig, checkpoint_ref: str, *, expect_task_id: bool
-) -> ContextCheckpoint:
-    """Load an epoch checkpoint and map validation failures to ``ContextForkError``."""
-    root = config.checkpoint_root
-    if root is None:
-        raise ContextForkError("no checkpoint root configured")
-    root = root.resolve()
-    if not isinstance(checkpoint_ref, str) or not checkpoint_ref:
-        raise ContextForkError("invalid checkpoint_ref")
-    task_component, _ref_epoch, _address_pre, _address_persisted = _validate_checkpoint_ref_shape(
-        checkpoint_ref
-    )
-    if expect_task_id and task_component != _safe_task_id(config.task_id):
-        raise ContextForkError("invalid checkpoint_ref path")
-    relative = Path(checkpoint_ref)
-    current = root
-    for part in relative.parts:
-        current = current / part
-        if current.is_symlink():
-            raise ContextForkError("checkpoint path is a symlink")
-    path = root / relative
-    if not path.is_relative_to(root):
-        raise ContextForkError("checkpoint_ref escapes the checkpoint root")
-    try:
-        if path.stat().st_size > MAX_LINE_BYTES * 4:
-            raise ContextForkError("checkpoint exceeds the size cap")
-    except FileNotFoundError as exc:
-        raise ContextForkError("checkpoint unreadable: FileNotFoundError") from exc
-    try:
-        data = json.loads(
-            path.read_text(encoding="utf-8"),
-            object_pairs_hook=reject_duplicate_keys(
-                lambda _key: ValueError("checkpoint contains duplicate JSON fields")
-            ),
-            parse_constant=reject_json_constant(
-                lambda value: ValueError(
-                    f"checkpoint contains non-standard JSON constant {value!r}"
-                )
-            ),
-        )
-    except (OSError, ValueError) as exc:
-        raise ContextForkError(f"checkpoint unreadable: {exc.__class__.__name__}") from exc
-    return _validate_epoch_checkpoint_data(
-        data,
-        checkpoint_ref,
-        expected_task_id=config.task_id if expect_task_id else None,
-        expected_generation=config.generation if expect_task_id else None,
-    )
-
-
-def _load_turn_checkpoint(config: AgentConfig, checkpoint_ref: str) -> dict[str, Any]:
-    """Load one ordinary turn checkpoint for a checkpoint-bound restart."""
-    root = config.checkpoint_root
-    if root is None:
-        raise ContextForkError("no checkpoint root configured")
-    task_component, ref_turn = _validate_turn_checkpoint_ref_shape(checkpoint_ref)
-    if task_component != _safe_task_id(config.task_id):
-        raise ContextForkError("invalid checkpoint_ref path")
-    relative = Path(checkpoint_ref)
-    root = root.resolve()
-    current = root
-    for part in relative.parts:
-        current = current / part
-        if current.is_symlink():
-            raise ContextForkError("checkpoint path is a symlink")
-    path = root / relative
-    if not path.is_relative_to(root):
-        raise ContextForkError("checkpoint_ref escapes the checkpoint root")
-    try:
-        if path.stat().st_size > MAX_LINE_BYTES * 4:
-            raise ContextForkError("checkpoint exceeds the size cap")
-        data = json.loads(
-            path.read_text(encoding="utf-8"),
-            object_pairs_hook=reject_duplicate_keys(
-                lambda _key: ValueError("checkpoint contains duplicate JSON fields")
-            ),
-            parse_constant=reject_json_constant(
-                lambda value: ValueError(
-                    f"checkpoint contains non-standard JSON constant {value!r}"
-                )
-            ),
-        )
-    except ContextForkError:
-        raise
-    except (OSError, ValueError) as exc:
-        raise ContextForkError(f"checkpoint unreadable: {exc.__class__.__name__}") from exc
-    if not isinstance(data, dict):
-        raise ContextForkError("checkpoint is not an object")
-    expected_keys = frozenset(
-        {
-            "schema",
-            "task_id",
-            "task",
-            "generation",
-            "turn",
-            "transcript",
-            "usage",
-            "commits_so_far",
-            "workspace_hash",
-            "no_progress_actions",
-        }
-    )
-    checkpoint_keys = set(data)
-    optional_keys = checkpoint_keys - expected_keys
-    if not expected_keys <= checkpoint_keys or not optional_keys <= {
-        "compaction_deferred",
-        "consecutive_compaction_deferrals",
-        "code_changed",
-        "suspension_reason",
-        "budget_window",
-    }:
-        raise ContextForkError("checkpoint has an invalid key set")
-    if data.get("schema") != CHECKPOINT_SCHEMA:
-        raise ContextForkError("checkpoint schema mismatch")
-    if data.get("task_id") != config.task_id:
-        raise ContextForkError("checkpoint task_id mismatch")
-    if not isinstance(data.get("task"), str):
-        raise ContextForkError("checkpoint task invalid")
-    generation = data.get("generation")
-    if isinstance(generation, bool) or not isinstance(generation, int) or generation <= 0:
-        raise ContextForkError("checkpoint generation invalid")
-    if data.get("turn") != ref_turn:
-        raise ContextForkError("checkpoint turn does not match its filename")
-    compaction_deferred = data.get("compaction_deferred", False)
-    if type(compaction_deferred) is not bool:
-        raise ContextForkError("checkpoint compaction_deferred invalid")
-    suspension_reason = data.get("suspension_reason")
-    if "suspension_reason" in data and (
-        not isinstance(suspension_reason, str)
-        or suspension_reason not in ("compaction", "token_budget", "turn_limit", "wall_clock")
-        or (suspension_reason == "compaction" and not compaction_deferred)
-    ):
-        raise ContextForkError("checkpoint suspension_reason invalid")
-    raw_transcript = data.get("transcript")
-    # One last completed tool batch may cross the action-prompt message cap.
-    # A paused checkpoint retains it intact so the next call can summarize it.
-    transcript_cap = MAX_CONTEXT_MESSAGES
-    if suspension_reason is not None:
-        transcript_cap += MAX_TOOL_CALLS_PER_BATCH + 3
-    if not isinstance(raw_transcript, list) or len(raw_transcript) > transcript_cap:
-        raise ContextForkError("checkpoint transcript invalid")
-    transcript = [
-        _context_message(message, f"transcript[{index}]")
-        for index, message in enumerate(raw_transcript)
-    ]
-    usage = data.get("usage")
-    if not isinstance(usage, dict) or any(
-        not isinstance(key, str)
-        or isinstance(value, bool)
-        or not isinstance(value, int)
-        or value < 0
-        for key, value in usage.items()
-    ):
-        raise ContextForkError("checkpoint usage invalid")
-    commits = data.get("commits_so_far")
-    if not isinstance(commits, list) or not all(isinstance(commit, str) for commit in commits):
-        raise ContextForkError("checkpoint commits_so_far invalid")
-    workspace_hash = data.get("workspace_hash")
-    if not isinstance(workspace_hash, str) or _SHA256_HEX_RE.fullmatch(workspace_hash) is None:
-        raise ContextForkError("checkpoint workspace_hash invalid")
-    no_progress_actions = data.get("no_progress_actions")
-    if (
-        isinstance(no_progress_actions, bool)
-        or not isinstance(no_progress_actions, int)
-        or no_progress_actions < 0
-    ):
-        raise ContextForkError("checkpoint no_progress_actions invalid")
-    consecutive_compaction_deferrals = data.get(
-        "consecutive_compaction_deferrals",
-        int(compaction_deferred),
-    )
-    if (
-        isinstance(consecutive_compaction_deferrals, bool)
-        or not isinstance(consecutive_compaction_deferrals, int)
-        or not 0 <= consecutive_compaction_deferrals <= MAX_CONSECUTIVE_COMPACTION_DEFERRALS
-    ):
-        raise ContextForkError("checkpoint consecutive compaction deferral count invalid")
-    code_changed = data.get("code_changed", False)
-    if type(code_changed) is not bool:
-        raise ContextForkError("checkpoint code_changed invalid")
-    has_budget_window = "budget_window" in data
-    budget_window = data.get("budget_window")
-    if has_budget_window:
-        if not isinstance(budget_window, dict) or set(budget_window) != {
-            "id",
-            "turn_limit",
-            "new_tokens",
-            "previous_prompt_tokens",
-            "usage_source",
-        }:
-            raise ContextForkError("checkpoint budget_window invalid")
-        try:
-            descriptor = _budget_window_descriptor(
-                {key: budget_window[key] for key in ("id", "turn_limit")},
-                "checkpoint",
-            )
-        except ValueError as exc:
-            raise ContextForkError(str(exc)) from exc
-        for key in ("new_tokens", "previous_prompt_tokens"):
-            value = budget_window[key]
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ContextForkError("checkpoint budget_window token count invalid")
-        usage_source = budget_window["usage_source"]
-        if usage_source is not None and (
-            not isinstance(usage_source, list)
-            or len(usage_source) != 2
-            or any(not isinstance(value, str) or not value for value in usage_source)
-        ):
-            raise ContextForkError("checkpoint budget_window usage_source invalid")
-        budget_window = {
-            **descriptor,
-            "new_tokens": budget_window["new_tokens"],
-            "previous_prompt_tokens": budget_window["previous_prompt_tokens"],
-            "usage_source": usage_source,
-        }
-    state = {
-        "turn": ref_turn,
-        "transcript": transcript,
-        "usage": dict(usage),
-        "commits_so_far": list(commits),
-        "workspace_hash": workspace_hash,
-        "no_progress_actions": no_progress_actions,
-        "compaction_deferred": compaction_deferred,
-        "consecutive_compaction_deferrals": consecutive_compaction_deferrals,
-        "code_changed": code_changed,
-    }
-    if suspension_reason is not None:
-        state["suspension_reason"] = suspension_reason
-    if has_budget_window:
-        state["budget_window"] = budget_window
-    return state
 
 
 def _loop_failure_outcome(loop_outcome: dict[str, Any]) -> dict[str, Any]:
@@ -6456,7 +4912,7 @@ def _terminal_action_record(action: Mapping[str, Any]) -> dict[str, Any]:
         "type": "finish",
         "objective_met": action.get("objective_met") is True,
         "summary_present": bool(summary),
-        "summary": _cap_utf8(summary, MAX_SUMMARY_CHARS),
+        "summary": cap_utf8(summary, MAX_SUMMARY_CHARS),
     }
 
 
@@ -7013,7 +5469,7 @@ async def _bound_context_continuation(
                     inner_message = str(inner).strip() or "<no message>"
                     detail = (
                         f"{detail}: {inner.__class__.__name__}: "
-                        f"{_cap_utf8(inner_message, MAX_ENVELOPE_FIELD_CHARS)}"
+                        f"{cap_utf8(inner_message, MAX_ENVELOPE_FIELD_CHARS)}"
                     )
                 deferred_reason = f"summary provider call failed: {detail}"
                 # Only ordinary folds may retain the unchanged raw range
@@ -7329,7 +5785,7 @@ async def _bound_context_continuation(
             provider_boundaries.get(coding_provider) if coding_provider is not None else None
         )
         checkpoint = await asyncio.to_thread(
-            _write_epoch_checkpoint,
+            write_epoch_checkpoint,
             config,
             turn=turn,
             epoch=prior_epoch + 1,
@@ -7338,7 +5794,7 @@ async def _bound_context_continuation(
             admitted_child_task_ids=_resume_child_task_ids(raw_tail),
             provider=coding_provider,
             model=checkpoint_model,
-            tools_sha256=_sha256_hex(json.dumps(tools, sort_keys=True).encode("utf-8")),
+            tools_sha256=sha256_hex(json.dumps(tools, sort_keys=True).encode("utf-8")),
             cache_identity=coding_cache_identity,
             provider_compat=provider_compat,
             provider_boundary=checkpoint_boundary,
@@ -7354,10 +5810,10 @@ async def _bound_context_continuation(
         )
         if checkpoint is None:
             raise ContextForkError("summary flush has no checkpoint root")
-        checkpoint = _load_epoch_checkpoint(config, checkpoint.checkpoint_ref, expect_task_id=True)
+        checkpoint = load_epoch_checkpoint(config, checkpoint.checkpoint_ref, expect_task_id=True)
     except Exception as exc:
         failure_reason = str(exc).strip() or exc.__class__.__name__
-        failure_reason = _cap_utf8(failure_reason, MAX_ENVELOPE_FIELD_CHARS)
+        failure_reason = cap_utf8(failure_reason, MAX_ENVELOPE_FIELD_CHARS)
         if writer is not None:
             await _emit_compaction_failed(
                 writer,
@@ -7639,10 +6095,10 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
         )
     if resume is not None and resume_kind == "turn":
         try:
-            turn_checkpoint = _load_turn_checkpoint(config, resume["checkpoint_ref"])
+            turn_checkpoint = load_turn_checkpoint(config, resume["checkpoint_ref"])
             if resume["epoch"] != turn_checkpoint["turn"]:
                 raise ContextForkError("resume turn does not match checkpoint")
-            current_hash = _workspace_hash(worktree)
+            current_hash = workspace_hash(worktree)
             if current_hash != turn_checkpoint["workspace_hash"]:
                 raise ContextForkError("workspace hash does not match checkpoint")
             transcript = copy.deepcopy(turn_checkpoint["transcript"])
@@ -7728,7 +6184,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
             )
     elif resume is not None:
         try:
-            resume_checkpoint = _load_epoch_checkpoint(
+            resume_checkpoint = load_epoch_checkpoint(
                 config, resume["checkpoint_ref"], expect_task_id=True
             )
             if resume["epoch"] != resume_checkpoint.epoch:
@@ -7915,7 +6371,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
             )
         if fork_messages is not None:
             try:
-                fork_checkpoint = _load_epoch_checkpoint(
+                fork_checkpoint = load_epoch_checkpoint(
                     config, config.context_fork["checkpoint_ref"], expect_task_id=False
                 )
             except ContextForkError as exc:  # pragma: no cover - already validated
@@ -7963,7 +6419,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
         and required_context_mode != "fresh"
     ):
         try:
-            semantic_checkpoint = _load_epoch_checkpoint(
+            semantic_checkpoint = load_epoch_checkpoint(
                 config, config.summary_trunk_ref, expect_task_id=False
             )
             # Semantic summaries are provider-neutral context.  The loader
@@ -8668,7 +7124,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             "task_id": config.task_id,
                             "generation": config.generation,
                             "turn": turn,
-                            "error": _cap_utf8(str(exc), MAX_ENVELOPE_FIELD_CHARS),
+                            "error": cap_utf8(str(exc), MAX_ENVELOPE_FIELD_CHARS),
                             "consecutive_invalid_actions": consecutive_invalid_actions,
                         },
                     )
@@ -8778,7 +7234,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         "provider": terminal_provider,
                         "model": result.model,
                         "cache_identity": _router_cache_identity(router),
-                        "tools_sha256": _sha256_hex(
+                        "tools_sha256": sha256_hex(
                             json.dumps(tools, sort_keys=True).encode("utf-8")
                         ),
                         "provider_compat": terminal_compat,
@@ -8797,7 +7253,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                         outcome["_terminal_epoch"] = terminal_epoch
                     else:
                         terminal_checkpoint = await asyncio.to_thread(
-                            _write_epoch_checkpoint, config, **terminal_epoch
+                            write_epoch_checkpoint, config, **terminal_epoch
                         )
                         if terminal_checkpoint is not None and writer is not None:
                             await _emit_context_checkpoint(
@@ -9464,7 +7920,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                                 ),
                             ]
                         batch_checkpoint = await asyncio.to_thread(
-                            _write_epoch_checkpoint,
+                            write_epoch_checkpoint,
                             config,
                             turn=turn,
                             epoch=epoch_count,
@@ -9480,7 +7936,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                             ),
                             provider=result.provider,
                             model=result.model,
-                            tools_sha256=_sha256_hex(
+                            tools_sha256=sha256_hex(
                                 json.dumps(tools, sort_keys=True).encode("utf-8")
                             ),
                             cache_identity=_router_cache_identity(router),
@@ -9542,7 +7998,7 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
                     "status": TaskStatus.SUSPENDED.value,
                     "failure_reason": None,
                     "suspension_reason": "turn_limit",
-                    "checkpoint_ref": f"{_safe_task_id(config.task_id)}/turn-{turn:03d}.json",
+                    "checkpoint_ref": f"{safe_task_id(config.task_id)}/turn-{turn:03d}.json",
                     "epoch": turn,
                     "turn": turn,
                     "usage": cumulative_usage,
@@ -9651,7 +8107,7 @@ async def _do_provider_work(
             try:
                 name = provider.name
                 compatibility = (provider.protocol.value, provider.reasoning_effort)
-                boundary = _provider_boundary(config, provider, provider_config_path=provider_path)
+                boundary = provider_boundary(config, provider, provider_config_path=provider_path)
             except Exception as exc:
                 consecutive_degradations += 1
                 if writer is not None:
@@ -9811,7 +8267,7 @@ def _finalize_worktree(
         terminal_epoch = loop_outcome.get("_terminal_epoch")
         if not config.context_reuse or not isinstance(terminal_epoch, dict):
             return None
-        return _write_epoch_checkpoint(config, **terminal_epoch)
+        return write_epoch_checkpoint(config, **terminal_epoch)
 
     try:
         if stop.is_set():
@@ -10255,7 +8711,7 @@ def _bounded_result_strings(value: Any) -> list[str]:
     if not isinstance(value, list | tuple):
         return []
     return [
-        _cap_utf8(item, MAX_ENVELOPE_FIELD_CHARS)
+        cap_utf8(item, MAX_ENVELOPE_FIELD_CHARS)
         for item in value[:MAX_ENVELOPE_ITEMS]
         if isinstance(item, str)
     ]
@@ -10266,10 +8722,10 @@ async def _emit_result_envelope(writer: asyncio.StreamWriter, outcome: dict[str,
     raw_diff = outcome.get("diff", "")
     diff, diff_truncated = cap_diff(raw_diff) if isinstance(raw_diff, str) else ("", False)
     raw_summary = outcome.get("summary", "")
-    summary = _cap_utf8(raw_summary, MAX_SUMMARY_CHARS) if isinstance(raw_summary, str) else ""
+    summary = cap_utf8(raw_summary, MAX_SUMMARY_CHARS) if isinstance(raw_summary, str) else ""
     raw_failure_reason = outcome.get("failure_reason")
     failure_reason = (
-        _cap_utf8(raw_failure_reason, MAX_ENVELOPE_FIELD_CHARS)
+        cap_utf8(raw_failure_reason, MAX_ENVELOPE_FIELD_CHARS)
         if isinstance(raw_failure_reason, str)
         else None
     )
@@ -10317,7 +8773,7 @@ async def _emit_result_envelope(writer: asyncio.StreamWriter, outcome: dict[str,
             envelope["suspension_reason"] = outcome["suspension_reason"]
     salvage_ref = outcome.get("salvage_ref")
     if isinstance(salvage_ref, str) and salvage_ref:
-        envelope["salvage_ref"] = _cap_utf8(salvage_ref, MAX_ENVELOPE_FIELD_CHARS)
+        envelope["salvage_ref"] = cap_utf8(salvage_ref, MAX_ENVELOPE_FIELD_CHARS)
     if status == TaskStatus.SUCCEEDED.value or "requires_commit" in outcome:
         envelope["requires_commit"] = bool(outcome.get("requires_commit", False))
     provider_metadata = outcome.get("provider_metadata")
@@ -10340,7 +8796,7 @@ async def _emit_response_chunks(writer: asyncio.StreamWriter, outcome: dict[str,
     response = outcome.get("response")
     if not isinstance(response, str) or not response:
         return
-    chunks = _split_response_chunks(response)
+    chunks = split_response_chunks(response)
     if not chunks:
         return
     request_id = outcome.get("request_id")

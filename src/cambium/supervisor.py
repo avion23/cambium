@@ -97,6 +97,21 @@ from cambium.provider_config import (
 
 from .auth import MIN_API_KEY_BYTES, AuthStore, oauth_env_suffix, scrub_environment
 from .branch_state import BranchState, Identity, reduce
+from .checkpoints import (
+    SHA256_HEX_RE,
+    ContextForkError,
+    cap_utf8,
+    fork_cache_compatible,
+    load_turn_checkpoint,
+    provider_boundary,
+    provider_boundary_supports_cache_identity,
+    safe_task_id,
+    split_response_chunks,
+    validate_checkpoint_ref_shape,
+    validate_epoch_checkpoint_data,
+    validate_provider_boundary,
+    workspace_hash,
+)
 from .conversations import ConversationStore, ConversationStoreError
 from .ipc import MAX_LINE_BYTES, encode_message, write_frame
 from .jsonutil import reject_duplicate_keys, reject_json_constant
@@ -142,7 +157,6 @@ from .tasktree import (
 )
 from .terminal import sanitize_terminal_text
 from .worker import (
-    _SHA256_HEX_RE,
     MAX_ENVELOPE_FIELD_CHARS,
     MAX_ENVELOPE_ITEMS,
     MAX_REJECTION_FEEDBACK_CHARS,
@@ -153,20 +167,6 @@ from .worker import (
     MAX_RESPONSE_TOTAL_BYTES,
     WALL_STOP_GRACE_S,
     AgentConfig,
-    ContextForkError,
-    _cap_utf8,
-    _load_turn_checkpoint,
-    _provider_boundary,
-    _provider_boundary_supports_cache_identity,
-    _safe_task_id,
-    _split_response_chunks,
-    _validate_checkpoint_ref_shape,
-    _validate_epoch_checkpoint_data,
-    _validate_provider_boundary,
-    _workspace_hash,
-)
-from .worker import (
-    _fork_cache_compatible as _worker_fork_cache_compatible,
 )
 
 PROTO = 1
@@ -285,7 +285,7 @@ def _batch_rejection_feedback(
         f"last delegate batch were rejected before spawn; none ran. "
         f"Reasons: {reasons}. {_REJECTION_REMEDY_TEXT}"
     )
-    return _cap_utf8(text, MAX_REJECTION_FEEDBACK_CHARS)
+    return cap_utf8(text, MAX_REJECTION_FEEDBACK_CHARS)
 
 
 def _validate_child_budget_fields(spec: Mapping[str, Any]) -> None:
@@ -509,7 +509,7 @@ def _invalid_context_checkpoint_fields(msg: dict[str, Any]) -> list[str]:
         value = cache_key.get(field)
         if field not in cache_key:
             invalid.append(f"cache_key.{field}")
-        elif not isinstance(value, str) or _SHA256_HEX_RE.match(value) is None:
+        elif not isinstance(value, str) or SHA256_HEX_RE.match(value) is None:
             invalid.append(f"cache_key.{field}")
     if type(cache_key.get("redacted")) is not bool:
         invalid.append("cache_key.redacted")
@@ -517,8 +517,8 @@ def _invalid_context_checkpoint_fields(msg: dict[str, Any]) -> list[str]:
         invalid.append("cache_key.provider_boundary")
     else:
         try:
-            boundary = _validate_provider_boundary(cache_key["provider_boundary"])
-            if not cache_key.get("cache_identity") and _provider_boundary_supports_cache_identity(
+            boundary = validate_provider_boundary(cache_key["provider_boundary"])
+            if not cache_key.get("cache_identity") and provider_boundary_supports_cache_identity(
                 boundary
             ):
                 invalid.append("cache_key.cache_identity")
@@ -607,12 +607,12 @@ def _invalid_provider_boundary_degraded_fields(msg: dict[str, Any]) -> list[str]
 def _epoch_checkpoint_path(session_dir: Path, task_id: str, checkpoint_ref: str) -> Path:
     """Return one session-owned epoch checkpoint path after strict validation."""
     try:
-        task_component, _epoch, _address_pre, _address_persisted = _validate_checkpoint_ref_shape(
+        task_component, _epoch, _address_pre, _address_persisted = validate_checkpoint_ref_shape(
             checkpoint_ref
         )
     except ValueError as exc:
         raise ValueError("invalid checkpoint_ref path") from exc
-    if task_component != _safe_task_id(task_id):
+    if task_component != safe_task_id(task_id):
         raise ValueError("checkpoint_ref task mismatch")
 
     root = (Path(session_dir).resolve() / ".cambium" / "checkpoints").resolve()
@@ -701,9 +701,9 @@ def _imported_context_epoch(
     if not isinstance(checkpoint_ref, str) or not checkpoint_ref:
         return None
     try:
-        source_task, _epoch, _pre, _persisted = _validate_checkpoint_ref_shape(checkpoint_ref)
+        source_task, _epoch, _pre, _persisted = validate_checkpoint_ref_shape(checkpoint_ref)
         data = _load_epoch_checkpoint_data(session_dir, source_task, checkpoint_ref)
-        checkpoint = _validate_epoch_checkpoint_data(data, checkpoint_ref)
+        checkpoint = validate_epoch_checkpoint_data(data, checkpoint_ref)
     except (OSError, TypeError, ValueError):
         return None
     cache_key = asdict(checkpoint.cache_key)
@@ -737,7 +737,7 @@ def _validate_advanced_epoch_checkpoint(
 ) -> None:
     checkpoint_ref = msg["checkpoint_ref"]
     data = _load_epoch_checkpoint_data(session_dir, task_id, checkpoint_ref)
-    checkpoint = _validate_epoch_checkpoint_data(
+    checkpoint = validate_epoch_checkpoint_data(
         data,
         checkpoint_ref,
         expected_task_id=task_id,
@@ -761,7 +761,7 @@ def _bounded_result_string(value: Any) -> str | None:
     if type(value) is not str:
         return None
     try:
-        return _cap_utf8(value, MAX_ENVELOPE_FIELD_CHARS)
+        return cap_utf8(value, MAX_ENVELOPE_FIELD_CHARS)
     except UnicodeEncodeError:
         return None
 
@@ -1443,7 +1443,7 @@ def _invalid_usage_event_fields(msg: dict[str, Any]) -> list[str]:
         invalid.append("fork_of")
     sha256 = msg.get("situation_frame_sha256")
     if "situation_frame_sha256" in msg and not (
-        type(sha256) is str and _SHA256_HEX_RE.fullmatch(sha256)
+        type(sha256) is str and SHA256_HEX_RE.fullmatch(sha256)
     ):
         invalid.append("situation_frame_sha256")
     truncated_sections = msg.get("situation_frame_truncated_sections")
@@ -3045,7 +3045,7 @@ def _finite_metric_score(value: Any) -> int | float | None:
 def _bounded_metric_value(value: Any, depth: int = 0) -> tuple[Any, bool]:
     """Bound one JSON-like metric value without accepting NaN or infinity."""
     if isinstance(value, str):
-        capped = _cap_utf8(value, MAX_ENVELOPE_FIELD_CHARS)
+        capped = cap_utf8(value, MAX_ENVELOPE_FIELD_CHARS)
         return capped, capped != value
     if value is None or isinstance(value, bool):
         return value, False
@@ -3070,7 +3070,7 @@ def _bounded_metric_value(value: Any, depth: int = 0) -> tuple[Any, bool]:
             if not isinstance(raw_key, str):
                 truncated = True
                 continue
-            key = _cap_utf8(raw_key, MAX_ENVELOPE_FIELD_CHARS)
+            key = cap_utf8(raw_key, MAX_ENVELOPE_FIELD_CHARS)
             safe, item_truncated = _bounded_metric_value(value[raw_key], depth + 1)
             bounded_dict[key] = safe
             truncated = truncated or item_truncated or key != raw_key
@@ -3099,7 +3099,7 @@ def _bounded_metric_breakdown(value: Any) -> dict[str, Any]:
         if not isinstance(raw_key, str):
             truncated = True
             continue
-        key = _cap_utf8(raw_key, MAX_ENVELOPE_FIELD_CHARS)
+        key = cap_utf8(raw_key, MAX_ENVELOPE_FIELD_CHARS)
         safe, item_truncated = _bounded_metric_value(value[raw_key])
         candidate = {**bounded, key: safe}
         try:
@@ -3147,7 +3147,7 @@ def _bounded_strict_envelope(envelope: Mapping[str, Any]) -> dict[str, Any]:
     """Produce the bounded, exact nine-key parent-result envelope."""
     raw_diff = envelope.get("unified_diff", envelope.get("diff", ""))
     diff = raw_diff if isinstance(raw_diff, str) else ""
-    bounded_diff = _cap_utf8(diff, MAX_ENVELOPE_FIELD_CHARS)
+    bounded_diff = cap_utf8(diff, MAX_ENVELOPE_FIELD_CHARS)
     raw_summary = envelope.get("summary", "")
     summary = raw_summary if isinstance(raw_summary, str) else ""
     raw_status = envelope.get("status", "failed")
@@ -3157,7 +3157,7 @@ def _bounded_strict_envelope(envelope: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(value, list):
             return []
         return [
-            _cap_utf8(item, MAX_ENVELOPE_FIELD_CHARS)
+            cap_utf8(item, MAX_ENVELOPE_FIELD_CHARS)
             for item in value[:MAX_ENVELOPE_ITEMS]
             if isinstance(item, str)
         ]
@@ -3169,12 +3169,12 @@ def _bounded_strict_envelope(envelope: Mapping[str, Any]) -> dict[str, Any]:
         "parent_task_id": parent_task_id,
         "unified_diff": bounded_diff,
         "diff_truncated": bool(envelope.get("diff_truncated", False)) or bounded_diff != diff,
-        "summary": _cap_utf8(summary, MAX_ENVELOPE_FIELD_CHARS),
+        "summary": cap_utf8(summary, MAX_ENVELOPE_FIELD_CHARS),
         "metric_score": _finite_metric_score(envelope.get("metric_score")),
         "metric_breakdown": _bounded_metric_breakdown(envelope.get("metric_breakdown")),
         "commits": bounded_strings(envelope.get("commits")),
         "files_changed": bounded_strings(envelope.get("files_changed")),
-        "status": _cap_utf8(status, MAX_ENVELOPE_FIELD_CHARS),
+        "status": cap_utf8(status, MAX_ENVELOPE_FIELD_CHARS),
     }
 
 
@@ -3815,7 +3815,7 @@ class _Runtime:
                         if not identity_verified or not status_known or dirty:
                             salvage_ref = (
                                 Path("salvage")
-                                / _safe_task_id(task_id)
+                                / safe_task_id(task_id)
                                 / str(salvage_generation)
                                 / "workspace.diff"
                             ).as_posix()
@@ -3879,7 +3879,7 @@ class _Runtime:
                             spec["_defer_cleanup"] = True
                             salvage_ref = (
                                 Path("salvage")
-                                / _safe_task_id(task_id)
+                                / safe_task_id(task_id)
                                 / str(salvage_generation)
                                 / "workspace.diff"
                             ).as_posix()
@@ -4466,7 +4466,7 @@ class _Runtime:
             paths = list(dict.fromkeys(path for line in lines if (path := _porcelain_path(line))))[
                 :MAX_ENVELOPE_ITEMS
             ]
-            summary = _cap_utf8(
+            summary = cap_utf8(
                 "main worktree is stale after publishing "
                 f"refs/heads/main {old_ref[:12]} -> {new_ref[:12]}; "
                 "caller-owned edits were preserved"
@@ -4605,7 +4605,7 @@ class _Runtime:
         # let Git's ancestor discovery turn an unrelated directory into an
         # apparently clean worktree and thereby bless its later deletion.
         await self._verify_worktree_identity(spec)
-        salvage_ref = Path("salvage") / _safe_task_id(task_id) / str(generation) / "workspace.diff"
+        salvage_ref = Path("salvage") / safe_task_id(task_id) / str(generation) / "workspace.diff"
         directory = self._session_dir.resolve() / salvage_ref.parent
         status = await self._git(
             worktree,
@@ -4640,7 +4640,7 @@ class _Runtime:
             if (path := _porcelain_path(line)) and not _status_line_is_fence(line)
         )
         files_changed = [
-            _cap_utf8(path, MAX_ENVELOPE_FIELD_CHARS)
+            cap_utf8(path, MAX_ENVELOPE_FIELD_CHARS)
             for path in sorted(paths)
             if path and not _status_line_is_fence(f"?? {path}")
         ][:MAX_ENVELOPE_ITEMS]
@@ -4676,7 +4676,7 @@ class _Runtime:
         if not isinstance(task_id, str) or not task_id:
             return None
         directory = (
-            self._session_dir.resolve() / ".cambium" / "checkpoints" / _safe_task_id(task_id)
+            self._session_dir.resolve() / ".cambium" / "checkpoints" / safe_task_id(task_id)
         )
         try:
             candidates = sorted(
@@ -4706,10 +4706,10 @@ class _Runtime:
                 or not isinstance(turn, int)
                 or turn != int(match.group("turn"))
                 or not isinstance(workspace_hash, str)
-                or _SHA256_HEX_RE.fullmatch(workspace_hash) is None
+                or SHA256_HEX_RE.fullmatch(workspace_hash) is None
             ):
                 continue
-            ref = Path(_safe_task_id(task_id)) / path.name
+            ref = Path(safe_task_id(task_id)) / path.name
             return ref.as_posix(), payload
         return None
 
@@ -4772,7 +4772,7 @@ class _Runtime:
         ):
             return None
         try:
-            _load_turn_checkpoint(
+            load_turn_checkpoint(
                 AgentConfig(
                     task_id=task_id,
                     generation=1,
@@ -4832,7 +4832,7 @@ class _Runtime:
             return None
         if current_branch != expected_branch:
             return None
-        current_hash = await asyncio.to_thread(_workspace_hash, worktree)
+        current_hash = await asyncio.to_thread(workspace_hash, worktree)
         checkpoint = self._latest_turn_checkpoint(spec)
         if current_hash is None or checkpoint is None:
             return None
@@ -4934,7 +4934,7 @@ class _Runtime:
             if not identity_verified or not status_known or dirty:
                 salvage_ref = (
                     Path("salvage")
-                    / _safe_task_id(spec["task_id"])
+                    / safe_task_id(spec["task_id"])
                     / str(salvage_generation)
                     / "workspace.diff"
                 ).as_posix()
@@ -4990,7 +4990,7 @@ class _Runtime:
                 spec["_defer_cleanup"] = True
                 salvage_ref = (
                     Path("salvage")
-                    / _safe_task_id(spec["task_id"])
+                    / safe_task_id(spec["task_id"])
                     / str(salvage_generation)
                     / "workspace.diff"
                 ).as_posix()
@@ -5079,7 +5079,7 @@ class _Runtime:
         async def defer_recovery(status_known: bool, *, reason: str | None = None) -> None:
             salvage_ref = (
                 Path("salvage")
-                / _safe_task_id(spec["task_id"])
+                / safe_task_id(spec["task_id"])
                 / str(salvage_generation)
                 / "workspace.diff"
             ).as_posix()
@@ -5359,7 +5359,7 @@ class _Runtime:
                     spec["_defer_cleanup"] = True
                     expected_ref = (
                         Path("salvage")
-                        / _safe_task_id(task_id)
+                        / safe_task_id(task_id)
                         / str(salvage_generation)
                         / "workspace.diff"
                     ).as_posix()
@@ -5489,7 +5489,7 @@ class _Runtime:
                 if force and dirty_paths:
                     expected_salvage_ref = (
                         Path("salvage")
-                        / _safe_task_id(task_id)
+                        / safe_task_id(task_id)
                         / str(salvage_generation)
                         / "workspace.diff"
                     ).as_posix()
@@ -5741,7 +5741,7 @@ class _Runtime:
             # write authority it needs.
             resolver = {
                 "conflicted_files": list(spec.get("conflicted_files", ()))[:MAX_ENVELOPE_ITEMS],
-                "diff_evidence": _cap_utf8(
+                "diff_evidence": cap_utf8(
                     spec.get("diff_evidence", "")
                     if isinstance(spec.get("diff_evidence", ""), str)
                     else "",
@@ -6231,7 +6231,7 @@ class _Runtime:
                     "parent_task_id": parent_task_id,
                     "unified_diff": "",
                     "diff_truncated": False,
-                    "summary": _cap_utf8(cast(str, summary), MAX_ENVELOPE_FIELD_CHARS),
+                    "summary": cap_utf8(cast(str, summary), MAX_ENVELOPE_FIELD_CHARS),
                     "metric_score": None,
                     "metric_breakdown": {},
                     "commits": [],
@@ -6352,7 +6352,7 @@ class _Runtime:
                         checkpoint_data = _load_epoch_checkpoint_data(
                             self._session_dir, parent_task_id, checkpoint_ref
                         )
-                        checkpoint = _validate_epoch_checkpoint_data(
+                        checkpoint = validate_epoch_checkpoint_data(
                             checkpoint_data,
                             checkpoint_ref,
                             expected_task_id=parent_task_id,
@@ -7603,7 +7603,7 @@ class _Runtime:
                             )
                             return
                         commits_so_far = [
-                            _cap_utf8(commit, 80)
+                            cap_utf8(commit, 80)
                             for commit in raw_commits[-MAX_ENVELOPE_ITEMS:]
                         ]
                         salvage_ref = await self._salvage_worktree(
@@ -9005,7 +9005,7 @@ class _Runtime:
             return False
         raw = "".join(state.response_chunks[index][0] for index in range(state.response_next_index))
         try:
-            durable_chunks = _split_response_chunks(
+            durable_chunks = split_response_chunks(
                 raw,
                 total_limit=MAX_RESPONSE_DURABLE_TOTAL_BYTES,
                 max_chunks=MAX_RESPONSE_DURABLE_CHUNKS,
@@ -9636,7 +9636,7 @@ class _Runtime:
                 tool=msg["tool"],
                 turn=event_turn,
                 stream=msg["stream"],
-                delta=_cap_utf8(delta, _TOOL_OUTPUT_DELTA_MAX_BYTES),
+                delta=cap_utf8(delta, _TOOL_OUTPUT_DELTA_MAX_BYTES),
                 monotonic_ms=msg.get("monotonic_ms"),
             )
             return
@@ -10488,8 +10488,8 @@ class _Runtime:
         if integration_intent is None:
             integration_intent = f"integrate onto refs/heads/main at {integration_head}"
         return {
-            "worker": _cap_utf8(worker_intent, MAX_ENVELOPE_FIELD_CHARS),
-            "integration": _cap_utf8(integration_intent, MAX_ENVELOPE_FIELD_CHARS),
+            "worker": cap_utf8(worker_intent, MAX_ENVELOPE_FIELD_CHARS),
+            "integration": cap_utf8(integration_intent, MAX_ENVELOPE_FIELD_CHARS),
         }
 
     def _build_resolver_spec(
@@ -10509,7 +10509,7 @@ class _Runtime:
         raw_files = conflict.get("conflicted_files")
         conflicted_files = (
             [
-                _cap_utf8(path, MAX_ENVELOPE_FIELD_CHARS)
+                cap_utf8(path, MAX_ENVELOPE_FIELD_CHARS)
                 for path in raw_files[:MAX_ENVELOPE_ITEMS]
                 if isinstance(path, str)
             ]
@@ -10518,7 +10518,7 @@ class _Runtime:
         )
         raw_evidence = conflict.get("diff_evidence", "")
         diff_evidence = (
-            _cap_utf8(raw_evidence, MAX_ENVELOPE_FIELD_CHARS)
+            cap_utf8(raw_evidence, MAX_ENVELOPE_FIELD_CHARS)
             if isinstance(raw_evidence, str)
             else ""
         )
@@ -10634,7 +10634,7 @@ class _Runtime:
             if not status_known or dirty:
                 salvage_ref = (
                     Path("salvage")
-                    / _safe_task_id(spec["task_id"])
+                    / safe_task_id(spec["task_id"])
                     / str(salvage_generation)
                     / "workspace.diff"
                 ).as_posix()
@@ -10731,13 +10731,13 @@ class _Runtime:
             )
             if conflicted:
                 bounded_conflicted = [
-                    _cap_utf8(path, MAX_ENVELOPE_FIELD_CHARS) for path in conflicted
+                    cap_utf8(path, MAX_ENVELOPE_FIELD_CHARS) for path in conflicted
                 ]
                 spec["conflicted_files"] = list(
                     dict.fromkeys([*spec.get("conflicted_files", ()), *bounded_conflicted])
                 )[:MAX_ENVELOPE_ITEMS]
             if diff.returncode == 0 and diff.stdout:
-                spec["diff_evidence"] = _cap_utf8(diff.stdout, MAX_ENVELOPE_FIELD_CHARS)
+                spec["diff_evidence"] = cap_utf8(diff.stdout, MAX_ENVELOPE_FIELD_CHARS)
             spec["resolver_integration_head"] = integration_head
             spec["_resolver_prepared"] = True
         await self.emit(
@@ -12028,7 +12028,7 @@ def _fork_cache_compatible_supervisor(
     authorized_providers: frozenset[str],
 ) -> tuple[bool, str | None]:
     """Compare the active provider boundary before pinning an exact child."""
-    compatible, reason = _worker_fork_cache_compatible(child_spec, epoch, authorized_providers)
+    compatible, reason = fork_cache_compatible(child_spec, epoch, authorized_providers)
     if not compatible:
         return False, reason
     cache_key = epoch.get("cache_key")
@@ -12083,7 +12083,7 @@ def _fork_cache_compatible_supervisor(
         return False, "epoch provider is disabled"
 
     try:
-        active_boundary = _provider_boundary(
+        active_boundary = provider_boundary(
             SimpleNamespace(
                 provider_env_keys=tuple(sorted(_provider_env_keys(child_spec))),
                 authorized_providers=tuple(child_spec.get("authorized_providers", ())),
@@ -12094,7 +12094,7 @@ def _fork_cache_compatible_supervisor(
             configured,
             provider_config_path=Path(config_path),
         )
-        checkpoint_boundary = _validate_provider_boundary(
+        checkpoint_boundary = validate_provider_boundary(
             dict(cache_key.get("provider_boundary"))
         )
     except (AttributeError, TypeError, ValueError):
@@ -12136,7 +12136,7 @@ def _child_spec(
     child_spec["task_id"] = proposal["child_task_id"]
     child_spec["kind"] = proposal["kind"]
     child_spec["parent_task_id"] = parent_spec["task_id"]
-    component = _safe_task_id(proposal["child_task_id"])
+    component = safe_task_id(proposal["child_task_id"])
     child_spec.setdefault("repo", parent_spec["repo"])
     child_spec.setdefault("worktree_path", str(session_dir / "children" / component))
     child_spec.setdefault("branch", f"{parent_spec['branch']}--{component}")
@@ -12350,7 +12350,7 @@ def _reject_duplicate_task_ids(tasks: Sequence[Mapping[str, Any]]) -> None:
         if isinstance(task_id, str) and task_id in seen:
             raise DuplicateTaskIDError(f"duplicate task_id {task_id!r} at tasks[{index}]")
         if isinstance(task_id, str):
-            namespace = _safe_task_id(task_id)
+            namespace = safe_task_id(task_id)
             previous = namespaces.get(namespace)
             if previous is not None:
                 raise DuplicateTaskIDError(
@@ -12436,7 +12436,7 @@ def _aggregate_suspended_progress(results: Sequence[TaskResult]) -> dict[str, An
         "turns_used": turns_used,
         "tokens_used": tokens_used if tokens_known else None,
         "commits_so_far": [
-            _cap_utf8(commit, 80) for commit in commits[-MAX_ENVELOPE_ITEMS:]
+            cap_utf8(commit, 80) for commit in commits[-MAX_ENVELOPE_ITEMS:]
         ],
         "next_action": "resume_from_checkpoint",
     }
@@ -12550,11 +12550,11 @@ def _build_session_result(
                     )
                 diff_truncated = diff_truncated or result.diff_truncated
         files_changed = tuple(
-            dict.fromkeys(_cap_utf8(path, MAX_ENVELOPE_FIELD_CHARS) for path in paths)
+            dict.fromkeys(cap_utf8(path, MAX_ENVELOPE_FIELD_CHARS) for path in paths)
         )
         if diff_parts:
             combined_diff = "\n".join(diff_parts)
-            unified_diff = _cap_utf8(combined_diff, MAX_SALVAGE_BYTES)
+            unified_diff = cap_utf8(combined_diff, MAX_SALVAGE_BYTES)
             diff_truncated = diff_truncated or unified_diff != combined_diff
     stale_states = [runtime._primary_worktree_states.get(result.task_id) for result in results]
     stale_states = [

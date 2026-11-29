@@ -829,8 +829,8 @@ class InteractiveSession:
         descriptor_cache_key = cache_key
         if strict:
             try:
+                from .checkpoints import validate_epoch_checkpoint_data
                 from .ipc import MAX_LINE_BYTES
-                from .worker import _validate_epoch_checkpoint_data
 
                 if checkpoint.stat().st_size > MAX_LINE_BYTES * 4:
                     return None
@@ -845,7 +845,7 @@ class InteractiveSession:
                         )
                     ),
                 )
-                validated = _validate_epoch_checkpoint_data(
+                validated = validate_epoch_checkpoint_data(
                     checkpoint_data,
                     checkpoint_ref,
                     expected_task_id=_INTERACTIVE_TASK_ID,
@@ -1543,7 +1543,13 @@ class InteractiveSession:
             ((name, model) for name, model in options if name == provider),
             options[0],
         )
-        if selected[0] != provider or selected[1] != self.model:
+        if selected[0] != provider or self.model is None:
+            self._set_serving_preference(*selected, force=True)
+        elif (
+            selected[1] != self.model
+            and not self._has_explicit_model_preference()
+            and self._base_config.model is None
+        ):
             self._set_serving_preference(*selected, force=True)
 
     def _record_serving_preference(
@@ -1556,11 +1562,18 @@ class InteractiveSession:
     ) -> None:
         """Record a provider/model that actually served this turn."""
         self._serving_turn = turn.number
-        declared_model = self._configured_model(provider)
-        if declared_model is not None:
-            model = declared_model
-        elif not isinstance(model, str) or not model:
-            model = None
+        if (
+            isinstance(turn.config.model, str)
+            and turn.config.model
+            and provider == turn.config.provider
+        ):
+            model = turn.config.model
+        else:
+            declared_model = self._configured_model(provider)
+            if declared_model is not None:
+                model = declared_model
+            elif not isinstance(model, str) or not model:
+                model = None
         self._set_serving_preference(provider, model, force=force)
 
     def _serving_observation_allowed(
@@ -1652,7 +1665,7 @@ class InteractiveSession:
                 stored_model = self._model_preferences.get(requested_provider)
                 requested_model = (
                     stored_model
-                    if (requested_provider, stored_model) in provider_options
+                    if isinstance(stored_model, str) and stored_model
                     else provider_options[0][1]
                 )
             else:
@@ -1676,17 +1689,11 @@ class InteractiveSession:
 
         if requested_provider is None or requested_model is None:
             return "model: expected PROVIDER or PROVIDER:MODEL"
-        if (requested_provider, requested_model) not in options:
-            if not any(provider == requested_provider for provider, _model in options):
-                return (
-                    f"model: provider {requested_provider!r} is not eligible "
-                    f"(disabled or credential unavailable); add/change the entry in "
-                    f"{provider_config_path} then rerun /model"
-                )
+        if not any(provider == requested_provider for provider, _model in options):
             return (
-                f"model: {requested_model!r} is not configured for provider "
-                f"{requested_provider!r}; add/change the entry in {provider_config_path} "
-                "then rerun /model"
+                f"model: provider {requested_provider!r} is not eligible "
+                f"(disabled or credential unavailable); add/change the entry in "
+                f"{provider_config_path} then rerun /model"
             )
 
         if self.provider == requested_provider and self.model == requested_model:
@@ -1724,12 +1731,12 @@ class InteractiveSession:
             return "compact: no successful checkpoint is available"
         seed = self._seed
         try:
-            from .worker import (
-                AgentConfig,
-                _load_epoch_checkpoint,
-                _new_cache_identity_for_boundary,
-                _write_epoch_checkpoint,
+            from .checkpoints import (
+                load_epoch_checkpoint,
+                new_cache_identity_for_boundary,
+                write_epoch_checkpoint,
             )
+            from .worker import AgentConfig
 
             checkpoint_root = seed.source_session / ".cambium" / "checkpoints"
             config = AgentConfig(
@@ -1750,7 +1757,7 @@ class InteractiveSession:
                 checkpoint_root=checkpoint_root,
                 provider_env_keys=self._base_config.provider_env_keys,
             )
-            checkpoint = _load_epoch_checkpoint(config, seed.checkpoint_ref, expect_task_id=False)
+            checkpoint = load_epoch_checkpoint(config, seed.checkpoint_ref, expect_task_id=False)
             trunk, raw_tail = partition_summary_trunk(checkpoint.full_messages)
             entries = summary_entries(trunk)
             if not entries:
@@ -1763,7 +1770,7 @@ class InteractiveSession:
             if not isinstance(provider, str) or not provider:
                 return "compact: checkpoint provider is unavailable"
             provider_compat = {provider: (cache_key.protocol, cache_key.reasoning_effort)}
-            rolled = _write_epoch_checkpoint(
+            rolled = write_epoch_checkpoint(
                 replace(config, generation=checkpoint.generation),
                 turn=checkpoint.turn,
                 epoch=checkpoint.epoch + 1,
@@ -1772,7 +1779,7 @@ class InteractiveSession:
                 provider=provider,
                 model=cache_key.model,
                 tools_sha256=cache_key.tools_sha256,
-                cache_identity=_new_cache_identity_for_boundary(cache_key.provider_boundary),
+                cache_identity=new_cache_identity_for_boundary(cache_key.provider_boundary),
                 provider_compat=provider_compat,
                 provider_boundary=cache_key.provider_boundary,
                 code_changed=checkpoint.code_changed,
