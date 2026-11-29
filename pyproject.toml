@@ -40,7 +40,7 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "src"]
+testpaths = ["tests"]
 pythonpath = ["src"]
 # Default run includes every retained offline contract, including process checks.
 # Live-provider acceptance remains an explicit opt-in.
@@ -50,7 +50,7 @@ pythonpath = ["src"]
 # though their state is otherwise hermetic.  loadgroup preserves that boundary
 # while keeping the remaining tests distributed across workers.
 # Load only the required external plugin, not ambient environment integrations.
-addopts = "--disable-plugin-autoload -p xdist.plugin -m 'not acceptance' -n 4 --dist=loadgroup"
+addopts = "--disable-plugin-autoload -p xdist.plugin -m 'not acceptance' -n auto --dist=loadgroup"
 markers = [
     "slow: process-boundary contract, included by default; select alone with -m slow",
     "acceptance: opt-in live-provider acceptance; requires explicit credentials and config",
@@ -72,7 +72,6 @@ select = ["E", "F", "I", "UP", "B", "C90"]
 max-complexity = 15
 
 [tool.ruff.lint.per-file-ignores]
-"src/cambium/architectus.py" = ["C901"]
 "src/cambium/auth.py" = ["C901"]
 "src/cambium/cli.py" = ["C901"]
 "src/cambium/conversations.py" = ["C901"]
@@ -80,10 +79,8 @@ max-complexity = 15
 "src/cambium/interactive.py" = ["C901"]
 "src/cambium/lsp_query.py" = ["C901"]
 "src/cambium/merge.py" = ["C901"]
-"src/cambium/module_conformance.py" = ["C901"]
 "src/cambium/observability.py" = ["C901"]
 "src/cambium/oneshot.py" = ["C901"]
-"src/cambium/optimize.py" = ["C901"]
 "src/cambium/provider_config.py" = ["C901"]
 "src/cambium/render.py" = ["C901"]
 "src/cambium/repl.py" = ["C901"]
@@ -96,5 +93,3 @@ max-complexity = 15
 "src/cambium/tui.py" = ["C901"]
 "src/cambium/tui_screen.py" = ["C901"]
 "src/cambium/worker.py" = ["C901"]
-"scripts/extract_pi.py" = ["C901"]
-"scripts/check_dataset_v1.py" = ["C901"]

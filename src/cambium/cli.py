@@ -12,17 +12,14 @@ import asyncio
 import getpass
 import hashlib
 import importlib
-import json
 import math
 import os
 import sqlite3
-import subprocess
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import replace
 from pathlib import Path
-from typing import Any, cast
+from typing import cast
 
 from . import __version__
 from .auth import (
@@ -256,45 +253,6 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--json", action="store_true", help="print the result as JSON")
 
 
-def _add_architectus_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--dry-run",
-        "--scripted",
-        dest="dry_run",
-        action="store_true",
-        help="run one deterministic scripted step (no live LLM or credentials)",
-    )
-    parser.add_argument(
-        "--provider",
-        type=_agent_provider_argument,
-        metavar="PROVIDER[:MODEL]",
-        help="provider id, optionally with a model (NAME:MODEL)",
-    )
-    parser.add_argument(
-        "--model",
-        type=_agent_model_argument,
-        metavar="[PROVIDER/]MODEL",
-        help="model name, optionally with a provider (PROVIDER/MODEL)",
-    )
-    parser.add_argument(
-        "--tier",
-        metavar="TIER",
-        help="provider tier for the live call (default: the selected provider's tier)",
-    )
-    parser.add_argument(
-        "--waves",
-        type=_positive_int,
-        metavar="N",
-        default=1,
-        help="number of decision waves to run (default 1)",
-    )
-    parser.add_argument(
-        "--task",
-        metavar="TASK",
-        help="root task (default: add a docstring to the task-tree builder)",
-    )
-
-
 def _build_parser() -> argparse.ArgumentParser:
     parser = _SafeArgumentParser(
         prog="cambium",
@@ -302,7 +260,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     commands = parser.add_subparsers(
         dest="command",
-        metavar="{auth,supervisor,doctor,module-test,version,run,repl,tui,monitor,quota,optimize,session,inspect-state,architectus}",
+        metavar="{auth,supervisor,doctor,version,run,repl,tui,monitor,quota,optimize,session,inspect-state}",
         required=True,
         parser_class=_SafeArgumentParser,
     )
@@ -473,17 +431,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
     optimize_command = commands.add_parser(
         "optimize",
-        help="run one DSPy decision-module optimization",
-        description=(
-            "Run the reviewed-data DSPy optimizer, extract OpenCode trajectories, "
-            "or report an extracted dataset."
-        ),
+        help="run GEPA or zero-shot prompt optimization",
+        description="Run GEPA or zero-shot prompt optimization over real Cambium rollouts.",
     )
-    optimize_command.add_argument("module_name", metavar="MODULE|prompts|extract|stats|eval")
-    optimize_command.add_argument("source", nargs="?", type=Path, metavar="PATH")
-    optimize_command.add_argument(
-        "--optimizer", choices=("zero", "bootstrap", "gepa"), default="zero"
-    )
+    optimize_command.add_argument("module_name", choices=("prompts",), metavar="prompts")
+    optimize_command.add_argument("--optimizer", choices=("zero", "gepa"), default="zero")
     optimize_command.add_argument("--budget-usd", type=float, default=2.0)
     optimize_command.add_argument("--seed", type=int, default=0)
     optimize_command.add_argument("--tier", default="fast")
@@ -523,91 +475,17 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="save candidate without replacing active prompt",
     )
-    candidate_source = optimize_command.add_mutually_exclusive_group()
-    candidate_source.add_argument(
-        "--include-transcript-candidates",
-        action="store_true",
-    )
-    candidate_source.add_argument(
-        "--transcript-candidates",
-        type=Path,
-        metavar="PATH",
-    )
-    optimize_command.add_argument(
-        "--database",
-        action="append",
-        type=Path,
-        default=[],
-        metavar="PATH",
-        help="OpenCode SQLite database for optimize extract (repeatable)",
-    )
-    optimize_command.add_argument(
-        "--session-dir",
-        action="append",
-        type=Path,
-        default=[],
-        metavar="DIR",
-        help="OpenCode storage/session directory for optimize extract (repeatable)",
-    )
-    optimize_command.add_argument(
-        "--repo",
-        action="append",
-        default=[],
-        metavar="PATH_OR_NAME",
-        help="repository filter for optimize extract (repeatable)",
-    )
-    optimize_command.add_argument(
-        "--from",
-        "--since",
-        dest="start_time",
-        metavar="TIME",
-        help="inclusive extraction start (epoch seconds or ISO-8601)",
-    )
-    optimize_command.add_argument(
-        "--to",
-        "--until",
-        dest="end_time",
-        metavar="TIME",
-        help="inclusive extraction end (epoch seconds or ISO-8601)",
-    )
-    optimize_command.add_argument(
-        "--exclude",
-        action="append",
-        type=Path,
-        default=[],
-        metavar="PATH",
-        help="JSONL candidate file whose canonical pairs must be excluded",
-    )
     optimize_command.add_argument(
         "--output",
         type=Path,
         metavar="PATH",
-        help="output JSONL dataset for optimize extract",
-    )
-    optimize_command.add_argument(
-        "--review-gate",
-        action="store_true",
-        help="write optimize extract candidates to a needs_review queue",
+        help="output directory for prompt optimization artifacts",
     )
     optimize_command.add_argument(
         "--dataset",
         type=Path,
         metavar="PATH",
-        help="dataset path for optimize stats/report/eval",
-    )
-    optimize_command.add_argument(
-        "--program-dir",
-        type=Path,
-        metavar="PATH",
-        help=(
-            "optimized program directory for optimize eval; if omitted, "
-            "auto-loads optimized/<MODULE> when present"
-        ),
-    )
-    optimize_command.add_argument(
-        "--json",
-        action="store_true",
-        help="emit optimize stats/report as JSON",
+        help="JSONL benchmark dataset path",
     )
 
     session = commands.add_parser(
@@ -684,26 +562,6 @@ def _build_parser() -> argparse.ArgumentParser:
     inspect_state.add_argument("session_dir", type=Path, metavar="DIR")
     inspect_state.add_argument("task_id", nargs="?", metavar="TASK")
 
-    architectus = commands.add_parser(
-        "architectus",
-        help="run one live or scripted Architectus decision session",
-        description="Run a live or scripted Architectus decomposition session: build one "
-        "task tree, run one or more steps through the core, and print "
-        "the resulting action intents. Use --dry-run/--scripted for a deterministic run "
-        "that needs no provider credentials.",
-    )
-    _add_architectus_arguments(architectus)
-    module_test = commands.add_parser(
-        "module-test",
-        help="run one module's isolated conformance gate",
-        description="Run the isolated conformance gate for one Cambium module.",
-    )
-    module_test.add_argument("name", metavar="NAME")
-    module_test.add_argument(
-        "--regen-baseline",
-        action="store_true",
-        help="rewrite the module baseline test count and timings after a passing run",
-    )
     commands.add_parser("version", help="print the Cambium version")
     return parser
 
@@ -962,54 +820,6 @@ def _run_auth(args: argparse.Namespace) -> int:
     raise AssertionError(f"unhandled auth command: {args.auth_command!r}")
 
 
-def _run_module_test(args: argparse.Namespace) -> int:
-    try:
-        module_conformance = importlib.import_module("cambium.module_conformance")
-    except ModuleNotFoundError as exc:
-        if exc.name == "pytest":
-            missing = exc.name.replace("_", "-")
-            print(
-                f"cambium module-test: {missing} is not installed; run `pip install cambium[test]`",
-                file=sys.stderr,
-            )
-            return 1
-        raise
-
-    if args.name not in module_conformance.module_names():
-        print(f"cambium module-test: unknown module {args.name!r}", file=sys.stderr)
-        return 2
-
-    tests_dir = module_conformance.MODULES_DIR / args.name / "tests"
-    command = [
-        sys.executable,
-        "-m",
-        "pytest",
-        "-p",
-        "cambium.module_conformance",
-        "--cambium-isolated-module",
-        args.name,
-        "--strict-config",
-        "--strict-markers",
-        "-q",
-        "-o",
-        "addopts=",
-    ]
-    if args.regen_baseline:
-        command.append("--cambium-regen-baseline")
-    command.append(str(tests_dir.resolve()))
-    with module_conformance.module_offline_environment() as env:
-        env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
-        env.pop("PYTEST_ADDOPTS", None)
-        env.pop("PYTEST_PLUGINS", None)
-        result = subprocess.run(
-            command,
-            cwd=module_conformance.REPO_ROOT,
-            env=env,
-            check=False,
-        )
-    return 0 if result.returncode == 0 else 1
-
-
 def _import_or_fail(module_name: str, command: str):
     """Import one staged module, or report it as not installed."""
     try:
@@ -1196,106 +1006,13 @@ def _run_quota(args: argparse.Namespace) -> int:
 
 
 def _run_optimize(args: argparse.Namespace) -> int:
-    if args.module_name == "prompts":
-        from . import prompt_optimize
+    from . import prompt_optimize
 
-        try:
-            return prompt_optimize.run(args)
-        except (OSError, ValueError) as exc:
-            print(f"cambium optimize prompts: {exc}", file=sys.stderr)
-            return 2
-    if args.module_name == "extract":
-        from . import opencode
-
-        delegated: list[str] = []
-        if args.source is not None:
-            delegated.append(str(args.source))
-        for option, values in (("--database", args.database), ("--session-dir", args.session_dir)):
-            for value in values:
-                delegated.extend([option, str(value)])
-        for value in args.repo:
-            delegated.extend(["--repo", value])
-        if args.start_time is not None:
-            delegated.extend(["--from", args.start_time])
-        if args.end_time is not None:
-            delegated.extend(["--to", args.end_time])
-        for value in args.exclude:
-            delegated.extend(["--exclude", str(value)])
-        if args.output is not None:
-            delegated.extend(["--output", str(args.output)])
-        if args.review_gate:
-            delegated.append("--review-gate")
-        return opencode.extract_main(delegated)
-    if args.module_name in {"stats", "report"}:
-        from . import opencode
-
-        delegated = []
-        if args.source is not None:
-            delegated.append(str(args.source))
-        if args.dataset is not None:
-            delegated.extend(["--dataset", str(args.dataset)])
-        if args.json:
-            delegated.append("--json")
-        return opencode.stats_main(delegated)
     try:
-        optimize = importlib.import_module("cambium.optimize")
-    except ModuleNotFoundError as exc:
-        if exc.name == "dspy":
-            print(
-                "cambium optimize: DSPy is not installed; run `uv sync --extra dspy --python 3.14`",
-                file=sys.stderr,
-            )
-            return 1
-        if exc.name == "pytest":
-            print(
-                "cambium optimize: pytest is not installed; "
-                "run `uv sync --extra test --python 3.14`",
-                file=sys.stderr,
-            )
-            return 1
-        raise
-    if args.module_name == "eval":
-        if args.source is None:
-            print("cambium optimize eval: MODULE is required", file=sys.stderr)
-            return 2
-        if args.dataset is None:
-            print("cambium optimize eval: --dataset PATH is required", file=sys.stderr)
-            return 2
-        delegated = [
-            "eval",
-            str(args.source),
-            "--dataset",
-            str(args.dataset),
-            "--budget-usd",
-            str(args.budget_usd),
-            "--tier",
-            args.tier,
-        ]
-        if args.program_dir is not None:
-            delegated.extend(["--program-dir", str(args.program_dir)])
-        if args.json:
-            delegated.append("--json")
-        return optimize.main(delegated)
-    delegated = [
-        args.module_name,
-        "--optimizer",
-        args.optimizer,
-        "--budget-usd",
-        str(args.budget_usd),
-        "--seed",
-        str(args.seed),
-        "--tier",
-        args.tier,
-    ]
-    if args.dry_run:
-        delegated.append("--dry-run")
-    if args.include_transcript_candidates:
-        delegated.append("--include-transcript-candidates")
-    if args.transcript_candidates is not None:
-        delegated.extend(["--transcript-candidates", str(args.transcript_candidates)])
-    if args.dataset is not None:
-        delegated.extend(["--dataset", str(args.dataset)])
-    return optimize.main(delegated)
+        return prompt_optimize.run(args)
+    except (OSError, ValueError) as exc:
+        print(f"cambium optimize prompts: {exc}", file=sys.stderr)
+        return 2
 
 
 def _run_session(args: argparse.Namespace) -> int:
@@ -1409,143 +1126,6 @@ def _run_inspect_state(args: argparse.Namespace) -> int:
     return ExitCode.SUCCESS
 
 
-def _architectus_provider_config_path() -> Path:
-    from .oneshot import OneShotConfig, _provider_config_path
-
-    return _provider_config_path(OneShotConfig(), Path.cwd())
-
-
-def _live_architectus_llm(
-    provider: str | None, model: str | None, tier: str | None
-) -> tuple[Any, str, str]:
-    """Construct one live :class:`ArchitectusLM` from the trusted provider config.
-
-    The returned triple is ``(llm, provider name, tier label)``. API-key
-    providers resolve their credential from the environment or the AuthStore
-    and stage it process-locally (never logged); ``codex_chatgpt`` providers
-    inject the stored OAuth access token through Diffundo's CredentialSource.
-    The Diffundo router is pinned to the selected provider's model so the call
-    has one deterministic candidate instead of cascading across providers.
-    """
-    from .diffundo import CredentialSource, Diffundo, ProviderTier
-    from .lm import ArchitectusLM, CambiumLM
-    from .oauth import OAuthError, TokenManager
-    from .provider_config import (
-        AuthMode,
-        ProviderSelectionError,
-        load_providers,
-        select_provider,
-    )
-
-    provider, model = _split_provider_model(provider, model)
-    config_path = _architectus_provider_config_path()
-    try:
-        providers = load_providers(config_path)
-        if provider is None and model is not None:
-            providers = [candidate for candidate in providers if candidate.model == model]
-        selected = select_provider(providers, name=provider)
-    except (OSError, ProviderSelectionError, ValueError) as exc:
-        raise ValueError(f"provider selection failed: {exc}") from exc
-
-    tier_value = tier or selected.tier.value
-    if model is not None and selected.model != model:
-        raise ValueError("selected model is not configured for the provider")
-    try:
-        selected_tier = ProviderTier(tier_value)
-    except ValueError as exc:
-        raise ValueError(f"unsupported provider tier {tier_value!r}") from exc
-
-    options: dict[str, Any] = {}
-    if selected.auth is AuthMode.CODEX_CHATGPT:
-        try:
-            access_token, account_id = TokenManager(selected.name).ensure_fresh()
-        except OAuthError as exc:
-            raise ValueError(
-                f"provider {selected.name!r} oauth session is unavailable: {exc}"
-            ) from exc
-        options["credential_source"] = CredentialSource(
-            access_token=access_token,
-            account_id=account_id,
-        )
-    elif selected.auth is AuthMode.API_KEY:
-        api_key = selected.api_key or os.environ.get(selected.api_key_env, "")
-        if not api_key:
-            credentials = AuthStore().read().providers
-            api_key = next(
-                (
-                    credential.api_key
-                    for credential in credentials
-                    if credential.provider == selected.name
-                ),
-                "",
-            )
-        if not api_key:
-            raise ValueError("API-key Architectus calls require a credential-source interface")
-        providers = [
-            replace(candidate, api_key=api_key) if candidate.name == selected.name else candidate
-            for candidate in providers
-        ]
-
-    diffundo = Diffundo(providers, **options)
-    lm = CambiumLM(diffundo, selected_tier, model=selected.model)
-    return ArchitectusLM(lm), selected.name, selected_tier.value
-
-
-async def _architectus_waves(core: Any, waves: int) -> list[list[dict[str, Any]]]:
-    """Run ``waves`` decision waves and return the admitted action lists."""
-    results: list[list[dict[str, Any]]] = []
-    for _ in range(waves):
-        actions = await core.step([{"kind": "tick"}])
-        if not isinstance(actions, list) or not all(isinstance(action, dict) for action in actions):
-            raise ValueError("decision actions are not a JSON array of action objects")
-        results.append(actions)
-    return results
-
-
-async def _run_architectus(args: argparse.Namespace) -> int:
-    """Run one live or scripted Architectus decomposition session end-to-end."""
-    from .architectus import ArchitectusCore, ScriptedLLM
-    from .tasktree import build_tree
-
-    task = args.task or "Add a docstring to the build_tree function in src/cambium/tasktree.py"
-    tree = build_tree(
-        {
-            "tasks": [
-                {
-                    "task_id": "root",
-                    "kind": "FEATURE",
-                    "depends_on": [],
-                    "spec": {"goal": task},
-                }
-            ]
-        }
-    )
-    if args.dry_run:
-        llm = ScriptedLLM([{"action": "spawn", "task_id": "root"}])
-        provider_name = "scripted"
-        tier_label = "scripted"
-    else:
-        try:
-            llm, provider_name, tier_label = _live_architectus_llm(
-                _task_provider_argument(args.provider), args.model, args.tier
-            )
-        except (AuthError, OSError, ValueError) as exc:
-            print(f"cambium architectus: {exc}", file=sys.stderr)
-            return 2
-
-    core = ArchitectusCore(llm, tree=tree)
-    try:
-        waves = await _architectus_waves(core, args.waves)
-    except (OSError, ValueError) as exc:
-        print(f"cambium architectus: decision step failed: {exc}", file=sys.stderr)
-        return 1
-
-    print(f"provider: {provider_name} (tier: {tier_label})")
-    for index, actions in enumerate(waves, start=1):
-        print(f"wave {index}: {json.dumps(actions, sort_keys=True)}")
-    return 0
-
-
 async def async_main(argv: list[str] | None = None) -> int:
     """Dispatch one unified Cambium CLI invocation and return its exit code."""
     command_line = sys.argv[1:] if argv is None else argv
@@ -1564,16 +1144,12 @@ async def async_main(argv: list[str] | None = None) -> int:
             return _run_quota(args)
         case "optimize":
             return await asyncio.to_thread(_run_optimize, args)
-        case "architectus":
-            return await _run_architectus(args)
         case "supervisor":
             return await asyncio.to_thread(_run_supervisor, args)
         case "auth":
             return _run_auth(args)
         case "doctor":
             return _run_doctor(args)
-        case "module-test":
-            return await asyncio.to_thread(_run_module_test, args)
         case "session":
             return await asyncio.to_thread(_run_session, args)
         case "inspect-state":

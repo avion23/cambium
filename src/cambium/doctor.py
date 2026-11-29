@@ -3,9 +3,8 @@
 A health check modeled on established coding-harness doctor commands.
 It exists to surface early the drift failure mode Codex's local install
 exhibits: state rows pointing at missing or unusable files. The Cambium
-analogue checked here: worktree entries whose directory is gone, an event
-store that fails ``PRAGMA integrity_check``, and module-owned JSONL datasets
-that contain invalid records.
+analogue checked here: worktree entries whose directory is gone and an event
+store that fails ``PRAGMA integrity_check``.
 
 Exit status: 0 when no check fails (warnings and skips are allowed), 1 when
 any check fails.
@@ -37,7 +36,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, metadata
 from pathlib import Path
-from stat import S_ISDIR, S_ISREG
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import quote
@@ -102,7 +100,6 @@ MIN_PYTHON = _minimum_python()
 MIN_GIT = (2, 40)
 EVENTS_DB_REL = ".cambium/events.db"
 CONVERSATIONS_DB_REL = ".cambium/conversations.db"
-MODULES_ROOT = Path(__file__).resolve().parent / "modules"
 
 
 def _omp_models_yml() -> Path:
@@ -123,10 +120,6 @@ class Status(enum.StrEnum):
     FAIL = "fail"
     SKIP = "skip"
     INFO = "info"
-
-
-class DatasetIntegrityError(Exception):
-    """Raised when a module-owned dataset cannot be discovered or validated."""
 
 
 @dataclass(slots=True)
@@ -823,90 +816,6 @@ def check_system_health(path: Path) -> tuple[Status, str]:
         return Status.SKIP, f"system health unavailable: {exc}"
 
 
-def _directory_entries(directory: Path) -> list[Path] | None:
-    """List a directory, returning ``None`` only when it does not exist."""
-    try:
-        with os.scandir(directory) as entries:
-            return [Path(entry.path) for entry in entries]
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        raise DatasetIntegrityError(f"{directory}: cannot read directory: {exc}") from exc
-
-
-def _is_directory(path: Path) -> bool:
-    try:
-        return S_ISDIR(path.stat().st_mode)
-    except FileNotFoundError:
-        return False
-    except OSError as exc:
-        raise DatasetIntegrityError(f"{path}: cannot inspect directory: {exc}") from exc
-
-
-def _is_regular_file(path: Path) -> bool:
-    try:
-        return S_ISREG(path.stat().st_mode)
-    except FileNotFoundError:
-        return False
-    except OSError as exc:
-        raise DatasetIntegrityError(f"{path}: cannot inspect dataset file: {exc}") from exc
-
-
-def _dataset_jsonl_files() -> list[Path]:
-    root_entries = _directory_entries(MODULES_ROOT)
-    if root_entries is None:
-        return []
-
-    files: list[Path] = []
-    for module_dir in sorted(path for path in root_entries if _is_directory(path)):
-        dataset_dir = module_dir / "datasets"
-        dataset_entries = _directory_entries(dataset_dir)
-        if dataset_entries is None:
-            continue
-        files.extend(
-            path for path in dataset_entries if path.suffix == ".jsonl" and _is_regular_file(path)
-        )
-    return sorted(files)
-
-
-def _jsonl_record_count(path: Path) -> int:
-    records = 0
-    with path.open(encoding="utf-8") as stream:
-        for line_number, line in enumerate(stream, start=1):
-            if not line.strip():
-                continue
-            try:
-                value = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise DatasetIntegrityError(f"{path}:{line_number}: invalid JSON") from exc
-            if not isinstance(value, dict):
-                raise DatasetIntegrityError(f"{path}:{line_number}: record is not a JSON object")
-            records += 1
-    return records
-
-
-def check_dataset() -> tuple[Status, str]:
-    """Check module-owned JSONL records without importing a decision module."""
-    try:
-        files = _dataset_jsonl_files()
-    except DatasetIntegrityError as exc:
-        return Status.FAIL, f"dataset integrity check failed: {exc}"
-    except OSError as exc:
-        return Status.FAIL, f"could not discover module datasets: {exc}"
-    if not files:
-        return Status.SKIP, f"{MODULES_ROOT} has no module-owned JSONL datasets"
-
-    try:
-        records = sum(_jsonl_record_count(path) for path in files)
-    except DatasetIntegrityError as exc:
-        return Status.FAIL, f"dataset integrity check failed: {exc}"
-    except (OSError, UnicodeError, ValueError) as exc:
-        return Status.FAIL, f"dataset integrity check failed: {exc}"
-    dataset_word = "dataset" if len(files) == 1 else "datasets"
-    record_word = "record" if records == 1 else "records"
-    return Status.PASS, f"{len(files)} module-owned JSONL {dataset_word}, {records} {record_word}"
-
-
 def _git_tracked(repo: Path, relative: str) -> bool:
     try:
         inside = subprocess.run(
@@ -1039,18 +948,17 @@ def run_checks(session_dir: Path | None, cwd: Path, *, oauth_live: bool = False)
         (3, "git", check_git()),
         (4, "Worktree hygiene", check_worktrees(cwd)),
         (5, "Event store integrity", check_event_store(session_dir)),
-        (6, "Dataset integrity", check_dataset()),
-        (7, "Secrets hygiene", check_secrets()),
-        (8, "Provider env", check_provider_env(cwd)),
-        (9, "Auth metadata", check_auth_metadata()),
-        (10, "Auth schema", check_auth_schema()),
-        (11, "Auth coverage", check_auth_coverage(cwd)),
-        (12, "Provider runnable", check_provider_runnable(cwd)),
-        (13, "Conversation store", check_conversation_store(session_dir)),
-        (14, "System health", check_system_health(cwd)),
+        (6, "Secrets hygiene", check_secrets()),
+        (7, "Provider env", check_provider_env(cwd)),
+        (8, "Auth metadata", check_auth_metadata()),
+        (9, "Auth schema", check_auth_schema()),
+        (10, "Auth coverage", check_auth_coverage(cwd)),
+        (11, "Provider runnable", check_provider_runnable(cwd)),
+        (12, "Conversation store", check_conversation_store(session_dir)),
+        (13, "System health", check_system_health(cwd)),
     ]
     if oauth_live:
-        checks.append((15, "OAuth live", check_oauth_live(cwd)))
+        checks.append((14, "OAuth live", check_oauth_live(cwd)))
     return [
         Check(number=number, name=name, status=status, detail=detail)
         for number, name, (status, detail) in checks
@@ -1117,7 +1025,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="cambium doctor",
         description="Harness diagnostics: python/uv/git availability, worktree "
-        "hygiene, provider environment, session artifacts, dataset integrity, "
+        "hygiene, provider environment, session artifacts, "
         "secrets hygiene, and advisory system health.",
     )
     parser.add_argument(
