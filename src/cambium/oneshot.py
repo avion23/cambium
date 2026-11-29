@@ -97,6 +97,7 @@ __all__ = [
     "default_session_branch",
     "default_session_root",
     "interactive_wall_budget_s",
+    "last_session_dir",
     "preflight",
     "provider_config_path",
     "provider_credential_ready",
@@ -106,6 +107,11 @@ __all__ = [
 ]
 
 _LAST_SESSION_DIR: ContextVar[Path | None] = ContextVar("_LAST_SESSION_DIR", default=None)
+
+
+def last_session_dir() -> Path | None:
+    """Return the concrete session directory allocated by the latest ``run_oneshot``."""
+    return _LAST_SESSION_DIR.get()
 
 
 def _validate_reasoning_effort(value: str | None) -> str | None:

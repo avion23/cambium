@@ -772,12 +772,10 @@ async def _run_oneshot(args: argparse.Namespace) -> int:
         print(f"cambium run: {exc}", file=sys.stderr)
         return ExitCode.FAILURE
     if args.json:
-        # The allocated session leaf is only exposed through oneshot's
-        # context variable, set by run_oneshot in this task's context.
         session_dir = (
             Path(args.session_dir).expanduser().resolve()
             if args.session_dir is not None
-            else oneshot._LAST_SESSION_DIR.get()
+            else oneshot.last_session_dir()
         )
         print(_finite_json(_run_json_payload(result, session_dir)))
         return result.exit_code
