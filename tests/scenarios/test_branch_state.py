@@ -204,6 +204,8 @@ def test_public_api_exports_and_lazy_imports() -> None:
         "OneShotConfig",
         "run_oneshot",
         "run_plan",
+        "PlanResult",
+        "TaskResult",
         "InteractiveSession",
         "inspect_state",
         "inspect_session",

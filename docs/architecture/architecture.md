@@ -50,7 +50,7 @@ The supervisor owns these transitions and their ordering.
 | `worker_actions.py` | Action parsing, usage telemetry, prompt/fork assembly, stall detection |
 | `worker_context.py` | Provider progress bridge, SituationFrame projection, checkpoint and CAST fold orchestration |
 | `schemas.py`, `tools.py` | Model-facing tool contract and actual dispatch |
-| `diffundo.py` | Call-time transport, deadlines, retries, fallback and provider usage |
+| `diffundo.py`, `diffundo_wire.py`, `diffundo_errors.py`, `diffundo_types.py` | Call-time routing, wire/SSE codecs, HTTP/error classification, deadlines, retries, low-effort summary calls and provider usage |
 | `provider_config.py`, `routing.py`, `selection.py` | Declared capabilities, task admission and candidate ordering |
 | `provider_scheduler.py` | Lease/cache values and quota reservations; not another task scheduler |
 | `store.py` | Durable execution records |

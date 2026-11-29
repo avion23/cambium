@@ -26,6 +26,7 @@ if sysconfig.get_config_var("Py_GIL_DISABLED") or os.environ.get("Py_GIL_DISABLE
 
 # isort: off
 from .diffundo import (
+    DEFAULT_PAUSE_TIMEOUT_S,
     CallResult,
     Diffundo,
     ProviderConfig,
@@ -713,7 +714,7 @@ class _CambiumLMMixin(_DspyLMType):
             diffundo = Diffundo(
                 providers,
                 call_budget_s=data.get("call_budget_s", 60.0),
-                pause_timeout_s=data.get("pause_timeout_s", 0.5),
+                pause_timeout_s=data.get("pause_timeout_s", DEFAULT_PAUSE_TIMEOUT_S),
                 breaker_window_size=data.get("breaker_window_size", 20),
                 breaker_failure_threshold=data.get("breaker_failure_threshold", 0.5),
                 open_backoff_base=data.get("open_backoff_base", 2.0),
@@ -1068,44 +1069,4 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-class ArchitectusLM:
-    """Adapt CambiumLM to Architectus's asynchronous ``decide`` port."""
-
-    _SYSTEM_PROMPT = (
-        "You are Architectus, the task-tree scheduler. Return only a compact JSON array "
-        "of action objects for the next scheduling wave; no markdown, no prose. Every "
-        'action object must be exactly {"action": "<kind>", "task_id": "<existing '
-        'id>"} with kind one of: spawn, steer, aggregate, replan, reset_retry, '
-        "abort_subtree. The task_id must be one of the task ids listed in "
-        "tree_state.nodes; never invent an id or a kind. Prefer spawning the ready "
-        "nodes first."
-    )
-
-    def __init__(self, lm: CambiumLM) -> None:
-        if not isinstance(lm, CambiumLM):
-            raise TypeError("lm must be a CambiumLM")
-        self._lm = lm
-
-    async def decide(
-        self, tree_state: dict[str, Any], events: list[dict[str, Any]]
-    ) -> list[dict[str, Any]]:
-        dynamic_tail = json.dumps(
-            {"tree_state": tree_state, "events": events},
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        outputs = await self._lm.acall(
-            messages=[
-                {"role": "system", "content": self._SYSTEM_PROMPT},
-                {"role": "user", "content": dynamic_tail},
-            ]
-        )
-        if not isinstance(outputs, list) or len(outputs) != 1 or not isinstance(outputs[0], str):
-            raise TypeError("CambiumLM must return exactly one completion text")
-        actions = json.loads(outputs[0])
-        if not isinstance(actions, list) or not all(isinstance(action, dict) for action in actions):
-            raise TypeError("Architectus completion must be a JSON array of action objects")
-        return actions
-
-
-__all__ = ["ArchitectusLM", "CambiumLM"]
+__all__ = ["CambiumLM"]
