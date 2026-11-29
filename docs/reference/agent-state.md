@@ -2,7 +2,7 @@
 
 **Status:** `BranchState`, shared SituationFrame rendering, and model/CLI/TUI
 inspection are implemented. WorkLedger and ResultCapsule-v2 are proposals.
-Rationale belongs in the [agent operating model](../architecture/agent-operating-model.md).
+Ownership and flow: [runtime architecture](../architecture/architecture.md).
 
 ## Identity and authority
 
@@ -83,6 +83,21 @@ Live children are kept ahead of
 completed children when space is tight; omitted detail points to
 `branch_history` instead of inventing another state API.
 
+### Worker loop frames: epoch and delta
+
+The worker's `<cambium-loop-state>` message carries a compact frame rendered by
+`worker_context.situation_message`:
+
+| Mode | Header | Emitted when | Contents |
+| --- | --- | --- | --- |
+| `epoch` | `<cambium-situation version=… mode="epoch" source_watermark=… branch_id=… generation=… context_epoch=…>` | `situation.extract_epoch_snapshot` finds no baseline for `(branch_id, context_epoch)` in the visible messages | All sections, minus `MISSION.objective` (already in the `<cambium-task>` head) and `AUTHORITY` tool rows (already in the system prompt and native tools) |
+| `delta` | Same attributes without `generation`, `mode="delta"` | A baseline for the current epoch is visible | Only sections that changed against the snapshot rebuilt from baseline + prior deltas; an emptied section renders `cleared: true` |
+
+Once `base_head` advances past the epoch's base, delta `ACCEPTED` rows keep
+`task_base` visible. A K0 rollover or fold starts a new epoch, so the next frame
+is an epoch baseline. Model `inspect_state` and TUI `/inspect` use the full
+(non-compact) `render_situation_frame`.
+
 CHILDREN rows carry recorded per-child usage evidence (calls, token counts,
 estimated cost) once a child has a recorded provider attempt; a child with no
 recorded usage keeps its compact row. Automatic parent resume includes this
@@ -129,8 +144,7 @@ published.
 
 A hard wall timeout is terminal rather than resumable: the root result and Plan
 CLI exit 3, and a generic timed-out task is `failed` with its typed timeout
-phase. The result must not carry a resumability claim. See the context-engine
-reference for the allocation, cumulative-accounting, and D/H deadline rules.
+phase. The result must not carry a resumability claim. Allocation, cumulative accounting, and D/H deadline rules: [CAST](../architecture/context-engine.md#ordinary-fold-state-machine).
 
 Within RESOURCES, only recorded values occupy the per-section item cap;
 unreported pressure/cache/quota fields are unknown, not assumed healthy or zero.

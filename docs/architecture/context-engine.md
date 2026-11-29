@@ -82,7 +82,7 @@ CAST defines a cache lineage by the 5-tuple:
 
 - **Compatibility proves eligibility, never a cache hit.** Changing provider, model, active route, auth/endpoint boundary, `cache_identity`, or any prefix byte invalidates local compatibility.
 - **Cache hits come strictly from provider usage:** only `usage_event.provider_cache_hit` or reported cached tokens establish a hit (`provider_cache_hit=false` or `0` cached tokens is a miss). When neither is reported, cache outcome is **`UNKNOWN`**—never inferred from prefix hashes, epoch numbers, or warm workers.
-- **Fork projections** (see [context branches](context-branches.md) and [context-branch reference](../reference/context-branches.md)):
+- **Fork projections** (policy matrix in [subagents](subagents.md#context_mode--placement); exact shapes in [context-branch reference](../reference/context-branches.md)):
   - `trunk`: copies parent lineage and full exact checkpoint messages; requires non-redacted bytes (`cache_key.redacted=false`) and same provider/model (`Diffundo.bind_provider` rejects movement).
   - `semantic`: exports only validated `S1..Sn` (+ valid `verbatim_evidence`) under a fresh provider head; provider-neutral, never transfers KV cache. Explicit `semantic` fails before its first call if the required checkpoint cannot load.
   - `fresh`: self-contained task only, zero inherited trunk.
