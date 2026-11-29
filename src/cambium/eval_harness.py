@@ -633,26 +633,23 @@ def _execute_eval_jobs(
         )
         return _build_eval_trial(repeat_idx, row)
 
+    jobs = [
+        (case_idx, case, repeat_idx)
+        for case_idx, case in enumerate(selected)
+        for repeat_idx in range(1, repeats + 1)
+    ]
     if concurrency <= 1:
-        for case_idx, case in enumerate(selected):
-            for repeat_idx in range(1, repeats + 1):
-                try:
-                    trial_grid[(case_idx, repeat_idx)] = run_one(case, repeat_idx)
-                except ExperimentBudgetExceeded:
-                    budget_exhausted = True
-                    break
-            if budget_exhausted:
+        for case_idx, case, repeat_idx in jobs:
+            try:
+                trial_grid[(case_idx, repeat_idx)] = run_one(case, repeat_idx)
+            except ExperimentBudgetExceeded:
+                budget_exhausted = True
                 break
     else:
         with ThreadPoolExecutor(max_workers=concurrency) as pool:
             futures = [
-                (
-                    case_idx,
-                    repeat_idx,
-                    pool.submit(run_one, case, repeat_idx),
-                )
-                for case_idx, case in enumerate(selected)
-                for repeat_idx in range(1, repeats + 1)
+                (case_idx, repeat_idx, pool.submit(run_one, case, repeat_idx))
+                for case_idx, case, repeat_idx in jobs
             ]
             for case_idx, repeat_idx, future in futures:
                 try:
