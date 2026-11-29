@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import io
 import json
 import subprocess
+import tokenize
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from cambium import prompts as prompts_module
+from cambium import situation as situation_module
+from cambium.branch_state import BranchState, inspect_state
 from cambium.checkpoints import exposed_tool_schemas as checkpoint_exposed_tool_schemas
 from cambium.diffundo import (
     CallResult,
@@ -20,6 +27,20 @@ from cambium.diffundo import (
     _codex_request_body,
 )
 from cambium.fencing import write_generation
+from cambium.prompts import (
+    CODING_AGENT,
+    PROMPTS_VERSION,
+    adapt_system_prompt_for_native_tools,
+    coding_prompt,
+)
+from cambium.situation import (
+    SituationSnapshot,
+    extract_epoch_snapshot,
+    render_delta_situation_frame,
+    render_epoch_situation_frame,
+    render_situation_frame,
+    snapshot_from_state,
+)
 from cambium.tools import ToolContext, ToolPermissionPolicy, run_tool
 from cambium.worker import (
     AgentConfig,
@@ -607,3 +628,234 @@ def test_finish_tolerates_harmless_metadata_and_salvages_misplaced_schema_kwargs
     assert salvaged == [
         {"name": "run_shell", "arguments": {"cmd": ["echo", "hi"], "timeout_s": 60}}
     ]
+
+
+def test_system_prompts_state_finish_auto_commit_and_post_join_scope_audit() -> None:
+    native = adapt_system_prompt_for_native_tools(CODING_AGENT)
+    assert PROMPTS_VERSION == 31
+    assert native.startswith("You are Cambium's coding agent")
+    assert '{"calls":' not in native
+    for prompt in (CODING_AGENT, native):
+        flat = " ".join(prompt.split())
+        # (a) finish commits every untracked/modified/deleted non-cache file: no scratch files.
+        assert (
+            "At finish, Cambium commits every new, modified or deleted non-cache worktree file"
+            in flat
+        )
+        assert "Leave no scratch files: use python3 -c or /tmp, or delete them." in flat
+        assert "git add/commit/merge/push" in flat
+        assert "Requested files may remain untracked" not in flat
+        assert "stages requested new files" not in flat
+        # (b) joined child commits advance HEAD; audit child files_changed / task_base diff.
+        assert "Joined child commits advance HEAD, so git status/diff omit them" in flat
+        assert "audit child files_changed (or git diff <task_base>) against scope" in flat
+        assert "delete strays" in flat
+
+
+def test_coding_prompt_is_deterministic_static_and_compact() -> None:
+    first = coding_prompt()
+    assert first == coding_prompt() == CODING_AGENT
+    assert first.encode("utf-8") == coding_prompt().encode("utf-8")
+    assert adapt_system_prompt_for_native_tools(first) == adapt_system_prompt_for_native_tools(
+        coding_prompt()
+    )
+    for placeholder in ("{", "}", "%s", "<task>", "TODO"):
+        stripped = first.replace(prompts_module.FINISH_ACTION_EXAMPLE, "").replace(
+            '{"calls":[{"name":"TOOL","arguments":{}}]}', ""
+        )
+        assert placeholder not in stripped
+    assert first.endswith("\nAvailable tools:")
+    # v30 was 3142 bytes; the scope-hygiene truths cost at most +200 static bytes.
+    assert len(first.encode("utf-8")) <= 3142 + 200
+
+
+_H0 = "a" * 40
+_H1 = "b" * 40
+_C1 = "c" * 40
+
+
+def _event(seq: int, kind: str, task_id: str, **payload: object) -> dict[str, object]:
+    return {"seq": seq, "kind": kind, "task_id": task_id, "payload": payload}
+
+
+def _child_join_events(files: list[str]) -> list[dict[str, object]]:
+    return [
+        _event(1, "task_assigned", "oneshot", generation=1, base_commit=_H0, objective="split"),
+        _event(
+            2,
+            "child_admitted",
+            "oneshot",
+            child_task_id="child-bytes",
+            context_mode="semantic",
+            placement="spread",
+        ),
+        _event(
+            3,
+            "child_result",
+            "oneshot",
+            child_task_id="child-bytes",
+            status="succeeded",
+            commits=[_C1],
+            files_changed=files,
+        ),
+    ]
+
+
+def _integrated(seq: int) -> dict[str, object]:
+    return _event(
+        seq,
+        "child_integrated",
+        "child-bytes",
+        parent_task_id="oneshot",
+        accepted_integration_head=_H1,
+    )
+
+
+def _loop_message(frame: str) -> dict[str, str]:
+    return {"role": "user", "content": f"<cambium-loop-state>\n{frame}</cambium-loop-state>"}
+
+
+def _section(frame: str, name: str) -> list[str]:
+    lines = frame.splitlines()
+    if name not in lines:
+        return []
+    start = lines.index(name) + 1
+    end = next((i for i in range(start, len(lines)) if not lines[i].startswith("  ")), len(lines))
+    return lines[start:end]
+
+
+def test_situation_surfaces_integrated_child_files_and_heads() -> None:
+    events = _child_join_events(["human_bytes.py", "verify_bytes.py"])
+    before_join = inspect_state(events)
+    joined = inspect_state([*events, _integrated(4)])
+    assert joined.artifacts.base_head == _H0
+    assert joined.artifacts.accepted_integration_head == _H1
+
+    before_row = render_epoch_situation_frame(before_join)
+    assert f"commit={_C1}" in before_row
+    assert "files_changed=human_bytes.py,verify_bytes.py" in before_row
+
+    full = render_situation_frame(joined)
+    epoch = render_epoch_situation_frame(joined)
+    for frame in (full, epoch):
+        assert f"  base_head: {_H0}" in frame
+        assert f"  accepted_integration_head: {_H1}" in frame
+        (row,) = _section(frame, "CHILDREN")
+        assert row.startswith("  child: branch_id=child-bytes lifecycle=succeeded ")
+        assert f" accepted_artifact_head={_H1} " in row
+        assert f"commit={_C1}" not in row
+        assert row.endswith(" files_changed=human_bytes.py,verify_bytes.py")
+
+    # Trunk mode: delta relative to the extracted epoch snapshot of the pre-join turn.
+    messages = [_loop_message(render_epoch_situation_frame(before_join))]
+    snap1 = extract_epoch_snapshot(messages, branch_id="oneshot", context_epoch=None)
+    assert snap1 == snapshot_from_state(before_join)
+    delta = render_delta_situation_frame(joined, snap1)
+    assert _section(delta, "ACCEPTED") == [f"  accepted_integration_head: {_H1}"]
+    assert _H0 not in delta
+    assert f"accepted_artifact_head={_H1}" in delta
+    assert "files_changed=human_bytes.py,verify_bytes.py" in delta
+    messages.append(_loop_message(delta))
+    snap2 = extract_epoch_snapshot(messages, branch_id="oneshot", context_epoch=None)
+    assert snap2 == snapshot_from_state(joined)
+    assert snap2 is not None and snap2.task_base == _H0
+    assert dict(snap2.accepted_scalars)["base_head"] == _H0
+
+    # Non-trunk mode: local-event baseline without worktree_head still surfaces the join.
+    git_delta = render_delta_situation_frame(
+        joined, snapshot_from_state(before_join), include_git_state=True
+    )
+    assert _section(git_delta, "ACCEPTED") == [f"  accepted_integration_head: {_H1}"]
+
+    # Active children with no result add zero artifact/file tokens.
+    active = inspect_state(events[:2])
+    (active_row,) = _section(render_epoch_situation_frame(active), "CHILDREN")
+    assert "files_changed=" not in active_row
+    assert "commit=" not in active_row
+    assert "accepted_artifact_head=" not in active_row
+
+
+def test_git_state_delta_omits_worktree_head_implied_by_base() -> None:
+    state = inspect_state([*_child_join_events(["human_bytes.py"]), _integrated(4)])
+    with_worktree = replace(state, artifacts=replace(state.artifacts, worktree_head=_H0))
+    delta = render_delta_situation_frame(
+        with_worktree, snapshot_from_state(state), include_git_state=True
+    )
+    assert "worktree_head" not in delta
+    assert f"  accepted_integration_head: {_H1}" in delta
+
+
+def test_mid_epoch_base_advance_emits_task_base_once() -> None:
+    events = _child_join_events(["human_bytes.py"])
+    turn1 = inspect_state(events)
+    turn2 = inspect_state([*events, _event(4, "parent_snapshot", "oneshot", new=_H1)])
+    turn3 = replace(turn2, source_watermark=turn2.source_watermark + 1)
+    assert turn2.artifacts.base_head == turn3.artifacts.base_head == _H1
+
+    frame1 = render_epoch_situation_frame(turn1)
+    assert f"  base_head: {_H0}" in frame1
+    assert "task_base" not in frame1
+    messages = [_loop_message(frame1)]
+    snap1 = extract_epoch_snapshot(messages, branch_id="oneshot", context_epoch=None)
+    assert snap1 is not None and snap1.task_base == _H0
+
+    frame2 = render_delta_situation_frame(turn2, snap1)
+    accepted2 = _section(frame2, "ACCEPTED")
+    assert accepted2.count(f"  task_base: {_H0}") == 1
+    assert accepted2.count(f"  base_head: {_H1}") == 1
+    assert accepted2.index(f"  task_base: {_H0}") < accepted2.index(f"  base_head: {_H1}")
+    messages.append(_loop_message(frame2))
+    sent = json.loads(json.dumps(messages))
+    snap2 = extract_epoch_snapshot(messages, branch_id="oneshot", context_epoch=None)
+    assert snap2 is not None and snap2.task_base == _H0
+    assert dict(snap2.accepted_scalars)["base_head"] == _H1
+    assert dict(snap2.accepted_scalars)["task_base"] == _H0
+
+    frame3 = render_delta_situation_frame(turn3, snap2)
+    assert "ACCEPTED" not in frame3.splitlines()
+    assert "task_base" not in frame3
+    messages.append(_loop_message(frame3))
+    snap3 = extract_epoch_snapshot(messages, branch_id="oneshot", context_epoch=None)
+    assert snap3 is not None and snap3.task_base == _H0
+    assert dict(snap3.accepted_scalars)["base_head"] == _H1
+
+    # Already-sent frames stay byte-identical and re-rendering is deterministic.
+    assert messages[:2] == sent
+    assert render_epoch_situation_frame(turn1) == frame1
+    assert render_delta_situation_frame(turn2, snap1) == frame2
+
+
+def test_child_files_changed_token_is_bounded_and_unambiguous() -> None:
+    files = [f"pkg/mod_{index}.py" for index in range(11)]
+    state = inspect_state(_child_join_events(files))
+    (row,) = _section(render_epoch_situation_frame(state), "CHILDREN")
+    token = next(part for part in row.split(" ") if part.startswith("files_changed="))
+    items = token.removeprefix("files_changed=").split(",")
+    assert items == [*files[:8], "+3_more"]
+
+    odd = inspect_state(_child_join_events(["a b.py", "c,d.py", "e+f.py"]))
+    (odd_row,) = _section(render_epoch_situation_frame(odd), "CHILDREN")
+    assert odd_row.endswith(" files_changed=a%20b.py,c%2Cd.py,e%2Bf.py")
+
+    long_paths = [("x" * 300) + f"/{index}.py" for index in range(8)]
+    long_state = inspect_state(_child_join_events(long_paths))
+    (long_row,) = _section(render_epoch_situation_frame(long_state), "CHILDREN")
+    long_token = next(p for p in long_row.split(" ") if p.startswith("files_changed="))
+    assert long_token == f"files_changed={long_paths[0]},+7_more"
+    assert len(long_row.encode("utf-8")) < 1024
+
+    assert SituationSnapshot().task_base is None
+    assert isinstance(state, BranchState)
+
+
+def test_prompt_and_situation_modules_have_no_noqa_suppressions() -> None:
+    for module in (prompts_module, situation_module):
+        assert module.__file__ is not None
+        source = Path(module.__file__).read_text(encoding="utf-8")
+        ast.parse(source)
+        comments = [
+            token.string
+            for token in tokenize.generate_tokens(io.StringIO(source).readline)
+            if token.type == tokenize.COMMENT
+        ]
+        assert not [comment for comment in comments if "noqa" in comment.lower()]

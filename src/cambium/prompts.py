@@ -12,7 +12,7 @@ from .summary_trunk import (
     SUMMARY_FINDING_PRESERVATION_CONTRACT,
 )
 
-PROMPTS_VERSION = 30
+PROMPTS_VERSION = 31
 
 FINISH_ACTION_EXAMPLE = '{"type":"finish","summary":"...","objective_met":true}'
 
@@ -22,7 +22,7 @@ CODING_POLICY = (
     "targets. Keep small or tightly coupled work local. Preserve the input contract and acceptance "
     "criteria, including in child specs; invent no domain restrictions. Verify task/file scope. "
     "Check relevant public behavior, not unrelated imports. Leave checks requiring unfinished "
-    "siblings to the parent; after joins, inspect accepted files and run combined checks. "
+    "siblings to the parent; after joins, audit child files and run combined checks. "
     "Use branch_history for exact prior evidence. After edits, inspect the final diff once and run "
     "relevant checks; batch independent checks with the diff when useful. Don't repeat reviewed, "
     "unchanged evidence. Read missing/partial context or refresh changed evidence when needed; "
@@ -70,10 +70,12 @@ _ACTION_PROTOCOL_BODY = (
     "trunk+inherit; writable siblings semantic+spread; read-only siblings fresh+spread (one probe "
     "fresh+inherit). Explicit choices win; trunk requires inherit. Cambium supplies workspace and "
     "provider configuration; a proposal is not a joined result.\n"
-    "Set objective_met only when the task is met; read-only completion needs no edit. Write only "
-    "in the worktree, not .git/.cambium. Cambium stages requested new files and commits "
-    "publication; "
-    "do not git add/commit/merge/push. Requested files may remain untracked.\n"
+    "Set objective_met only when the task is met; read-only completion needs no edit. At finish, "
+    "Cambium commits every new, modified or deleted non-cache worktree file; never touch "
+    ".git/.cambium or git add/commit/merge/push. Leave no scratch files: use python3 -c or /tmp, "
+    "or delete them. Joined child commits advance HEAD, so git status/diff omit "
+    "them; after joins, audit child files_changed (or git diff <task_base>) against scope and "
+    "delete strays.\n"
     "Final summary: result first, then material findings, requested evidence/next actions; concise "
     "Markdown where helpful. No task restatement or process narration. Report check outcomes, not "
     "commands. Unless asked, omit tool names, hashes, checkpoint/worktree details, routine paths, "

@@ -8,6 +8,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import quote
 
 from .branch_state import TERMINAL_LIFECYCLES, BranchState, Child
 
@@ -288,6 +289,45 @@ def _child_usage_values(child: Child) -> list[str]:
     return values
 
 
+_CHILD_FILES_SHOWN = 8
+_CHILD_FILES_MAX_CHARS = 480
+
+
+def _child_files_token(paths: tuple[str, ...]) -> str | None:
+    """Bounded, whitespace/comma-free files_changed token; None when empty.
+
+    Paths are percent-encoded (comma -> %2C, space -> %20, plus -> %2B), so
+    commas separate items and the +N_more suffix is unambiguous.
+    """
+    if not paths:
+        return None
+    shown: list[str] = []
+    used = 0
+    for path in paths[:_CHILD_FILES_SHOWN]:
+        encoded = quote(path, safe="/")
+        if used + len(encoded) + 1 > _CHILD_FILES_MAX_CHARS:
+            break
+        shown.append(encoded)
+        used += len(encoded) + 1
+    remaining = len(paths) - len(shown)
+    if remaining:
+        shown.append(f"+{remaining}_more")
+    return "files_changed=" + ",".join(shown)
+
+
+def _child_artifact_values(child: Child) -> list[str]:
+    result = child.result
+    values: list[str] = []
+    if child.accepted_artifact_head is not None:
+        values.append(f"accepted_artifact_head={_text(child.accepted_artifact_head)}")
+    elif result is not None and result.commits:
+        values.append(f"commit={_text(result.commits[-1])}")
+    files = _child_files_token(result.files_changed) if result is not None else None
+    if files is not None:
+        values.append(files)
+    return values
+
+
 def _child_row(child: Child) -> str:
     values = [
         f"branch_id={_text(child.branch_id)}",
@@ -302,6 +342,7 @@ def _child_row(child: Child) -> str:
         values.append(f"current_tool={_text(child.current_tool)}")
     if child.result is not None:
         values.append(f"result={_text(child.result.status)}")
+    values.extend(_child_artifact_values(child))
     values.extend(_child_usage_values(child))
     return "  child: " + " ".join(values)
 
@@ -479,6 +520,7 @@ _COMPACT_ACCEPTED_KEYS = (
     "context_epoch",
     "checkpoint_ref",
     "context_lineage",
+    "task_base",
     "base_head",
     "worktree_head",
     "accepted_integration_head",
@@ -498,6 +540,7 @@ class SituationSnapshot:
     children_rows: tuple[str, ...] = ()
     resource_scalars: tuple[tuple[str, str], ...] = ()
     anchors: tuple[str, ...] = ()
+    task_base: str | None = None
 
 
 def _compact_mission_rows(state: BranchState) -> list[str]:
@@ -613,6 +656,9 @@ def snapshot_from_state(state: BranchState) -> SituationSnapshot:
         children_rows=tuple(_children_rows(state)),
         resource_scalars=tuple(_compact_resource_scalars(state).items()),
         anchors=_compact_anchors(state),
+        task_base=(
+            _text(state.artifacts.base_head) if state.artifacts.base_head is not None else None
+        ),
     )
 
 
@@ -820,6 +866,11 @@ def _apply_frame_to_snapshot(
             (key, resource_map[key]) for key in _COMPACT_RESOURCE_KEYS if key in resource_map
         ),
         anchors=anchors,
+        task_base=(
+            accepted_map.get("task_base") or accepted_map.get("base_head")
+            if is_epoch
+            else accepted_map.get("task_base") or base.task_base or accepted_map.get("base_head")
+        ),
     )
 
 
@@ -981,6 +1032,22 @@ def render_epoch_situation_frame(
     return _render_bounded_compact_frame(state, "epoch", raw_sections, frame_limits)
 
 
+def _git_row_forced(key: str, curr_val: str | None, curr_base: str | None) -> bool:
+    """Local-event baselines lack rendered Git facts; repeat them when they differ."""
+    if curr_val is None:
+        return False
+    if key == "dirty":
+        return True
+    return key in {"worktree_head", "accepted_integration_head"} and curr_val != curr_base
+
+
+def _git_row_implied(
+    key: str, curr_val: str | None, prev_val: str | None, curr_base: str | None
+) -> bool:
+    """The epoch baseline already implies worktree_head == base_head."""
+    return key == "worktree_head" and prev_val is None and curr_val == curr_base
+
+
 def _delta_accepted_rows(
     current: SituationSnapshot,
     previous: SituationSnapshot,
@@ -990,18 +1057,19 @@ def _delta_accepted_rows(
 ) -> list[str]:
     prev_map = dict(previous.accepted_scalars)
     curr_map = dict(current.accepted_scalars)
+    # Keep the epoch's original base visible once base_head advances past it.
+    effective_task_base = previous.task_base or prev_map.get("base_head")
+    curr_base = curr_map.get("base_head")
+    if curr_base is not None and effective_task_base is not None:
+        if curr_base != effective_task_base:
+            curr_map["task_base"] = effective_task_base
     rows: list[str] = []
     for key in _COMPACT_ACCEPTED_KEYS:
         curr_val = curr_map.get(key)
         prev_val = prev_map.get(key)
-        force_git = include_git_state and (
-            (key == "dirty" and curr_val is not None)
-            or (
-                key == "worktree_head"
-                and curr_val is not None
-                and curr_val != curr_map.get("base_head")
-            )
-        )
+        if include_git_state and _git_row_implied(key, curr_val, prev_val, curr_base):
+            continue
+        force_git = include_git_state and _git_row_forced(key, curr_val, curr_base)
         if force_git or curr_val != prev_val:
             rows.append(f"  {key}: {'unknown' if curr_val is None else curr_val}")
     if current.verifications != previous.verifications:
