@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from collections import OrderedDict, deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from ..interactive import InteractiveSession
 from ..observability import ObservabilityState, SessionSnapshot
 from ..store import StoreError, iter_event_pages
 from ..supervisor import reconstruct_response
+from ..textutil import sanitize_terminal_text
 from ..worker import MAX_RESPONSE_DURABLE_CHUNKS
 from .event_kinds import (
     ASSISTANT_STREAM_KINDS,
@@ -24,7 +26,7 @@ from .event_kinds import (
     PARENT_WAIT_KINDS,
     TOOL_STREAM_KINDS,
 )
-from .session_view import Cumulative
+from .formatting import format_duration
 from .transcript import Transcript
 
 
@@ -100,19 +102,15 @@ _RESPONSE_FAILURE_KINDS = frozenset(
 
 @dataclass
 class _ResponseLifecycleIndex:
-    latest_task: dict[str, tuple[int, bool]] = field(default_factory=dict)
-    latest_generation: dict[tuple[str, int], tuple[int, bool]] = field(default_factory=dict)
-    latest_request: dict[tuple[str, str], tuple[int, bool]] = field(default_factory=dict)
-    latest_identity: dict[tuple[str, int, str], tuple[int, bool]] = field(default_factory=dict)
+    latest: dict[tuple[str, int | None, str | None], tuple[int, bool]] = field(default_factory=dict)
     latest_session: tuple[int, bool] | None = None
 
-    @staticmethod
     def _remember_latest(
-        target: dict[Any, tuple[int, bool]], key: Any, sequence: int, blocked: bool
+        self, key: tuple[str, int | None, str | None], sequence: int, blocked: bool
     ) -> None:
-        previous = target.get(key)
+        previous = self.latest.get(key)
         if previous is None or sequence > previous[0]:
-            target[key] = (sequence, blocked)
+            self.latest[key] = (sequence, blocked)
 
     def _remember_lifecycle(
         self,
@@ -126,28 +124,11 @@ class _ResponseLifecycleIndex:
         if not isinstance(task_id, str):
             return
         generation = event.get("generation")
-        if clear:
-            if type(generation) is not int:
-                return
-        elif generation is not None and type(generation) is not int:
+        if (clear or generation is not None) and type(generation) is not int:
             return
         request_id = event.get("request_id")
-        if request_id is None:
-            if generation is None:
-                self._remember_latest(self.latest_task, task_id, sequence, blocked)
-            else:
-                self._remember_latest(
-                    self.latest_generation, (task_id, generation), sequence, blocked
-                )
-            return
-        if not isinstance(request_id, str):
-            return
-        if generation is None:
-            self._remember_latest(self.latest_request, (task_id, request_id), sequence, blocked)
-        else:
-            self._remember_latest(
-                self.latest_identity, (task_id, generation, request_id), sequence, blocked
-            )
+        if request_id is None or isinstance(request_id, str):
+            self._remember_latest((task_id, generation, request_id), sequence, blocked)
 
     def observe(self, sequence: int, event: Mapping[str, Any]) -> None:
         kind = event.get("kind")
@@ -174,16 +155,16 @@ class _ResponseLifecycleIndex:
             if isinstance(statuses, Mapping):
                 for task_id, status in statuses.items():
                     if isinstance(task_id, str) and status != "succeeded":
-                        self._remember_latest(self.latest_task, task_id, sequence, True)
+                        self._remember_latest((task_id, None, None), sequence, True)
 
     def is_blocked(self, identity: tuple[str, int, str]) -> bool:
         task_id, generation, request_id = identity
         candidates = (
             self.latest_session,
-            self.latest_task.get(task_id),
-            self.latest_generation.get((task_id, generation)),
-            self.latest_request.get((task_id, request_id)),
-            self.latest_identity.get(identity),
+            self.latest.get((task_id, None, None)),
+            self.latest.get((task_id, generation, None)),
+            self.latest.get((task_id, None, request_id)),
+            self.latest.get(identity),
         )
         latest = max((c for c in candidates if c is not None), default=None)
         return latest is not None and latest[1]
@@ -244,6 +225,26 @@ def _reconstruct_response_batch(
     return replayed
 
 
+_RESPONSE_LIFECYCLE_KINDS = _RESPONSE_FAILURE_KINDS | {
+    "merge_committed", "resolver_succeeded", "exit",
+}
+
+
+@dataclass(slots=True)
+class _ResponseBucket:
+    records: list[tuple[int, dict[str, Any]]] = field(default_factory=list)
+    counts: dict[str, int] = field(default_factory=dict)
+    overflow: bool = False
+
+    def append(self, category: str, limit: int, record: tuple[int, dict[str, Any]]) -> None:
+        count = self.counts.get(category, 0) + 1
+        self.counts[category] = count
+        if count <= limit:
+            self.records.append(record)
+        else:
+            self.overflow = True
+
+
 class _BoundedRestoreEvents:
     """Retain only the event evidence needed to restore a bounded transcript.
 
@@ -297,27 +298,17 @@ class _BoundedRestoreEvents:
         self._lifecycle_events: deque[tuple[int, dict[str, Any]]] = deque(
             maxlen=self._LIFECYCLE_EVENT_LIMIT
         )
-        self._responses: OrderedDict[tuple[str, int, str], list[tuple[int, dict[str, Any]]]] = (
-            OrderedDict()
-        )
-        self._response_overflow: set[tuple[str, int, str]] = set()
-        self._chunk_counts: dict[tuple[str, int, str], int] = {}
-        self._result_counts: dict[tuple[str, int, str], int] = {}
-        self._lifecycle_counts: dict[tuple[str, int, str], int] = {}
+        self._responses: OrderedDict[tuple[str, int, str], _ResponseBucket] = OrderedDict()
         self._sequence = 0
 
-    def _response_bucket(self, identity: tuple[str, int, str]) -> list[tuple[int, dict[str, Any]]]:
+    def _response_bucket(self, identity: tuple[str, int, str]) -> _ResponseBucket:
         bucket = self._responses.get(identity)
         if bucket is not None:
             self._responses.move_to_end(identity)
             return bucket
         if len(self._responses) >= self._identity_limit:
-            evicted, _ = self._responses.popitem(last=False)
-            self._response_overflow.discard(evicted)
-            self._chunk_counts.pop(evicted, None)
-            self._result_counts.pop(evicted, None)
-            self._lifecycle_counts.pop(evicted, None)
-        bucket = []
+            self._responses.popitem(last=False)
+        bucket = _ResponseBucket()
         self._responses[identity] = bucket
         return bucket
 
@@ -333,74 +324,31 @@ class _BoundedRestoreEvents:
             self._tool_events.append((sequence, event))
         if kind in self._TIMELINE_EVENT_KINDS:
             self._timeline_events.append((sequence, event))
-        if kind in {
-            "worker_failed",
-            "task_failed",
-            "worker_terminated",
-            "join_invariant_failed",
-            "merge_failed",
-            "merge_committed",
-            "resolver_succeeded",
-            "exit",
-            "session_ended",
-        }:
+        if kind in _RESPONSE_LIFECYCLE_KINDS or kind == "session_ended":
             self._lifecycle_events.append((sequence, event))
 
         identity = _response_identity(event)
-        if identity is None or kind not in {
-            "response_chunk",
-            "result",
-            "worker_failed",
-            "task_failed",
-            "worker_terminated",
-            "join_invariant_failed",
-            "merge_failed",
-            "merge_committed",
-            "resolver_succeeded",
-            "exit",
-        }:
+        if identity is None:
             return
-
-        bucket = self._response_bucket(identity)
         if kind == "response_chunk":
-            count = self._chunk_counts.get(identity, 0) + 1
-            self._chunk_counts[identity] = count
-            if count > MAX_RESPONSE_DURABLE_CHUNKS:
-                self._response_overflow.add(identity)
-                return
-            bucket.append((sequence, event))
-            return
-
-        if kind == "result":
-            count = self._result_counts.get(identity, 0) + 1
-            self._result_counts[identity] = count
-            if count <= self._RESULT_EVENT_LIMIT:
-                bucket.append((sequence, event))
-            else:
-                self._response_overflow.add(identity)
-            return
-
-        count = self._lifecycle_counts.get(identity, 0) + 1
-        self._lifecycle_counts[identity] = count
-        if count <= self._LIFECYCLE_EVENT_LIMIT:
-            bucket.append((sequence, event))
+            category, limit = kind, MAX_RESPONSE_DURABLE_CHUNKS
+        elif kind == "result":
+            category, limit = kind, self._RESULT_EVENT_LIMIT
+        elif kind in _RESPONSE_LIFECYCLE_KINDS:
+            category, limit = "lifecycle", self._LIFECYCLE_EVENT_LIMIT
         else:
-            self._response_overflow.add(identity)
+            return
+        self._response_bucket(identity).append(category, limit, (sequence, event))
 
     def events(self) -> list[dict[str, Any]]:
-        selected: dict[int, dict[str, Any]] = {sequence: event for sequence, event in self._tail}
-        for sequence, event in self._prompts:
-            selected[sequence] = event
-        for sequence, event in self._tool_events:
-            selected[sequence] = event
-        for sequence, event in self._timeline_events:
-            selected[sequence] = event
-        for sequence, event in self._lifecycle_events:
-            selected[sequence] = event
+        selected = dict(self._tail)
+        for records in (
+            self._prompts, self._tool_events, self._timeline_events, self._lifecycle_events,
+        ):
+            selected.update(records)
         for identity, bucket in self._responses.items():
-            for sequence, event in bucket:
-                selected[sequence] = event
-            if identity in self._response_overflow:
+            selected.update(bucket.records)
+            if bucket.overflow:
                 task_id, generation, request_id = identity
                 selected[self._sequence] = {
                     "kind": "response_chunk",
@@ -411,18 +359,6 @@ class _BoundedRestoreEvents:
                 }
                 self._sequence += 1
         return [selected[sequence] for sequence in sorted(selected)]
-
-
-def _bounded_restore_event_list(
-    events: Iterable[dict[str, Any]] | _BoundedRestoreEvents,
-    transcript: Transcript,
-) -> list[dict[str, Any]]:
-    if isinstance(events, _BoundedRestoreEvents):
-        return events.events()
-    bounded = _BoundedRestoreEvents(transcript)
-    for event in events:
-        bounded.add(event)
-    return bounded.events()
 
 
 def _restore_prompt_from_event(
@@ -484,11 +420,11 @@ def _restore_plan_prompts(
 
 def _restore_turn_transcript(
     turn_dir: Path,
-    events: Iterable[dict[str, Any]] | _BoundedRestoreEvents,
+    events: _BoundedRestoreEvents,
     transcript: Transcript,
 ) -> None:
     """Replay validated durable prompt/output events into the timeline tail."""
-    bounded_events = _bounded_restore_event_list(events, transcript)
+    bounded_events = events.events()
     response_identities = {
         identity
         for event in bounded_events
@@ -559,12 +495,205 @@ def restore_history(
                         replay_events.add(event)
         except (OSError, ValueError, StoreError, sqlite3.Error):
             continue
-        if transcript is not None:
-            _restore_turn_transcript(
-                turn_dir,
-                replay_events if replay_events is not None else (),
-                transcript,
-            )
+        if transcript is not None and replay_events is not None:
+            _restore_turn_transcript(turn_dir, replay_events, transcript)
         latest = state.snapshot(session_dir=turn_dir)
         cumulative.add(latest)
     return cumulative, latest
+
+
+@dataclass(slots=True)
+class Cumulative:
+    calls: int = 0
+    summary_calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cached_tokens: int = 0
+    total_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+    latest_output_tokens_per_s: float = 0.0
+    billing_labels: dict[str, str] = field(default_factory=dict)
+    providers_seen: set[str] = field(default_factory=set)
+
+    @staticmethod
+    def _providers(snapshot: SessionSnapshot) -> set[str]:
+        return {agent.provider for agent in snapshot.agents if agent.provider}
+
+    def add(self, snapshot: SessionSnapshot) -> None:
+        self.providers_seen.update(self._providers(snapshot))
+        self.calls += snapshot.calls
+        self.summary_calls += snapshot.summary_calls
+        self.input_tokens += snapshot.input_tokens
+        self.output_tokens += snapshot.output_tokens
+        self.cached_tokens += snapshot.cached_tokens
+        self.total_tokens += snapshot.total_tokens
+        self.estimated_cost_usd += snapshot.estimated_cost_usd
+        self.latest_output_tokens_per_s = sum(
+            agent.output_tokens_per_s or 0.0 for agent in snapshot.agents
+        )
+
+    def line(self, *, snapshot: SessionSnapshot | None = None, active: bool = False) -> str:
+        totals = {
+            key: getattr(self, key) + (getattr(snapshot, key, 0) if active else 0)
+            for key in (
+                "calls",
+                "summary_calls",
+                "input_tokens",
+                "output_tokens",
+                "cached_tokens",
+                "total_tokens",
+                "estimated_cost_usd",
+            )
+        }
+        cache_rate = (
+            min(1.0, totals["cached_tokens"] / totals["input_tokens"])
+            if totals["cached_tokens"] > 0 and totals["input_tokens"] > 0
+            else None
+        )
+        cache_label = f"{cache_rate:.0%}" if cache_rate is not None else "n/a"
+        rate = (
+            snapshot.output_tokens_per_s if active and snapshot else self.latest_output_tokens_per_s
+        )
+        providers = set(self.providers_seen)
+        if snapshot is not None:
+            providers.update(self._providers(snapshot))
+        subscription = any(
+            self.billing_labels.get(provider) == "subscription" for provider in providers
+        )
+        if subscription and totals["estimated_cost_usd"] <= 0:
+            cost = "subscription"
+        elif (
+            totals["estimated_cost_usd"] <= 0
+            and providers
+            and all(self.billing_labels.get(provider) == "free" for provider in providers)
+        ):
+            cost = "free"
+        else:
+            cost = f"${totals['estimated_cost_usd']:.6f}"
+        return (
+            "usage: "
+            f"calls={totals['calls']} summaries={totals['summary_calls']} "
+            f"tokens={totals['total_tokens']} "
+            f"(in={totals['input_tokens']} out={totals['output_tokens']} "
+            f"cached={totals['cached_tokens']} ({cache_label})) "
+            f"out/s={rate:.1f} "
+            f"cost={cost}"
+        )
+
+
+def provider_billing_labels(config: Any, repo: Path) -> dict[str, str]:
+    """Load non-secret billing labels for providers used by the live TUI.
+
+    Codex OAuth entries from older provider files may omit ``billing_mode``.
+    When their auth mode is ``codex_chatgpt`` and every token tariff is zero,
+    the UI treats that combination as subscription-backed.  This is a
+    presentation-only heuristic. API-key providers are labelled free only
+    when configured that way; missing tariffs are not evidence of free usage.
+    """
+    try:
+        from .. import oneshot
+        from ..provider_config import AuthMode, BillingMode, load_providers
+
+        provider_path = oneshot.provider_config_path(config, repo)
+        providers = load_providers(provider_path)
+    except (ImportError, OSError, ValueError):
+        return {}
+
+    labels: dict[str, str] = {}
+    for provider in providers:
+        name = getattr(provider, "name", None)
+        if not isinstance(name, str) or not name:
+            continue
+        mode = getattr(getattr(provider, "billing_mode", None), "value", None)
+        if mode == BillingMode.SUBSCRIPTION.value:
+            labels[name] = "subscription"
+            continue
+        if mode == BillingMode.FREE.value:
+            labels[name] = "free"
+            continue
+
+        prices = (
+            getattr(provider, "price_per_1m_in", 0.0),
+            getattr(provider, "price_per_1m_cached_in", 0.0),
+            getattr(provider, "price_per_1m_out", 0.0),
+        )
+        zero_tariffs = all(
+            not isinstance(price, bool)
+            and isinstance(price, int | float)
+            and math.isfinite(price)
+            and price == 0.0
+            for price in prices
+        )
+        auth = getattr(getattr(provider, "auth", None), "value", None)
+        if zero_tariffs and auth == AuthMode.CODEX_CHATGPT.value:
+            labels[name] = "subscription"
+        else:
+            labels[name] = "metered"
+    return labels
+
+
+def branch_line(session: InteractiveSession) -> str:
+    seed = session.seed
+    provider = session.provider or "auto"
+    model = session.model or "auto"
+    epoch = seed.epoch if seed is not None else 0
+    return (
+        f"branch: generation={session.branch_generation} turn={session.turn} "
+        f"provider={provider} model={model} epoch={epoch}"
+    )
+
+
+def context_line(snapshot: SessionSnapshot) -> str:
+    context = snapshot.context
+    prompt = "?" if context.exact_prompt_tokens is None else str(context.exact_prompt_tokens)
+    approximate = "≈" if context.approximate else ""
+    root = next((agent for agent in snapshot.agents if agent.role == "main"), None)
+    provider = root.provider if root is not None and root.provider is not None else "?"
+    model = root.model if root is not None and root.model is not None else "?"
+    return (
+        "context: "
+        f"task={context.task_id or '?'} provider={provider} model={model} "
+        f"epoch={context.epoch} checkpoint={context.checkpoint_ref or 'none'} "
+        f"prompt={prompt}tok trunk={approximate}{context.estimated_trunk_tokens}tok "
+        f"segments={context.summary_segments} "
+        f"raw={approximate}{context.estimated_raw_tail_tokens}tok "
+        f"messages={context.active_context_messages}"
+    )
+
+
+def timing_line(snapshot: Any) -> str | None:
+    """Render known wall-time evidence without adding unknown placeholders."""
+    timings = getattr(snapshot, "phase_timings", None)
+    if timings is None:
+        return None
+    parts: list[str] = []
+    if getattr(timings, "provider_time_samples", 0):
+        if rendered := format_duration(getattr(timings, "provider_time_s", None)):
+            parts.append(f"model-work={rendered}")
+    if getattr(timings, "summary_time_samples", 0):
+        if rendered := format_duration(getattr(timings, "summary_time_s", None)):
+            parts.append(f"summary={rendered}")
+    for name, label in (
+        ("child_admission_to_ready_s", "startup-work"),
+        ("child_runtime_s", "child-work"),
+        ("child_integration_s", "integration-work"),
+        ("join_resume_s", "join"),
+    ):
+        if rendered := format_duration(getattr(timings, name, None)):
+            parts.append(f"{label}={rendered}")
+    signal = getattr(snapshot, "missed_parallelism", None)
+    signal_value = getattr(signal, "value", signal)
+    if isinstance(signal_value, str) and signal_value != "unknown":
+        parts.append(f"missed-parallel={signal_value}")
+    return "timing: " + " ".join(parts) if parts else None
+
+
+def response_markdown(render: Any, response: Any) -> str:
+    summaries = [
+        entry.summary
+        for entry in getattr(response, "results", ())
+        if getattr(entry, "summary", None)
+    ]
+    if summaries:
+        return "\n\n".join(summaries)
+    return sanitize_terminal_text(render.render_text_result(response), single_line=True)

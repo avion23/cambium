@@ -34,23 +34,10 @@ TOOL_STREAM_KINDS = frozenset(
         "tool_output_delta",
     }
 )
-STREAM_DELTA_KINDS = frozenset(
-    {
-        "assistant_delta",
-        "assistant_output_delta",
-        "assistant_text_delta",
-        "content_delta",
-        "message_delta",
-        "output_text_delta",
-        "partial_output",
-        "response_chunk",
-        "response.output_text.delta",
-        "stream_chunk",
-        "text_delta",
-        "tool_message_delta",
-        "tool_output_delta",
-    }
-)
+STREAM_DELTA_KINDS = (ASSISTANT_STREAM_KINDS | TOOL_STREAM_KINDS) - {
+    "assistant_message", "assistant_output", "assistant_text", "message",
+    "tool_message", "tool_output",
+}
 STREAM_TEXT_LIMIT = 16_384
 # Supervisor transport frames are capped at 32 KiB.  Durable response chunks
 # bypass the transient stream tail, but each retained entry must stay within

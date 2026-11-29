@@ -279,11 +279,6 @@ def _usage_counts(payload: Mapping[str, Any]) -> tuple[int, int, int, int]:
     return input_tokens, output_tokens, cached_tokens, total_tokens
 
 
-def _event_seq(event: Mapping[str, Any], fallback: int) -> int:
-    value = event.get("seq")
-    return value if type(value) is int and value > 0 else fallback
-
-
 def _event_fingerprint(event: Mapping[str, Any]) -> bytes:
     content = {key: value for key, value in event.items() if key != "seq"}
     try:
@@ -314,11 +309,6 @@ def _event_clock_time(event: Mapping[str, Any]) -> tuple[str, float] | None:
             return None
     number = _finite_non_negative(value)
     return ("wall", number) if number is not None else None
-
-
-def _event_time(event: Mapping[str, Any]) -> float | None:
-    timestamp = _event_clock_time(event)
-    return timestamp[1] if timestamp is not None else None
 
 
 def _interval_seconds(
@@ -510,8 +500,7 @@ def _checkpoint_path(session_dir: Path, checkpoint_ref: str) -> Path | None:
         if candidate.is_file():
             return candidate
     if state_root.is_dir():
-        matches = tuple(state_root.rglob(relative.name))
-        for candidate in matches:
+        for candidate in state_root.rglob(relative.name):
             try:
                 candidate = candidate.resolve()
                 candidate.relative_to(state_root)
@@ -551,26 +540,21 @@ def _read_checkpoint_context(
         continuation = document.get("continuation_suffix")
     if not isinstance(provider_messages, list) or not isinstance(continuation, list):
         return None
-    messages = [item for item in provider_messages if isinstance(item, Mapping)]
-    suffix = [item for item in continuation if isinstance(item, Mapping)]
-    if len(messages) != len(provider_messages) or len(suffix) != len(continuation):
+    messages, suffix = provider_messages, continuation
+    if not all(isinstance(item, Mapping) for group in (messages, suffix) for item in group):
         return None
 
-    stable_head = messages[:2]
-    summary_messages: list[Mapping[str, Any]] = []
     index = 2
     while index < len(messages):
         content = messages[index].get("content")
         if not isinstance(content, str) or not content.startswith(SUMMARY_ENTRY_OPEN):
             break
-        summary_messages.append(messages[index])
         index += 1
-    raw_tail = [*messages[index:], *suffix]
     return (
-        _message_bytes(stable_head),
-        _message_bytes([*stable_head, *summary_messages]),
-        len(summary_messages),
-        _message_bytes(raw_tail),
+        _message_bytes(messages[:2]),
+        _message_bytes(messages[:index]),
+        index - 2,
+        _message_bytes([*messages[index:], *suffix]),
         len(messages) + len(suffix),
     )
 
@@ -580,7 +564,6 @@ class ObservabilityState:
 
     def __init__(self, *, recent_limit: int = 12) -> None:
         self._agents: dict[str, _Agent] = {}
-        self._order: list[str] = []
         self._recent: deque[RecentEvent] = deque(maxlen=max(1, recent_limit))
         self._last_seq = 0
         self._synthetic_seq = 0
@@ -621,7 +604,6 @@ class ObservabilityState:
         if agent is None:
             agent = _Agent(task_id=task_id)
             self._agents[task_id] = agent
-            self._order.append(task_id)
         return agent
 
     @staticmethod
@@ -730,11 +712,10 @@ class ObservabilityState:
         kind: str,
         task_id: str | None,
         payload: Mapping[str, Any],
-        event: Mapping[str, Any],
+        timestamp: tuple[str, float] | None,
         historical_usage: bool,
     ) -> None:
         """Fold event-derived timing without creating another persisted truth store."""
-        timestamp = _event_clock_time(event)
         if kind == "task_assigned" and task_id is not None:
             parent_id = _string(payload.get("parent_task_id"))
             if parent_id is not None and parent_id != task_id:
@@ -1157,15 +1138,16 @@ class ObservabilityState:
         elif valid_seq <= self._last_seq:
             return
         self._synthetic_seq += 1
-        seq = _event_seq(event, self._synthetic_seq)
+        seq = valid_seq if valid_seq is not None else self._synthetic_seq
         self._last_seq = max(self._last_seq, seq)
         kind = _string(event.get("kind")) or "event"
         payload = _payload(event)
         task_id = _string(event.get("task_id"))
         historical_usage = kind == "usage_event" and event.get(_STATUS_HISTORICAL_MARKER) is True
         generation = event.get("generation")
-        timestamp = _event_time(event)
-        if timestamp is not None:
+        clock = _event_clock_time(event)
+        if clock is not None:
+            timestamp = clock[1]
             self._first_time = timestamp if self._first_time is None else self._first_time
             self._last_time = timestamp
         if kind == "usage_event":
@@ -1208,7 +1190,7 @@ class ObservabilityState:
             kind=kind,
             task_id=task_id,
             payload=payload,
-            event=event,
+            timestamp=clock,
             historical_usage=historical_usage,
         )
         self._apply_session_status(kind, payload, task_id, historical_usage)
@@ -1237,17 +1219,33 @@ class ObservabilityState:
         agent.raw_tail_bytes = context.raw_tail_bytes
 
     def _root_task_id(self) -> str | None:
-        for task_id in self._order:
+        for task_id in self._agents:
             if self._agents[task_id].parent_task_id is None:
                 return task_id
-        return self._order[0] if self._order else None
+        return next(iter(self._agents), None)
 
     def snapshot(self, *, session_dir: str | Path | None = None) -> SessionSnapshot:
         root_task_id = self._root_task_id()
         snapshots: list[AgentSnapshot] = []
-        for task_id in self._order:
+        calls = summary_calls = input_tokens = output_tokens = cached_tokens = total_tokens = 0
+        active_agents = queued_agents = succeeded_agents = failed_agents = 0
+        cost = rate = 0.0
+        for task_id in self._agents:
             agent = self._agents[task_id]
             role = "main" if task_id == root_task_id else "sub"
+            calls += agent.calls
+            summary_calls += agent.summary_calls
+            input_tokens += agent.input_tokens
+            output_tokens += agent.output_tokens
+            cached_tokens += agent.cached_tokens
+            total_tokens += agent.total_tokens
+            cost += agent.estimated_cost_usd
+            active_agents += agent.state in _ACTIVE_STATES
+            queued_agents += agent.state == "queued"
+            succeeded_agents += agent.state == "succeeded"
+            failed_agents += agent.state in {"failed", "cancelled"}
+            if agent.state in _ACTIVE_STATES and agent.output_tokens_per_s is not None:
+                rate += agent.output_tokens_per_s
             snapshots.append(
                 AgentSnapshot(
                     task_id=agent.task_id,
@@ -1297,7 +1295,7 @@ class ObservabilityState:
             context_agent = next(
                 (
                     self._agents[task_id]
-                    for task_id in reversed(self._order)
+                    for task_id in reversed(self._agents)
                     if self._agents[task_id].checkpoint_ref is not None
                 ),
                 context_agent,
@@ -1307,13 +1305,12 @@ class ObservabilityState:
             Path(session_dir).expanduser().resolve() if session_dir is not None else None,
             context_agent.checkpoint_ref if context_agent is not None else None,
         )
+        context_source = context_agent or _Agent(task_id="")
         stable_head_bytes = 0
-        summary_trunk_bytes = context_agent.summary_trunk_bytes if context_agent is not None else 0
-        summary_segments = context_agent.summary_segments if context_agent is not None else 0
-        raw_tail_bytes = context_agent.raw_tail_bytes if context_agent is not None else 0
-        active_context_messages = (
-            context_agent.active_context_messages if context_agent is not None else 0
-        )
+        summary_trunk_bytes = context_source.summary_trunk_bytes
+        summary_segments = context_source.summary_segments
+        raw_tail_bytes = context_source.raw_tail_bytes
+        active_context_messages = context_source.active_context_messages
         if checkpoint_metrics is not None:
             (
                 stable_head_bytes,
@@ -1326,17 +1323,14 @@ class ObservabilityState:
             summary_segments = max(summary_segments, checkpoint_segments)
             raw_tail_bytes = max(raw_tail_bytes, checkpoint_raw_bytes)
             active_context_messages = max(active_context_messages, checkpoint_messages)
-        active_context_bytes = (
-            context_agent.active_context_bytes if context_agent is not None else 0
+        active_context_bytes = max(
+            context_source.active_context_bytes, summary_trunk_bytes + raw_tail_bytes
         )
-        active_context_bytes = max(active_context_bytes, summary_trunk_bytes + raw_tail_bytes)
         context = ContextSnapshot(
             task_id=context_agent.task_id if context_agent is not None else None,
-            checkpoint_ref=(context_agent.checkpoint_ref if context_agent is not None else None),
-            epoch=context_agent.epoch if context_agent is not None else 0,
-            exact_prompt_tokens=(
-                context_agent.exact_prompt_tokens if context_agent is not None else None
-            ),
+            checkpoint_ref=context_source.checkpoint_ref,
+            epoch=context_source.epoch,
+            exact_prompt_tokens=context_source.exact_prompt_tokens,
             active_context_bytes=active_context_bytes,
             active_context_messages=active_context_messages,
             stable_head_bytes=stable_head_bytes,
@@ -1348,18 +1342,6 @@ class ObservabilityState:
             approximate=True,
         )
 
-        calls = sum(agent.calls for agent in self._agents.values())
-        summary_calls = sum(agent.summary_calls for agent in self._agents.values())
-        input_tokens = sum(agent.input_tokens for agent in self._agents.values())
-        output_tokens = sum(agent.output_tokens for agent in self._agents.values())
-        cached_tokens = sum(agent.cached_tokens for agent in self._agents.values())
-        total_tokens = sum(agent.total_tokens for agent in self._agents.values())
-        cost = sum(agent.estimated_cost_usd for agent in self._agents.values())
-        rates = [
-            agent.output_tokens_per_s
-            for agent in self._agents.values()
-            if agent.output_tokens_per_s is not None and agent.state in _ACTIVE_STATES
-        ]
         elapsed_s = (
             max(0.0, self._last_time - self._first_time)
             if self._first_time is not None and self._last_time is not None
@@ -1369,17 +1351,17 @@ class ObservabilityState:
         return SessionSnapshot(
             session_status=self._session_status,
             agents=tuple(snapshots),
-            active_agents=sum(snapshot.state in _ACTIVE_STATES for snapshot in snapshots),
-            queued_agents=sum(snapshot.state == "queued" for snapshot in snapshots),
-            succeeded_agents=sum(snapshot.state == "succeeded" for snapshot in snapshots),
-            failed_agents=sum(snapshot.state in {"failed", "cancelled"} for snapshot in snapshots),
+            active_agents=active_agents,
+            queued_agents=queued_agents,
+            succeeded_agents=succeeded_agents,
+            failed_agents=failed_agents,
             calls=calls,
             summary_calls=summary_calls,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             cached_tokens=cached_tokens,
             total_tokens=total_tokens,
-            output_tokens_per_s=sum(rates),
+            output_tokens_per_s=rate,
             estimated_cost_usd=round(cost, 6),
             elapsed_s=elapsed_s,
             context=context,

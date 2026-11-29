@@ -184,6 +184,26 @@ def clip(text: str, width: int) -> str:
     return head + sanitize_terminal_text("…") + reset
 
 
+def format_duration(value: Any, *, precision: int = 2) -> str | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    if seconds >= 60:
+        minutes, remainder = divmod(int(seconds), 60)
+        if minutes >= 60:
+            hours, minutes = divmod(minutes, 60)
+            return f"{hours}h{minutes:02d}m"
+        return f"{minutes}m{remainder:02d}s"
+    if precision == 0:
+        return f"{int(seconds)}s"
+    return f"{seconds:.{precision}f}".rstrip("0").rstrip(".") + "s"
+
+
 def fmt_secs(seconds: float) -> str:
     """Whole-second duration label; durations never render decimal delimiters."""
     return f"{int(seconds)}s"
