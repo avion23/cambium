@@ -15,6 +15,7 @@ scheduler/selection helpers, never back into Diffundo or its callers.
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import math
 import os
@@ -492,8 +493,7 @@ class ProviderRuntime:
             gates.append(persisted_until - wall_now)
         if shared_until is not None:
             gates.append(shared_until - wall_now)
-        if not self.bucket.has_token():
-            gates.append(self.bucket.seconds_until_token())
+        gates.append(self.bucket.seconds_until_token())
         wait_s = max(gates)
         if self.probing and self.probe_in_flight:
             wait_s = max(wait_s, 0.05) if wait_s == 0.0 else min(wait_s, 0.05)
@@ -564,31 +564,19 @@ class ProviderRuntime:
         if self.health is HealthState.DISABLED:
             return
         now = time.monotonic()
-        if source.health is HealthState.OPEN:
+        if source.health is HealthState.OPEN or self.health is HealthState.OPEN:
             self.health = HealthState.OPEN
-            self.open_until = max(self.open_until, source.open_until, now + retry_after_s)
-            return
-        if self.health is HealthState.OPEN:
-            self.open_until = max(self.open_until, now + retry_after_s)
+            source_until = source.open_until if source.health is HealthState.OPEN else 0.0
+            self.open_until = max(self.open_until, source_until, now + retry_after_s)
             return
         self.health = HealthState.COOLDOWN
         self.cooldown_until = max(self.cooldown_until, source.cooldown_until, now + retry_after_s)
 
     def summary_copy(self, provider: ProviderConfig) -> ProviderRuntime:
-        """Copy admission state for an isolated summary router serving ``provider``."""
-        target = ProviderRuntime(provider, self.outcomes.maxlen or 1)
-        target.health = self.health
-        target.cooldown_until = self.cooldown_until
-        target.open_until = self.open_until
-        # The request-rate bucket is shared: a summary request consumes the
-        # same provider capacity as a coding request.
-        target.bucket = self.bucket
-        target.lock = self.lock
-        target.outcomes = deque(self.outcomes, maxlen=self.outcomes.maxlen)
-        target.auth_quarantine_fingerprint = self.auth_quarantine_fingerprint
-        # The shared lock serializes a summary attempt with any in-flight
-        # coding probe. Do not copy the guard by value: a stale ``True`` would
-        # strand the summary lane after the coding probe releases it.
+        """Share admission capacity, not health or probe ownership, with the summary."""
+        target = copy.copy(self)
+        target.provider = provider
+        target.outcomes = self.outcomes.copy()
         target.probe_in_flight = False
         return target
 
@@ -775,10 +763,10 @@ class TierPauses:
     __slots__ = ("_trackers",)
 
     def __init__(self) -> None:
-        self._trackers = tuple(PauseTracker() for _ in ProviderTier)
+        self._trackers = {tier: PauseTracker() for tier in ProviderTier}
 
     def tracker(self, tier: ProviderTier) -> PauseTracker:
-        return self._trackers[list(ProviderTier).index(tier)]
+        return self._trackers[tier]
 
     def wake(self, tier: ProviderTier) -> None:
         self.tracker(tier).wake()
@@ -891,7 +879,27 @@ class SharedQuota:
         except BaseException:
             await self._release(ledger, reservation, provider)
             raise
-        return await self._settle(ledger, reservation, provider, result, estimated_tokens, deadline)
+        await self._reconcile(
+            ledger,
+            reservation,
+            provider.quota_windows,
+            quota_tokens_used(result.usage, estimated_tokens),
+        )
+        # Reconciliation is correctness-critical and may finish after the
+        # logical budget, but a late cleanup cannot turn an expired call
+        # into success. Snapshot projection is observability-only.
+        if _expired(deadline):
+            raise budget_timeout(provider)
+        try:
+            snapshots = await asyncio.to_thread(ledger.snapshots, provider.name, deadline=deadline)
+        except QuotaLedgerBusyError:
+            snapshots = ()
+        if _expired(deadline):
+            raise budget_timeout(provider)
+        return replace(
+            result,
+            quota_windows=tuple(quota_snapshot_json(snapshot) for snapshot in snapshots),
+        )
 
     @staticmethod
     async def _reconcile(
@@ -981,38 +989,6 @@ class SharedQuota:
             await self._release(ledger, reservation, provider)
             raise
         return reservation
-
-    async def _settle(
-        self,
-        ledger: QuotaLedger,
-        reservation: Any,
-        provider: ProviderConfig,
-        result: CallResult,
-        estimated_tokens: int,
-        deadline: float | None,
-    ) -> CallResult:
-        """Reconcile a served attempt's reservation and attach quota snapshots."""
-        await self._reconcile(
-            ledger,
-            reservation,
-            provider.quota_windows,
-            quota_tokens_used(result.usage, estimated_tokens),
-        )
-        # Reconciliation is correctness-critical and may finish after the
-        # logical budget, but a late cleanup cannot turn an expired call
-        # into success. Snapshot projection is observability-only.
-        if _expired(deadline):
-            raise budget_timeout(provider)
-        try:
-            snapshots = await asyncio.to_thread(ledger.snapshots, provider.name, deadline=deadline)
-        except QuotaLedgerBusyError:
-            snapshots = ()
-        if _expired(deadline):
-            raise budget_timeout(provider)
-        return replace(
-            result,
-            quota_windows=tuple(quota_snapshot_json(snapshot) for snapshot in snapshots),
-        )
 
 
 def _expired(deadline: float | None) -> bool:
@@ -1193,11 +1169,13 @@ def earliest_recovery(
     earliest: float | None = None
     for runtime in runtimes:
         provider = runtime.provider
-        if provider.tier is not tier or not provider.enabled:
-            continue
-        if provider.name in terminal_deaths or not serves(provider):
-            continue
-        if runtime.disabled(credential):
+        if (
+            provider.tier is not tier
+            or not provider.enabled
+            or provider.name in terminal_deaths
+            or not serves(provider)
+            or runtime.disabled(credential)
+        ):
             continue
         shared = shared_cooldowns.get(provider.name)
         wait_s = runtime.recovery_wait(
@@ -1343,17 +1321,13 @@ def order_pinned_model(
     # the call) even though its death is already proven. Drop dead lanes
     # from the strict set so an empty strict list triggers exactly-pinned
     # relaxation instead of re-dialing a corpse.
-    strict = [
-        provider
-        for provider in eligible
-        if provider.name not in terminal_deaths
-        and (provider.model == model or provider.name == override_provider)
-    ]
-    fallback = [
-        provider
-        for provider in eligible
-        if provider.model != model and provider.name != override_provider
-    ]
+    strict: list[ProviderConfig] = []
+    fallback: list[ProviderConfig] = []
+    for provider in eligible:
+        if provider.model != model and provider.name != override_provider:
+            fallback.append(provider)
+        elif provider.name not in terminal_deaths:
+            strict.append(provider)
     if strict:
         return order(strict) + order(fallback)
     if model_declared:

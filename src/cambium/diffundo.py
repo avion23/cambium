@@ -401,7 +401,6 @@ class Diffundo:
         )
         routing_model = None if self._fallback_origin is not None else model
         request = self._routing_request(
-            prompt,
             routing_model,
             allow_model_substitution=allow_model_substitution,
             requirements=requirements,
@@ -426,22 +425,8 @@ class Diffundo:
                 routing_model if isinstance(routing_model, str) and routing_model else None
             )
         while True:
-            (
-                candidates,
-                cascade.selection_model,
-                cascade.request,
-                terminal_origin,
-            ) = await self._await_candidates_with_fallback(
-                cascade.tier,
-                cascade.selection_model,
-                cascade.deadline,
-                allow_model_substitution=allow_model_substitution,
-                request=cascade.request,
-                admission_deadline=admission_deadline,
-            )
+            candidates = await self._await_candidates_with_fallback(cascade)
             ensure_admission(admission_deadline)
-            cascade.fallback_origin = terminal_origin or cascade.fallback_origin
-            cascade.fallback_triggered = cascade.fallback_triggered or terminal_origin is not None
             if not candidates:
                 raise self._cascade_failed(cascade)
             result, probe_rejected = await self._run_candidates(cascade, candidates)
@@ -451,12 +436,17 @@ class Diffundo:
                 raise self._cascade_failed(cascade)
 
     def _cascade_failed(self, cascade: CascadeState) -> AllProvidersFailed:
-        return self._all_providers_failed(
-            cascade.tried,
-            cascade.last_error,
-            tier=cascade.tier,
-            model=cascade.selection_model,
-        )
+        from .routing import provider_exclusion_reason
+
+        debt = dict(self._debt) if self._debt is not None else None
+        excluded = [
+            (provider.name, reason)
+            for provider in self._providers
+            if provider.tier is cascade.tier
+            and (cascade.selection_model is None or provider.model == cascade.selection_model)
+            and (reason := provider_exclusion_reason(provider, debt)) is not None
+        ]
+        return AllProvidersFailed(cascade.tried, cascade.last_error, excluded=excluded)
 
     async def _run_candidates(
         self, cascade: CascadeState, candidates: Sequence[ProviderConfig]
@@ -471,40 +461,34 @@ class Diffundo:
         while pending:
             ensure_admission(cascade.admission_deadline)
             provider = pending.pop(0)
-            effective_model = self._effective_model(provider, cascade.selection_model)
+            effective_model = self._lane_pins().effective_model(provider, cascade.selection_model)
             try:
-                result = await self._attempt_candidate(cascade, provider, effective_model)
+                effective_provider = (
+                    replace(provider, model=effective_model)
+                    if effective_model != provider.model
+                    else provider
+                )
+                self._prepare_transport_cache_identity(effective_provider)
+                attempt_deadline = min(
+                    cascade.deadline,
+                    time.monotonic() + attempt_budget(cascade.call_budget_s, effective_provider),
+                )
+                result = await self._attempt(
+                    effective_provider,
+                    cascade.prompt,
+                    deadline=attempt_deadline,
+                    admission_deadline=cascade.admission_deadline,
+                    on_delta=cascade.on_delta,
+                    on_status=cascade.on_status,
+                )
+                if effective_model != provider.model:
+                    result = replace(result, model=effective_model)
             except ProviderError as exc:
                 if self._candidate_failed(cascade, provider, effective_model, exc, pending):
                     probe_rejected = True
                 continue
             return self._candidate_succeeded(cascade, provider, result), probe_rejected
         return None, probe_rejected
-
-    async def _attempt_candidate(
-        self, cascade: CascadeState, provider: ProviderConfig, effective_model: str
-    ) -> CallResult:
-        effective_provider = (
-            replace(provider, model=effective_model)
-            if effective_model != provider.model
-            else provider
-        )
-        self._prepare_transport_cache_identity(effective_provider)
-        attempt_deadline = min(
-            cascade.deadline,
-            time.monotonic() + attempt_budget(cascade.call_budget_s, effective_provider),
-        )
-        result = await self._attempt(
-            effective_provider,
-            cascade.prompt,
-            deadline=attempt_deadline,
-            admission_deadline=cascade.admission_deadline,
-            on_delta=cascade.on_delta,
-            on_status=cascade.on_status,
-        )
-        if effective_model != provider.model:
-            result = replace(result, model=effective_model)
-        return result
 
     def _candidate_failed(
         self,
@@ -697,47 +681,9 @@ class Diffundo:
         """Accept a credential refreshed by this router's summary clone."""
         self._credential_source = credential
 
-    def _all_providers_failed(
-        self,
-        providers_tried: Sequence[str],
-        last_error: BaseException | None,
-        reason: str | None = None,
-        *,
-        tier: ProviderTier | None = None,
-        model: str | None = None,
-    ) -> AllProvidersFailed:
-        """Build an AllProvidersFailed error with configured exclusion details."""
-        return AllProvidersFailed(
-            providers_tried,
-            last_error,
-            reason=reason,
-            excluded=self._candidate_exclusions(tier, model),
-        )
-
-    def _candidate_exclusions(
-        self,
-        tier: ProviderTier | None,
-        model: str | None,
-    ) -> list[tuple[str, str]]:
-        """Report configured hard exclusions without exposing stored failure text."""
-        from .routing import provider_exclusion_reason
-
-        debt = dict(self._debt) if self._debt is not None else None
-        return [
-            (provider.name, reason)
-            for provider in self._providers
-            if (tier is None or provider.tier is tier)
-            and (model is None or provider.model == model)
-            and (reason := provider_exclusion_reason(provider, debt)) is not None
-        ]
-
     def health(self, name: str) -> HealthState:
         """Current circuit-breaker health state for a provider."""
         return self._runtime(name).health
-
-    def _effective_model(self, provider: ProviderConfig, requested_model: str | None) -> str:
-        """Resolve the wire/result model for an attempt, honoring pinned overrides."""
-        return self._lane_pins().effective_model(provider, requested_model)
 
     def declared_model(self, name: str) -> str:
         """The model id the named provider is configured to serve.
@@ -933,7 +879,6 @@ class Diffundo:
 
     def _routing_request(
         self,
-        prompt: Mapping[str, Any],
         model: str | None,
         *,
         allow_model_substitution: bool,
@@ -1011,17 +956,13 @@ class Diffundo:
             return value
         return None
 
-    def _persisted_retry_blocked(self, provider_name: str) -> bool:
-        """Whether durable Retry-After evidence still excludes this provider."""
-        return self._persisted_retry_until(provider_name) is not None
-
     def _pinned_provider_is_waiting(self) -> bool:
         """Whether the explicit provider pin is only temporarily unavailable."""
         if self._pinned_provider is None:
             return False
         if self._pinned_provider in self._terminal_death_providers:
             return False
-        if self._persisted_retry_blocked(self._pinned_provider):
+        if self._persisted_retry_until(self._pinned_provider) is not None:
             return True
         if self._quota.cooldown_active(self._pinned_provider):
             return True
@@ -1061,7 +1002,7 @@ class Diffundo:
             shared = shared_cooldowns.get(provider.name)
             return (
                 provider_exclusion_reason(provider, routing_debt) is None
-                and not self._persisted_retry_blocked(provider.name)
+                and self._persisted_retry_until(provider.name) is None
                 and (shared is None or shared.cooldown_until <= wall_now)
             )
 
@@ -1084,15 +1025,12 @@ class Diffundo:
             satisfies=satisfies,
             credential=self._credential_source,
             terminal_deaths=self._terminal_death_providers,
-            order=self._order_candidates,
-        )
-
-    def _order_candidates(self, candidates: list[ProviderConfig]) -> list[ProviderConfig]:
-        return order_by_quality(
-            candidates,
-            debt=dict(self._debt) if self._debt is not None else None,
-            incumbent=self._primary_provider,
-            rotation_offset=self._rotation,
+            order=lambda candidates: order_by_quality(
+                candidates,
+                debt=routing_debt,
+                incumbent=self._primary_provider,
+                rotation_offset=self._rotation,
+            ),
         )
 
     def _real_death_fallback_candidates(
@@ -1117,73 +1055,42 @@ class Diffundo:
                 result.append(provider)
         return result
 
-    def _terminal_pin_origin(
-        self,
-        tier: ProviderTier,
-        model: str | None,
-        request: Any | None,
-    ) -> str | None:
-        """Return a dead strict lane's provider when model relaxation is safe."""
+    async def _await_candidates_with_fallback(self, cascade: CascadeState) -> list[ProviderConfig]:
+        candidates = await self._await_candidates(cascade)
+        ensure_admission(cascade.admission_deadline)
+        if candidates or cascade.selection_model is None:
+            return candidates
         from .routing import provider_satisfies_request
 
-        return terminal_pin_origin(
+        origin = terminal_pin_origin(
             self._providers,
-            tier,
-            model,
+            cascade.tier,
+            cascade.selection_model,
             self._lane_pins(),
-            lambda provider: request is None or provider_satisfies_request(provider, request),
+            lambda provider: cascade.request is None
+            or provider_satisfies_request(provider, cascade.request),
         )
-
-    async def _await_candidates_with_fallback(
-        self,
-        tier: ProviderTier,
-        model: str | None,
-        deadline: float,
-        *,
-        allow_model_substitution: bool,
-        request: Any | None,
-        admission_deadline: float | None = None,
-    ) -> tuple[list[ProviderConfig], str | None, Any | None, str | None]:
-        candidates = await self._await_candidates(
-            tier,
-            model,
-            deadline,
-            allow_model_substitution=allow_model_substitution,
-            request=request,
-            admission_deadline=admission_deadline,
-        )
-        ensure_admission(admission_deadline)
-        if candidates or model is None:
-            return candidates, model, request, None
-        origin = self._terminal_pin_origin(tier, model, request)
         if origin is None:
-            return candidates, model, request, None
-        ensure_admission(admission_deadline)
-        relaxed = relaxed_request(request)
-        candidates = await self._await_candidates(
-            tier,
-            None,
-            deadline,
-            allow_model_substitution=allow_model_substitution,
-            request=relaxed,
-            admission_deadline=admission_deadline,
-        )
-        return candidates, None, relaxed, origin
+            return candidates
+        ensure_admission(cascade.admission_deadline)
+        cascade.selection_model = None
+        cascade.request = relaxed_request(cascade.request)
+        candidates = await self._await_candidates(cascade)
+        cascade.fallback_origin = origin
+        cascade.fallback_triggered = True
+        return candidates
 
-    def _next_recovery_delay(
-        self,
-        tier: ProviderTier,
-        model: str | None = None,
-        *,
-        allow_model_substitution: bool = False,
-    ) -> float | None:
-        """Compute the earliest time until any candidate matching this call can recover."""
+    def _next_recovery_delay(self, cascade: CascadeState) -> float | None:
         pins = self._lane_pins()
         return earliest_recovery(
             self._runtimes,
-            tier,
+            cascade.tier,
             serves=lambda provider: recovery_lane_matches(
-                provider, model, allow_model_substitution, pins, self._pinned_provider_is_waiting
+                provider,
+                cascade.selection_model,
+                cascade.allow_model_substitution,
+                pins,
+                self._pinned_provider_is_waiting,
             ),
             credential=self._credential_source,
             persisted_until=self._persisted_retry_until,
@@ -1191,31 +1098,19 @@ class Diffundo:
             terminal_deaths=self._terminal_death_providers,
         )
 
-    async def _await_candidates(
-        self,
-        tier: ProviderTier,
-        model: str | None,
-        deadline: float,
-        *,
-        allow_model_substitution: bool = False,
-        request: Any | None = None,
-        admission_deadline: float | None = None,
-    ) -> list[ProviderConfig]:
-        """Return candidates, pausing on exhaustion (D8f) until a provider
-        recovers or the pause window / deadline is spent."""
-        return await self._pauses.tracker(tier).await_ready(
+    async def _await_candidates(self, cascade: CascadeState) -> list[ProviderConfig]:
+        return await self._pauses.tracker(cascade.tier).await_ready(
             lambda: self._candidates(
-                tier, model, allow_model_substitution=allow_model_substitution, request=request
+                cascade.tier,
+                cascade.selection_model,
+                allow_model_substitution=cascade.allow_model_substitution,
+                request=cascade.request,
             ),
             pause_timeout_s=self._pause_timeout_s,
-            deadline=deadline,
-            admission_deadline=admission_deadline,
-            next_delay=lambda: self._next_recovery_delay(
-                tier, model, allow_model_substitution=allow_model_substitution
-            ),
+            deadline=cascade.deadline,
+            admission_deadline=cascade.admission_deadline,
+            next_delay=lambda: self._next_recovery_delay(cascade),
         )
-
-    # -- pause / recovery monitor (D8f) -------------------------------------- #
 
     # -- provider attempt ---------------------------------------------------- #
 
@@ -1305,7 +1200,9 @@ class Diffundo:
                 ensure_admission(admission_deadline)
                 remaining = seconds_left(deadline)
                 if remaining is not None and remaining <= 0:
-                    await self._raise_budget_exhausted(provider, runtime, state)
+                    await self._raise_attempt_failure(
+                        provider, runtime, state, budget_exhausted=True
+                    )
                 try:
                     result = await self._post_attempt(provider, prompt, state, remaining, on_delta)
                 except ProviderError as exc:
@@ -1314,7 +1211,9 @@ class Diffundo:
                         break
                     continue
                 async with runtime.lock.get():
-                    request_rate_status = self._record_success(provider)
+                    runtime.record_success()
+                    self._pauses.wake(provider.tier)
+                    request_rate_status = self.status(provider.name).value
                 await self._quota.clear_cooldown(provider.name, as_of=state.started_wall)
                 return replace(result, request_rate_status=request_rate_status)
             await self._raise_attempt_failure(provider, runtime, state)
@@ -1335,33 +1234,6 @@ class Diffundo:
             if owns_probe:
                 runtime.probe_in_flight = False
                 self._pauses.wake(provider.tier)
-
-    async def _raise_budget_exhausted(
-        self, provider: ProviderConfig, runtime: ProviderRuntime, state: AttemptState
-    ) -> NoReturn:
-        """Surface the last failure (or a bare timeout) once the call budget is spent."""
-        last_exc = state.last_exc
-        if last_exc is None:
-            raise budget_timeout(provider)
-        if last_exc.outcome in COOLDOWN_EXEMPT_OUTCOMES:
-            request_rate_status = self.status(provider.name).value
-        else:
-            async with runtime.lock.get():
-                request_rate_status = self._record_failure(
-                    provider,
-                    retry_after_s=state.last_retry_after,
-                    outcome=last_exc.outcome,
-                    fallback_delay_s=state.prev_backoff_delay,
-                )
-        raise surfaced_error(
-            provider,
-            last_exc,
-            message="call budget exhausted",
-            budget_exhausted=True,
-            retry_after_s=runtime.exported_retry_after(last_exc.outcome, state.last_retry_after),
-            request_rate_status=request_rate_status,
-            account_quota_owner=state.last_quota_owner,
-        ) from last_exc
 
     async def _post_attempt(
         self,
@@ -1431,9 +1303,11 @@ class Diffundo:
             return RetryStep.STOP
         if exc.outcome in (ProviderOutcome.AUTH_ERROR, ProviderOutcome.CONFIG_ERROR):
             async with runtime.lock.get():
-                self._record_disable(
-                    provider,
-                    auth_quarantine=exc.outcome is ProviderOutcome.AUTH_ERROR,
+                runtime.health = HealthState.DISABLED
+                runtime.auth_quarantine_fingerprint = (
+                    credential_fingerprint(provider, self._credential_source)
+                    if exc.outcome is ProviderOutcome.AUTH_ERROR
+                    else None
                 )
             return RetryStep.STOP
         if exc.outcome is ProviderOutcome.QUOTA:
@@ -1540,38 +1414,46 @@ class Diffundo:
         return RetryStep.RETRY
 
     async def _raise_attempt_failure(
-        self, provider: ProviderConfig, runtime: ProviderRuntime, state: AttemptState
+        self,
+        provider: ProviderConfig,
+        runtime: ProviderRuntime,
+        state: AttemptState,
+        *,
+        budget_exhausted: bool = False,
     ) -> NoReturn:
-        """Record the terminal failure of one attempt sequence and re-raise it."""
         last_exc = state.last_exc
-        assert last_exc is not None
+        if last_exc is None:
+            assert budget_exhausted
+            raise budget_timeout(provider)
+        retry_after = state.last_retry_after if budget_exhausted else last_exc.retry_after_s
         if last_exc.outcome in COOLDOWN_EXEMPT_OUTCOMES:
             request_rate_status = self.status(provider.name).value
-            raise surfaced_error(
-                provider, last_exc, request_rate_status=request_rate_status
-            ) from last_exc
-        async with runtime.lock.get():
-            request_rate_status = self._record_failure(
-                provider,
-                retry_after_s=last_exc.retry_after_s,
-                outcome=last_exc.outcome,
-                fallback_delay_s=state.prev_backoff_delay,
-            )
-        if last_exc.outcome in (
-            ProviderOutcome.RATE_LIMITED,
-            ProviderOutcome.QUOTA,
-        ) or last_exc.http_status in (503, 529):
-            await self._quota.record_cooldown(
-                provider.name,
-                delay_s=runtime.failure_retry_after(last_exc.retry_after_s),
-                reason=last_exc.outcome.value,
-                reset_at=reset_at(last_exc.retry_after_s),
-            )
+        else:
+            async with runtime.lock.get():
+                request_rate_status = self._record_failure(
+                    provider,
+                    retry_after_s=retry_after,
+                    outcome=last_exc.outcome,
+                    fallback_delay_s=state.prev_backoff_delay,
+                )
+            if not budget_exhausted and (
+                last_exc.outcome in (ProviderOutcome.RATE_LIMITED, ProviderOutcome.QUOTA)
+                or last_exc.http_status in (503, 529)
+            ):
+                await self._quota.record_cooldown(
+                    provider.name,
+                    delay_s=runtime.failure_retry_after(retry_after),
+                    reason=last_exc.outcome.value,
+                    reset_at=reset_at(retry_after),
+                )
         raise surfaced_error(
             provider,
             last_exc,
-            retry_after_s=runtime.exported_retry_after(last_exc.outcome, last_exc.retry_after_s),
+            message="call budget exhausted" if budget_exhausted else None,
+            budget_exhausted=True if budget_exhausted else None,
+            retry_after_s=runtime.exported_retry_after(last_exc.outcome, retry_after),
             request_rate_status=request_rate_status,
+            account_quota_owner=state.last_quota_owner if budget_exhausted else None,
         ) from last_exc
 
     def _retry_delay(self, attempt_no: int, *, prev_delay: float | None = None) -> float:
@@ -1741,12 +1623,6 @@ class Diffundo:
 
     # -- health bookkeeping -------------------------------------------------- #
 
-    def _record_success(self, provider: ProviderConfig) -> str:
-        """Record one success; returns the provider's request-rate status."""
-        self._runtime(provider.name).record_success()
-        self._pauses.wake(provider.tier)
-        return self.status(provider.name).value
-
     def _record_failure(
         self,
         provider: ProviderConfig,
@@ -1773,13 +1649,6 @@ class Diffundo:
         if retry_after is not None and self._summary_parent is not None:
             self._summary_parent.merge_summary_retry_after(provider, retry_after, runtime)
         return self.status(provider.name).value
-
-    def _record_disable(self, provider: ProviderConfig, *, auth_quarantine: bool = False) -> None:
-        runtime = self._runtime(provider.name)
-        runtime.health = HealthState.DISABLED
-        runtime.auth_quarantine_fingerprint = (
-            credential_fingerprint(provider, self._credential_source) if auth_quarantine else None
-        )
 
     # -- helpers ------------------------------------------------------------- #
 
