@@ -6922,11 +6922,10 @@ async def _bound_context_continuation(
             summary_policy=(config.prompt_policy or {}).get("summary"),
         )
         summary_result: CallResult | None = None
-        sent_summary_prompt = copy.deepcopy(summary_prompt)
         summary_entry: SummaryEntry | None = None
         deferred_reason: str | None = None
         for summary_attempt in range(2):
-            sent_summary_prompt = copy.deepcopy(summary_prompt)
+            sent_summary_prompt = summary_prompt
             provider_errors: list[ProviderError] = []
             if time.monotonic() >= wall_deadline:
                 raise ContextForkError("wall hard deadline exceeded during summary flush")

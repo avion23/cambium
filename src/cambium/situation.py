@@ -229,7 +229,6 @@ def _accepted_rows(state: BranchState) -> list[str]:
             ("worktree_head", state.artifacts.worktree_head),
             ("accepted_integration_head", state.artifacts.accepted_integration_head),
             ("dirty", state.artifacts.dirty),
-            ("provider_lease", state.resources.provider_lease),
         ),
         *verification_rows,
     ]

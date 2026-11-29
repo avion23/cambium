@@ -14,6 +14,7 @@ from cambium.branch_state import (
     inspect_state,
     reduce,
 )
+from cambium.situation import render_situation_frame
 from cambium.store import CRITICAL_KINDS
 
 
@@ -171,3 +172,22 @@ def test_usage_event_cached_tokens_none_falls_back_cleanly() -> None:
         ]
     )
     assert explicit_zero.usage.cached_tokens == 0
+
+
+def test_situation_frame_emits_provider_lease_once() -> None:
+    state = inspect_state(
+        [
+            _event(
+                1,
+                "task_assigned",
+                "root",
+                generation=1,
+                provider="openai",
+                model="gpt-5",
+            )
+        ]
+    )
+    assert state.resources.provider_lease == "openai/gpt-5"
+    frame = render_situation_frame(state)
+    assert frame.count("provider_lease") == 1
+    assert "  provider_lease: openai/gpt-5" in frame
