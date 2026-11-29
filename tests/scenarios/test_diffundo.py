@@ -66,99 +66,131 @@ from cambium.schemas import TOOL_SCHEMAS
 from cambium.worker import _parse_provider_action
 
 
+def _false() -> bool:
+    return False
+
+
+def _codex_config(
+    name: str = "codex",
+    *,
+    tier: ProviderTier = ProviderTier.FAST,
+    model: str = "gpt-6-luna",
+    auth: AuthMode = AuthMode.CODEX_CHATGPT,
+    base_url: str = "",
+    api_key_env: str = "",
+    **overrides: Any,
+) -> ProviderConfig:
+    return ProviderConfig(
+        name=name,
+        tier=tier,
+        base_url=base_url,
+        api_key_env=api_key_env,
+        auth=auth,
+        protocol=Protocol.CODEX_RESPONSES,
+        model=model,
+        **overrides,
+    )
+
+
+def _codex_ok_raw(model: str, text: str = "ok", latency_s: float = 0.01) -> _CodexRawResponse:
+    return _CodexRawResponse(
+        {
+            "response": {
+                "model": model,
+                "output": [
+                    {
+                        "type": "message",
+                        "phase": "final_answer",
+                        "content": [{"type": "output_text", "text": text}],
+                    }
+                ],
+                "usage": {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7},
+            }
+        },
+        latency_s,
+        text,
+    )
+
+
+def _spy_chat_timeouts(router: Diffundo, seen: list[float]) -> None:
+    base_transport = router._transports[Protocol.CHAT_COMPLETIONS]
+
+    class _SpyTransport:
+        classify_error = staticmethod(base_transport.classify_error)
+
+        @staticmethod
+        def post_sync(
+            owner: Diffundo,
+            prov: ProviderConfig,
+            prompt: dict[str, Any],
+            timeout_s: float,
+            on_delta: Any = None,
+        ) -> Any:
+            seen.append(timeout_s)
+            if on_delta is None:
+                return base_transport.post_sync(owner, prov, prompt, timeout_s)
+            return base_transport.post_sync(owner, prov, prompt, timeout_s, on_delta)
+
+    router._transports = {
+        **router._transports,
+        Protocol.CHAT_COMPLETIONS: cast(Any, _SpyTransport),
+    }
+
+
 @pytest.mark.parametrize("hard_exclusion", ["auth_quarantine", "disabled"])
 def test_real_death_fallback_skips_hard_excluded_lanes(hard_exclusion: str) -> None:
-    primary = FakeServer([(404, {"error": {"type": "not_found", "message": "dead"}}, 0.0)])
-    excluded = FakeServer([(200, _ok_payload("must not be called"), 0.0)])
-    fallback = FakeServer([(200, _ok_payload("fallback"), 0.0)])
     blocked_overrides = {"enabled": False} if hard_exclusion == "disabled" else {}
-    providers = (
-        _config("pinned", primary, "PINNED", model="m", priority=0),
-        _config("excluded", excluded, "EXCLUDED", model="m", priority=1, **blocked_overrides),
-        _config("fallback", fallback, "FALLBACK", model="m", priority=2),
-    )
     debt = (
         {"excluded": {"disable_reason": "auth_error: stale credential", "disable_at": time.time()}}
         if hard_exclusion == "auth_quarantine"
         else None
     )
-    router = Diffundo(
-        providers,
-        primary_provider="pinned",
-        debt=debt,
-        pause_timeout_s=0.01,
-    )
-    try:
+    with (
+        FakeServer([(404, {"error": {"type": "not_found", "message": "dead"}}, 0.0)]) as primary,
+        FakeServer([(200, _ok_payload("must not be called"), 0.0)]) as excluded,
+        FakeServer([(200, _ok_payload("fallback"), 0.0)]) as fallback,
+    ):
+        providers = (
+            _config("pinned", primary, "PINNED", model="m", priority=0),
+            _config("excluded", excluded, "EXCLUDED", model="m", priority=1, **blocked_overrides),
+            _config("fallback", fallback, "FALLBACK", model="m", priority=2),
+        )
+        router = Diffundo(providers, primary_provider="pinned", debt=debt, pause_timeout_s=0.01)
         result = asyncio.run(router.call(ProviderTier.FAST, PROMPT, model="m"))
         assert result.provider == "fallback"
         assert len(primary.calls) == 1
         assert excluded.calls == []
         assert len(fallback.calls) == 1
-    finally:
-        primary.close()
-        excluded.close()
-        fallback.close()
 
 
 def test_all_providers_failed_reports_hard_exclusion_reasons() -> None:
-    primary = FakeServer([(404, {"error": {"type": "not_found", "message": "dead"}}, 0.0)])
-    excluded = FakeServer([(200, _ok_payload("must not be called"), 0.0)])
-    router = Diffundo(
-        (
-            _config("pinned", primary, "PINNED", model="m", priority=0),
-            _config("excluded", excluded, "EXCLUDED", model="m", priority=1),
-        ),
-        primary_provider="pinned",
-        debt={
-            "excluded": {
-                "disable_reason": "auth_error: stale credential",
-                "disable_at": time.time(),
-            }
-        },
-        pause_timeout_s=0.01,
-    )
-    try:
+    with (
+        FakeServer([(404, {"error": {"type": "not_found", "message": "dead"}}, 0.0)]) as primary,
+        FakeServer([(200, _ok_payload("must not be called"), 0.0)]) as excluded,
+    ):
+        router = Diffundo(
+            (
+                _config("pinned", primary, "PINNED", model="m", priority=0),
+                _config("excluded", excluded, "EXCLUDED", model="m", priority=1),
+            ),
+            primary_provider="pinned",
+            debt={
+                "excluded": {
+                    "disable_reason": "auth_error: stale credential",
+                    "disable_at": time.time(),
+                }
+            },
+            pause_timeout_s=0.01,
+        )
         with pytest.raises(AllProvidersFailed) as exc:
             asyncio.run(router.call(ProviderTier.FAST, PROMPT, model="m"))
         assert exc.value.excluded == (("excluded", "active auth_error quarantine"),)
         assert "excluded candidates: excluded (active auth_error quarantine)" in str(exc.value)
         assert excluded.calls == []
-    finally:
-        primary.close()
-        excluded.close()
-
-# --------------------------------------------------------------------------- #
-# 1. cascade fallback
-# --------------------------------------------------------------------------- #
 
 
 # --------------------------------------------------------------------------- #
-# 2. tier filtering + model pin
-# --------------------------------------------------------------------------- #
-
-
-# --------------------------------------------------------------------------- #
-# 3. circuit breaker
-# --------------------------------------------------------------------------- #
-
-
-# --------------------------------------------------------------------------- #
-# 4. token bucket
-# --------------------------------------------------------------------------- #
-
-
-# --------------------------------------------------------------------------- #
-# 5. all providers exhausted
-# --------------------------------------------------------------------------- #
-
-
-# --------------------------------------------------------------------------- #
-# 5b. wall-clock budget (cascade-design §2.2)
-# --------------------------------------------------------------------------- #
-
-
-# --------------------------------------------------------------------------- #
-# 9. transport hardening: redirects and proxies must never leak the key
+# Transport hardening: redirects and proxies must never leak the key
 # --------------------------------------------------------------------------- #
 
 
@@ -183,13 +215,16 @@ def test_loopback_redirect_to_non_loopback_http_never_contacts_target() -> None:
     # rather than fake the geometry.
     if not _can_bind_host("127.0.0.2"):
         pytest.skip("host cannot bind an alternate loopback address")
-    target = FakeServer([(200, _ok_payload("must never arrive"), 0.0)], host="127.0.0.2")
-    redirector = FakeServer([(302, {}, 0.0, {"Location": f"{target.base_url}/chat/completions"})])
-    router = Diffundo(
-        (_config("p_redirect", redirector, "K_REDIRECT"),),
-        pause_timeout_s=0.01,
-    )
-    try:
+    with (
+        FakeServer([(200, _ok_payload("must never arrive"), 0.0)], host="127.0.0.2") as target,
+        FakeServer(
+            [(302, {}, 0.0, {"Location": f"{target.base_url}/chat/completions"})]
+        ) as redirector,
+    ):
+        router = Diffundo(
+            (_config("p_redirect", redirector, "K_REDIRECT"),),
+            pause_timeout_s=0.01,
+        )
         with pytest.raises(AllProvidersFailed) as exc:
             asyncio.run(router.call(ProviderTier.FAST, PROMPT))
         assert len(redirector.calls) == 1
@@ -203,60 +238,43 @@ def test_loopback_redirect_to_non_loopback_http_never_contacts_target() -> None:
         assert "redirect" in error.message
         assert "sk-test-K_REDIRECT" not in str(exc.value)
         assert router.health("p_redirect") is HealthState.DISABLED
-    finally:
-        redirector.close()
-        target.close()
 
 
 def test_loopback_http_request_bypasses_proxy_and_proxy_never_sees_key(monkeypatch) -> None:
     # A loopback http provider carries the Authorization Bearer in the clear;
     # honoring HTTP_PROXY would forward the request (and the key) to the proxy.
     # Loopback requests must go straight to the address, never via a proxy.
-    server = FakeServer([(200, _ok_payload("direct"), 0.0)])
-    proxy = FakeServer([(200, _ok_payload("via proxy"), 0.0)])
-    for var in (
-        "ALL_PROXY",
-        "all_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-        "HTTPS_PROXY",
-        "https_proxy",
-        "FTP_PROXY",
-        "ftp_proxy",
-        "NO_PROXY",
-        "no_proxy",
+    with (
+        FakeServer([(200, _ok_payload("direct"), 0.0)]) as server,
+        FakeServer([(200, _ok_payload("via proxy"), 0.0)]) as proxy,
     ):
-        monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("HTTP_PROXY", proxy.base_url)
-    monkeypatch.setenv("http_proxy", proxy.base_url)
-    # urllib caches its default opener (with the proxies dict read at build
-    # time); reset it so the pre-fix urlopen path re-reads HTTP_PROXY and the
-    # canary actually routes through the proxy before the fix.
-    monkeypatch.setattr(urllib.request, "_opener", None)
-    router = Diffundo((_config("p_proxy", server, "K_PROXY"),))
-    try:
+        for base in ("ALL_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "NO_PROXY"):
+            monkeypatch.delenv(base, raising=False)
+            monkeypatch.delenv(base.lower(), raising=False)
+        monkeypatch.setenv("HTTP_PROXY", proxy.base_url)
+        monkeypatch.setenv("http_proxy", proxy.base_url)
+        # urllib caches its default opener (with the proxies dict read at build
+        # time); reset it so the pre-fix urlopen path re-reads HTTP_PROXY and the
+        # canary actually routes through the proxy before the fix.
+        monkeypatch.setattr(urllib.request, "_opener", None)
+        router = Diffundo((_config("p_proxy", server, "K_PROXY"),))
         result = asyncio.run(router.call(ProviderTier.FAST, PROMPT))
         assert result.content == "direct"
         assert len(server.calls) == 1  # reached the loopback provider directly
         assert proxy.calls == []  # the proxy never saw the request ...
         assert proxy.request_headers == []  # ... nor the Authorization header
-    finally:
-        server.close()
-        proxy.close()
 
 
 # --------------------------------------------------------------------------- #
-# 10. usage/quota evidence (implementation plan step 3)
+# Usage/quota evidence and transport resilience
 # --------------------------------------------------------------------------- #
 
 
 def test_codex_prose_reply_on_native_tool_lane_is_repairable_not_disabled() -> None:
-    provider = ProviderConfig(
-        name="codex",
-        tier=ProviderTier.FAST,
+    provider = _codex_config(
+        auth=AuthMode.API_KEY,
         base_url="https://example.invalid",
         api_key_env="CODEX_KEY",
-        protocol=Protocol.CODEX_RESPONSES,
         model="gpt-5-codex",
         supports_native_tools=True,
     )
@@ -314,28 +332,21 @@ def test_codex_prose_reply_on_native_tool_lane_is_repairable_not_disabled() -> N
 
 
 def test_consecutive_all_provider_failures_do_not_brick_router() -> None:
-    server = FakeServer(
-        [
-            (500, {"error": {"message": "boom 1"}}, 0.0),
-            (500, {"error": {"message": "boom 2"}}, 0.0),
-            (500, {"error": {"message": "boom 3"}}, 0.0),
-            (500, {"error": {"message": "boom 4"}}, 0.0),
-            (200, _ok_payload("recovered"), 0.0),
-        ]
-    )
-    router = Diffundo(
-        (_config("p_recover", server, "K_RECOVER", cooldown_s=0.0),),
-        pause_timeout_s=0.01,
-    )
-    try:
+    behaviors = [
+        *((500, {"error": {"message": f"boom {i}"}}, 0.0) for i in range(1, 5)),
+        (200, _ok_payload("recovered"), 0.0),
+    ]
+    with FakeServer(behaviors) as server:
+        router = Diffundo(
+            (_config("p_recover", server, "K_RECOVER", cooldown_s=0.0),),
+            pause_timeout_s=0.01,
+        )
         for _ in range(4):
             with pytest.raises(AllProvidersFailed):
                 asyncio.run(router.call(ProviderTier.FAST, PROMPT))
         result = asyncio.run(router.call(ProviderTier.FAST, PROMPT))
         assert result.content == "recovered"
         assert len(server.calls) == 5
-    finally:
-        server.close()
 
 
 @pytest.mark.parametrize("status", [500, 502, 503, 504])
@@ -343,123 +354,74 @@ def test_http_5xx_is_not_real_death_and_recovers_after_cooldown(status: int) -> 
     err = ProviderError("p", ProviderOutcome.ERROR, f"HTTP {status}: server_error unavailable")
     assert err.is_real_death is False
 
-    server = FakeServer(
+    with FakeServer(
         [
             (status, {"error": {"type": "server_error", "message": "Service Unavailable"}}, 0.0),
             (200, _ok_payload("back"), 0.0),
         ]
-    )
-    router = Diffundo(
-        (_config("p_5xx", server, "K_5XX", cooldown_s=0.0),),
-        pause_timeout_s=0.01,
-    )
-    try:
+    ) as server:
+        router = Diffundo(
+            (_config("p_5xx", server, "K_5XX", cooldown_s=0.0),),
+            pause_timeout_s=0.01,
+        )
         with pytest.raises(AllProvidersFailed):
             asyncio.run(router.call(ProviderTier.FAST, PROMPT))
         assert "p_5xx" not in router._terminal_death_providers
         recovered = asyncio.run(router.call(ProviderTier.FAST, PROMPT))
         assert recovered.content == "back"
         assert len(server.calls) == 2
-    finally:
-        server.close()
 
 
 def test_real_death_remains_true_for_dead_endpoint_and_transport_failures() -> None:
-    assert ProviderError("p", ProviderOutcome.ERROR, "HTTP 404: not found").is_real_death is True
-    assert ProviderError("p", ProviderOutcome.ERROR, "HTTP 410: gone").is_real_death is True
-    assert ProviderError("p", ProviderOutcome.AUTH_ERROR, "HTTP 401: bad key").is_real_death is True
-    assert ProviderError("p", ProviderOutcome.CONFIG_ERROR, "bad model").is_real_death is True
-    assert (
-        ProviderError(
-            "p", ProviderOutcome.ERROR, "connect failed", ConnectionRefusedError("refused")
-        ).is_real_death
-        is True
-    )
-    assert (
-        ProviderError(
-            "p", ProviderOutcome.ERROR, "dns failed", socket.gaierror("unknown host")
-        ).is_real_death
-        is True
-    )
-    assert (
-        ProviderError(
-            "p", ProviderOutcome.ERROR, "tls failed", ssl.SSLError("verify failed")
-        ).is_real_death
-        is True
-    )
+    for outcome, message, cause in (
+        (ProviderOutcome.ERROR, "HTTP 404: not found", None),
+        (ProviderOutcome.ERROR, "HTTP 410: gone", None),
+        (ProviderOutcome.AUTH_ERROR, "HTTP 401: bad key", None),
+        (ProviderOutcome.CONFIG_ERROR, "bad model", None),
+        (ProviderOutcome.ERROR, "connect failed", ConnectionRefusedError("refused")),
+        (ProviderOutcome.ERROR, "dns failed", socket.gaierror("unknown host")),
+        (ProviderOutcome.ERROR, "tls failed", ssl.SSLError("verify failed")),
+    ):
+        assert ProviderError("p", outcome, message, cause).is_real_death is True
 
 
 def test_incumbent_timeout_triggers_fallback_without_permanent_terminal_blacklist() -> None:
-    pinned = FakeServer([(200, _ok_payload("slow"), 0.15), (200, _ok_payload("recovered"), 0.0)])
-    sibling = FakeServer([(200, _ok_payload("sibling", model="m-sib"), 0.0)])
-    router = Diffundo(
-        (
-            _config("pinned", pinned, "K_PIN", model="m-pin", timeout_s=0.04, cooldown_s=0.0),
-            _config("sibling", sibling, "K_SIB", model="m-sib", timeout_s=1.0, cooldown_s=0.0),
-        ),
-        primary_provider="pinned",
-        pause_timeout_s=0.01,
-    )
-    try:
+    with (
+        FakeServer([(200, _ok_payload("slow"), 0.15), (200, _ok_payload("recovered"), 0.0)]) as pin,
+        FakeServer([(200, _ok_payload("sibling", model="m-sib"), 0.0)]) as sibling,
+    ):
+        router = Diffundo(
+            (
+                _config("pinned", pin, "K_PIN", model="m-pin", timeout_s=0.04, cooldown_s=0.0),
+                _config("sibling", sibling, "K_SIB", model="m-sib", timeout_s=1.0, cooldown_s=0.0),
+            ),
+            primary_provider="pinned",
+            pause_timeout_s=0.01,
+        )
         result = asyncio.run(router.call(ProviderTier.FAST, PROMPT, model="m-pin"))
         assert result.provider == "sibling"
         assert result.fell_back_from == "pinned"
         assert "pinned" not in router._terminal_death_providers
-    finally:
-        pinned.close()
-        sibling.close()
 
 
 def test_socket_timeout_scales_with_reasoning_effort_and_summary_headroom() -> None:
-    server = FakeServer([(200, _ok_payload("ok"), 0.0)])
     seen_timeouts: list[float] = []
-    provider = _config(
-        "p_max",
-        server,
-        "K_MAX",
-        timeout_s=30.0,
-        reasoning_effort="max",
-    )
-    router = Diffundo((provider,), call_budget_s=360.0)
-    base_transport = router._transports[Protocol.CHAT_COMPLETIONS]
-
-    class _SpyTransport:
-        classify_error = staticmethod(base_transport.classify_error)
-
-        @staticmethod
-        def post_sync(
-            owner: Diffundo,
-            prov: ProviderConfig,
-            prompt: dict[str, Any],
-            timeout_s: float,
-            on_delta: Any = None,
-        ) -> Any:
-            seen_timeouts.append(timeout_s)
-            if on_delta is None:
-                return base_transport.post_sync(owner, prov, prompt, timeout_s)
-            return base_transport.post_sync(owner, prov, prompt, timeout_s, on_delta)
-
-    router._transports = {**router._transports, Protocol.CHAT_COMPLETIONS: cast(Any, _SpyTransport)}
-    try:
+    with FakeServer([(200, _ok_payload("ok"), 0.0)]) as server:
+        provider = _config("p_max", server, "K_MAX", timeout_s=30.0, reasoning_effort="max")
+        router = Diffundo((provider,), call_budget_s=360.0)
+        _spy_chat_timeouts(router, seen_timeouts)
         asyncio.run(router.call(ProviderTier.FAST, PROMPT))
-        normal_timeout = seen_timeouts[-1]
-        assert normal_timeout == pytest.approx(60.0, abs=1.0)
+        assert seen_timeouts[-1] == pytest.approx(60.0, abs=1.0)
 
         # Even with a 30s default timeout (without reasoning_effort), summary_call gets >= 120s.
         plain_provider = _config("p_plain", server, "K_PLAIN", timeout_s=30.0)
         summary_router = Diffundo((plain_provider,), call_budget_s=180.0)
-        summary_router._transports = {
-            **summary_router._transports,
-            Protocol.CHAT_COMPLETIONS: cast(Any, _SpyTransport),
-        }
+        _spy_chat_timeouts(summary_router, seen_timeouts)
         asyncio.run(summary_router.summary_call(ProviderTier.FAST, PROMPT))
         assert seen_timeouts[-1] == pytest.approx(120.0, abs=1.0)
 
         asyncio.run(summary_router.summary_call(ProviderTier.FAST, PROMPT, max_call_budget_s=45.0))
-        assert seen_timeouts[-1] <= 45.0
-        assert seen_timeouts[-1] > 40.0
-    finally:
-        server.close()
+        assert 40.0 < seen_timeouts[-1] <= 45.0
 
 
 def test_estimate_cost_uses_cached_input_price_and_fallbacks() -> None:
@@ -521,10 +483,9 @@ def test_tool_call_arguments_deep_recursion_and_lm_missing_arguments_fail_closed
 
 
 def test_classify_http_401_retry_after_and_structured_policy_codes() -> None:
-    server = FakeServer([(200, _ok_payload("ok"), 0.0)])
-    provider = _config("p_http", server, "K_HTTP")
-    router = Diffundo((provider,))
-    try:
+    with FakeServer([(200, _ok_payload("ok"), 0.0)]) as server:
+        provider = _config("p_http", server, "K_HTTP")
+        router = Diffundo((provider,))
         err = router._classify_http(provider, 401, "unauthorized")
         assert err.outcome is ProviderOutcome.AUTH_ERROR
         assert _parse_retry_after({"Retry-After": "12"}) == 12.0
@@ -542,20 +503,20 @@ def test_classify_http_401_retry_after_and_structured_policy_codes() -> None:
             )
             is ProviderOutcome.REFUSAL
         )
-    finally:
-        server.close()
 
 
 def test_pinned_provider_honors_explicit_model_override_and_lease() -> None:
-    server = FakeServer(
+    with FakeServer(
         [
             (200, _ok_payload("turn 1"), 0.0),
             (200, _ok_payload("turn 2", model="glm-5.3-flash"), 0.0),
         ]
-    )
-    providers = (_config("zai", server, "ZAI_KEY", model="glm-4.7"),)
-    router = Diffundo(providers, primary_provider="zai", pause_timeout_s=0.01)
-    try:
+    ) as server:
+        router = Diffundo(
+            (_config("zai", server, "ZAI_KEY", model="glm-4.7"),),
+            primary_provider="zai",
+            pause_timeout_s=0.01,
+        )
         res1 = asyncio.run(router.call(ProviderTier.FAST, PROMPT, model="glm-5.3-flash"))
         assert server.calls[0]["model"] == "glm-5.3-flash"
         assert res1.provider == "zai"
@@ -569,20 +530,17 @@ def test_pinned_provider_honors_explicit_model_override_and_lease() -> None:
         res2 = asyncio.run(router.call(ProviderTier.FAST, PROMPT, model="glm-5.3-flash"))
         assert server.calls[1]["model"] == "glm-5.3-flash"
         assert res2.model == "glm-5.3-flash"
-    finally:
-        server.close()
 
     # Codex Responses wire body + transport honor explicit model override when pinned.
-    codex_provider = ProviderConfig(
-        name="codex",
-        tier=ProviderTier.FAST,
+    codex_provider = _codex_config(
+        auth=AuthMode.API_KEY,
         base_url="https://example.invalid",
         api_key_env="CODEX_KEY",
-        protocol=Protocol.CODEX_RESPONSES,
         model="gpt-5-codex",
     )
-    assert _codex_request_body(codex_provider, PROMPT, model="gpt-5.3-codex")["model"] == (
-        "gpt-5.3-codex"
+    assert (
+        _codex_request_body(codex_provider, PROMPT, model="gpt-5.3-codex")["model"]
+        == "gpt-5.3-codex"
     )
     codex_router = Diffundo((codex_provider,), primary_provider="codex", pause_timeout_s=0.01)
     seen_codex_bodies: list[dict[str, Any]] = []
@@ -601,46 +559,25 @@ def test_pinned_provider_honors_explicit_model_override_and_lease() -> None:
         ) -> _CodexRawResponse:
             body = _codex_request_body(prov, prompt)
             seen_codex_bodies.append(body)
-            return _CodexRawResponse(
-                {
-                    "response": {
-                        "model": body["model"],
-                        "output": [
-                            {
-                                "type": "message",
-                                "phase": "final_answer",
-                                "content": [{"type": "output_text", "text": "ok"}],
-                            }
-                        ],
-                        "usage": {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7},
-                    }
-                },
-                0.05,
-                "ok",
-            )
+            return _codex_ok_raw(body["model"], latency_s=0.05)
 
     codex_router._transports = {
         **codex_router._transports,
         Protocol.CODEX_RESPONSES: cast(Any, _RecordingCodexTransport),
     }
-    codex_res = asyncio.run(
-        codex_router.call(ProviderTier.FAST, PROMPT, model="gpt-5.3-codex")
-    )
+    codex_res = asyncio.run(codex_router.call(ProviderTier.FAST, PROMPT, model="gpt-5.3-codex"))
     assert seen_codex_bodies[0]["model"] == "gpt-5.3-codex"
     assert codex_res.model == "gpt-5.3-codex"
 
     # Without a pinned provider and allow_model_substitution=False, strict matching still fails.
-    unpinned_server = FakeServer([(200, _ok_payload("unused"), 0.0)])
-    unpinned = Diffundo(
-        (_config("zai", unpinned_server, "ZAI_KEY", model="glm-4.7"),),
-        pause_timeout_s=0.01,
-    )
-    try:
+    with FakeServer([(200, _ok_payload("unused"), 0.0)]) as unpinned_server:
+        unpinned = Diffundo(
+            (_config("zai", unpinned_server, "ZAI_KEY", model="glm-4.7"),),
+            pause_timeout_s=0.01,
+        )
         with pytest.raises(AllProvidersFailed):
             asyncio.run(unpinned.call(ProviderTier.FAST, PROMPT, model="glm-5.3-flash"))
         assert unpinned_server.calls == []
-    finally:
-        unpinned_server.close()
 
 
 @pytest.mark.parametrize(
@@ -658,40 +595,13 @@ def test_pinned_provider_honors_explicit_model_override_and_lease() -> None:
 def test_reasoning_effort_timeout_scaling_covers_xhigh_and_case_folding(
     effort: str | None, expected_timeout: float
 ) -> None:
-    server = FakeServer([(200, _ok_payload("ok"), 0.0)])
     seen_timeouts: list[float] = []
-    provider = _config(
-        "p_effort",
-        server,
-        "K_EFFORT",
-        timeout_s=30.0,
-        reasoning_effort=effort,
-    )
-    router = Diffundo((provider,), call_budget_s=360.0)
-    base_transport = router._transports[Protocol.CHAT_COMPLETIONS]
-
-    class _SpyTransport:
-        classify_error = staticmethod(base_transport.classify_error)
-
-        @staticmethod
-        def post_sync(
-            owner: Diffundo,
-            prov: ProviderConfig,
-            prompt: dict[str, Any],
-            timeout_s: float,
-            on_delta: Any = None,
-        ) -> Any:
-            seen_timeouts.append(timeout_s)
-            if on_delta is None:
-                return base_transport.post_sync(owner, prov, prompt, timeout_s)
-            return base_transport.post_sync(owner, prov, prompt, timeout_s, on_delta)
-
-    router._transports = {**router._transports, Protocol.CHAT_COMPLETIONS: cast(Any, _SpyTransport)}
-    try:
+    with FakeServer([(200, _ok_payload("ok"), 0.0)]) as server:
+        provider = _config("p_effort", server, "K_EFFORT", timeout_s=30.0, reasoning_effort=effort)
+        router = Diffundo((provider,), call_budget_s=360.0)
+        _spy_chat_timeouts(router, seen_timeouts)
         asyncio.run(router.call(ProviderTier.FAST, PROMPT))
         assert seen_timeouts[-1] == pytest.approx(expected_timeout, abs=1.0)
-    finally:
-        server.close()
 
 
 def test_streaming_idle_vs_total_timeout_semantics() -> None:
@@ -702,7 +612,7 @@ def test_streaming_idle_vs_total_timeout_semantics() -> None:
     class _SSEHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
-        def do_POST(self) -> None:  # noqa: N802
+        def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length") or 0)
             if length:
                 self.rfile.read(length)
@@ -712,21 +622,13 @@ def test_streaming_idle_vs_total_timeout_semantics() -> None:
             self.end_headers()
             try:
                 if mode[0] == "active":
-                    chunks = [
-                        {"choices": [{"index": 0, "delta": {"content": "hel"}}]},
-                        {"choices": [{"index": 0, "delta": {"content": "lo"}}]},
-                        {"choices": [{"index": 0, "delta": {"content": " "}}]},
-                        {"choices": [{"index": 0, "delta": {"content": "world"}}]},
-                        {
-                            "choices": [
-                                {"index": 0, "delta": {}, "finish_reason": "stop"}
-                            ]
-                        },
-                    ]
-                    for chunk in chunks:
+                    for part in ("hel", "lo", " ", "world"):
+                        chunk = {"choices": [{"index": 0, "delta": {"content": part}}]}
                         self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
                         self.wfile.flush()
                         time.sleep(0.04)
+                    done = {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+                    self.wfile.write(f"data: {json.dumps(done)}\n\n".encode())
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
                 elif mode[0] == "stall":
@@ -819,11 +721,7 @@ def test_stream_progress_reports_function_call_argument_deltas() -> None:
     _chat_stream_progress(
         {
             "choices": [
-                {
-                    "delta": {
-                        "tool_calls": [{"index": 0, "function": {"arguments": '{"x":1}'}}]
-                    }
-                }
+                {"delta": {"tool_calls": [{"index": 0, "function": {"arguments": '{"x":1}'}}]}}
             ]
         },
         lambda phase, text: seen.append((phase, text)),
@@ -832,28 +730,8 @@ def test_stream_progress_reports_function_call_argument_deltas() -> None:
 
 
 def test_summary_call_preserves_session_id_on_same_provider_and_mints_on_fallback() -> None:
-    codex_a = ProviderConfig(
-        name="codex-a",
-        tier=ProviderTier.FAST,
-        base_url="",
-        api_key_env="",
-        auth=AuthMode.CODEX_CHATGPT,
-        protocol=Protocol.CODEX_RESPONSES,
-        model="gpt-6-luna",
-        priority=0,
-        cooldown_s=0.0,
-    )
-    codex_b = ProviderConfig(
-        name="codex-b",
-        tier=ProviderTier.FAST,
-        base_url="",
-        api_key_env="",
-        auth=AuthMode.CODEX_CHATGPT,
-        protocol=Protocol.CODEX_RESPONSES,
-        model="gpt-6-mini",
-        priority=1,
-        cooldown_s=0.0,
-    )
+    codex_a = _codex_config("codex-a", model="gpt-6-luna", priority=0, cooldown_s=0.0)
+    codex_b = _codex_config("codex-b", model="gpt-6-mini", priority=1, cooldown_s=0.0)
     router = Diffundo(
         (codex_a, codex_b),
         primary_provider="codex-a",
@@ -878,23 +756,7 @@ def test_summary_call_preserves_session_id_on_same_provider_and_mints_on_fallbac
             seen_calls.append((prov.name, owner._codex_session_id))
             if fail_primary_summary[0] and prov.name == "codex-a":
                 raise ProviderError(prov.name, ProviderOutcome.ERROR, "primary busy")
-            return _CodexRawResponse(
-                {
-                    "response": {
-                        "model": prov.model,
-                        "output": [
-                            {
-                                "type": "message",
-                                "phase": "final_answer",
-                                "content": [{"type": "output_text", "text": "ok"}],
-                            }
-                        ],
-                        "usage": {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7},
-                    }
-                },
-                0.01,
-                "ok",
-            )
+            return _codex_ok_raw(prov.model)
 
     router._transports = {
         **router._transports,
@@ -922,20 +784,23 @@ def test_chat_completions_provider_config_accepts_and_validates_reasoning_effort
 ) -> None:
     from cambium.provider_config import load_providers
 
+    def zai_spec(effort: Any) -> dict[str, Any]:
+        return {
+            "name": "zai",
+            "tier": "strong",
+            "protocol": "chat_completions",
+            "base_url": "http://127.0.0.1:8080/v1",
+            "api_key_env": "CAMBIUM_PROVIDER_ZAI_API_KEY",
+            "model": "glm-5.4",
+            "reasoning_effort": effort,
+        }
+
     valid_path = tmp_path / "valid.json"
     valid_path.write_text(
         json.dumps(
             {
                 "providers": [
-                    {
-                        "name": "zai",
-                        "tier": "strong",
-                        "protocol": "chat_completions",
-                        "base_url": "http://127.0.0.1:8080/v1",
-                        "api_key_env": "CAMBIUM_PROVIDER_ZAI_API_KEY",
-                        "model": "glm-5.4",
-                        "reasoning_effort": "  low  ",
-                    },
+                    zai_spec("  low  "),
                     {
                         "name": "codex",
                         "tier": "strong",
@@ -949,8 +814,7 @@ def test_chat_completions_provider_config_accepts_and_validates_reasoning_effort
         ),
         encoding="utf-8",
     )
-    providers = load_providers(valid_path)
-    by_name = {provider.name: provider for provider in providers}
+    by_name = {p.name: p for p in load_providers(valid_path)}
     assert by_name["zai"].protocol is Protocol.CHAT_COMPLETIONS
     assert by_name["zai"].reasoning_effort == "low"
     assert by_name["codex"].protocol is Protocol.CODEX_RESPONSES
@@ -958,26 +822,8 @@ def test_chat_completions_provider_config_accepts_and_validates_reasoning_effort
 
     for bad_effort in ("", "   ", 123, True):
         invalid_path = tmp_path / "invalid.json"
-        invalid_path.write_text(
-            json.dumps(
-                {
-                    "providers": [
-                        {
-                            "name": "zai",
-                            "tier": "strong",
-                            "protocol": "chat_completions",
-                            "base_url": "http://127.0.0.1:8080/v1",
-                            "api_key_env": "CAMBIUM_PROVIDER_ZAI_API_KEY",
-                            "model": "glm-5.4",
-                            "reasoning_effort": bad_effort,
-                        }
-                    ]
-                }
-            ),
-            encoding="utf-8",
-        )
-        loaded_invalid = load_providers(invalid_path)
-        assert list(loaded_invalid) == []
+        invalid_path.write_text(json.dumps({"providers": [zai_spec(bad_effort)]}), encoding="utf-8")
+        assert list(load_providers(invalid_path)) == []
         quarantine_file = tmp_path / "invalid.json.quarantine"
         assert quarantine_file.is_file()
         assert "reasoning_effort" in quarantine_file.read_text(encoding="utf-8")
@@ -1005,16 +851,7 @@ def test_chat_completions_and_codex_reasoning_effort_wire_serialization() -> Non
     assert body_with_effort["reasoning_effort"] == "low"
     assert "reasoning" not in body_with_effort
 
-    codex_low = ProviderConfig(
-        name="codex",
-        tier=ProviderTier.STRONG,
-        base_url="",
-        api_key_env="",
-        auth=AuthMode.CODEX_CHATGPT,
-        protocol=Protocol.CODEX_RESPONSES,
-        model="gpt-6-luna",
-        reasoning_effort="low",
-    )
+    codex_low = _codex_config(tier=ProviderTier.STRONG, reasoning_effort="low")
     codex_body = _codex_request_body(codex_low, PROMPT)
     assert codex_body["reasoning"] == {"effort": "low"}
     assert "reasoning_effort" not in codex_body
@@ -1073,17 +910,14 @@ def test_summary_reasoning_effort_caps_at_low_and_never_raises_none(
 def test_summary_call_chat_caps_reasoning_effort_and_leaves_coding_calls_unchanged(
     configured: str | None, summary_effort: str
 ) -> None:
-    server = FakeServer([(200, _ok_payload("ok"), 0.0)])
-    provider = _config("zai", server, "K_SUMMARY_EFFORT", reasoning_effort=configured)
-    router = Diffundo((provider,))
-    try:
+    with FakeServer([(200, _ok_payload("ok"), 0.0)]) as server:
+        provider = _config("zai", server, "K_SUMMARY_EFFORT", reasoning_effort=configured)
+        router = Diffundo((provider,))
         asyncio.run(router.call(ProviderTier.FAST, PROMPT))
         asyncio.run(router.summary_call(ProviderTier.FAST, PROMPT))
         asyncio.run(router.call(ProviderTier.FAST, PROMPT))
-    finally:
-        server.close()
+        coding_body, summary_body, next_coding_body = server.calls
 
-    coding_body, summary_body, next_coding_body = server.calls
     assert coding_body.get("reasoning_effort") == configured
     assert summary_body["reasoning_effort"] == summary_effort
     assert next_coding_body == coding_body
@@ -1110,56 +944,17 @@ _CODEX_LOW_EFFORT_UPDATE = {"type": "configuration_update", "reasoning": {"effor
 def test_summary_call_codex_lowers_effort_in_band_on_the_parent_session(
     configured: str | None, lowered: bool
 ) -> None:
-    server = FakeServer(
-        [(200, _CODEX_COMPLETED_SSE, 0.0, {"Content-Type": "text/event-stream"})]
-    )
-
     def codex(name: str, priority: int) -> ProviderConfig:
-        return ProviderConfig(
-            name=name,
-            tier=ProviderTier.FAST,
-            base_url="",
-            api_key_env="",
-            auth=AuthMode.CODEX_CHATGPT,
-            protocol=Protocol.CODEX_RESPONSES,
-            model="gpt-6-luna",
+        return _codex_config(
+            name,
             priority=priority,
             cooldown_s=0.0,
             max_retries=0,
             reasoning_effort=configured,
         )
 
-    router = Diffundo(
-        (codex("codex-a", 0), codex("codex-b", 1)),
-        primary_provider="codex-a",
-        credential_source=CredentialSource("tok"),
-        codex_profile={"api_origin": server.base_url, "api_path": "/responses"},
-        pause_timeout_s=0.01,
-    )
     sessions: list[tuple[str, str]] = []
     fail_primary = [False]
-    wire_transport = router._transports[Protocol.CODEX_RESPONSES]
-
-    class _SessionSpyTransport:
-        classify_error = staticmethod(wire_transport.classify_error)
-
-        @staticmethod
-        def post_sync(
-            owner: Diffundo,
-            prov: ProviderConfig,
-            prompt: dict[str, Any],
-            timeout_s: float,
-            on_delta: Any = None,
-        ) -> Any:
-            sessions.append((prov.name, owner.codex_session_id))
-            if fail_primary[0] and prov.name == "codex-a":
-                raise ProviderError(prov.name, ProviderOutcome.ERROR, "primary busy")
-            return wire_transport.post_sync(owner, prov, prompt, timeout_s, on_delta)
-
-    router._transports = {
-        **router._transports,
-        Protocol.CODEX_RESPONSES: cast(Any, _SessionSpyTransport),
-    }
     prompt = {
         "messages": [
             {"role": "system", "content": "stable head"},
@@ -1168,7 +963,38 @@ def test_summary_call_codex_lowers_effort_in_band_on_the_parent_session(
             {"role": "user", "content": "summarize"},
         ]
     }
-    try:
+    with FakeServer(
+        [(200, _CODEX_COMPLETED_SSE, 0.0, {"Content-Type": "text/event-stream"})]
+    ) as server:
+        router = Diffundo(
+            (codex("codex-a", 0), codex("codex-b", 1)),
+            primary_provider="codex-a",
+            credential_source=CredentialSource("tok"),
+            codex_profile={"api_origin": server.base_url, "api_path": "/responses"},
+            pause_timeout_s=0.01,
+        )
+        wire_transport = router._transports[Protocol.CODEX_RESPONSES]
+
+        class _SessionSpyTransport:
+            classify_error = staticmethod(wire_transport.classify_error)
+
+            @staticmethod
+            def post_sync(
+                owner: Diffundo,
+                prov: ProviderConfig,
+                req_prompt: dict[str, Any],
+                timeout_s: float,
+                on_delta: Any = None,
+            ) -> Any:
+                sessions.append((prov.name, owner.codex_session_id))
+                if fail_primary[0] and prov.name == "codex-a":
+                    raise ProviderError(prov.name, ProviderOutcome.ERROR, "primary busy")
+                return wire_transport.post_sync(owner, prov, req_prompt, timeout_s, on_delta)
+
+        router._transports = {
+            **router._transports,
+            Protocol.CODEX_RESPONSES: cast(Any, _SessionSpyTransport),
+        }
         asyncio.run(router.call(ProviderTier.FAST, prompt))
         coding_body = server.calls[-1]
         asyncio.run(router.summary_call(ProviderTier.FAST, prompt))
@@ -1180,8 +1006,6 @@ def test_summary_call_codex_lowers_effort_in_band_on_the_parent_session(
         fail_primary[0] = False
         asyncio.run(router.call(ProviderTier.FAST, prompt))
         next_coding_body = server.calls[-1]
-    finally:
-        server.close()
 
     expected_reasoning = {"effort": configured} if configured else None
     assert coding_body.get("reasoning") == expected_reasoning
@@ -1211,16 +1035,7 @@ def test_summary_call_codex_lowers_effort_in_band_on_the_parent_session(
 
 
 def test_codex_summary_low_effort_with_empty_input_uses_top_level_reasoning() -> None:
-    provider = ProviderConfig(
-        name="codex",
-        tier=ProviderTier.STRONG,
-        base_url="",
-        api_key_env="",
-        auth=AuthMode.CODEX_CHATGPT,
-        protocol=Protocol.CODEX_RESPONSES,
-        model="gpt-6-luna",
-        reasoning_effort="xhigh",
-    )
+    provider = _codex_config(tier=ProviderTier.STRONG, reasoning_effort="xhigh")
     empty = {"messages": []}
     assert _codex_request_body(provider, empty)["reasoning"] == {"effort": "xhigh"}
     body = _codex_request_body(provider, empty, summary_low_effort=True)
@@ -1335,6 +1150,8 @@ def test_diffundo_layers_are_acyclic_and_cross_only_public_seams() -> None:
                     private_accesses.add((name, *access))
     # The summary clone initializes itself; that call is the one sanctioned seam.
     assert private_accesses == {("diffundo", "summary", "_init_as_summary_clone")}
+
+
 def test_default_pause_timeout_waits_out_shared_transient_429_cooldown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1342,8 +1159,7 @@ def test_default_pause_timeout_waits_out_shared_transient_429_cooldown(
 
     monkeypatch.setenv("TEST_ZAI_KEY", "sk-test-zai")
     ledger = QuotaLedger(tmp_path / "provider-quota.db")
-    server = FakeServer([(200, _ok_payload("ok"), 0.0, {})])
-    try:
+    with FakeServer([(200, _ok_payload("ok"), 0.0, {})]) as server:
         prov = _config("zai-shared", server, "TEST_ZAI_KEY")
         # Simulate Worker 1 recording a 0.65s shared SQLite cooldown (> old 0.5s cliff).
         ledger.record_cooldown(
@@ -1353,8 +1169,6 @@ def test_default_pause_timeout_waits_out_shared_transient_429_cooldown(
         result = asyncio.run(sibling.call(ProviderTier.FAST, PROMPT, call_budget_s=5.0))
         assert result.content == "ok"
         assert len(server.calls) == 1
-    finally:
-        server.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -1424,17 +1238,16 @@ def test_provider_runtime_probe_failure_trips_open_then_half_open(
     clock = _Clock()
     monkeypatch.setattr(diffundo_runtime.time, "monotonic", clock)
     runtime = ProviderRuntime(_lane("p"), window_size=20)
-    no_shared = lambda: False  # noqa: E731
-    assert runtime.status(None, no_shared) is ProviderStatus.AVAILABLE
+    assert runtime.status(None, _false) is ProviderStatus.AVAILABLE
 
     runtime.record_failure(10.0, open_backoff_base=2.0, breaker_threshold=0.5)
     assert runtime.health is HealthState.COOLDOWN
-    assert runtime.status(None, no_shared) is ProviderStatus.COOLDOWN
+    assert runtime.status(None, _false) is ProviderStatus.COOLDOWN
     assert not runtime.admit(clock.now, None)
     assert runtime.recovery_wait(clock.now, 0.0, None, None) == pytest.approx(10.0)
 
     clock.now += 10.0  # cooldown elapsed: exactly one probe is admitted
-    assert runtime.status(None, no_shared) is ProviderStatus.AVAILABLE
+    assert runtime.status(None, _false) is ProviderStatus.AVAILABLE
     assert runtime.status(None, lambda: True) is ProviderStatus.COOLDOWN
     assert runtime.admit(clock.now, None)
     runtime.probe_in_flight = True
@@ -1449,7 +1262,7 @@ def test_provider_runtime_probe_failure_trips_open_then_half_open(
     assert runtime.exported_retry_after(ProviderOutcome.TIMEOUT, None) is None
 
     clock.now += 20.0
-    assert runtime.status(None, no_shared) is ProviderStatus.HALF_OPEN
+    assert runtime.status(None, _false) is ProviderStatus.HALF_OPEN
     assert runtime.admit(clock.now, None)
     assert runtime.health is HealthState.HALF_OPEN
     runtime.record_success()
@@ -1585,15 +1398,14 @@ def test_lane_filters_respect_lease_pin_and_model_substitution() -> None:
     pinned = _lane("pinned", model="m")
     sibling = _lane("sibling", model="other", allow_model_substitution=True)
     lanes = [pinned, sibling]
-    never_waiting = lambda: False  # noqa: E731
 
-    assert pin_lane_filter(lanes, _pins(pinned_provider="pinned"), never_waiting) == [pinned]
+    assert pin_lane_filter(lanes, _pins(pinned_provider="pinned"), _false) == [pinned]
     assert pin_lane_filter([sibling], _pins(pinned_provider="pinned"), lambda: True) == []
     strict = _pins(pinned_provider="pinned", strict_pin=True)
-    assert pin_lane_filter([sibling], strict, never_waiting) == []
-    assert pin_lane_filter(lanes, _pins(fallback_origin="pinned"), never_waiting) == [sibling]
+    assert pin_lane_filter([sibling], strict, _false) == []
+    assert pin_lane_filter(lanes, _pins(fallback_origin="pinned"), _false) == [sibling]
     lease = ProviderLease("sibling", "other", "task")
-    assert pin_lane_filter(lanes, _pins(lease=lease), never_waiting) == [sibling]
+    assert pin_lane_filter(lanes, _pins(lease=lease), _false) == [sibling]
 
     def by_model(candidates: list[ProviderConfig], *, allow: bool, **pins: Any) -> list[str]:
         return [
@@ -1614,8 +1426,8 @@ def test_lane_filters_respect_lease_pin_and_model_substitution() -> None:
     # Once the exact lane is terminally dead, an authorized substitute serves.
     assert by_model([sibling], allow=True, terminal_deaths=frozenset({"pinned"})) == ["sibling"]
     assert by_model([sibling], allow=False, terminal_deaths=frozenset({"pinned"})) == []
-    assert recovery_lane_matches(sibling, "m", True, _pins(), never_waiting)
-    assert not recovery_lane_matches(sibling, "m", False, _pins(), never_waiting)
+    assert recovery_lane_matches(sibling, "m", True, _pins(), _false)
+    assert not recovery_lane_matches(sibling, "m", False, _pins(), _false)
 
     dead_pins = _pins(pinned_provider="pinned", terminal_deaths=frozenset({"pinned"}))
     origin = terminal_pin_origin(lanes, ProviderTier.FAST, "m", dead_pins, lambda _: True)
