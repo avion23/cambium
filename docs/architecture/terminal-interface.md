@@ -126,7 +126,7 @@ Ctrl-C cancels a running turn and exits when idle. `/cancel` also works while a
 turn is active. Operator commands must not be deferred behind a queued model
 prompt when they are intended to interrupt or inspect running work.
 
-On POSIX, `ui/terminal_input.py` owns input on the same asyncio loop as the timeline.
+On POSIX, `ui/terminal.py` owns input on the same asyncio loop as the timeline.
 It keeps the draft and cursor in Python data, reads terminal keys with
 `add_reader`, and restores the saved terminal mode on exit. No libedit buffer or
 resize signal is shared with a background input thread. A resize can redraw

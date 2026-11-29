@@ -14,7 +14,8 @@ context forks, child joins, Git publication, cancellation, and recovery.
   fencing, restart budget, immutable checkpoints, worktree salvage, and
   ref-only Git publication (`supervisor.py`, `supervisor_plan.py`,
   `supervisor_children.py`, `supervisor_merge.py`, `supervisor_wire.py`,
-  `supervisor_worktree.py`, `worker.py`, `worker_config.py`, `worker_wire.py`,
+  `supervisor_worktree.py`, `supervisor_generation.py`, `worker.py`,
+  `worker_config.py`, `worker_wire.py`,
   `worker_context.py`, `worker_actions.py`, `checkpoints.py`, `store.py`).
 - **CAST context:** stable system/tool head, append-only semantic trunk,
   bounded raw tail, deterministic K0 rollover, low-effort `Diffundo.summary_call`,
@@ -25,7 +26,8 @@ context forks, child joins, Git publication, cancellation, and recovery.
   quota reservations and shared transient cooldowns waited out within
   `DEFAULT_PAUSE_TIMEOUT_S = 15.0` (`provider_scheduler.py`), usage accounting,
   effort-aware deadlines, and bounded call-time failover (`diffundo.py`,
-  `diffundo_wire.py`, `diffundo_errors.py`, `diffundo_types.py`).
+  `diffundo_wire.py`, `diffundo_errors.py`, `diffundo_types.py`,
+  `diffundo_runtime.py`).
 - **Recursive branches:** per-parent fan-out bounded at 8 and depth at 3
   (`tasktree.py`), isolated child worktrees, per-child context/placement with
   deterministic defaults (`child_policy.py`), serialized integration, and
@@ -40,8 +42,9 @@ context forks, child joins, Git publication, cancellation, and recovery.
   terminal's primary buffer and keeps only one status row plus one input row
   transient. Heartbeats, private reasoning, and raw action JSON stay out of
   scrollback (`interactive.py`, `conversations.py`, and isolated `cambium.ui` in
-  `ui/tui.py`, `ui/tui_screen.py`, `ui/terminal_input.py`, `ui/monitor.py`;
-  headless core and lazy top-level `cambium` exports never import `cambium.ui`
+  `ui/tui.py`, `ui/tui_screen.py`, `ui/terminal.py`, `ui/monitor.py`;
+  durable session state in `interactive_state.py`; headless core and lazy
+  top-level `cambium` exports never import `cambium.ui`
   or `dspy`).
 - **Branch state inspection:** model `inspect_state`, TUI `/inspect`, and CLI
   `inspect-state` share the recorded `BranchState` reader (`branch_model.py`,

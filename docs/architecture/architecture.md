@@ -37,9 +37,10 @@ The supervisor owns these transitions and their ordering.
 | Owner | Responsibility |
 | --- | --- |
 | `__init__.py` | Lazy top-level public API (`OneShotConfig`, `run_oneshot`, `run_plan`, `PlanResult`, `TaskResult`, `InteractiveSession`, `inspect_state`, `inspect_session`, `compare_runs`); never imports `cambium.ui` or `dspy` |
-| `cli.py`, `cli_support.py`, `doctor.py`, `quota_cli.py`, `system_health.py` | Command parsing, frontend selection, readiness checks, quota CLI, and host health probes |
-| `oneshot.py`, `interactive.py`, `conversations.py`, `session.py`, `results.py` | Single-prompt runs, persistent interactive branch across operator turns, conversation index, session discovery, and run result summaries |
+| `cli.py`, `cli_support.py`, `doctor.py` | Command parsing, frontend selection, quota CLI support, readiness checks, and host health probes |
+| `oneshot.py`, `interactive.py`, `interactive_state.py`, `conversations.py`, `session.py`, `results.py` | Single-prompt runs, persistent interactive branch across operator turns, durable interactive session state, conversation index, session discovery, and run result summaries |
 | `supervisor.py`, `fencing.py`, `tasktree.py`, `ipc.py`, `process_env.py` | Process/task orchestration (`run_plan`), generation fencing, task-tree invariants, line-framed IPC, and sanitized worker environments |
+| `supervisor_generation.py` | One worker generation: process lifecycle, wire validation, and warm reuse |
 | `supervisor_plan.py` | Plan validation, provider admission and lane assignment, child specs, `PlanResult`/`TaskResult` aggregation |
 | `supervisor_children.py`, `child_policy.py` | Dynamic child admission, deterministic `context_mode` × `placement` defaults, context-fork and placement pinning, child-result publication |
 | `supervisor_merge.py`, `merge.py` | Merge sequencer, startup reconciliation, serialized integration, suspended-parent join invariants, conflict-resolver staging |
@@ -51,7 +52,7 @@ The supervisor owns these transitions and their ordering.
 | `worker_actions.py` | Action parsing, usage telemetry, prompt/fork assembly, stall detection |
 | `worker_context.py` | Provider progress bridge, SituationFrame projection, checkpoint and CAST fold orchestration |
 | `schemas.py`, `tools.py`, `lint_diag.py` | Model-facing tool contract, workspace-contained dispatch, and post-edit Python syntax/lint diagnostics |
-| `diffundo.py`, `diffundo_wire.py`, `diffundo_errors.py`, `diffundo_types.py` | Call-time routing, wire/SSE codecs, HTTP/error classification, deadlines, retries, shared-cooldown pauses (`DEFAULT_PAUSE_TIMEOUT_S = 15.0`), low-effort `summary_call`, and provider usage |
+| `diffundo.py`, `diffundo_wire.py`, `diffundo_errors.py`, `diffundo_types.py`, `diffundo_runtime.py` | Call-time routing, wire/SSE codecs, HTTP/error classification, deadlines, retries, shared-cooldown pauses (`DEFAULT_PAUSE_TIMEOUT_S = 15.0`), low-effort `summary_call`, provider usage, and the lower-layer router runtime state (provider health, token bucket/pauses, cooldown and quota coordination, lane pins and candidate ordering) |
 | `auth.py`, `oauth.py`, `provider_config.py`, `routing.py`, `selection.py` | API-key and Codex OAuth credentials, declared capabilities, task admission, and candidate ordering |
 | `provider_scheduler.py` | Shared lease/cache values, SQLite `QuotaLedger` reservations, and cross-process transient cooldowns; not another task scheduler |
 | `store.py`, `jsonutil.py` | Append-only SQLite durable execution records and canonical JSON encoding |
@@ -59,8 +60,8 @@ The supervisor owns these transitions and their ordering.
 | `event_replay.py` | Durable event replay, interactive cursor paging and status projection |
 | `summary_trunk.py`, `context_policy.py` | Immutable summary entries, deterministic K0 rollover, and trunk bounds |
 | `branch_model.py`, `branch_state.py`, `situation.py`, `state_view.py` | Canonical branch values, replay-derived state and bounded `SituationFrame` for model, CLI and TUI inspection |
-| `branch_history.py`, `branch_refs.py`, `branch_evidence.py` | Read-only historical tool/transcript retrieval, stable references and evidence validation |
-| `code_index.py`, `lsp_query.py` | Bounded source scans and optional configured LSP queries |
+| `branch_history.py`, `branch_refs.py` | Read-only historical tool/transcript retrieval, stable references and evidence validation |
+| `code_index.py` | Bounded source scans and optional configured LSP queries |
 | `textutil.py`, `render.py` | Pure text sanitization/formatting and headless CLI result/event rendering |
 | `observability.py` | Incremental event reduction and display counters |
 | `cambium.ui` (`ui/`) | Terminal controller, primary-buffer timeline renderer, POSIX input, live monitor, session picker, and streaming Markdown rendering; imported only at frontend boundaries |

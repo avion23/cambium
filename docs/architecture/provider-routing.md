@@ -24,6 +24,7 @@ and cash are different dimensions; none is a universal substitute for the rest.
 | `routing.py` | Task admission candidates, debt balancing, quarantine expiry, provider lanes, resolved assignment |
 | `selection.py` | Pure capability/quality/cost/latency scoring within the applicable candidate set |
 | `diffundo.py`, `diffundo_wire.py`, `diffundo_errors.py`, `diffundo_types.py` | Call-time attempts, wire/SSE codecs, HTTP/error classification, shared-cooldown pauses (`DEFAULT_PAUSE_TIMEOUT_S = 15.0`), retry/fallback, low-effort `summary_call`, and provider usage |
+| `diffundo_runtime.py` | Lower-layer router runtime: provider health and cooldown state, `TokenBucket`/`TierPauses`, `SharedQuota` cooldown publication and quota reservations, and `LanePins`/candidate ordering |
 | `provider_scheduler.py` | Shared lease values, durable SQLite `QuotaLedger` reservations, and cross-process transient cooldowns; not a second scheduler |
 | `observability.py` | Read-only session usage and quota projection from recorded events |
 | `lm.py` | Optional lazy DSPy `CambiumLM` adapter for offline prompt optimization, routing every call through `Diffundo.call` |
