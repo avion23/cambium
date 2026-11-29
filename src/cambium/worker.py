@@ -2673,17 +2673,6 @@ async def _do_provider_work(
     lifecycle_ack_waiters: dict[tuple[str, str], asyncio.Future[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     worktree = Path(run["worktree_path"]).resolve()
-    session_root = Path(run["scratch_repo"]).resolve().parent
-    if not worktree.is_relative_to(session_root):
-        return _loop_failure_outcome(
-            {
-                "status": "failed",
-                "failure_reason": (
-                    f"worktree_path {worktree} outside session scratch root {session_root}"
-                ),
-                "requires_commit": config.requires_commit,
-            }
-        )
     if not worktree.exists():
         return _loop_failure_outcome(
             {

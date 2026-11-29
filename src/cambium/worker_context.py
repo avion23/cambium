@@ -273,13 +273,6 @@ def _callback_keyword(caller: Callable[..., Any], name: str) -> str | None:
     return None
 
 
-def _delta_callback_keyword(caller: Callable[..., Any]) -> str | None:
-    for name in ("on_delta", "on_stream_delta", "delta_callback"):
-        if keyword := _callback_keyword(caller, name):
-            return keyword
-    return None
-
-
 async def call_provider(
     caller: Callable[..., Any],
     progress: AgentProgress,
@@ -290,21 +283,18 @@ async def call_provider(
     **kwargs: Any,
 ) -> Any:
     progress.begin_provider_call()
-    callback_keyword = _delta_callback_keyword(caller)
-    if callback_keyword is not None:
-        kwargs[callback_keyword] = _progress_delta_callback(progress)
-    status_keyword = _callback_keyword(caller, "on_status")
-    if status_keyword is not None:
-        kwargs[status_keyword] = progress.observe_provider_status
-    provider_error_keyword = _callback_keyword(caller, "on_provider_error")
-    if provider_error_keyword is not None and provider_errors is not None:
-        kwargs[provider_error_keyword] = provider_errors.append
-    max_budget_keyword = _callback_keyword(caller, "max_call_budget_s")
-    if max_budget_keyword is not None and remaining_wall_s is not None:
-        kwargs[max_budget_keyword] = remaining_wall_s
-    admission_keyword = _callback_keyword(caller, "admission_deadline")
-    if admission_keyword is not None and admission_deadline is not None:
-        kwargs[admission_keyword] = admission_deadline
+    for name in ("on_delta", "on_stream_delta", "delta_callback"):
+        if keyword := _callback_keyword(caller, name):
+            kwargs[keyword] = _progress_delta_callback(progress)
+            break
+    for name, value in (
+        ("on_status", progress.observe_provider_status),
+        ("on_provider_error", provider_errors.append if provider_errors is not None else None),
+        ("max_call_budget_s", remaining_wall_s),
+        ("admission_deadline", admission_deadline),
+    ):
+        if value is not None and (keyword := _callback_keyword(caller, name)):
+            kwargs[keyword] = value
     return await caller(*args, **kwargs)
 
 

@@ -83,19 +83,14 @@ class GenerationConflictError(RuntimeError):
     pass
 
 
-def _fence_dir(worktree: Path) -> Path:
+@contextmanager
+def _generation_lock(worktree: Path) -> Iterator[Path]:
     fence_dir = Path(worktree) / ".cambium"
     fence_dir.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(fence_dir, 0o700)
     except OSError:
         pass
-    return fence_dir
-
-
-@contextmanager
-def _generation_lock(worktree: Path) -> Iterator[Path]:
-    fence_dir = _fence_dir(worktree)
     lock_path = fence_dir / Path(GENERATION_LOCK_FILE).name
     fd = os.open(
         lock_path,
@@ -137,10 +132,7 @@ def _write_generation_unlocked(fence_dir: Path, generation: int) -> None:
             os.fsync(temporary.fileno())
         os.replace(temporary_path, fence_path)
     finally:
-        try:
-            temporary_path.unlink()
-        except FileNotFoundError:
-            pass
+        temporary_path.unlink(missing_ok=True)
 
 
 def read_generation(worktree: Path) -> int:
