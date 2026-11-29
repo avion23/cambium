@@ -458,7 +458,7 @@ def _bounded_verbatim_items(value: Any) -> tuple[str, ...]:
         if not item.strip():
             raise SummaryTrunkError(f"summary entry {field}[{index}] must be non-empty")
         try:
-            item.encode("utf-8")
+            item_bytes = len(item.encode("utf-8"))
         except UnicodeEncodeError as exc:
             raise SummaryTrunkError(f"summary entry {field}[{index}] must be valid UTF-8") from exc
         for marker in _SUMMARY_FORBIDDEN_MARKERS:
@@ -467,7 +467,6 @@ def _bounded_verbatim_items(value: Any) -> tuple[str, ...]:
                     f"summary entry {field}[{index}] must not contain the reserved marker "
                     f"{marker!r}"
                 )
-        item_bytes = len(item.encode("utf-8"))
         if item_bytes > SUMMARY_MAX_VERBATIM_ITEM_BYTES:
             raise SummaryTrunkError(f"summary entry {field}[{index}] exceeds the byte cap")
         total_bytes += item_bytes
@@ -518,18 +517,11 @@ def _entry_from_mapping(value: Any) -> SummaryEntry:
         or any(character not in "0123456789abcdef" for character in digest)
     ):
         raise SummaryTrunkError("summary entry source_sha256 must be lowercase sha256 hex")
-    kwargs: dict[str, Any] = {
-        "type": entry_type,
-        "sequence": _positive_int(value.get("sequence"), "sequence"),
-        "source_sha256": digest,
-        "source_message_count": _positive_int(
-            value.get("source_message_count"),
-            "source_message_count",
-        ),
-        "through_turn": _positive_int(value.get("through_turn"), "through_turn"),
-        "objective": _bounded_text(value.get("objective"), "objective"),
-        "outcome": _bounded_text(value.get("outcome"), "outcome"),
-    }
+    kwargs: dict[str, Any] = {"type": entry_type, "source_sha256": digest}
+    for field in ("sequence", "source_message_count", "through_turn"):
+        kwargs[field] = _positive_int(value.get(field), field)
+    for field in ("objective", "outcome"):
+        kwargs[field] = _bounded_text(value.get(field), field)
     for field in SUMMARY_LIST_FIELDS:
         if field == SUMMARY_VERBATIM_FIELD:
             kwargs[field] = _bounded_verbatim_items(value.get(field, []))
@@ -543,18 +535,11 @@ def _entry_size_bytes(entry: SummaryEntry) -> int:
     return len(_canonical_json_bytes(entry_mapping(entry)))
 
 
-def _replace_entry_field(entry: SummaryEntry, field: str, value: Any) -> SummaryEntry:
-    return replace(entry, **{field: value})
-
-
 def _shrink_entry_text_field(entry: SummaryEntry, field: str, index: int | None) -> SummaryEntry:
     """Shrink one already-bounded text field to its smallest visible form."""
     current = getattr(entry, field)
     current_field = f"{field}[{index}]" if index is not None else field
-    if index is not None:
-        current_value = current[index]
-    else:
-        current_value = current
+    current_value = current[index] if index is not None else current
     marker_bytes = len(SUMMARY_TRUNCATION_MARKER.encode("utf-8"))
     if len(current_value.encode("utf-8")) <= marker_bytes:
         return entry
@@ -563,9 +548,9 @@ def _shrink_entry_text_field(entry: SummaryEntry, field: str, index: int | None)
     if index is not None:
         minimum_values = list(current)
         minimum_values[index] = minimum
-        candidate = _replace_entry_field(entry, field, tuple(minimum_values))
+        candidate = replace(entry, **{field: tuple(minimum_values)})
     else:
-        candidate = _replace_entry_field(entry, field, minimum)
+        candidate = replace(entry, **{field: minimum})
     if _entry_size_bytes(candidate) > SUMMARY_MAX_ENTRY_BYTES:
         return candidate
 
@@ -578,9 +563,9 @@ def _shrink_entry_text_field(entry: SummaryEntry, field: str, index: int | None)
         if index is not None:
             values = list(current)
             values[index] = shortened
-            candidate = _replace_entry_field(entry, field, tuple(values))
+            candidate = replace(entry, **{field: tuple(values)})
         else:
-            candidate = _replace_entry_field(entry, field, shortened)
+            candidate = replace(entry, **{field: shortened})
         if _entry_size_bytes(candidate) <= SUMMARY_MAX_ENTRY_BYTES:
             best = candidate
             low = limit + 1
@@ -640,7 +625,7 @@ def _fit_entry_size(entry: SummaryEntry) -> SummaryEntry:
             continue
         items = getattr(fitted, field)
         while len(items) > 1 and _entry_size_bytes(fitted) > SUMMARY_MAX_ENTRY_BYTES:
-            fitted = _replace_entry_field(fitted, field, items[:-1])
+            fitted = replace(fitted, **{field: items[:-1]})
             items = getattr(fitted, field)
         if _entry_size_bytes(fitted) <= SUMMARY_MAX_ENTRY_BYTES:
             return fitted
@@ -717,17 +702,9 @@ def parse_summary_message(message: Mapping[str, Any]) -> SummaryEntry | None:
 _SEMANTIC_ID_RE = re.compile(r"^([DFOV]\d+)(?:\b|:)")
 
 
-def partition_summary_trunk(
-    messages: Sequence[Mapping[str, Any]],
-    *,
-    stable_head_messages: int = 2,
-) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
-    """Split a context into stable head + contiguous summaries and raw tail.
-
-    Legacy checkpoints are migrated safely: every message after the contiguous
-    summary prefix is returned as raw tail and will be summarized at the next
-    flush.  No existing message is mutated.
-    """
+def _partition_summary_trunk(
+    messages: Sequence[Mapping[str, Any]], stable_head_messages: int
+) -> tuple[list[dict[str, str]], list[dict[str, str]], tuple[SummaryEntry, ...]]:
     if stable_head_messages < 1:
         raise SummaryTrunkError("stable_head_messages must be positive")
     copied = [
@@ -741,7 +718,7 @@ def partition_summary_trunk(
         if parse_summary_message(message) is not None:
             raise SummaryTrunkError(f"stable head message {index} must not be a summary entry")
 
-    trunk = list(copied[:stable_head_messages])
+    entries: list[SummaryEntry] = []
     expected_sequence = 1
     previous_through_turn: int | None = None
     index = stable_head_messages
@@ -757,28 +734,33 @@ def partition_summary_trunk(
         if previous_through_turn is not None and entry.through_turn <= previous_through_turn:
             raise SummaryTrunkError("summary entry through_turn must increase monotonically")
         previous_through_turn = entry.through_turn
-        trunk.append(copied[index])
+        entries.append(entry)
         expected_sequence += 1
         index += 1
-    return trunk, copied[index:]
+    return copied[:index], copied[index:], tuple(entries)
+
+
+def partition_summary_trunk(
+    messages: Sequence[Mapping[str, Any]], *, stable_head_messages: int = 2,
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Split a context into stable head + contiguous summaries and raw tail.
+
+    Legacy checkpoints are migrated safely: every message after the contiguous
+    summary prefix is returned as raw tail and will be summarized at the next
+    flush.  No existing message is mutated.
+    """
+    trunk, raw_tail, _ = _partition_summary_trunk(messages, stable_head_messages)
+    return trunk, raw_tail
 
 
 def summary_entries(
     trunk_messages: Sequence[Mapping[str, Any]], *, stable_head_messages: int = 2
 ) -> tuple[SummaryEntry, ...]:
     """Validate and return all entries from a summary-only trunk."""
-    trunk, raw_tail = partition_summary_trunk(
-        trunk_messages, stable_head_messages=stable_head_messages
-    )
+    _, raw_tail, entries = _partition_summary_trunk(trunk_messages, stable_head_messages)
     if raw_tail:
         raise SummaryTrunkError("summary trunk contains a non-summary raw tail")
-    entries: list[SummaryEntry] = []
-    for message in trunk[stable_head_messages:]:
-        entry = parse_summary_message(message)
-        if entry is None:  # pragma: no cover - partition already guarantees this
-            raise SummaryTrunkError("summary trunk contains an ordinary message")
-        entries.append(entry)
-    return tuple(entries)
+    return entries
 
 
 def estimate_message_tokens(messages: Sequence[Mapping[str, Any]]) -> int:
@@ -1111,16 +1093,12 @@ def rollover_summary_trunk(
     K0.  Callers use it for rollover provenance while retaining the original
     checkpoint/segment files unchanged.
     """
-    trunk, raw_tail = partition_summary_trunk(
-        trunk_messages, stable_head_messages=stable_head_messages
-    )
+    trunk, raw_tail, entries = _partition_summary_trunk(trunk_messages, stable_head_messages)
     if raw_tail:
         raise SummaryTrunkError("cannot roll over a trunk with a raw tail")
-    entries = summary_entries(trunk, stable_head_messages=stable_head_messages)
     if not entries:
         raise SummaryTrunkError("cannot roll over a trunk with no summary entries")
-    compacted = entries
-    replacement = k0_entry(compacted)
+    replacement = k0_entry(entries)
     # ``k0_entry`` revalidates and may fit a dense projection to the wire
     # byte bound.  Return the state represented by that materialized entry,
     # not an unfit pre-wire projection.
@@ -1128,7 +1106,7 @@ def rollover_summary_trunk(
     return (
         [*trunk[:stable_head_messages], render_summary_message(replacement)],
         materialized_projection,
-        compacted,
+        entries,
     )
 
 
@@ -1163,15 +1141,14 @@ def build_summary_request(
     tools: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], SummaryExpectation]:
     """Build a cache-friendly request that summarizes only ``raw_tail``."""
-    trunk, unexpected_tail = partition_summary_trunk(
-        trunk_messages, stable_head_messages=stable_head_messages
+    trunk, unexpected_tail, entries = _partition_summary_trunk(
+        trunk_messages, stable_head_messages
     )
     if unexpected_tail:
         raise SummaryTrunkError("build_summary_request requires a summary-only trunk")
     raw = [_copy_message(message, f"raw_tail[{index}]") for index, message in enumerate(raw_tail)]
     if not raw:
         raise SummaryTrunkError("cannot summarize an empty raw tail")
-    entries = summary_entries(trunk, stable_head_messages=stable_head_messages)
     # Repeating an unchanged read/check across distinct turns legitimately yields
     # identical raw-tail bytes; contiguous ``sequence`` and strictly increasing
     # ``through_turn`` guarantee each fold covers a distinct turn range.
@@ -1326,10 +1303,9 @@ def append_summary_entry(
     trunk_messages: Sequence[Mapping[str, Any]], entry: SummaryEntry
 ) -> list[dict[str, str]]:
     """Append exactly one next entry; all prior bytes remain unchanged."""
-    trunk, raw_tail = partition_summary_trunk(trunk_messages)
+    trunk, raw_tail, entries = _partition_summary_trunk(trunk_messages, 2)
     if raw_tail:
         raise SummaryTrunkError("cannot append to a trunk with a raw tail")
-    entries = summary_entries(trunk)
     validated_entry = _entry_from_mapping(entry_mapping(entry))
     expected_sequence = len(entries) + 1
     if validated_entry.sequence != expected_sequence:
