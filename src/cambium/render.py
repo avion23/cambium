@@ -19,7 +19,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import shutil
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, is_dataclass
@@ -34,7 +33,6 @@ from .results import (
     result_to_dict,
     validate_recovery_fields,
 )
-from .stats import usage_stats_from_events
 from .textutil import (
     ansi_color_depth,
     format_human_count,
@@ -329,12 +327,12 @@ def _append_top_level_result_fields(parts: list[str], record: Mapping[str, Any])
     exit_code = record.get("exit_code")
     if isinstance(exit_code, int) and not isinstance(exit_code, bool):
         parts.append(f"exit={exit_code}")
-    summary = record.get("summary")
-    if isinstance(summary, str) and summary:
-        parts.append(f"summary={_sanitize_field(summary)!r}")
-    reason = record.get("failure_reason") or record.get("reason")
-    if isinstance(reason, str) and reason:
-        parts.append(f"reason={_sanitize_field(reason)!r}")
+    for label, value in (
+        ("summary", record.get("summary")),
+        ("reason", record.get("failure_reason") or record.get("reason")),
+    ):
+        if isinstance(value, str) and value:
+            parts.append(f"{label}={_sanitize_field(value)!r}")
     suspension_reason = record.get("suspension_reason")
     if isinstance(suspension_reason, str) and suspension_reason:
         parts.append(f"suspension={_sanitize_field(suspension_reason)}")
@@ -363,11 +361,10 @@ def _format_result_output(
 ) -> str:
     salvage_diff = record.get("unified_diff")
     if isinstance(salvage_diff, str) and salvage_diff:
-        label = "salvage" if record.get("salvage_ref") else "diff"
-        if record.get("salvage_ref"):
-            heading = f"--- {label} ({_sanitize_field(record['salvage_ref'])}) ---"
-        else:
-            heading = "--- diff ---"
+        salvage_ref = record.get("salvage_ref")
+        heading = (
+            f"--- salvage ({_sanitize_field(salvage_ref)}) ---" if salvage_ref else "--- diff ---"
+        )
         return f"{line}\n{heading}\n{sanitize_terminal_text(salvage_diff)}"
     if record.get("salvage_ref"):
         return f"{line}\nsalvage diff unavailable in result record"
@@ -780,61 +777,6 @@ def render_event_line(event: Mapping[str, Any], *, stream: Any = None) -> str:
     return f"{prefix}  {body}"
 
 
-def _finite_number(value: Any) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return None
-    try:
-        number = float(value)
-    except OverflowError:
-        return None
-    return number if math.isfinite(number) else None
-
-
-def _event_timestamp(event: Mapping[str, Any], key: str) -> float | None:
-    value = event.get(key)
-    if isinstance(value, str):
-        try:
-            value = float(value)
-        except ValueError:
-            return None
-    return _finite_number(value)
-
-
-def _format_elapsed(seconds: float) -> str:
-    total_seconds = max(0, int(seconds))
-    hours, remainder = divmod(total_seconds, 3600)
-    minutes, seconds = divmod(remainder, 60)
-    if hours:
-        return f"elapsed={hours}h{minutes}m{seconds}s"
-    if minutes:
-        return f"elapsed={minutes}m{seconds}s"
-    return f"elapsed={seconds}s"
-
-
-def render_elapsed(events: Any) -> str:
-    """Render elapsed time from the first and last event timestamps.
-
-    ``monotonic_ms`` is preferred when both endpoints provide a finite value;
-    otherwise numeric ``ts`` values are interpreted as seconds. Returns ``""``
-    when the first and last events have no usable common timestamp.
-    """
-    if events is None:
-        return ""
-    records = [event for event in events if isinstance(event, Mapping)]
-    if not records:
-        return ""
-    for key, divisor in (("monotonic_ms", 1000.0), ("ts", 1.0)):
-        first = _event_timestamp(records[0], key)
-        last = _event_timestamp(records[-1], key)
-        if first is not None and last is not None:
-            return _format_elapsed(max(0.0, (last - first) / divisor))
-    return ""
-
-
-_WORKER_ACTIVE_INC = frozenset({"spawned"})
-_WORKER_ACTIVE_DEC = frozenset({"exit", "reuse_ready", "worker_failed", "worker_terminated"})
-
-
 def _agent_model(agent: Any) -> str:
     provider = sanitize_terminal_text(agent.provider, single_line=True) if agent.provider else ""
     model = sanitize_terminal_text(agent.model, single_line=True) if agent.model else ""
@@ -894,163 +836,12 @@ def render_subagent_status(events: Any) -> str:
     return "\n".join(render_agent_lines(snapshot))
 
 
-def render_tokens_per_s(events: Any) -> str:
-    """Render output tokens / call wall time from the latest usable usage event.
-
-    Accept Responses and Chat Completions output counts. Total tokens include
-    the prompt and cannot measure generation speed. Missing evidence stays
-    unknown; this is not a measurement of decoder-only throughput.
-    """
-    if events is None:
-        return ""
-    rate: float | None = None
-    for event in events:
-        if not isinstance(event, Mapping):
-            continue
-        if event.get("kind") != "usage_event":
-            continue
-        payload = event.get("payload")
-        if not isinstance(payload, Mapping):
-            continue
-        latency_s = payload.get("latency_s")
-        latency = _finite_number(latency_s)
-        if latency is None or latency <= 0:
-            continue
-        usage = payload.get("usage")
-        if not isinstance(usage, Mapping):
-            continue
-        tokens = _finite_number(usage.get("output_tokens"))
-        if tokens is None:
-            tokens = _finite_number(usage.get("completion_tokens"))
-        if tokens is None or tokens < 0:
-            continue
-        rate = tokens / latency
-    if rate is None:
-        return ""
-    return f"tokens/s={rate:.1f}"
-
-
-def render_active_workers(events: Any) -> str:
-    """Render the count of concurrently-active worker processes.
-
-    ``events`` is a sequence of event records (mappings with
-    at least ``kind`` and ``payload`` keys).  A running count starts at 0 and
-    is clamped at 0 (never negative).  Each ``spawned`` event increments the
-    count by one: it announces that a worker process was launched.  A
-    ``ready`` event marks that the same process reached its ready state and
-    does not change the count (the process was already counted at
-    ``spawned``).  Each ``exit``, ``reuse_ready``, or ``worker_failed`` event
-    decrements the count by one: a worker that exits, is recycled into the
-    idle pool, or fails is no longer actively running one task.  Returns
-    ``"subagents=3"`` when the count is nonzero, else ``""``.
-    """
-    count = 0
-    for event in events:
-        if not isinstance(event, Mapping):
-            continue
-        kind = event.get("kind")
-        if kind in _WORKER_ACTIVE_INC:
-            count += 1
-        elif kind in _WORKER_ACTIVE_DEC:
-            count = max(0, count - 1)
-    if count == 0:
-        return ""
-    return f"subagents={count}"
-
-
-def render_live_status_line(events: Any) -> str:
-    """Render the tokens/s and active-worker counts as one live line.
-
-    ``events`` is a sequence of event records (see
-    ``render_tokens_per_s``).  The non-empty parts from
-    ``render_tokens_per_s`` and ``render_active_workers`` are joined with
-    ``" · "`` and prefixed with ``"live: "``.  Returns ``""`` when both parts
-    are empty.
-    """
-    parts = [part for part in (render_tokens_per_s(events), render_active_workers(events)) if part]
-    if not parts:
-        return ""
-    return "live: " + " · ".join(parts)
-
-
-def render_status_bar(events: Any, *, session_label: str) -> str:
-    """Render one live status bar line justified to the terminal width.
-
-    ``events`` is a sequence of event records.  LEFT is
-    ``session=<label>``, ``render_elapsed(events)`` and the latest event
-    ``task_id``; RIGHT is ``render_tokens_per_s(events)``, the aggregate
-    ``in``/``out``/``cached`` token counts plus ``cost`` from the same
-    ``cambium.stats`` primitives that back ``render_usage_stats_line``
-    (via ``usage_stats_from_events``), and ``render_active_workers``.
-    Segments whose renderer returns ``""`` are dropped, and ``session_label``
-    and the task id pass through ``_sanitize_field``.  LEFT and RIGHT are
-    joined with spacing so the line spans ``shutil.get_terminal_size()``
-    columns exactly when both sides fit with at least one space between;
-    RIGHT segments are dropped from the end until it fits.  Returns ``""``
-    when there are no events at all.
-    """
-    records = [event for event in (events or ()) if isinstance(event, Mapping)]
-    if not records:
-        return ""
-    left_parts = [f"session={_sanitize_field(session_label)}"]
-    elapsed = render_elapsed(records)
-    if elapsed:
-        left_parts.append(elapsed)
-    task_id = ""
-    for event in reversed(records):
-        candidate = event.get("task_id")
-        if isinstance(candidate, str) and candidate:
-            task_id = _sanitize_field(candidate)
-            break
-    if task_id:
-        left_parts.append(f"task={task_id}")
-    heartbeats = [record for record in records if record.get("kind") == "heartbeat"]
-    if heartbeats:
-        last = heartbeats[-1]
-        status = (
-            last.get("payload", {}).get("status")
-            if isinstance(last.get("payload"), Mapping)
-            else None
-        )
-        if status == "working":
-            frames = ("/", "-", "\\", "|")
-            left_parts.append(frames[(len(heartbeats) - 1) % len(frames)])
-    right_parts: list[str] = []
-    rate = render_tokens_per_s(records)
-    if rate:
-        right_parts.append(rate)
-    stats = usage_stats_from_events(records)
-    if stats is not None:
-        right_parts.append(
-            f"in={stats.input_tokens} out={stats.output_tokens} cached={stats.cached_tokens}"
-        )
-        right_parts.append(f"cost=${stats.estimated_cost_usd:.6f}")
-    workers = render_active_workers(records)
-    if workers:
-        right_parts.append(workers)
-    left = " · ".join(left_parts)
-    columns = shutil.get_terminal_size().columns
-    while True:
-        if not right_parts:
-            return left
-        right = " · ".join(right_parts)
-        gap = columns - _display_width(left) - _display_width(right)
-        if gap >= 1:
-            return left + " " * gap + right
-        right_parts.pop()
-
-
 __all__ = [
-    "render_active_workers",
     "render_agent_lines",
     "render_event_line",
-    "render_elapsed",
     "render_json_result",
-    "render_live_status_line",
-    "render_status_bar",
     "render_subagent_status",
     "render_text_result",
-    "render_tokens_per_s",
     "render_usage_breakdown",
     "render_usage_stats_line",
 ]

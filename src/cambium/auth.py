@@ -37,7 +37,6 @@ AUTH_FILE_MODE = 0o600
 PROVIDER_ID_PATTERN = r"[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?"
 
 _PROVIDER_ID_RE = re.compile(PROVIDER_ID_PATTERN + r"\Z")
-_PROVIDER_ENV_RE = re.compile(r"CAMBIUM_PROVIDER_[A-Z0-9]+(?:_[A-Z0-9]+)*_API_KEY\Z")
 _CREDENTIAL_NAME_RE = re.compile(
     r"(?:api|key|token|secret|password|passwd|credential|authorization|(?:^|_)auth(?:_|$))",
     re.IGNORECASE,
@@ -186,11 +185,6 @@ def oauth_env_suffix(provider: str) -> str:
     """Normalize a provider id for CAMBIUM_OAUTH_* environment names."""
     validate_provider_id(provider)
     return re.sub(r"[._-]+", "_", provider.upper())
-
-
-def is_provider_env_name(value: object) -> bool:
-    """Return whether ``value`` is in the canonical provider-key namespace."""
-    return isinstance(value, str) and _PROVIDER_ENV_RE.fullmatch(value) is not None
 
 
 def is_credential_like_name(name: str) -> bool:
@@ -841,7 +835,6 @@ __all__ = [
     "derived_env_name",
     "effective_home",
     "inspect_metadata",
-    "is_provider_env_name",
     "open_directory",
     "open_secure_file",
     "parse_document",
