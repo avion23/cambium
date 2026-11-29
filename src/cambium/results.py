@@ -215,10 +215,8 @@ def _flag(value: Any) -> bool | None:
 
 
 def _has_marker(value: Any, markers: Sequence[str]) -> bool:
-    if not isinstance(value, str):
-        return False
-    normalized = value.strip().lower().replace("-", "_").replace(" ", "_")
-    return any(marker in normalized for marker in markers)
+    normalized = _token(value)
+    return normalized is not None and any(marker in normalized for marker in markers)
 
 
 def _signal_failed(value: Any) -> bool:
@@ -234,12 +232,7 @@ def _signal_failed(value: Any) -> bool:
     flag = _flag(value)
     if flag is not None:
         return not flag
-    token = _token(value)
-    if token is None:
-        return True
-    if token in _SUCCESS_SIGNAL_TOKENS:
-        return False
-    return True
+    return _token(value) not in _SUCCESS_SIGNAL_TOKENS
 
 
 def _signal_rejected(value: Any) -> bool:
@@ -263,12 +256,7 @@ def _signal_rejected(value: Any) -> bool:
     flag = _flag(value)
     if flag is not None:
         return not flag
-    token = _token(value)
-    if token in _REJECT_TOKENS or _has_marker(token, ("evaluator_reject", "review_reject")):
-        return True
-    if token in _EVALUATOR_SUCCESS_SIGNAL_TOKENS:
-        return False
-    return True
+    return _token(value) not in _EVALUATOR_SUCCESS_SIGNAL_TOKENS
 
 
 def _status_mapping(value: Mapping[str, Any] | str) -> Mapping[str, Any]:
@@ -442,22 +430,8 @@ def status_from_wire(
         return "suspended"
     if raw_token in {"done", "succeeded", "success", "complete", "completed"}:
         return "done"
-    if raw_token in {"failed", "failure", "error"}:
-        return "failed"
-
-    # A missing or unknown terminal status is not proof of success.
+    # A failure, missing or unknown terminal status is not proof of success.
     return "failed"
-
-
-def _copy_sequence(value: Any) -> list[Any]:
-    if value is _MISSING or value is None:
-        return []
-    if isinstance(value, str | bytes | bytearray) or not isinstance(value, Sequence):
-        raise TypeError("commits and files_changed must be sequences")
-    items = list(value)
-    if not all(isinstance(item, str) for item in items):
-        raise TypeError("commits and files_changed must contain strings")
-    return items
 
 
 def _final_bool(value: Any) -> bool:
@@ -545,8 +519,8 @@ def wire_to_child_result(
         "summary": _text(summary),
         "metric_score": _unit_metric_score(metric_score),
         "metric_breakdown": _final_metric_breakdown(metric_breakdown),
-        "commits": _copy_sequence(_wire_value(wire, "commits")),
-        "files_changed": _copy_sequence(_wire_value(wire, "files_changed")),
+        "commits": list(_final_sequence(_wire_value(wire, "commits"))),
+        "files_changed": list(_final_sequence(_wire_value(wire, "files_changed"))),
         "status": status,
     }
     return {key: values[key] for key in CHILD_RESULT_KEYS}
@@ -627,27 +601,18 @@ def _final_progress(value: Any) -> Mapping[str, Any] | None:
     commits_so_far = _final_sequence(value["commits_so_far"])
     if value["next_action"] != "resume_from_checkpoint":
         raise ValueError("progress next_action must be resume_from_checkpoint")
+    progress = {
+        "turns_used": turns_used,
+        "tokens_used": tokens_used,
+        "commits_so_far": commits_so_far,
+        "next_action": "resume_from_checkpoint",
+    }
     encoded = json.dumps(
-        {
-            "turns_used": turns_used,
-            "tokens_used": tokens_used,
-            "commits_so_far": commits_so_far,
-            "next_action": "resume_from_checkpoint",
-        },
-        ensure_ascii=True,
-        allow_nan=False,
-        separators=(",", ":"),
+        progress, ensure_ascii=True, allow_nan=False, separators=(",", ":")
     ).encode("ascii")
     if len(encoded) > _MAX_PROGRESS_BYTES:
         raise ValueError(f"progress exceeds {_MAX_PROGRESS_BYTES} bytes")
-    return MappingProxyType(
-        {
-            "turns_used": turns_used,
-            "tokens_used": tokens_used,
-            "commits_so_far": commits_so_far,
-            "next_action": "resume_from_checkpoint",
-        }
-    )
+    return MappingProxyType(progress)
 
 
 def _valid_checkpoint_ref(value: str) -> bool:

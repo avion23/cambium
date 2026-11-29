@@ -200,8 +200,7 @@ def _parse_conflicts(rebase_output: str) -> list[str]:
         version = re.search(r"Version \S+ of (.+) left in tree", stripped)
         if version:
             paths.append(version.group(1))
-    seen: set[str] = set()
-    return [p for p in paths if not (p in seen or cast(bool, seen.add(p)))]
+    return list(dict.fromkeys(paths))
 
 
 class MergeSequencer:
@@ -383,7 +382,7 @@ class MergeSequencer:
         return entries
 
     def _registered_paths(self, repo: Path) -> set[Path]:
-        result = self._run_repo(repo, "worktree", "list", "--porcelain")
+        result = self._run(repo, "worktree", "list", "--porcelain")
         return {
             Path(line[9:]).resolve()
             for line in result.stdout.splitlines()
@@ -407,15 +406,15 @@ class MergeSequencer:
         branch = self._run(
             entry, "symbolic-ref", "--quiet", "--short", "HEAD", check=False
         ).stdout.strip()
-        result = self._run_repo(
+        result = self._run(
             common_dir, "worktree", "remove", "--force", str(entry), check=False
         )
         if result.returncode != 0:
             raise StagingCleanupError("cannot prune registered quarantine worktree")
         if branch.startswith("cambium-merge/"):
             suffix = branch.removeprefix("cambium-merge/")
-            self._run_repo(common_dir, "branch", "-D", branch, check=False)
-            self._run_repo(
+            self._run(common_dir, "branch", "-D", branch, check=False)
+            self._run(
                 common_dir,
                 "update-ref",
                 "-d",
@@ -524,7 +523,7 @@ class MergeSequencer:
             raise StagingCleanupError(
                 "quarantine containment failed and staging could not be restored"
             ) from exc
-        repaired = self._run_repo(repo, "worktree", "repair", str(worktree_path), check=False)
+        repaired = self._run(repo, "worktree", "repair", str(worktree_path), check=False)
         if repaired.returncode != 0:
             raise StagingCleanupError(
                 "quarantine containment failed and staging could not be restored"
@@ -543,7 +542,7 @@ class MergeSequencer:
         chain: tuple[tuple[int, str, int], ...],
     ) -> tuple[int, int]:
         anchored_destination = Path(f"/proc/{os.getpid()}/fd/{task_fd}/{destination_name}")
-        result = self._run_repo(
+        result = self._run(
             repo, "worktree", "move", str(worktree_path), str(anchored_destination), check=False
         )
         if result.returncode != 0:
@@ -726,17 +725,12 @@ class MergeSequencer:
             raise GitError(Path(cwd), list(args), result)
         return result
 
-    def _run_repo(
-        self, repo: Path, *args: str, check: bool = True
-    ) -> subprocess.CompletedProcess[str]:
-        return self._run(repo, *args, check=check)
-
     def _rev_parse(self, cwd: str | Path, rev: str) -> str:
         result = self._run(cwd, "rev-parse", "--verify", f"{rev}^{{commit}}", check=True)
         return result.stdout.strip()
 
     def _is_registered_worktree(self, repo: Path, worktree_path: Path) -> bool:
-        result = self._run_repo(repo, "worktree", "list", "--porcelain", "-z")
+        result = self._run(repo, "worktree", "list", "--porcelain", "-z")
         wanted = worktree_path.resolve()
         return any(
             field.startswith("worktree ")
@@ -756,7 +750,7 @@ class MergeSequencer:
             return self._rev_parse(repo, f"refs/heads/{branch}")
         except GitError:
             pass
-        self._run_repo(repo, "fetch", "origin", branch, check=False)
+        self._run(repo, "fetch", "origin", branch, check=False)
         try:
             return self._rev_parse(repo, f"refs/remotes/origin/{branch}")
         except GitError:
@@ -842,17 +836,15 @@ class MergeSequencer:
             else:
                 self._remove_clean_staging(repo, worktree_path)
                 self._drop_staging_refs(repo)
-            self._worktree_path = None
-            self._staging_branch = None
-            self._staging_ref = None
+            self._clear_staging_state()
 
         if not self._is_registered_worktree(repo, worktree_path):
             # Fresh throwaway worktree on a new staging branch at the worker tip.
             # The worker branch itself stays checked out in the worker's own
             # worktree (finding F18: it cannot be rebased in place).
-            self._run_repo(repo, "update-ref", staging_ref, worker_tip, check=True)
+            self._run(repo, "update-ref", staging_ref, worker_tip, check=True)
             try:
-                self._run_repo(
+                self._run(
                     repo,
                     "worktree",
                     "add",
@@ -863,7 +855,7 @@ class MergeSequencer:
                     check=True,
                 )
             except GitError:
-                self._run_repo(repo, "update-ref", "-d", staging_ref, check=False)
+                self._run(repo, "update-ref", "-d", staging_ref, check=False)
                 raise
 
         self._worktree_path = worktree_path
@@ -893,7 +885,7 @@ class MergeSequencer:
 
         staging_tip = self._rev_parse(worktree_path, "HEAD")
         # Capture BEFORE any worktree removal (dangling-commit finding F11).
-        self._run_repo(repo, "update-ref", staging_ref, staging_tip, check=True)
+        self._run(repo, "update-ref", staging_ref, staging_tip, check=True)
         return staging_tip
 
     def _check_quarantine(self) -> None:
@@ -919,11 +911,11 @@ class MergeSequencer:
         raise StagingCleanupError("dirty staging was quarantined before publish")
 
     def _main_exists(self, repo: Path) -> bool:
-        result = self._run_repo(repo, "rev-parse", "--verify", MAIN_REF, check=False)
+        result = self._run(repo, "rev-parse", "--verify", MAIN_REF, check=False)
         return result.returncode == 0
 
     def _is_ancestor(self, repo: Path, ancestor: str, descendant: str) -> bool:
-        result = self._run_repo(
+        result = self._run(
             repo, "merge-base", "--is-ancestor", ancestor, descendant, check=False
         )
         if result.returncode == 0:
@@ -957,7 +949,7 @@ class MergeSequencer:
                 detail=f"{MAIN_REF} already exists; use publish_merge() to advance it",
             )
         tip_commit = self._rev_parse(repo, tip)
-        result = self._run_repo(repo, "update-ref", MAIN_REF, tip_commit, "", check=False)
+        result = self._run(repo, "update-ref", MAIN_REF, tip_commit, "", check=False)
         if result.returncode == 0:
             return
         detail = (result.stderr + result.stdout).strip()
@@ -1023,7 +1015,7 @@ class MergeSequencer:
                 ),
             )
 
-        result = self._run_repo(
+        result = self._run(
             repo, "update-ref", MAIN_REF, new_tip_commit, expected_old, check=False
         )
         if result.returncode == 0:
@@ -1223,18 +1215,18 @@ class MergeSequencer:
     def _remove_clean_staging(self, repo: Path, worktree_path: Path) -> None:
         if self._dirty_reasons(worktree_path):
             raise StagingCleanupError("refusing to remove dirty staging worktree")
-        removed = self._run_repo(repo, "worktree", "remove", str(worktree_path), check=False)
+        removed = self._run(repo, "worktree", "remove", str(worktree_path), check=False)
         if removed.returncode != 0:
             raise StagingCleanupError("cannot remove clean staging worktree")
 
     def _drop_staging_refs(self, repo: Path) -> None:
         failures: list[str] = []
         if self._staging_branch is not None:
-            result = self._run_repo(repo, "branch", "-D", self._staging_branch, check=False)
+            result = self._run(repo, "branch", "-D", self._staging_branch, check=False)
             if result.returncode != 0:
                 failures.append("branch")
         if self._staging_ref is not None:
-            result = self._run_repo(repo, "update-ref", "-d", self._staging_ref, check=False)
+            result = self._run(repo, "update-ref", "-d", self._staging_ref, check=False)
             if result.returncode != 0:
                 failures.append("ref")
         if failures:
@@ -1275,6 +1267,4 @@ class MergeSequencer:
                 )
             raise
         else:
-            self._worktree_path = None
-            self._staging_branch = None
-            self._staging_ref = None
+            self._clear_staging_state()
