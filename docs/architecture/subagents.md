@@ -36,6 +36,13 @@ needs that slot.
 5. A context-reusing parent can checkpoint and suspend. Child results return in
    deterministic admission order, not whichever completion happened first.
 
+`supervisor_children.py` owns dynamic admission, context-fork and provider/
+placement pinning, and publication of child results to the parent. Result
+publication is distinct from integrating the child's Git changes. The worker's
+`worker_wire.py` stdio session handles tool-lifecycle acknowledgements and
+streaming, heartbeats, and fenced worktree commit publication; wire completion
+alone does not mean a child is joined.
+
 The model-facing valid policies along the two orthogonal axes
 (`context_mode` × `placement`) are `trunk+inherit`, `semantic+inherit`,
 `semantic+spread`, `fresh+inherit`, and `fresh+spread` (`trunk+spread` is
@@ -55,11 +62,14 @@ The supervisor checks the reported artifact against the actual worktree and
 base. A richer evidence-linked ResultCapsule remains a research idea, not the
 current result wire schema.
 
-For mutating work the accepted child commit is integrated through the existing
-serialized merge path. Before the parent resumes, its worktree must match the
-accepted integration head. A summary saying “implemented” or a `files_changed`
-list cannot substitute for that join. Conflicts go through the existing ordered
-resolver path, not a second independent merge authority.
+For mutating work `supervisor_merge.py` owns the merge sequencer and startup
+reconciliation. Before a suspended parent resumes, its worktree must match the
+accepted integration head; that join invariant is enforced even across
+conflict-resolution work. Conflicts use the staged conflict-resolver path, not
+a second independent merge authority. A summary saying “implemented” or a
+`files_changed` list cannot substitute for the join. After joins, the parent's
+`<cambium-situation>` exposes `task_base` and child `files_changed` evidence for
+a scope audit; required checks still run on the combined tree.
 
 A successful read-only task has `requires_commit=false`, a clean tree, and no
 publication commit. Do not manufacture an edit or an empty commit just to make
@@ -95,12 +105,15 @@ or evidence worth its context and coordination cost.
 ## Source and tests
 
 - [Supervisor orchestration](../../src/cambium/supervisor.py),
-  [plan/admission](../../src/cambium/supervisor_plan.py),
+  [plan validation and results](../../src/cambium/supervisor_plan.py),
+  [dynamic child admission, pinning and result publication](../../src/cambium/supervisor_children.py),
+  [merge sequencer, reconciliation and resolver staging](../../src/cambium/supervisor_merge.py),
   [wire validation](../../src/cambium/supervisor_wire.py),
   [worktrees](../../src/cambium/supervisor_worktree.py),
   [task tree](../../src/cambium/tasktree.py),
-  [merge owner](../../src/cambium/merge.py)
+  [merge primitives](../../src/cambium/merge.py)
 - [Worker actions](../../src/cambium/worker_actions.py),
+  [stdio worker wire session](../../src/cambium/worker_wire.py),
   [delegate schema](../../src/cambium/schemas.py)
 - [History scenarios](../../tests/scenarios/test_branch_history.py),
   [real coding publication](../../tests/acceptance/test_live_coding_gate.py),

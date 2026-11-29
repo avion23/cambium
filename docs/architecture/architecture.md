@@ -38,12 +38,15 @@ The supervisor owns these transitions and their ordering.
 | --- | --- |
 | `cli.py` | Command parsing and frontend selection |
 | `oneshot.py`, `interactive.py` | One request or a persistent branch across operator turns |
-| `supervisor.py`, `fencing.py`, `tasktree.py`, `merge.py` | Process/task orchestration, generation fencing, child joins, serialized publication |
+| `supervisor.py`, `fencing.py`, `tasktree.py` | Process/task orchestration, generation fencing, task-tree invariants |
 | `supervisor_plan.py` | Plan validation, provider admission and lane assignment, child specs, result aggregation |
+| `supervisor_children.py` | Dynamic child admission, context-fork and placement pinning, upward child-result publication |
+| `supervisor_merge.py`, `merge.py` | Merge sequencer, startup reconciliation, serialized integration, suspended-parent join invariants, conflict-resolver staging |
 | `supervisor_wire.py` | Worker wire validation, bounded envelopes, response reconstruction |
 | `supervisor_worktree.py` | Worktree lifecycle, history fencing, salvage and orphan reclamation |
 | `worker.py` | Model/action loop and tool execution orchestration |
 | `worker_config.py` | Worker configuration, wire payload validation, provider routing, fenced Git |
+| `worker_wire.py` | Stdio wire session, tool-lifecycle acknowledgements and streaming, heartbeat, fenced worktree commit publication |
 | `worker_actions.py` | Action parsing, usage telemetry, prompt/fork assembly, stall detection |
 | `worker_context.py` | Provider progress bridge, SituationFrame projection, checkpoint and CAST fold orchestration |
 | `schemas.py`, `tools.py` | Model-facing tool contract and actual dispatch |
@@ -118,11 +121,13 @@ to existing `branch_history` operations, not unsupported inspection arguments.
 
 The worker also renders a bounded local SituationFrame into its final user-role
 loop-state message. It uses BranchState semantics over worker-local observations;
-its local watermark is not a durable event-store sequence. Sent loop-state frames
-remain in raw history and turn snapshots until a context fold, so later requests
-extend rather than rewrite the previous input. Summary prompts exclude these
-generated views, but preserve tool observations, including explicit `inspect_state`
-output. Immutable epoch checkpoints retain
+its local watermark is not a durable event-store sequence. After child joins,
+the `<cambium-situation>` view exposes the current `task_base` and child
+`files_changed` evidence so the parent can audit integrated changes against its
+scope. Sent loop-state frames remain in raw history and turn snapshots until a
+context fold, so later requests extend rather than rewrite the previous input.
+Summary prompts exclude these generated views, but preserve tool observations,
+including explicit `inspect_state` output. Immutable epoch checkpoints retain
 exact provider-sent bytes for prefix identity. `inspect_state` reads the durable
 view shared with the operator. Neither path makes an extra provider request.
 

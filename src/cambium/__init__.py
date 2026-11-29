@@ -12,6 +12,8 @@ __all__ = [
     "OneShotConfig",
     "run_oneshot",
     "run_plan",
+    "PlanResult",
+    "TaskResult",
     "InteractiveSession",
     "inspect_state",
     "inspect_session",
@@ -22,6 +24,8 @@ _PUBLIC_EXPORTS: dict[str, tuple[str, str]] = {
     "OneShotConfig": ("cambium.oneshot", "OneShotConfig"),
     "run_oneshot": ("cambium.oneshot", "run_oneshot"),
     "run_plan": ("cambium.supervisor", "run_plan"),
+    "PlanResult": ("cambium.supervisor_plan", "PlanResult"),
+    "TaskResult": ("cambium.supervisor_plan", "TaskResult"),
     "InteractiveSession": ("cambium.interactive", "InteractiveSession"),
     "inspect_state": ("cambium.branch_state", "inspect_state"),
     "inspect_session": ("cambium.eval_harness", "inspect_session"),
@@ -34,6 +38,7 @@ if TYPE_CHECKING:
     from .interactive import InteractiveSession
     from .oneshot import OneShotConfig, run_oneshot
     from .supervisor import run_plan
+    from .supervisor_plan import PlanResult, TaskResult
 
 
 def __getattr__(name: str) -> Any:
