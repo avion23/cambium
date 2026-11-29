@@ -743,7 +743,6 @@ def partition_summary_trunk(
 
     trunk = list(copied[:stable_head_messages])
     expected_sequence = 1
-    seen_digests: set[str] = set()
     previous_through_turn: int | None = None
     index = stable_head_messages
     while index < len(copied):
@@ -755,11 +754,8 @@ def partition_summary_trunk(
                 "summary entry sequence is not contiguous: "
                 f"expected {expected_sequence}, got {entry.sequence}"
             )
-        if entry.source_sha256 in seen_digests:
-            raise SummaryTrunkError("summary entry source_sha256 must be unique")
         if previous_through_turn is not None and entry.through_turn <= previous_through_turn:
             raise SummaryTrunkError("summary entry through_turn must increase monotonically")
-        seen_digests.add(entry.source_sha256)
         previous_through_turn = entry.through_turn
         trunk.append(copied[index])
         expected_sequence += 1
@@ -1175,9 +1171,10 @@ def build_summary_request(
     if not raw:
         raise SummaryTrunkError("cannot summarize an empty raw tail")
     entries = summary_entries(trunk, stable_head_messages=stable_head_messages)
+    # Repeating an unchanged read/check across distinct turns legitimately yields
+    # identical raw-tail bytes; contiguous ``sequence`` and strictly increasing
+    # ``through_turn`` guarantee each fold covers a distinct turn range.
     source_sha256 = raw_tail_sha256(raw)
-    if any(entry.source_sha256 == source_sha256 for entry in entries):
-        raise SummaryTrunkError("summary request source_sha256 is a duplicate")
     validated_through_turn = _positive_int(through_turn, "through_turn")
     if entries and validated_through_turn <= entries[-1].through_turn:
         raise SummaryTrunkError("summary request through_turn must increase monotonically")
@@ -1332,8 +1329,6 @@ def append_summary_entry(
         raise SummaryTrunkError(
             f"summary append expected sequence {expected_sequence}, got {validated_entry.sequence}"
         )
-    if any(existing.source_sha256 == validated_entry.source_sha256 for existing in entries):
-        raise SummaryTrunkError("summary append source_sha256 is a duplicate")
     if entries and validated_entry.through_turn <= entries[-1].through_turn:
         raise SummaryTrunkError("summary append through_turn must increase monotonically")
     appended = [*trunk, render_summary_message(validated_entry)]

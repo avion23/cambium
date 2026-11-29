@@ -396,6 +396,7 @@ def test_compaction_pause_preserves_workspace_and_explicit_resume(
             '"new_string":"fixture\\n// provider-paused\\n"}}'
         )
         _enqueue('{"type":"tool_call","name":"read_batch","arguments":{"paths":["notes.txt"]}}')
+        _enqueue('{"type":"tool_call","name":"read_batch","arguments":{"paths":["target.txt"]}}')
         _enqueue('{"type":"finish","summary":"resumed completed work","objective_met":true}')
         paused = asyncio.run(run_plan(session, plan, context_reuse=True))
         expected_status = "failed" if continuation == "pause-event-failure" else "suspended"
@@ -420,8 +421,8 @@ def test_compaction_pause_preserves_workspace_and_explicit_resume(
         )
         assert not any(e["kind"] == "compaction_failed" for e in events)
         assert len(SUMMARY_REQUESTS) == 4
-        assert len(REQUESTS) == 2
-        checkpoint = session / ".cambium/checkpoints/worker-provider/turn-002.json"
+        assert len(REQUESTS) == 3
+        checkpoint = session / ".cambium/checkpoints/worker-provider/turn-003.json"
         assert json.loads(checkpoint.read_text())["suspension_reason"] == "compaction"
 
         invalid_summaries = False
@@ -438,7 +439,7 @@ def test_compaction_pause_preserves_workspace_and_explicit_resume(
         if continuation in {"changed", "clean", "context-disabled"}:
             assert resumed.results[0].status == "failed", resumed
             assert (worktree / "target.txt").read_text() == retained_text
-            assert len(REQUESTS) == 2
+            assert len(REQUESTS) == 3
             assert len(SUMMARY_REQUESTS) == 4
             assert subprocess.check_output(
                 ["git", "-C", str(repo), "rev-parse", "main"], text=True
@@ -446,7 +447,7 @@ def test_compaction_pause_preserves_workspace_and_explicit_resume(
             return
         assert resumed.results[0].status == "succeeded", resumed
         assert resumed.exit_code == 0
-        assert len(REQUESTS) == 3  # Completed edit/read actions were not repeated.
+        assert len(REQUESTS) == 4  # Completed edit/read actions were not repeated.
         assert len(SUMMARY_REQUESTS) == 5
         assert (repo / "target.txt").read_text() == "fixture\n// provider-paused\n"
         result = json.loads((session / ".cambium/result.json").read_text())

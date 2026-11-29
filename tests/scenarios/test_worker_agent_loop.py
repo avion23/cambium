@@ -471,6 +471,7 @@ def test_summary_retry_records_every_served_call(tmp_path: Path) -> None:
         malformed_summaries=2,
         responses=[
             '{"type":"tool_call","name":"read_batch","arguments":{"paths":["alpha.txt"]}}',
+            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["beta.txt"]}}',
             '{"type":"finish","summary":"done","objective_met":true}',
         ],
     )
@@ -525,6 +526,7 @@ def test_summary_unknown_field_retry_succeeds_after_one_correction(
         unknown_field_summaries=1,
         responses=[
             '{"type":"tool_call","name":"read_batch","arguments":{"paths":["alpha.txt"]}}',
+            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["beta.txt"]}}',
             '{"type":"finish","summary":"done","objective_met":true}',
         ],
     )
@@ -578,6 +580,8 @@ def test_content_flagged_summary_retry_preserves_raw_context(
                 responses=[
                     '{"type":"tool_call","name":"read_batch",'
                     '"arguments":{"paths":["alpha.txt"]}}',
+                    '{"type":"tool_call","name":"read_batch",'
+                    '"arguments":{"paths":["beta.txt"]}}',
                     '{"type":"finish","summary":"done","objective_met":true}',
                 ]
             )
@@ -1201,4 +1205,80 @@ def test_tool_call_items_tolerate_harmless_type_and_id_metadata() -> None:
     ):
         with pytest.raises(ValueError, match="must carry exactly name/arguments"):
             worker._normalize_tool_calls({"type": "tool_call", "calls": [bad_call]})
+
+
+def test_rolling_compaction_preserves_latest_unseen_tool_turn(tmp_path: Path) -> None:
+    """Turn t+1 always sees turn t's raw tool output before turn t can be folded."""
+    worktree = _make_worktree(tmp_path / "repo")
+    alpha_marker = "ALPHA-UNIQUE-PAYLOAD-" + ("x" * 200)
+    beta_marker = "BETA-UNIQUE-PAYLOAD-" + ("y" * 200)
+    (worktree / "alpha.txt").write_text(alpha_marker + "\n", encoding="utf-8")
+    (worktree / "beta.txt").write_text(beta_marker + "\n", encoding="utf-8")
+    config = _agent_config(
+        worktree,
+        context_reuse=True,
+        rolling_compact=True,
+        rolling_compact_threshold_high=100,
+        checkpoint_root=tmp_path / "checkpoints",
+        max_turns=10,
+    )
+    router = _SummaryFlushRouter(
+        responses=[
+            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["alpha.txt"]}}',
+            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["beta.txt"]}}',
+            '{"type":"finish","summary":"saw both files","objective_met":true}',
+        ]
+    )
+    writer = _FakeWriter()
+    outcome = asyncio.run(_drive_loop(config, worktree, router, writer, "unseen-turn"))
+    assert outcome["status"] == "succeeded", outcome
+
+    # Prompt sequence: agent turn 1, agent turn 2 (NO premature summary!), summary fold of turn 1,
+    # agent turn 3 (sees summary of turn 1 + raw turn 2 verbatim).
+    kinds = ["summary" if _is_summary_prompt(p) else "agent" for p in router.prompts]
+    assert kinds == ["agent", "agent", "summary", "agent"]
+
+    agent_prompts = [p for p in router.prompts if not _is_summary_prompt(p)]
+    summary_prompts = [p for p in router.prompts if _is_summary_prompt(p)]
+    # Turn 2 sees Turn 1's raw alpha.txt output verbatim.
+    assert alpha_marker in json.dumps(agent_prompts[1])
+    assert "<cambium-summary-entry" not in json.dumps(agent_prompts[1])
+    # Summary fold summarizes only Turn 1 (alpha), NOT the unseen Turn 2 (beta).
+    assert alpha_marker in json.dumps(summary_prompts[0])
+    assert beta_marker not in json.dumps(summary_prompts[0])
+    # Turn 3 sees the summary entry AND Turn 2's raw beta.txt output verbatim.
+    assert "<cambium-summary-entry" in json.dumps(agent_prompts[2])
+    assert beta_marker in json.dumps(agent_prompts[2])
+
+
+def test_rolling_compaction_allows_repeated_identical_read_across_folds(tmp_path: Path) -> None:
+    """Repeating an identical read across two rolling folds must not trigger compaction_failed."""
+    worktree = _make_worktree(tmp_path / "repo")
+    (worktree / "alpha.txt").write_text("alpha-body-" + ("a" * 120) + "\n", encoding="utf-8")
+    (worktree / "beta.txt").write_text("beta-body-" + ("b" * 120) + "\n", encoding="utf-8")
+    (worktree / "gamma.txt").write_text("gamma-body-" + ("c" * 120) + "\n", encoding="utf-8")
+    config = _agent_config(
+        worktree,
+        context_reuse=True,
+        rolling_compact=True,
+        rolling_compact_threshold_high=80,
+        checkpoint_root=tmp_path / "checkpoints",
+        max_turns=10,
+    )
+    router = _SummaryFlushRouter(
+        responses=[
+            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["alpha.txt"]}}',
+            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["beta.txt"]}}',
+            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["alpha.txt"]}}',
+            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["gamma.txt"]}}',
+            '{"type":"finish","summary":"completed repeated folds","objective_met":true}',
+        ]
+    )
+    writer = _FakeWriter()
+    outcome = asyncio.run(_drive_loop(config, worktree, router, writer, "repeated-fold"))
+    assert outcome["status"] == "succeeded", outcome
+    messages = writer.messages()
+    assert not any(m["type"] == "compaction_failed" for m in messages)
+    summary_prompts = [p for p in router.prompts if _is_summary_prompt(p)]
+    assert len(summary_prompts) == 3
 # ---------------------------------------------------------------------------

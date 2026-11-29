@@ -1819,6 +1819,68 @@ def _check_compaction_gate(
     return bool(raw_tail), False
 
 
+def _strip_loop_state_messages(messages: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        message
+        for message in messages
+        if not (
+            message.get("role") == "user"
+            and isinstance(message.get("content"), str)
+            and message["content"].startswith("<cambium-loop-state>")
+        )
+    ]
+
+
+def _select_fold_range(
+    raw_tail: list[dict[str, Any]],
+    *,
+    force: bool,
+    trunk_len: int,
+    max_context_messages: int,
+    max_transcript_chars: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split ``raw_tail`` into ``(fold_tail, kept_tail)``.
+
+    During ordinary rolling compaction (``force=False``), preserve the latest
+    turn starting at the last assistant message so the model always sees the
+    tool observations from turn ``t`` before they can be folded away. Mandatory
+    semantic delegate folds (``force=True``) and hard context-ceiling breaches
+    fall back to folding the complete raw tail when keeping the latest turn
+    would still exceed the hard ceiling.
+    """
+    if force:
+        return raw_tail, []
+    last_assistant_idx = next(
+        (
+            index
+            for index in range(len(raw_tail) - 1, -1, -1)
+            if raw_tail[index].get("role") == "assistant"
+        ),
+        None,
+    )
+    if last_assistant_idx is None:
+        fold_tail: list[dict[str, Any]] = []
+        kept_tail = raw_tail
+    else:
+        fold_tail = raw_tail[:last_assistant_idx]
+        kept_tail = raw_tail[last_assistant_idx:]
+
+    at_hard_ceiling = (
+        trunk_len + len(raw_tail) >= max_context_messages
+        or transcript_chars(raw_tail) > max_transcript_chars
+    )
+    if not at_hard_ceiling:
+        return fold_tail, kept_tail
+    kept_fits_ceiling = (
+        bool(_strip_loop_state_messages(fold_tail))
+        and trunk_len + 1 + len(kept_tail) < max_context_messages
+        and transcript_chars(kept_tail) <= max_transcript_chars
+    )
+    if kept_fits_ceiling:
+        return fold_tail, kept_tail
+    return raw_tail, []
+
+
 async def bound_context_continuation(
     turn: int,
     *,
@@ -1900,6 +1962,17 @@ async def bound_context_continuation(
     if not proceed:
         return legacy_trimmed, None, state.as_tuple()
 
+    fold_tail, kept_tail = _select_fold_range(
+        raw_tail,
+        force=force,
+        trunk_len=len(trunk_messages),
+        max_context_messages=max_context_messages,
+        max_transcript_chars=config.max_transcript_chars,
+    )
+    summary_raw_tail = _strip_loop_state_messages(fold_tail)
+    if not summary_raw_tail:
+        return False, None, state.as_tuple()
+
     request_id = (
         run_request_id
         if isinstance(run_request_id, str) and run_request_id
@@ -1918,15 +1991,7 @@ async def bound_context_continuation(
             summary_through_turn = max(summary_through_turn, existing_entries[-1].through_turn + 1)
         summary_prompt, expectation = build_summary_request(
             trunk_messages,
-            [
-                message
-                for message in raw_tail
-                if not (
-                    message.get("role") == "user"
-                    and isinstance(message.get("content"), str)
-                    and message["content"].startswith("<cambium-loop-state>")
-                )
-            ],
+            summary_raw_tail,
             through_turn=summary_through_turn,
             summary_policy=(config.prompt_policy or {}).get("summary"),
         )
@@ -1993,7 +2058,7 @@ async def bound_context_continuation(
             epoch=prior_epoch + 1,
             provider_messages=copy.deepcopy(new_trunk),
             continuation_suffix=[],
-            admitted_child_task_ids=resume_child_task_ids(raw_tail),
+            admitted_child_task_ids=resume_child_task_ids(fold_tail),
             provider=coding_provider,
             model=checkpoint_model,
             tools_sha256=sha256_hex(json.dumps(tools, sort_keys=True).encode("utf-8")),
@@ -2028,7 +2093,7 @@ async def bound_context_continuation(
         return False, failure_reason, state.as_tuple()
 
     state.base_messages = tuple(copy.deepcopy(new_trunk))
-    state.context_continuation = []
+    state.context_continuation = copy.deepcopy(kept_tail)
     state.current_epoch_checkpoint = checkpoint
     state.epoch_count = checkpoint.epoch
     state.usage_epoch = checkpoint.epoch
