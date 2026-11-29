@@ -1188,8 +1188,9 @@ def test_explicit_budget_resume_keeps_window_across_restart_and_reallocates(
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("external_session", [False, True])
 def test_worker_read_edit_fenced_finish_streams_shell_to_supervisor_and_tui(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, external_session
 ) -> None:
     """Read/edit/verify/finish publishes once; verification output reaches the TUI."""
     _reset_server()
@@ -1233,9 +1234,10 @@ def test_worker_read_edit_fenced_finish_streams_shell_to_supervisor_and_tui(
         )
 
         session_dir = tmp_path / "session"
-        repo = session_dir / "repo"
+        repo = (project if external_session else session_dir) / "repo"
         base = _make_repo(repo)
         task = _task(session_dir, repo, base, config_path)
+        assert Path(task["worktree_path"]).is_relative_to(repo.parent) is not external_session
         task["fanout_config"] = {
             **task["fanout_config"],
             "call_budget_s": 10.0,

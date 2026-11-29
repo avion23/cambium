@@ -828,29 +828,20 @@ def _router_options(
     return options
 
 
-def fanout_reasoning_effort(config: Mapping[str, Any] | None) -> str | None:
-    """Extract an optional non-empty ``reasoning_effort`` override from fanout config."""
-    if not isinstance(config, Mapping):
-        return None
-    mapping = dict(config)
-    section = fanout_section(mapping)
-    raw = fanout_value(mapping, section, "reasoning_effort")
-    if raw is None:
-        return None
-    if not isinstance(raw, str) or not raw.strip():
-        raise ValueError("fanout_config.reasoning_effort must be a non-empty string")
-    return raw.strip()
-
-
 def apply_fanout_reasoning_effort(
     providers: list[ProviderConfig],
     fanout_config: Mapping[str, Any] | None,
 ) -> list[ProviderConfig]:
     """Apply an explicit ``fanout_config`` reasoning_effort override across providers."""
-    effort = fanout_reasoning_effort(fanout_config)
-    if effort is None:
+    if not isinstance(fanout_config, Mapping):
         return providers
-    return [provider.with_reasoning_effort(effort) for provider in providers]
+    mapping = dict(fanout_config)
+    raw = fanout_value(mapping, fanout_section(mapping), "reasoning_effort")
+    if raw is None:
+        return providers
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("fanout_config.reasoning_effort must be a non-empty string")
+    return [provider.with_reasoning_effort(raw.strip()) for provider in providers]
 
 
 def provider_router(

@@ -248,12 +248,6 @@ def is_evidence_read_call(call: Mapping[str, Any]) -> bool:
     return name == "git_op" and isinstance(operation, str) and operation in INSPECTION_GIT_OPS
 
 
-def _action_keys(parsed: dict[str, Any], required: frozenset[str]) -> bool:
-    """Exactly ``required`` keys plus at most an optional ``thought`` field."""
-    allowed = required | {"thought"}
-    return required <= parsed.keys() and parsed.keys() <= allowed
-
-
 def _repair_tool_batch_closer(text: str) -> tuple[Any, int] | None:
     """Normalize one observed provider typo without guessing action semantics."""
     if not (
@@ -520,7 +514,7 @@ def parse_agent_action(content: str) -> dict[str, Any]:
         else:
             required = frozenset({"type", "name", "arguments"})
             shape = "type/name/arguments"
-        if not _action_keys(parsed, required):
+        if parsed.keys() - {"thought"} != required:
             raise ValueError(f"tool_call must carry exactly {shape} (plus optional thought)")
         calls = normalize_tool_calls(parsed)
         return {"type": "tool_call", "calls": calls}
@@ -1337,18 +1331,14 @@ def child_task_lines(task: str, parent_envelope: dict[str, Any] | None) -> str:
 def child_result_lines(child_result: dict[str, Any]) -> str:
     """Render one bounded strict child-result envelope as a user message."""
     lines = ["Child task result:"]
-    status = child_result.get("status")
-    if isinstance(status, str) and status.strip():
-        lines.append(f"status: {status}")
-    summary = child_result.get("summary")
-    if isinstance(summary, str) and summary.strip():
-        lines.append(f"summary: {summary}")
-    files = child_result.get("files_changed")
-    if isinstance(files, list) and files:
-        lines.append("files changed: " + ", ".join(map(str, files)))
-    commits = child_result.get("commits")
-    if isinstance(commits, list) and commits:
-        lines.append("commits: " + ", ".join(map(str, commits)))
+    for key in ("status", "summary"):
+        value = child_result.get(key)
+        if isinstance(value, str) and value.strip():
+            lines.append(f"{key}: {value}")
+    for key in ("files_changed", "commits"):
+        value = child_result.get(key)
+        if isinstance(value, list) and value:
+            lines.append(f"{key.replace('_', ' ')}: " + ", ".join(map(str, value)))
     return "\n".join(lines)
 
 
