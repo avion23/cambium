@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from enum import IntEnum, StrEnum
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, assert_never, cast
 
 from cambium.auth import oauth_env_suffix, scrub_environment
 from cambium.branch_state import Usage
@@ -42,7 +42,7 @@ from cambium.diffundo import (
 )
 from cambium.fencing import read_generation, validate_worker_generation
 from cambium.prompts import validate_policy
-from cambium.provider_config import AuthMode, load_providers
+from cambium.provider_config import AuthMode, Protocol, load_providers
 
 PROTO = 1
 HEARTBEAT_INTERVAL_S = 1.0
@@ -841,7 +841,26 @@ def apply_fanout_reasoning_effort(
         return providers
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("fanout_config.reasoning_effort must be a non-empty string")
-    return [provider.with_reasoning_effort(raw.strip()) for provider in providers]
+    effort = raw.strip()
+    return [
+        provider.with_reasoning_effort(protocol_reasoning_effort(provider.protocol, effort))
+        for provider in providers
+    ]
+
+
+def protocol_reasoning_effort(protocol: Protocol, effort: str) -> str:
+    """Map a fanout reasoning effort onto what ``protocol`` accepts.
+
+    ``xhigh`` is Codex-specific; chat_completions endpoints reject it with
+    HTTP 400, so those providers get ``high`` instead.
+    """
+    match protocol:
+        case Protocol.CODEX_RESPONSES:
+            return effort
+        case Protocol.CHAT_COMPLETIONS:
+            return "high" if effort.casefold() == "xhigh" else effort
+        case _:
+            assert_never(protocol)
 
 
 def provider_router(

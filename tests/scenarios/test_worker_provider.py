@@ -30,6 +30,8 @@ from cambium import cli as cli_module
 from cambium import oneshot as oneshot_module
 from cambium import supervisor as supervisor_module
 from cambium import worker as worker_module
+from cambium.diffundo_types import ProviderConfig, ProviderTier
+from cambium.provider_config import AuthMode, Protocol
 from cambium.supervisor import DuplicateTaskIDError, _Runtime, read_events, run_plan
 from cambium.textutil import sanitize_terminal_text
 from cambium.ui.tui_screen import LinearTimeline, Transcript
@@ -1379,3 +1381,64 @@ def test_worker_read_edit_fenced_finish_streams_shell_to_supervisor_and_tui(
         assert "✓ DONE" in sanitize_terminal_text(output)
     finally:
         server.close()
+
+
+def _effort_pool() -> list[ProviderConfig]:
+    return [
+        ProviderConfig(
+            name="codex",
+            tier=ProviderTier.STRONG,
+            base_url="",
+            api_key_env="",
+            auth=AuthMode.CODEX_CHATGPT,
+            protocol=Protocol.CODEX_RESPONSES,
+            model="gpt-6-luna",
+        ),
+        ProviderConfig(
+            name="zai",
+            tier=ProviderTier.STRONG,
+            base_url="http://127.0.0.1:8080/v1",
+            api_key_env="KEY",
+            model="glm-5.4",
+            protocol=Protocol.CHAT_COMPLETIONS,
+            reasoning_effort="medium",
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("requested", "codex", "chat"),
+    [
+        ("xhigh", "xhigh", "high"),
+        (" XHigh ", "XHigh", "high"),
+        ("high", "high", "high"),
+        ("low", "low", "low"),
+        ("none", "none", "none"),
+    ],
+)
+def test_fanout_reasoning_effort_maps_per_protocol(
+    requested: str, codex: str, chat: str
+) -> None:
+    from cambium.diffundo import _ChatCompletionsTransport, _codex_request_body
+    from cambium.worker_config import apply_fanout_reasoning_effort
+
+    pool = _effort_pool()
+    applied = apply_fanout_reasoning_effort(
+        pool, {"tier": "strong", "model": "glm-5.4", "reasoning_effort": requested}
+    )
+
+    assert [provider.name for provider in applied] == ["codex", "zai"]
+    assert [provider.reasoning_effort for provider in applied] == [codex, chat]
+    assert [provider.reasoning_effort for provider in pool] == [None, "medium"]
+    prompt = {"messages": [{"role": "user", "content": "hi"}]}
+    assert _codex_request_body(applied[0], prompt)["reasoning"] == {"effort": codex}
+    assert _ChatCompletionsTransport._build_body(applied[1], prompt)["reasoning_effort"] == chat
+
+
+def test_protocol_reasoning_effort_covers_every_protocol() -> None:
+    from cambium.worker_config import protocol_reasoning_effort
+
+    assert {protocol: protocol_reasoning_effort(protocol, "xhigh") for protocol in Protocol} == {
+        Protocol.CODEX_RESPONSES: "xhigh",
+        Protocol.CHAT_COMPLETIONS: "high",
+    }

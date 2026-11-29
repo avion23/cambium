@@ -625,7 +625,6 @@ async def snapshot_primary_worktree(host: WorktreeHost, repo: Path) -> dict[str,
         "status",
         "--porcelain=v1",
         "--untracked-files=all",
-        "--ignored=matching",
         check=False,
     )
     if status.returncode != 0:
@@ -653,7 +652,6 @@ async def _check_primary_worktree_clean(
                 "status",
                 "--porcelain=v1",
                 "--untracked-files=all",
-                "--ignored=matching",
                 check=False,
             )
             lines = (
@@ -666,20 +664,81 @@ async def _check_primary_worktree_clean(
                 else []
             )
             return "caller_changes_after_snapshot", lines
-    for args in (
-        ("ls-files", "--others", "--exclude-standard", "-z"),
-        ("ls-files", "--others", "--ignored", "--exclude-standard", "-z"),
-    ):
-        untracked = await host.git(repo, *args, check=False)
-        if untracked.returncode != 0:
-            return "untracked_check_failed", []
-        paths = [
-            path
-            for path in untracked.stdout.split("\0")
-            if path and not status_line_is_fence(f"?? {path}")
-        ]
-        if paths:
-            return "caller_changes_after_snapshot", [f"?? {path}" for path in paths]
+    # Gitignored files are not caller changes; only those a resync would
+    # overwrite block it (see _ignored_path_collisions).
+    untracked = await host.git(
+        repo, "ls-files", "--others", "--exclude-standard", "-z", check=False
+    )
+    if untracked.returncode != 0:
+        return "untracked_check_failed", []
+    paths = [
+        path
+        for path in untracked.stdout.split("\0")
+        if path and not status_line_is_fence(f"?? {path}")
+    ]
+    if paths:
+        return "caller_changes_after_snapshot", [f"?? {path}" for path in paths]
+    return None, []
+
+
+def _occupied_new_paths(repo: Path, added: Sequence[str], removed: frozenset[str]) -> list[str]:
+    """Paths a resync would write over: an untracked entry already at a newly
+    tracked path, or a non-directory where it needs a parent directory."""
+    occupied: list[str] = []
+    for path in added:
+        parts = path.split("/")
+        for depth in range(1, len(parts) + 1):
+            prefix = "/".join(parts[:depth])
+            if prefix in removed:
+                continue
+            target = repo / prefix
+            leaf = depth == len(parts)
+            if target.is_symlink() or (
+                target.exists()
+                and (not target.is_dir() or (leaf and not _only_removed(repo, target, removed)))
+            ):
+                occupied.append(prefix)
+                break
+    return list(dict.fromkeys(occupied))
+
+
+def _only_removed(repo: Path, directory: Path, removed: frozenset[str]) -> bool:
+    """Whether every file under ``directory`` is a tracked path the resync removes."""
+    for root, _dirs, files in os.walk(directory):
+        for name in files:
+            if (Path(root) / name).relative_to(repo).as_posix() not in removed:
+                return False
+    return True
+
+
+async def _ignored_path_collisions(
+    host: WorktreeHost, repo: Path, old_ref: str, new_ref: str
+) -> tuple[str | None, list[str]]:
+    # ``git read-tree -m -u`` treats gitignored files as expendable and
+    # silently overwrites one at a newly tracked path. Non-ignored untracked
+    # files were already rejected, so anything found here is ignored.
+    changed = await host.git(
+        repo,
+        "diff",
+        "--no-ext-diff",
+        "--no-renames",
+        "--name-status",
+        "--diff-filter=AD",
+        "-z",
+        old_ref,
+        new_ref,
+        "--",
+        check=False,
+    )
+    if changed.returncode != 0:
+        return "diff_failed", []
+    fields = changed.stdout.split("\0")
+    entries = list(zip(fields[0::2], fields[1::2], strict=False))
+    added = [path for status, path in entries if status == "A"]
+    removed = frozenset(path for status, path in entries if status == "D")
+    collisions = await asyncio.to_thread(_occupied_new_paths, repo, added, removed)
+    if collisions:
+        return "ignored_path_collision", [f"!! {path}" for path in collisions]
     return None, []
 
 
@@ -741,6 +800,10 @@ async def resync_primary_worktree(
             await mark_stale("caller_changes", initial_lines)
             return
         stale_reason, stale_lines = await _check_primary_worktree_clean(host, repo, old_ref)
+        if stale_reason is None:
+            stale_reason, stale_lines = await _ignored_path_collisions(
+                host, repo, old_ref, new_ref
+            )
         if stale_reason is not None:
             await mark_stale(stale_reason, stale_lines)
             return
