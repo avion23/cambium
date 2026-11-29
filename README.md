@@ -12,36 +12,46 @@ context forks, child joins, Git publication, cancellation, and recovery.
 
 - **Durable execution:** line-based supervisor/worker protocol, generation
   fencing, restart budget, immutable checkpoints, worktree salvage, and
-  ref-only Git publication (`supervisor.py`, `worker.py`, `checkpoints.py`,
-  `store.py`).
+  ref-only Git publication (`supervisor.py`, `supervisor_plan.py`,
+  `supervisor_children.py`, `supervisor_merge.py`, `supervisor_wire.py`,
+  `supervisor_worktree.py`, `worker.py`, `worker_config.py`, `worker_wire.py`,
+  `worker_context.py`, `worker_actions.py`, `checkpoints.py`, `store.py`).
 - **CAST context:** stable system/tool head, append-only semantic trunk,
-  bounded raw tail, deterministic K0 rollover, and exact versus semantic cache
-  lineage (`summary_trunk.py`, `context_policy.py`).
-- **Multi-provider operation:** capability/credential admission, provider/model
-  leases, durable quota reservations, usage accounting, effort-aware deadlines,
-  and bounded call-time failover (`routing.py`, `provider_scheduler.py`,
-  `diffundo.py`).
-- **Recursive branches:** per-parent fan-out bounded at 8 and depth at 3, isolated
-  child worktrees, per-child context/placement with deterministic defaults,
-  serialized integration, and conflict-resolver support.
+  bounded raw tail, deterministic K0 rollover, low-effort `Diffundo.summary_call`,
+  and exact versus semantic cache lineage (`summary_trunk.py`,
+  `context_policy.py`, `worker_context.py`).
+- **Multi-provider operation:** capability/credential admission (`provider_config.py`,
+  `auth.py`, `oauth.py`, `routing.py`), provider/model leases, durable SQLite
+  quota reservations and shared transient cooldowns waited out within
+  `DEFAULT_PAUSE_TIMEOUT_S = 15.0` (`provider_scheduler.py`), usage accounting,
+  effort-aware deadlines, and bounded call-time failover (`diffundo.py`,
+  `diffundo_wire.py`, `diffundo_errors.py`, `diffundo_types.py`).
+- **Recursive branches:** per-parent fan-out bounded at 8 and depth at 3
+  (`tasktree.py`), isolated child worktrees, per-child context/placement with
+  deterministic defaults (`child_policy.py`), serialized integration, and
+  conflict-resolver support (`supervisor_merge.py`, `merge.py`).
 - **Worker tools:** the active schema and dispatch expose `write_file`,
   `edit_file`, `git_op`, `run_shell`, `read_batch`, `repo_query`,
-  `branch_history`, `inspect_state`, and `delegate` (`schemas.py`, `tools.py`).
+  `branch_history`, `inspect_state`, and `delegate`, with post-edit Python
+  diagnostics (`schemas.py`, `tools.py`, `lint_diag.py`).
 - **Persistent terminal timeline:** one interactive branch across prompts,
   reconnect, queued follow-up, cancellation, live usage/quota projection, and
   child-agent activity. The TUI writes one chronological timeline to the
   terminal's primary buffer and keeps only one status row plus one input row
   transient. Heartbeats, private reasoning, and raw action JSON stay out of
-  scrollback (`interactive.py`, `ui/tui.py`, `ui/tui_screen.py`,
-  `ui/terminal_input.py`).
+  scrollback (`interactive.py`, `conversations.py`, and isolated `cambium.ui` in
+  `ui/tui.py`, `ui/tui_screen.py`, `ui/terminal_input.py`, `ui/monitor.py`;
+  headless core and lazy top-level `cambium` exports never import `cambium.ui`
+  or `dspy`).
 - **Branch state inspection:** model `inspect_state`, TUI `/inspect`, and CLI
-  `inspect-state` share the recorded `BranchState` reader (`state_view.py`).
-  A bounded local SituationFrame supplies current worker context without an
-  additional model call.
+  `inspect-state` share the recorded `BranchState` reader (`branch_model.py`,
+  `branch_state.py`, `situation.py`, `state_view.py`). A bounded local
+  SituationFrame supplies current worker context without an additional model call.
 - **Evaluation and optimization:** `cambium inspect-run`, `cambium eval`, and
   `cambium compare` inspect session traces and run paired benchmark comparisons
-  with cache-adjusted token metrics (`eval_harness.py`). `cambium optimize prompts`
-  runs real repository benchmarks with GEPA or a zero baseline and installs a
+  with cache-adjusted token metrics (`eval_harness.py`, `stats.py`).
+  `cambium optimize prompts` runs real repository benchmarks with GEPA (via the
+  lazy DSPy `CambiumLM` adapter in `lm.py`) or a zero baseline and installs a
   measurably better coding/summary policy automatically (`prompt_optimize.py`,
   `benchmark.py`).
 

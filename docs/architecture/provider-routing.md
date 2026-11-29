@@ -20,12 +20,13 @@ and cash are different dimensions; none is a universal substitute for the rest.
 
 | Owner | Responsibility |
 | --- | --- |
-| `provider_config.py` | Provider capabilities, billing/tariff declarations, quota-window configuration |
-| `routing.py` | Task admission candidates, debt balancing, provider lanes, resolved assignment |
+| `provider_config.py`, `auth.py`, `oauth.py` | Provider capabilities, billing/tariff and quota-window declarations, API-key and Codex OAuth credential lifecycle |
+| `routing.py` | Task admission candidates, debt balancing, quarantine expiry, provider lanes, resolved assignment |
 | `selection.py` | Pure capability/quality/cost/latency scoring within the applicable candidate set |
-| `diffundo.py` | Actual provider attempts, retry/fallback, protocol translation, provider usage |
-| `provider_scheduler.py` | Shared lease values and durable quota reservations; not a second scheduler |
+| `diffundo.py`, `diffundo_wire.py`, `diffundo_errors.py`, `diffundo_types.py` | Call-time attempts, wire/SSE codecs, HTTP/error classification, shared-cooldown pauses (`DEFAULT_PAUSE_TIMEOUT_S = 15.0`), retry/fallback, low-effort `summary_call`, and provider usage |
+| `provider_scheduler.py` | Shared lease values, durable SQLite `QuotaLedger` reservations, and cross-process transient cooldowns; not a second scheduler |
 | `observability.py` | Read-only session usage and quota projection from recorded events |
+| `lm.py` | Optional lazy DSPy `CambiumLM` adapter for offline prompt optimization, routing every call through `Diffundo.call` |
 
 The model chooses task/context/placement intent. The harness resolves an actual
 provider/model with available credentials and the required capabilities.
@@ -91,13 +92,20 @@ do not wait for that late transport.
 
 Summaries and child calls pass through the same accounting rather than becoming
 invisible side traffic. A coding/child call that actually falls back moves that
-task's incumbent to the provider that served it. A provider-neutral CAST summary
-may use a sibling without moving the coding branch's provider/model lease; its
-usage still counts against the serving provider. Exact and `inherit` children
-also reserve the selected provider lane before a
-worker starts: context compatibility is not permission to exceed provider
-capacity. A failed attempt does not move that reservation. Persisted Retry-After
-timestamps expire naturally; a past 429 is not a permanent ban.
+task's incumbent to the provider that served it. `Diffundo.summary_call` runs on
+an isolated router clone with extra response headroom
+(`DEFAULT_SUMMARY_CALL_BUDGET_S = 120.0`, capped by remaining task wall time)
+and caps reasoning effort at `low` (preserving explicit `none` via
+`summary_reasoning_effort`): Chat Completions clones use a `low`-effort
+`ProviderConfig` without mutating the parent router, while Codex Responses
+lowers effort in-band so the top-level request preserves the coding branch's
+cached prefix. A provider-neutral CAST summary may use a sibling without moving
+the coding branch's provider/model lease; its usage still counts against the
+serving provider. Exact and `inherit` children also reserve the selected
+provider lane before a worker starts: context compatibility is not permission to
+exceed provider capacity. A failed attempt does not move that reservation.
+Persisted Retry-After timestamps expire naturally; a past 429 is not a permanent
+ban.
 
 Request throttling is `rate_limited`, not exhausted usage/billing `quota`.
 HTTP 429 defaults to throttling unless its structured code identifies another
@@ -113,9 +121,14 @@ An exhausted quota without a positive reported reset is not immediately retried.
 A known positive reset may be retried within the same retry/deadline bounds. Auth/config
 failures remain non-retryable. Terminal throttle/quota errors export the effective
 local cooldown, even without a server header, through the existing usage event
-and routing `retry_at` path. This makes later admission respect that cooldown;
-it does not turn a locally chosen cooldown into a known account-window reset.
-Already-running workers do not receive a new cross-process backoff broadcast.
+and routing `retry_at` path; this makes later admission respect that cooldown
+without turning a locally chosen cooldown into a known account-window reset.
+Transient cooldowns are also persisted in SQLite `QuotaLedger`
+(`provider_cooldowns`), so sibling `Diffundo` routers observe unexpired
+cross-process cooldowns immediately. When all eligible candidates are transiently
+cooling down or rate-limited, `Diffundo` pauses up to
+`DEFAULT_PAUSE_TIMEOUT_S = 15.0` (bounded by the call and admission deadlines)
+to wait out short shared cooldowns rather than failing immediately.
 
 OpenAI-compatible Chat Completions use SSE streaming when the endpoint returns
 `text/event-stream`; Codex Responses uses the same bounded SSE reader. On a

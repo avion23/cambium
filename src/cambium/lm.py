@@ -1,9 +1,8 @@
-"""Optional DSPy adapters that keep provider policy inside Diffundo."""
+"""Optional DSPy adapter that keeps provider policy inside Diffundo."""
 
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import math
 import os
@@ -13,10 +12,8 @@ import threading
 import uuid
 import weakref
 from collections.abc import Mapping
-from functools import wraps
-from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 if sysconfig.get_config_var("Py_GIL_DISABLED") or os.environ.get("Py_GIL_DISABLED") == "1":
@@ -95,9 +92,6 @@ _CALL_FIELDS = frozenset(
         "callbacks",
     }
 )
-_ADAPTER_PRIVATE_FIELDS = frozenset(
-    {"_diffundo", "_tier", "_provider_model", "_budget_usd", "_diffundo_reference"}
-)
 _SECRET_MARKERS = frozenset(
     {
         "apikey",
@@ -130,23 +124,19 @@ _DIFFUNDO_REGISTRY_LOCK = threading.Lock()
 _DIFFUNDO_REGISTRY: weakref.WeakValueDictionary[str, Any] = weakref.WeakValueDictionary()
 _DSPY: Any | None = None
 _DSPY_CACHE_DIR: tempfile.TemporaryDirectory[str] | None = None
-_JSON_SNAPSHOT_SENTINEL = "__cambium_json_snapshot_v1__"
-_JSON_MAPPING_MARKER = 0
-_JSON_BYTES_MARKER = 1
-_JSON_TUPLE_MARKER = 2
 
 
 if TYPE_CHECKING:
 
     class _DspyLMType:
-        callbacks: Any
+        callbacks: list[Any]
         cache: bool
         history: list[Any]
         kwargs: dict[str, Any]
-        launch_kwargs: dict[str, Any]
+        launch_kwargs: Any
         model: str
         num_retries: int
-        train_kwargs: dict[str, Any]
+        train_kwargs: Any
 
         def __init__(self, /, *args: Any, **kwargs: Any) -> None: ...
 
@@ -161,123 +151,65 @@ else:
     _DspyLMType = object
 
 
-def _reject_string_subclass_key(key: Any) -> Any:
-    if isinstance(key, str) and type(key) is not str:
-        raise TypeError("CambiumLM string keys must use exact builtin strings")
-    return key
+def _require_exact_str_keys(kwargs: Mapping[Any, Any], *, context: str = "keyword") -> None:
+    if any(type(key) is not str for key in kwargs):
+        raise TypeError(f"CambiumLM {context} keys must use exact builtin strings")
 
 
-def _require_exact_keyword_keys(kwargs: Mapping[Any, Any]) -> None:
-    for key in kwargs:
-        if type(key) is not str:
-            raise TypeError("CambiumLM keyword keys must use exact builtin strings")
-
-
-def _contains_secret_marker(key: Any) -> bool:
-    if type(key) is bytes:
-        key = key.decode("latin-1")
-    if type(key) is str:
-        normalized = "".join(character for character in str.lower(key) if str.isalnum(character))
-        return any(marker in normalized for marker in _SECRET_MARKERS)
-    if isinstance(key, tuple | frozenset | list):
-        return any(_contains_secret_marker(element) for element in key)
-    return False
+def _contains_secret_marker(key: str) -> bool:
+    normalized = "".join(ch for ch in str.lower(key) if str.isalnum(ch))
+    return any(marker in normalized for marker in _SECRET_MARKERS)
 
 
 def _reject_unknown_keyword_keys(kwargs: Mapping[str, Any], allowed: frozenset[str]) -> None:
     unknown = sorted(key for key in kwargs if key not in allowed)
     if not unknown:
         return
-    for key in unknown:
-        if _contains_secret_marker(key):
-            raise ValueError(
-                "provider credentials belong to Diffundo configuration, not CambiumLM kwargs"
-            )
+    if any(_contains_secret_marker(key) for key in unknown):
+        raise ValueError(
+            "provider credentials belong to Diffundo configuration, not CambiumLM kwargs"
+        )
     raise TypeError(f"CambiumLM unknown keyword argument: {unknown[0]}")
-
-
-class _ImmutableCallbacks(list[Any]):
-    """Disposable DSPy-compatible callback view that rejects normal mutation."""
-
-    def _reject_mutation(self, /, *args: Any, **kwargs: Any) -> None:
-        del args, kwargs
-        raise TypeError("CambiumLM callbacks are immutable")
-
-    __delitem__ = cast(Any, _reject_mutation)
-    __iadd__ = cast(Any, _reject_mutation)
-    __imul__ = cast(Any, _reject_mutation)
-    __setitem__ = cast(Any, _reject_mutation)
-    append = cast(Any, _reject_mutation)
-    clear = cast(Any, _reject_mutation)
-    extend = cast(Any, _reject_mutation)
-    insert = cast(Any, _reject_mutation)
-    pop = cast(Any, _reject_mutation)
-    remove = cast(Any, _reject_mutation)
-    reverse = cast(Any, _reject_mutation)
-    sort = cast(Any, _reject_mutation)
 
 
 def _freeze(
     value: Any,
-    memo: dict[int, Any] | None = None,
+    memo: dict[int, None] | None = None,
     *,
     json_safe: bool = False,
 ) -> Any:
     """Take a recursive isolated snapshot of JSON-shaped configuration."""
     if memo is None:
         memo = {}
-    snapshot: Any
     if isinstance(value, Mapping):
         if id(value) in memo:
             raise ValueError("CambiumLM kwargs must not contain reference cycles")
+        _require_exact_str_keys(value, context="mapping")
         memo[id(value)] = None
-        if json_safe and any(type(key) is not str for key in value):
-            raise TypeError("CambiumLM request mapping keys must be exact builtin strings")
-        snapshot = {
-            _freeze(_reject_string_subclass_key(key), memo, json_safe=json_safe): _freeze(
-                item, memo, json_safe=json_safe
-            )
-            for key, item in value.items()
-        }
-        frozen = snapshot if json_safe else MappingProxyType(snapshot)
+        snapshot = {key: _freeze(item, memo, json_safe=json_safe) for key, item in value.items()}
         memo.pop(id(value))
-        return frozen
+        return snapshot if json_safe else MappingProxyType(snapshot)
     if isinstance(value, list | tuple):
         if id(value) in memo:
             raise ValueError("CambiumLM kwargs must not contain reference cycles")
         memo[id(value)] = None
-        snapshot = [_freeze(item, memo, json_safe=json_safe) for item in value]
-        frozen = snapshot if json_safe else tuple(snapshot)
+        items = [_freeze(item, memo, json_safe=json_safe) for item in value]
         memo.pop(id(value))
-        return frozen
-    if isinstance(value, bytearray | memoryview):
-        if type(value) not in (bytearray, memoryview):
-            raise TypeError(
-                f"CambiumLM configuration values must use exact builtin primitive types, not "
-                f"{type(value).__name__}"
-            )
-        if json_safe:
-            raise TypeError(
-                "CambiumLM request values must be JSON-serializable; bytes are not supported"
-            )
-        return bytes(value)
-    if value is None or type(value) in (str, bytes, int, float, bool):
-        if json_safe and type(value) is bytes:
-            raise TypeError(
-                "CambiumLM request values must be JSON-serializable; bytes are not supported"
-            )
-        if json_safe and type(value) is float and not math.isfinite(value):
-            raise ValueError("CambiumLM request values must be finite floats")
+        return items if json_safe else tuple(items)
+    if value is None or type(value) in (str, int, float, bool):
+        if type(value) is float and not math.isfinite(value):
+            raise ValueError("CambiumLM values must be finite floats")
         return value
-    if isinstance(value, str | bytes | int | float | bool):
-        raise TypeError(
-            f"CambiumLM configuration values must use exact builtin primitive types, not "
-            f"{type(value).__name__}"
-        )
     raise TypeError(
-        f"CambiumLM configuration values must be immutable JSON-shaped data, not "
+        f"CambiumLM configuration values must be JSON-shaped builtin data, not "
         f"{type(value).__name__}"
     )
+
+
+def _validate_diffundo(diffundo: Any) -> Any:
+    if not isinstance(diffundo, Diffundo) and not callable(getattr(diffundo, "call", None)):
+        raise TypeError("diffundo must provide async call(tier, prompt, ...)")
+    return diffundo
 
 
 def _register_diffundo(diffundo: Any) -> str:
@@ -297,59 +229,8 @@ def _lookup_diffundo(reference: str | None) -> Any | None:
         return _DIFFUNDO_REGISTRY.get(reference)
 
 
-def _install_atomic_dspy_save(dspy: Any) -> None:
-    """Make DSPy state-file replacement atomic for adapters loaded by Cambium."""
-    original_save = dspy.Module.save
-    if getattr(original_save, "_cambium_atomic_save", False):
-        return
-
-    @wraps(original_save)
-    def atomic_save(
-        module: Any,
-        path: Any,
-        save_program: bool = False,
-        modules_to_serialize: Any = None,
-    ) -> None:
-        target = Path(path)
-        if save_program or target.suffix not in {".json", ".pkl"}:
-            original_save(module, path, save_program, modules_to_serialize)
-            return
-
-        temporary_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                dir=target.parent,
-                prefix=f".{target.stem}-",
-                suffix=target.suffix,
-                delete=False,
-            ) as temporary:
-                temporary_path = Path(temporary.name)
-            original_save(module, temporary_path, False, modules_to_serialize)
-            os.replace(temporary_path, target)
-        except BaseException:
-            if temporary_path is not None:
-                temporary_path.unlink(missing_ok=True)
-            raise
-
-    atomic_save._cambium_atomic_save = True  # type: ignore[attr-defined]
-    dspy.Module.save = atomic_save
-
-
 def _load_dspy() -> Any:
-    """Load DSPy on first use without touching its process-wide cache config.
-
-    Packaging has no GIL ABI environment marker, so uv can resolve DSPy for
-    cp314t. CambiumLM rejects that build when this module is imported instead.
-
-    DSPy constructs its disk cache during import and FanoutCache creates the
-    cache directory and its SQLite shards immediately, so a plain import would
-    write ``~/.dspy_cache`` into the user's home. The import therefore runs
-    with ``DSPY_CACHEDIR`` pointing at a process-lifetime temporary directory
-    (kept alive until interpreter shutdown); the global ``dspy.cache`` stays
-    enabled exactly as a normal import left it, and only the CambiumLM
-    instance disables caching for itself. No process-global cache setting is
-    mutated here.
-    """
+    """Load DSPy on first use without writing ``~/.dspy_cache`` into ``$HOME``."""
     global _DSPY
     if _DSPY is not None:
         return _DSPY
@@ -373,7 +254,6 @@ def _load_dspy() -> Any:
             if previous_cache_dir is None and os.environ.get("DSPY_CACHEDIR") == cache_dir:
                 os.environ.pop("DSPY_CACHEDIR", None)
 
-        _install_atomic_dspy_save(dspy)
         _DSPY = dspy
         return _DSPY
 
@@ -389,7 +269,7 @@ class CambiumLM(_DspyLMType):
         _tier: ProviderTier
 
     def __new__(cls, /, *args: Any, **kwargs: Any) -> CambiumLM:
-        _require_exact_keyword_keys(kwargs)
+        _require_exact_str_keys(kwargs)
         if cls is not CambiumLM:
             return super().__new__(cls)
         _reject_unknown_keyword_keys(kwargs, _CONSTRUCTOR_FIELDS)
@@ -402,18 +282,8 @@ class _CambiumLMMixin(_DspyLMType):
 
     forward_contract = "typed_lm"
 
-    @property
-    def callbacks(self) -> _ImmutableCallbacks:
-        """Return a disposable empty callback view instead of stored callbacks."""
-        return _ImmutableCallbacks()
-
-    @callbacks.setter
-    def callbacks(self, value: Any) -> None:
-        """Discard DSPy callback assignments at the instance boundary."""
-        del value
-
     def __init__(self, /, *args: Any, **kwargs: Any) -> None:
-        _require_exact_keyword_keys(kwargs)
+        _require_exact_str_keys(kwargs)
         _reject_unknown_keyword_keys(kwargs, _CONSTRUCTOR_FIELDS)
         if len(args) > 2:
             raise TypeError(f"CambiumLM expected at most 2 positional arguments, got {len(args)}")
@@ -428,19 +298,14 @@ class _CambiumLMMixin(_DspyLMType):
                 raise TypeError(f"CambiumLM missing required argument: {name!r}")
             constructor_values[name] = kwargs.pop(name)
 
-        diffundo = constructor_values["diffundo"]
-        tier = constructor_values["tier"]
-        model = kwargs.pop("model", None)
-        budget_usd = kwargs.pop("budget_usd", None)
+        diffundo = _validate_diffundo(constructor_values["diffundo"])
+        self._diffundo = diffundo
+        self._tier = ProviderTier(constructor_values["tier"])
+        self._provider_model = self._validate_model(kwargs.pop("model", None))
+        self._budget_usd = self._validate_budget(kwargs.pop("budget_usd", None))
         temperature = kwargs.pop("temperature", None)
         max_tokens = kwargs.pop("max_tokens", None)
-        if not isinstance(diffundo, Diffundo) and not callable(getattr(diffundo, "call", None)):
-            raise TypeError("diffundo must provide async call(tier, prompt, ...)")
-        self._diffundo = diffundo
-        self._tier = ProviderTier(tier)
-        self._provider_model = self._validate_model(model)
-        self._budget_usd = self._validate_budget(budget_usd)
-        kwargs = self._safe_kwargs(kwargs)
+        safe = self._safe_kwargs(kwargs)
         super().__init__(
             model=f"cambium/{self._tier.value}",
             temperature=temperature,
@@ -448,47 +313,36 @@ class _CambiumLMMixin(_DspyLMType):
             cache=False,
             callbacks=[],
             num_retries=0,
-            **kwargs,
+            **safe,
         )
         self.launch_kwargs = _freeze(self.launch_kwargs)
         self.train_kwargs = _freeze(self.train_kwargs)
         self._diffundo_reference = _register_diffundo(diffundo)
 
+    def _prepare_call(self, kwargs: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+        _require_exact_str_keys(kwargs)
+        _reject_unknown_keyword_keys(kwargs, _CALL_FIELDS)
+        direct = {
+            "prompt": kwargs.pop("prompt", None),
+            "messages": kwargs.pop("messages", None),
+            "request": kwargs.pop("request", None),
+            "callbacks": (),
+        }
+        call_kwargs = self._safe_kwargs(kwargs)
+        call_kwargs["cache"] = False
+        return _load_dspy(), {**direct, **call_kwargs}
+
     def __call__(self, /, *args: Any, **kwargs: Any) -> Any:
         """Call synchronously with session-local, non-retaining settings."""
-        _require_exact_keyword_keys(kwargs)
-        _reject_unknown_keyword_keys(kwargs, _CALL_FIELDS)
-        prompt = kwargs.pop("prompt", None)
-        messages = kwargs.pop("messages", None)
-        request = kwargs.pop("request", None)
-        dspy = _load_dspy()
+        dspy, bound_kwargs = self._prepare_call(kwargs)
         with self._session_context(dspy):
-            return super().__call__(
-                *args,
-                prompt=prompt,
-                messages=messages,
-                request=request,
-                callbacks=(),
-                **self._call_kwargs(kwargs),
-            )
+            return super().__call__(*args, **bound_kwargs)
 
     async def acall(self, /, *args: Any, **kwargs: Any) -> Any:
         """Call asynchronously with session-local, non-retaining settings."""
-        _require_exact_keyword_keys(kwargs)
-        _reject_unknown_keyword_keys(kwargs, _CALL_FIELDS)
-        prompt = kwargs.pop("prompt", None)
-        messages = kwargs.pop("messages", None)
-        request = kwargs.pop("request", None)
-        dspy = _load_dspy()
+        dspy, bound_kwargs = self._prepare_call(kwargs)
         with self._session_context(dspy):
-            return await super().acall(
-                *args,
-                prompt=prompt,
-                messages=messages,
-                request=request,
-                callbacks=(),
-                **self._call_kwargs(kwargs),
-            )
+            return await super().acall(*args, **bound_kwargs)
 
     def _session_context(self, dspy: Any) -> Any:
         return dspy.context(
@@ -502,92 +356,58 @@ class _CambiumLMMixin(_DspyLMType):
             cambium_session=object(),
         )
 
-    def update_history(self, entry: Any) -> None:
-        """Keep prompts and request options out of DSPy's process-global history."""
-        del entry
-
     def copy(self, /, *args: Any, **kwargs: Any) -> Any:
         """Copy this LM without bypassing the Diffundo credential boundary."""
-        _require_exact_keyword_keys(kwargs)
-        _reject_unknown_keyword_keys(kwargs, _CONSTRUCTOR_FIELDS | _ADAPTER_PRIVATE_FIELDS)
+        _require_exact_str_keys(kwargs)
+        _reject_unknown_keyword_keys(kwargs, _CONSTRUCTOR_FIELDS)
         if args:
             raise TypeError("CambiumLM.copy accepts keyword arguments only")
-        self._validate_model(self._provider_model)
-        self._validate_budget(self._budget_usd)
-        launch_kwargs = self._safe_kwargs({"launch_kwargs": self.launch_kwargs})["launch_kwargs"]
-        train_kwargs = self._safe_kwargs({"train_kwargs": self.train_kwargs})["train_kwargs"]
-        adapter_overrides = {
-            key: kwargs[key] for key in ("diffundo", "tier", "model", "budget_usd") if key in kwargs
-        }
-        private_overrides = {key: kwargs[key] for key in _ADAPTER_PRIVATE_FIELDS if key in kwargs}
-        if private_overrides:
-            if "_budget_usd" in private_overrides:
-                self._validate_budget(private_overrides["_budget_usd"])
-            raise ValueError(
-                "CambiumLM does not accept adapter-private copy overrides: "
-                f"{', '.join(sorted(private_overrides))}"
-            )
-        if "model" in adapter_overrides:
-            self._validate_model(adapter_overrides["model"])
-        if "budget_usd" in adapter_overrides:
-            self._validate_budget(adapter_overrides["budget_usd"])
-        diffundo: Any = None
-        if "diffundo" in adapter_overrides:
-            diffundo = adapter_overrides["diffundo"]
-            if not isinstance(diffundo, Diffundo) and not callable(getattr(diffundo, "call", None)):
-                raise TypeError("diffundo must provide async call(tier, prompt, ...)")
-        copied_tier = self._tier
-        if "tier" in adapter_overrides:
-            copied_tier = ProviderTier(adapter_overrides["tier"])
-        safe_kwargs = self._safe_kwargs(
-            {key: value for key, value in kwargs.items() if key not in adapter_overrides}
-        )
+        overrides = dict(kwargs)
+        has_diffundo = "diffundo" in overrides
+        diffundo = _validate_diffundo(overrides.pop("diffundo")) if has_diffundo else self._diffundo
+        has_tier = "tier" in overrides
+        tier = ProviderTier(overrides.pop("tier")) if has_tier else self._tier
+        model = self._validate_model(overrides.pop("model", self._provider_model))
+        budget_usd = self._validate_budget(overrides.pop("budget_usd", self._budget_usd))
+        safe_kwargs = self._safe_kwargs(overrides)
         safe_kwargs["cache"] = False
         safe_kwargs["num_retries"] = 0
         copied = super().copy(**safe_kwargs)
         copied.kwargs = self._safe_kwargs(copied.kwargs)
         copied.cache = False
         copied.num_retries = 0
-        copied.launch_kwargs = safe_kwargs.get("launch_kwargs", launch_kwargs)
-        copied.train_kwargs = safe_kwargs.get("train_kwargs", train_kwargs)
-        if "diffundo" in adapter_overrides:
-            copied._diffundo = diffundo
-        if "tier" in adapter_overrides:
-            copied._tier = copied_tier
-            copied.model = f"cambium/{copied_tier.value}"
-        if "model" in adapter_overrides:
-            copied._provider_model = adapter_overrides["model"]
-        if "budget_usd" in adapter_overrides:
-            copied._budget_usd = adapter_overrides["budget_usd"]
-        if "diffundo" in adapter_overrides:
+        copied.launch_kwargs = _freeze(copied.launch_kwargs)
+        copied.train_kwargs = _freeze(copied.train_kwargs)
+        copied._diffundo = diffundo
+        if has_diffundo:
             copied._diffundo_reference = _register_diffundo(diffundo)
+        copied._tier = tier
+        if has_tier:
+            copied.model = f"cambium/{tier.value}"
+        copied._provider_model = model
+        copied._budget_usd = budget_usd
         return copied
 
     def dump_state(self) -> dict[str, Any]:
         """Return enough trusted runtime state to reconstruct this adapter."""
         state = super().dump_state()
-        state.pop("model_type", None)
-        state.pop("cache", None)
-        state.pop("num_retries", None)
-        model = self._validate_model(self._provider_model)
-        budget_usd = self._validate_budget(self._budget_usd)
-        serialized_diffundo = self._serialize_diffundo(self._diffundo)
+        for dropped in ("model_type", "cache", "num_retries"):
+            state.pop(dropped, None)
         state.update(
             {
                 "diffundo_reference": self._diffundo_reference,
                 "tier": self._tier.value,
-                "model": model,
-                "budget_usd": budget_usd,
+                "model": self._validate_model(self._provider_model),
+                "budget_usd": self._validate_budget(self._budget_usd),
             }
         )
+        serialized_diffundo = self._serialize_diffundo(self._diffundo)
         if serialized_diffundo is not None:
-            # A fresh process cannot resolve the weak-registry reference, so the
-            # saved file also carries a JSON reconstruction plan for a real
-            # Diffundo. It is stored as a JSON string so provider field names
-            # (e.g. the api_key_env env-var NAME, never a key value) do not
-            # trip the credential scan.
+            # Stored as a JSON string so provider field names (such as the
+            # api_key_env variable name, never a key value) do not trip the
+            # credential-key scan.
             state["diffundo"] = serialized_diffundo
-        return self._json_snapshot(self._safe_kwargs(state))
+        return self._safe_kwargs(state, json_safe_snapshot=True)
 
     @classmethod
     def load_state(
@@ -596,23 +416,15 @@ class _CambiumLMMixin(_DspyLMType):
         *,
         allow_custom_lm_class: bool = False,
     ) -> Any:
-        """Reconstruct a trusted adapter state through its Diffundo reference.
-
-        The live-process registry wins so an in-process round trip keeps the
-        original Diffundo instance (including non-Diffundo test doubles);
-        a fresh process falls back to the serialized Diffundo reconstruction
-        stored in the state file.
-        """
+        """Reconstruct a trusted adapter state through its Diffundo reference."""
         del allow_custom_lm_class
-        constructor_state = cls._restore_json_snapshot(dict(state))
+        constructor_state = dict(state)
         constructor_state.pop("_dspy_lm_class", None)
         reference = constructor_state.pop("diffundo_reference", None)
+        serialized = constructor_state.pop("diffundo", None)
         diffundo = _lookup_diffundo(reference)
-        if diffundo is None:
-            serialized = constructor_state.pop("diffundo", None)
-            diffundo = (
-                cls._deserialize_diffundo(serialized) if isinstance(serialized, str) else None
-            )
+        if diffundo is None and isinstance(serialized, str):
+            diffundo = cls._deserialize_diffundo(serialized)
         if diffundo is None:
             raise RuntimeError(
                 "diffundo is not available in this process and cannot be reconstructed "
@@ -711,7 +523,7 @@ class _CambiumLMMixin(_DspyLMType):
                 )
                 for provider in raw_providers
             ]
-            diffundo = Diffundo(
+            return Diffundo(
                 providers,
                 call_budget_s=data.get("call_budget_s", 60.0),
                 pause_timeout_s=data.get("pause_timeout_s", DEFAULT_PAUSE_TIMEOUT_S),
@@ -722,112 +534,32 @@ class _CambiumLMMixin(_DspyLMType):
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise RuntimeError("invalid serialized Diffundo state") from exc
-        return diffundo
 
     @staticmethod
     def _safe_kwargs(
         kwargs: Mapping[str, Any], *, json_safe_snapshot: bool = False
     ) -> dict[str, Any]:
-        _require_exact_keyword_keys(kwargs)
-        forbidden: list[str]
-        if type(kwargs) is dict and any(key in _FORBIDDEN_FIELDS for key in kwargs):
-            forbidden = sorted(key for key in kwargs if key in _FORBIDDEN_FIELDS)
+        _require_exact_str_keys(kwargs)
+        forbidden = sorted(key for key in kwargs if key in _FORBIDDEN_FIELDS)
+        if forbidden:
             raise ValueError(f"CambiumLM does not accept {', '.join(forbidden)}")
         frozen_kwargs = _freeze(kwargs, json_safe=json_safe_snapshot)
-        safe: dict[Any, Any] = {}
-        forbidden = []
-        for key, value in frozen_kwargs.items():
-            if key in _FORBIDDEN_FIELDS:
-                forbidden.append(key)
-            elif key not in _NON_FORWARDABLE_FIELDS:
-                safe[key] = value
-        if forbidden:
-            raise ValueError(f"CambiumLM does not accept {', '.join(sorted(forbidden))}")
+        safe = {
+            key: value for key, value in frozen_kwargs.items() if key not in _NON_FORWARDABLE_FIELDS
+        }
         pending: list[Any] = [safe]
-        visited: set[int] = set()
         while pending:
             value = pending.pop()
             if isinstance(value, Mapping):
-                if id(value) in visited:
-                    continue
-                visited.add(id(value))
                 for key, nested_value in value.items():
-                    if _contains_secret_marker(key) and not (
-                        type(key) is str and key in _GENERATION_FIELDS
-                    ):
+                    if _contains_secret_marker(key) and key not in _GENERATION_FIELDS:
                         raise ValueError(
                             "provider credentials belong to Diffundo configuration, "
                             "not CambiumLM kwargs"
                         )
                     pending.append(nested_value)
-                continue
-            if isinstance(value, list | tuple):
-                if id(value) in visited:
-                    continue
-                visited.add(id(value))
+            elif isinstance(value, list | tuple):
                 pending.extend(value)
-        return safe
-
-    @staticmethod
-    def _json_snapshot(value: Any) -> Any:
-        def encode(item: Any) -> Any:
-            if type(item) is bytes:
-                payload = base64.b64encode(item).decode("ascii")
-                return {_JSON_SNAPSHOT_SENTINEL: [_JSON_BYTES_MARKER, payload]}
-            if isinstance(item, Mapping):
-                pairs = [[encode(key), encode(nested)] for key, nested in item.items()]
-                return {_JSON_SNAPSHOT_SENTINEL: [_JSON_MAPPING_MARKER, pairs]}
-            if isinstance(item, tuple):
-                return {
-                    _JSON_SNAPSHOT_SENTINEL: [
-                        _JSON_TUPLE_MARKER,
-                        [encode(nested) for nested in item],
-                    ]
-                }
-            return item
-
-        return {key: encode(item) for key, item in value.items()}
-
-    @staticmethod
-    def _restore_json_snapshot(value: Any) -> Any:
-        def decode(item: Any) -> Any:
-            if type(item) is list:
-                return [decode(nested) for nested in item]
-            if type(item) is not dict:
-                return item
-            if set(item) != {_JSON_SNAPSHOT_SENTINEL}:
-                raise ValueError("invalid CambiumLM JSON snapshot wrapper")
-
-            wrapper = item[_JSON_SNAPSHOT_SENTINEL]
-            if type(wrapper) is not list or len(wrapper) != 2:
-                raise ValueError("invalid CambiumLM JSON snapshot wrapper")
-            marker, payload = wrapper
-            if type(marker) is not int:
-                raise ValueError("invalid CambiumLM JSON snapshot marker")
-            if marker == _JSON_BYTES_MARKER:
-                if type(payload) is not str:
-                    raise TypeError("CambiumLM byte snapshot must contain an exact builtin string")
-                return base64.b64decode(payload, validate=True)
-            if marker == _JSON_TUPLE_MARKER:
-                if type(payload) is not list:
-                    raise ValueError("invalid CambiumLM tuple snapshot")
-                return tuple(decode(nested) for nested in payload)
-            if marker != _JSON_MAPPING_MARKER or type(payload) is not list:
-                raise ValueError("invalid CambiumLM JSON snapshot marker")
-
-            restored: dict[Any, Any] = {}
-            for pair in payload:
-                if type(pair) is not list or len(pair) != 2:
-                    raise ValueError("invalid CambiumLM JSON snapshot mapping")
-                restored[decode(pair[0])] = decode(pair[1])
-            return restored
-
-        return {key: decode(item) for key, item in value.items()}
-
-    @classmethod
-    def _call_kwargs(cls, kwargs: Mapping[str, Any]) -> dict[str, Any]:
-        safe = cls._safe_kwargs(kwargs)
-        safe["cache"] = False
         return safe
 
     def forward(self, request: Any) -> Any:
@@ -864,10 +596,7 @@ class _CambiumLMMixin(_DspyLMType):
         if request.tools:
             prompt["tools"] = [self._tool(tool) for tool in request.tools]
 
-        # Scan and dispatch this one isolated, JSON-safe snapshot. The source request is
-        # never read again, so a post-scan mutation cannot change provider input.
         prompt = self._safe_kwargs(prompt, json_safe_snapshot=True)
-
         model = self._validate_model(self._provider_model)
         budget_usd = self._validate_budget(self._budget_usd)
         if isinstance(extensions, Mapping):
@@ -965,9 +694,6 @@ class _CambiumLMMixin(_DspyLMType):
             parts.append(_CambiumLMMixin._tool_call_part(tool_call, provider=result.provider))
         if not parts:
             parts.append({"type": "text", "text": ""})
-        # cache_hit records what the provider reported; the adapter itself
-        # never caches (cache=False everywhere, D1) and a provider that does
-        # not report cache state yields False (plan step 3).
         return dspy.LMResponse(
             model=result.model,
             outputs=[{"parts": parts}],
@@ -982,7 +708,7 @@ class _CambiumLMMixin(_DspyLMType):
                 "latency_s": result.latency_s,
                 "prompt_prefix_bytes": result.prompt_prefix_bytes,
                 **(
-                    {"prompt_prefix_tokens_estimate": (result.prompt_prefix_tokens_estimate)}
+                    {"prompt_prefix_tokens_estimate": result.prompt_prefix_tokens_estimate}
                     if result.prompt_prefix_tokens_estimate is not None
                     else {}
                 ),

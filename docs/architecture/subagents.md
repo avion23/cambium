@@ -24,8 +24,9 @@ needs that slot.
 ## From proposal to running child
 
 1. The model calls `delegate` with a stable child id, task kind and self-contained
-   objective. The worker fills omitted context/placement using the
-   [automatic delegation defaults](context-branches.md); explicit policy wins.
+   objective. `worker_actions.py` and `child_policy.py` fill omitted
+   context/placement using the [automatic delegation defaults](context-branches.md);
+   explicit policy wins.
 2. Tool validation checks the shape. A successful tool response means
    **proposed**, not admitted or completed.
 3. Before admission, the supervisor validates parent identity, tree limits, and
@@ -38,10 +39,13 @@ needs that slot.
 
 `supervisor_children.py` owns dynamic admission, context-fork and provider/
 placement pinning, and publication of child results to the parent. Result
-publication is distinct from integrating the child's Git changes. The worker's
-`worker_wire.py` stdio session handles tool-lifecycle acknowledgements and
-streaming, heartbeats, and fenced worktree commit publication; wire completion
-alone does not mean a child is joined.
+publication is distinct from integrating the child's Git changes. On the worker
+side, `worker.py` orchestrates `worker_config.py` (wire validation and fenced
+Git), `worker_context.py` and `checkpoints.py` (immutable suspension/fork
+checkpoints and CAST folds), `worker_actions.py` (fork/prompt assembly), and
+`worker_wire.py` (stdio tool-lifecycle acknowledgements, streaming, heartbeats,
+and fenced worktree commit publication); wire completion alone does not mean a
+child is joined.
 
 The model-facing valid policies along the two orthogonal axes
 (`context_mode` × `placement`) are `trunk+inherit`, `semantic+inherit`,
@@ -107,13 +111,18 @@ or evidence worth its context and coordination cost.
 - [Supervisor orchestration](../../src/cambium/supervisor.py),
   [plan validation and results](../../src/cambium/supervisor_plan.py),
   [dynamic child admission, pinning and result publication](../../src/cambium/supervisor_children.py),
+  [child delegation defaults](../../src/cambium/child_policy.py),
   [merge sequencer, reconciliation and resolver staging](../../src/cambium/supervisor_merge.py),
   [wire validation](../../src/cambium/supervisor_wire.py),
   [worktrees](../../src/cambium/supervisor_worktree.py),
   [task tree](../../src/cambium/tasktree.py),
   [merge primitives](../../src/cambium/merge.py)
-- [Worker actions](../../src/cambium/worker_actions.py),
+- [Worker loop](../../src/cambium/worker.py),
+  [worker configuration and fenced Git](../../src/cambium/worker_config.py),
+  [worker context and CAST folds](../../src/cambium/worker_context.py),
+  [worker actions](../../src/cambium/worker_actions.py),
   [stdio worker wire session](../../src/cambium/worker_wire.py),
+  [immutable checkpoints](../../src/cambium/checkpoints.py),
   [delegate schema](../../src/cambium/schemas.py)
 - [History scenarios](../../tests/scenarios/test_branch_history.py),
   [real coding publication](../../tests/acceptance/test_live_coding_gate.py),
