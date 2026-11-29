@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 import socket
@@ -10,7 +11,9 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from dataclasses import FrozenInstanceError
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -25,6 +28,7 @@ from cambium.diffundo import (
     ProviderError,
     ProviderOutcome,
     ProviderTier,
+    RouterConfigSnapshot,
     _chat_stream_progress,
     _codex_request_body,
     _codex_stream_progress,
@@ -33,6 +37,7 @@ from cambium.diffundo import (
     _parse_codex_sse,
     _parse_retry_after,
     _structured_error_outcome,
+    summary_reasoning_effort,
     tool_call_arguments,
 )
 from cambium.lm import _CambiumLMMixin
@@ -1020,3 +1025,290 @@ def test_apply_fanout_reasoning_effort_overrides_provider_config() -> None:
     with pytest.raises(ValueError, match="fanout_config.reasoning_effort"):
         apply_fanout_reasoning_effort([base], {"reasoning_effort": "   "})
 
+
+@pytest.mark.parametrize(
+    ("configured", "capped"),
+    [
+        (None, "low"),
+        ("", "low"),
+        ("low", "low"),
+        ("medium", "low"),
+        ("max", "low"),
+        ("xhigh", "low"),
+        ("none", "none"),
+        (" NONE ", "none"),
+    ],
+)
+def test_summary_reasoning_effort_caps_at_low_and_never_raises_none(
+    configured: str | None, capped: str
+) -> None:
+    assert summary_reasoning_effort(configured) == capped
+    assert summary_reasoning_effort(capped) == capped
+
+
+@pytest.mark.parametrize(
+    ("configured", "summary_effort"),
+    [(None, "low"), ("max", "low"), ("xhigh", "low"), ("none", "none")],
+)
+def test_summary_call_chat_caps_reasoning_effort_and_leaves_coding_calls_unchanged(
+    configured: str | None, summary_effort: str
+) -> None:
+    server = FakeServer([(200, _ok_payload("ok"), 0.0)])
+    provider = _config("zai", server, "K_SUMMARY_EFFORT", reasoning_effort=configured)
+    router = Diffundo((provider,))
+    try:
+        asyncio.run(router.call(ProviderTier.FAST, PROMPT))
+        asyncio.run(router.summary_call(ProviderTier.FAST, PROMPT))
+        asyncio.run(router.call(ProviderTier.FAST, PROMPT))
+    finally:
+        server.close()
+
+    coding_body, summary_body, next_coding_body = server.calls
+    assert coding_body.get("reasoning_effort") == configured
+    assert summary_body["reasoning_effort"] == summary_effort
+    assert next_coding_body == coding_body
+    # Effort is the only wire difference, and the parent's config is untouched.
+    assert {k: v for k, v in summary_body.items() if k != "reasoning_effort"} == {
+        k: v for k, v in coding_body.items() if k != "reasoning_effort"
+    }
+    assert router.router_config_snapshot().providers == (provider,)
+
+
+_CODEX_COMPLETED_SSE = (
+    b'data: {"type":"response.completed","response":{"model":"gpt-6-luna","output":'
+    b'[{"type":"message","phase":"final_answer","content":'
+    b'[{"type":"output_text","text":"ok"}]}],'
+    b'"usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}}\n\n'
+)
+_CODEX_LOW_EFFORT_UPDATE = {"type": "configuration_update", "reasoning": {"effort": "low"}}
+
+
+@pytest.mark.parametrize(
+    ("configured", "lowered"),
+    [("xhigh", True), (None, True), ("low", False), ("none", False)],
+)
+def test_summary_call_codex_lowers_effort_in_band_on_the_parent_session(
+    configured: str | None, lowered: bool
+) -> None:
+    server = FakeServer(
+        [(200, _CODEX_COMPLETED_SSE, 0.0, {"Content-Type": "text/event-stream"})]
+    )
+
+    def codex(name: str, priority: int) -> ProviderConfig:
+        return ProviderConfig(
+            name=name,
+            tier=ProviderTier.FAST,
+            base_url="",
+            api_key_env="",
+            auth=AuthMode.CODEX_CHATGPT,
+            protocol=Protocol.CODEX_RESPONSES,
+            model="gpt-6-luna",
+            priority=priority,
+            cooldown_s=0.0,
+            max_retries=0,
+            reasoning_effort=configured,
+        )
+
+    router = Diffundo(
+        (codex("codex-a", 0), codex("codex-b", 1)),
+        primary_provider="codex-a",
+        credential_source=CredentialSource("tok"),
+        codex_profile={"api_origin": server.base_url, "api_path": "/responses"},
+        pause_timeout_s=0.01,
+    )
+    sessions: list[tuple[str, str]] = []
+    fail_primary = [False]
+    wire_transport = router._transports[Protocol.CODEX_RESPONSES]
+
+    class _SessionSpyTransport:
+        classify_error = staticmethod(wire_transport.classify_error)
+
+        @staticmethod
+        def post_sync(
+            owner: Diffundo,
+            prov: ProviderConfig,
+            prompt: dict[str, Any],
+            timeout_s: float,
+            on_delta: Any = None,
+        ) -> Any:
+            sessions.append((prov.name, owner.codex_session_id))
+            if fail_primary[0] and prov.name == "codex-a":
+                raise ProviderError(prov.name, ProviderOutcome.ERROR, "primary busy")
+            return wire_transport.post_sync(owner, prov, prompt, timeout_s, on_delta)
+
+    router._transports = {
+        **router._transports,
+        Protocol.CODEX_RESPONSES: cast(Any, _SessionSpyTransport),
+    }
+    prompt = {
+        "messages": [
+            {"role": "system", "content": "stable head"},
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": "reply"},
+            {"role": "user", "content": "summarize"},
+        ]
+    }
+    try:
+        asyncio.run(router.call(ProviderTier.FAST, prompt))
+        coding_body = server.calls[-1]
+        asyncio.run(router.summary_call(ProviderTier.FAST, prompt))
+        summary_body = server.calls[-1]
+        parent_session = router.codex_session_id
+
+        fail_primary[0] = True
+        fallback = asyncio.run(router.summary_call(ProviderTier.FAST, prompt))
+        fail_primary[0] = False
+        asyncio.run(router.call(ProviderTier.FAST, prompt))
+        next_coding_body = server.calls[-1]
+    finally:
+        server.close()
+
+    expected_reasoning = {"effort": configured} if configured else None
+    assert coding_body.get("reasoning") == expected_reasoning
+    # The top-level reasoning field (part of the cached request head) is unchanged.
+    assert summary_body.get("reasoning") == expected_reasoning
+    if lowered:
+        assert summary_body["input"][-2] == _CODEX_LOW_EFFORT_UPDATE
+        assert summary_body["input"][-1] == coding_body["input"][-1]
+        without_update = {
+            **summary_body,
+            "input": summary_body["input"][:-2] + summary_body["input"][-1:],
+        }
+        assert without_update == coding_body
+    else:
+        assert summary_body == coding_body
+    assert _CODEX_LOW_EFFORT_UPDATE not in coding_body["input"]
+    assert next_coding_body == coding_body
+
+    # Same provider: the summary reuses the parent's warm session id.
+    assert sessions[0] == sessions[1] == ("codex-a", parent_session)
+    # Fallback: a fresh id is minted on the clone only.
+    assert fallback.provider == "codex-b"
+    assert sessions[3][0] == "codex-b"
+    assert sessions[3][1] != parent_session
+    assert router.codex_session_id == parent_session
+    assert sessions[4] == ("codex-a", parent_session)
+
+
+def test_codex_summary_low_effort_with_empty_input_uses_top_level_reasoning() -> None:
+    provider = ProviderConfig(
+        name="codex",
+        tier=ProviderTier.STRONG,
+        base_url="",
+        api_key_env="",
+        auth=AuthMode.CODEX_CHATGPT,
+        protocol=Protocol.CODEX_RESPONSES,
+        model="gpt-6-luna",
+        reasoning_effort="xhigh",
+    )
+    empty = {"messages": []}
+    assert _codex_request_body(provider, empty)["reasoning"] == {"effort": "xhigh"}
+    body = _codex_request_body(provider, empty, summary_low_effort=True)
+    assert body["input"] == []
+    assert body["reasoning"] == {"effort": "low"}
+    # Without the flag a non-empty request carries no configuration_update.
+    assert _CODEX_LOW_EFFORT_UPDATE not in _codex_request_body(provider, PROMPT)["input"]
+
+
+def test_router_config_snapshot_returns_exact_config_fields() -> None:
+    providers = (
+        ProviderConfig(
+            name="a",
+            tier=ProviderTier.FAST,
+            base_url="http://127.0.0.1:1/v1",
+            api_key_env="K_SNAPSHOT_A",
+            reasoning_effort="xhigh",
+        ),
+        ProviderConfig(
+            name="b",
+            tier=ProviderTier.STRONG,
+            base_url="http://127.0.0.1:1/v1",
+            api_key_env="K_SNAPSHOT_B",
+        ),
+    )
+    router = Diffundo(
+        providers,
+        call_budget_s=42.0,
+        pause_timeout_s=0.25,
+        breaker_window_size=7,
+        breaker_failure_threshold=0.75,
+        open_backoff_base=3.0,
+        retry_base_delay_s=0.5,
+    )
+    snapshot = router.router_config_snapshot()
+    assert snapshot == RouterConfigSnapshot(
+        providers=providers,
+        call_budget_s=42.0,
+        pause_timeout_s=0.25,
+        breaker_window_size=7,
+        breaker_failure_threshold=0.75,
+        open_backoff_base=3.0,
+        retry_base_delay_s=0.5,
+    )
+    with pytest.raises(FrozenInstanceError):
+        snapshot.call_budget_s = 1.0  # type: ignore[misc]
+
+
+# Each layer may import only the Diffundo layers listed for it.
+_DIFFUNDO_LAYERS = {
+    "diffundo_types": frozenset(),
+    "diffundo_errors": frozenset({"diffundo_types"}),
+    "diffundo_wire": frozenset({"diffundo_types", "diffundo_errors"}),
+    "diffundo": frozenset({"diffundo_types", "diffundo_errors", "diffundo_wire"}),
+    "lm": frozenset({"diffundo"}),
+}
+
+
+def _is_private(name: str) -> bool:
+    return name.startswith("_") and not name.startswith("__")
+
+
+def _private_access(node: ast.AST) -> tuple[str, str] | None:
+    """Return (object name, private attribute) for ``obj._x`` or ``getattr(obj, "_x")``."""
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        owner, attribute = node.value.id, node.attr
+    elif (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "getattr"
+        and len(node.args) >= 2
+        and isinstance(node.args[0], ast.Name)
+        and isinstance(node.args[1], ast.Constant)
+        and isinstance(node.args[1].value, str)
+    ):
+        owner, attribute = node.args[0].id, node.args[1].value
+    else:
+        return None
+    if owner in {"self", "cls"} or not _is_private(attribute):
+        return None
+    return owner, attribute
+
+
+def test_diffundo_layers_are_acyclic_and_cross_only_public_seams() -> None:
+    import cambium.diffundo as diffundo_module
+
+    package = Path(diffundo_module.__file__).parent
+    layered = set(_DIFFUNDO_LAYERS)
+    private_accesses: set[tuple[str, str, str]] = set()
+    for name, allowed in _DIFFUNDO_LAYERS.items():
+        tree = ast.parse((package / f"{name}.py").read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported = [alias.name.removeprefix("cambium.") for alias in node.names]
+                assert not layered.intersection(imported), (name, imported)
+                assert not any(item.split(".")[0] == "ui" for item in imported), (name, imported)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level == 0 and not (node.module or "").startswith("cambium"):
+                    continue
+                module = (node.module or "").removeprefix("cambium.")
+                names = [alias.name for alias in node.names]
+                assert module.split(".")[0] != "ui", (name, module)
+                assert not (layered - allowed).intersection({module, *names}), (name, module, names)
+                assert not [item for item in names if _is_private(item)], (name, module, names)
+            else:
+                access = _private_access(node)
+                # lm.py is in scope only for how it reads its router.
+                if access is not None and (name != "lm" or access[0] == "diffundo"):
+                    private_accesses.add((name, *access))
+    # The summary clone initializes itself; that call is the one sanctioned seam.
+    assert private_accesses == {("diffundo", "summary", "_init_as_summary_clone")}
