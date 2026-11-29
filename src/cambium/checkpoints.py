@@ -25,7 +25,7 @@ from typing import Any, cast
 from cambium.auth import scrub_environment
 from cambium.diffundo import (
     MAX_PROVIDER_RESPONSE_BYTES,
-    _is_opencode_destination,
+    is_opencode_destination,
     prompt_prefix_bytes,
 )
 from cambium.fencing import FENCE_FILE, GENERATION_LOCK_FILE
@@ -520,7 +520,7 @@ def validate_provider_boundary(value: Any) -> dict[str, Any]:
 
 def provider_boundary_supports_cache_identity(boundary: Mapping[str, Any]) -> bool:
     """Return whether the provider transport exposes a reusable session identity."""
-    return boundary.get("authmode") == AuthMode.CODEX_CHATGPT.value or _is_opencode_destination(
+    return boundary.get("authmode") == AuthMode.CODEX_CHATGPT.value or is_opencode_destination(
         str(boundary.get("endpoint", ""))
     )
 
@@ -529,7 +529,7 @@ def new_cache_identity_for_boundary(boundary: Mapping[str, Any]) -> str:
     """Mint a fresh provider-specific identity for a semantic lineage boundary."""
     if boundary.get("authmode") == AuthMode.CODEX_CHATGPT.value:
         return str(uuid.uuid4())
-    if _is_opencode_destination(str(boundary.get("endpoint", ""))):
+    if is_opencode_destination(str(boundary.get("endpoint", ""))):
         return f"cambium-{uuid.uuid4().hex}"
     return ""
 

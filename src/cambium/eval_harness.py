@@ -22,9 +22,10 @@ from .benchmark import (
     run_case,
     write_json_report,
 )
-from .branch_history import _session_event_stores
+from .branch_history import session_event_stores
 from .prompts import load_policy
-from .stats import _percentile, _row_cached, _row_input, _row_output
+from .stats import percentile, row_input, row_output
+from .stats import row_cached as stats_row_cached
 from .store import read_events_file
 
 DEFAULT_EVAL_SUITE = Path(__file__).with_name("benchmarks") / "eval_suite.jsonl"
@@ -54,7 +55,7 @@ def _discover_event_stores(session_dir: Path) -> tuple[Path, tuple[Path, ...]]:
     resolved = Path(session_dir).expanduser().resolve()
     if resolved.is_file() and not resolved.is_symlink():
         return resolved, (resolved,)
-    stores = _session_event_stores(resolved)
+    stores = session_event_stores(resolved)
     if stores:
         return resolved, stores
     direct = resolved / "events.db"
@@ -138,9 +139,9 @@ def _record_usage(acc: _SessionAccumulator, payload: Mapping[str, Any]) -> None:
 
     usage = payload.get("usage")
     usage_map = usage if isinstance(usage, Mapping) else {}
-    row_in = _row_input(usage_map)
-    row_cached = _row_cached(usage_map)
-    row_out = _row_output(usage_map)
+    row_in = row_input(usage_map)
+    row_cached = stats_row_cached(usage_map)
+    row_out = row_output(usage_map)
     acc.input_tokens += row_in
     acc.cached_tokens += row_cached
     acc.output_tokens += row_out
@@ -891,7 +892,7 @@ def _bootstrap_median_ci(values: Sequence[float]) -> tuple[float, float]:
         median(values[rng.randrange(n)] for _ in range(n))
         for _ in range(_BOOTSTRAP_RESAMPLES)
     ]
-    return _percentile(medians, 0.025), _percentile(medians, 0.975)
+    return percentile(medians, 0.025), percentile(medians, 0.975)
 
 
 def _eval_verdict(

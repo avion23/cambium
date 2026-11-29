@@ -407,10 +407,10 @@ def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact che
         exit_code = 1
         error = abort_reason or "experiment budget exhausted; rollout cancelled"
     elapsed = time.monotonic() - started
-    from .branch_history import _session_event_stores
+    from .branch_history import session_event_stores
     from .store import read_events_file
 
-    stores = _session_event_stores(root / "session")
+    stores = session_event_stores(root / "session")
     if stores:
         events = [event for store in stores for event in read_events_file(store)]
     accepted = _git(repo, "rev-parse", "main")

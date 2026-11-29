@@ -29,7 +29,7 @@ from .auth import (
     read_stdin_key,
     validate_provider_id,
 )
-from .cli_support import ExitCode, _SafeArgumentParser
+from .cli_support import ExitCode, SafeArgumentParser
 from .oauth import (
     DEFAULT_ISSUER,
     DeviceFlow,
@@ -254,7 +254,7 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = _SafeArgumentParser(
+    parser = SafeArgumentParser(
         prog="cambium",
         description="Cambium multi-agent coding-agent harness",
     )
@@ -265,7 +265,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "quota,optimize,session,inspect-state,inspect-run,eval,compare}"
         ),
         required=True,
-        parser_class=_SafeArgumentParser,
+        parser_class=SafeArgumentParser,
     )
 
     supervisor = commands.add_parser(
@@ -492,7 +492,7 @@ def _build_parser() -> argparse.ArgumentParser:
     session_commands = session.add_subparsers(
         dest="session_command",
         required=True,
-        parser_class=_SafeArgumentParser,
+        parser_class=SafeArgumentParser,
     )
     session_list = session_commands.add_parser("list", help="list sessions")
     session_list.add_argument("--session-dir", metavar="DIR", help="session directory")

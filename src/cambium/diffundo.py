@@ -3465,7 +3465,7 @@ class Diffundo:
         model: str | None,
     ) -> list[tuple[str, str]]:
         """Report configured hard exclusions without exposing stored failure text."""
-        from .routing import _provider_exclusion_reason
+        from .routing import provider_exclusion_reason
 
         debt = dict(self._debt) if self._debt is not None else None
         return [
@@ -3473,7 +3473,7 @@ class Diffundo:
             for provider in self._providers
             if (tier is None or provider.tier is tier)
             and (model is None or provider.model == model)
-            and (reason := _provider_exclusion_reason(provider, debt)) is not None
+            and (reason := provider_exclusion_reason(provider, debt)) is not None
         ]
 
     def health(self, name: str) -> HealthState:
@@ -3826,9 +3826,9 @@ class Diffundo:
         """Whether durable Retry-After evidence still excludes this provider."""
         if self._debt is None:
             return False
-        from .routing import _retry_at
+        from .routing import retry_at
 
-        retry_at = _retry_at(dict(self._debt).get(provider_name))
+        retry_at = retry_at(dict(self._debt).get(provider_name))
         return retry_at is not None and retry_at > time.time()
 
     def _pinned_provider_is_waiting(self) -> bool:
@@ -3868,7 +3868,7 @@ class Diffundo:
         eligible: list[ProviderConfig] = []
         model_declared = model is None
         provider_satisfies_request = None
-        from .routing import _provider_exclusion_reason
+        from .routing import provider_exclusion_reason
 
         routing_debt = dict(self._debt) if self._debt is not None else None
         summary_parent = getattr(self, "_summary_parent", None)
@@ -3883,7 +3883,7 @@ class Diffundo:
             provider = runtime.provider
             if provider.tier is not tier:
                 continue
-            if _provider_exclusion_reason(provider, routing_debt) is not None:
+            if provider_exclusion_reason(provider, routing_debt) is not None:
                 continue
             if self._persisted_retry_blocked(provider.name):
                 continue

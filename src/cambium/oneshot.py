@@ -47,7 +47,7 @@ from .supervisor import (
     DEFAULT_WALL_BUDGET_S,
     EventSink,
     PlanResult,
-    _reject_reused_session,
+    reject_reused_session,
 )
 
 # User-facing agent-loop budget. The supervisor's own DEFAULT_MAX_TURNS (2000)
@@ -670,7 +670,7 @@ def resolve_provider(
     if marker_mode:
         return config, {}
 
-    from .routing import _provider_exclusion_reason
+    from .routing import provider_exclusion_reason
 
     routing_debt = _routing_debt(config, repo)
 
@@ -693,7 +693,7 @@ def resolve_provider(
         authorized = [
             provider
             for provider in _authorized_provider_names(providers, store)
-            if _provider_exclusion_reason(provider, routing_debt) is None
+            if provider_exclusion_reason(provider, routing_debt) is None
         ]
         if config.authorized_providers:
             authorized = [p for p in authorized if p.name in config.authorized_providers]
@@ -709,7 +709,7 @@ def resolve_provider(
             exclusions = [
                 f"{provider.name} ({reason})"
                 for provider in providers
-                if (reason := _provider_exclusion_reason(provider, routing_debt)) is not None
+                if (reason := provider_exclusion_reason(provider, routing_debt)) is not None
             ]
             detail = "; excluded " + ", ".join(exclusions) if exclusions else ""
             raise ValueError(
@@ -769,14 +769,14 @@ def resolve_provider(
         excluded = [
             f"{provider.name} ({reason})"
             for provider in candidates
-            if (reason := _provider_exclusion_reason(provider, routing_debt)) is not None
+            if (reason := provider_exclusion_reason(provider, routing_debt)) is not None
         ]
         if excluded:
             raise ValueError("provider credential lane is excluded: " + ", ".join(excluded))
         candidates = [
             provider
             for provider in candidates
-            if _provider_exclusion_reason(provider, routing_debt) is None
+            if provider_exclusion_reason(provider, routing_debt) is None
         ]
         for candidate in candidates:
             environment.update(
@@ -801,12 +801,12 @@ def resolve_provider(
             exclusions = [
                 f"{candidate.name} ({reason})"
                 for candidate in model_matches
-                if (reason := _provider_exclusion_reason(candidate, routing_debt)) is not None
+                if (reason := provider_exclusion_reason(candidate, routing_debt)) is not None
             ]
             matching = [
                 candidate
                 for candidate in model_matches
-                if _provider_exclusion_reason(candidate, routing_debt) is None
+                if provider_exclusion_reason(candidate, routing_debt) is None
             ]
             if not matching and exclusions:
                 raise ProviderSelectionError(
@@ -816,7 +816,7 @@ def resolve_provider(
             selected = select_provider(matching)
         else:
             selected = select_provider(providers, name=config.provider)
-        exclusion = _provider_exclusion_reason(selected, routing_debt)
+        exclusion = provider_exclusion_reason(selected, routing_debt)
         if exclusion is not None:
             raise ProviderSelectionError(
                 f"provider selection: provider {selected.name!r} is excluded: {exclusion}"
@@ -834,7 +834,7 @@ def resolve_provider(
     authorized = [
         candidate
         for candidate in _authorized_provider_names(providers, store)
-        if _provider_exclusion_reason(candidate, routing_debt) is None
+        if provider_exclusion_reason(candidate, routing_debt) is None
     ]
     if not any(candidate.name == selected.name for candidate in authorized):
         raise ValueError(
@@ -1064,7 +1064,7 @@ def admit_session(config: OneShotConfig, session_dir: Path) -> None:
                 f"run artifacts: {path}"
             )
         return
-    _reject_reused_session(path)
+    reject_reused_session(path)
 
 
 async def run_oneshot(config: OneShotConfig, on_event: EventSink | None = None) -> PlanResult:

@@ -146,7 +146,7 @@ from .store import (
 )
 from .summary_trunk import semantic_summary_messages
 from .tasktree import (
-    _ENVELOPE_KEYS,
+    ENVELOPE_KEYS,
     MAX_WIDTH,
     TaskKind,
     TaskTree,
@@ -1903,9 +1903,9 @@ def _provider_credential_ready_at_admission(
     auth = getattr(provider, "auth", None)
     if getattr(auth, "value", auth) == AuthMode.CODEX_CHATGPT.value:
         if oauth_store is None:
-            from .oneshot import _provider_credential_ready
+            from .oneshot import provider_credential_ready
 
-            return _provider_credential_ready(provider, AuthStore())
+            return provider_credential_ready(provider, AuthStore())
         store = oauth_store
         try:
             return store.read_document(provider.name) is not None
@@ -1921,9 +1921,9 @@ def _provider_credential_ready_at_admission(
 
     # oneshot owns the API-key/AuthStore readiness definition.  Keep this
     # local import because oneshot imports this module for its run adapter.
-    from .oneshot import _provider_credential_ready
+    from .oneshot import provider_credential_ready
 
-    return _provider_credential_ready(provider, AuthStore())
+    return provider_credential_ready(provider, AuthStore())
 
 
 def _validate_provider_credential(value: object) -> None:
@@ -5810,7 +5810,7 @@ class _Runtime:
                 "status": msg.get("status", "failed"),
             }
         )
-        return {key: values[key] for key in _ENVELOPE_KEYS}
+        return {key: values[key] for key in ENVELOPE_KEYS}
 
     async def _admit_child(
         self,
@@ -11443,7 +11443,7 @@ class _Runtime:
         return staging_tip
 
 
-def _reject_reused_session(session_dir: str | Path) -> None:
+def reject_reused_session(session_dir: str | Path) -> None:
     """Reject a session leaf that already contains run artifacts.
 
     The explicit one-shot session contract (``oneshot.run_oneshot``) rejects a
@@ -12716,7 +12716,7 @@ def _strict_parent_envelope(
 ) -> dict[str, Any]:
     """Project a retained worker envelope into the strict upward key set.
 
-    The strict key set is ``tasktree._ENVELOPE_KEYS`` (architecture §3.7 I2.7,
+    The strict key set is ``tasktree.ENVELOPE_KEYS`` (architecture §3.7 I2.7,
     mirrored by ``tasktree.upward_result``). The worker envelope carries
     ``diff`` where the strict set carries ``unified_diff``; missing fields
     default to empty containers or ``None`` so a child can never receive a key
@@ -12734,7 +12734,7 @@ def _strict_parent_envelope(
         "files_changed": list(src.get("files_changed", ())),
         "status": src.get("status", ""),
     }
-    return {key: copy.deepcopy(values[key]) for key in _ENVELOPE_KEYS}
+    return {key: copy.deepcopy(values[key]) for key in ENVELOPE_KEYS}
 
 
 async def _run_wave_bounded(
@@ -12956,7 +12956,7 @@ async def run_plan(
     admission.acquire()
     try:
         if reject_reused_session:
-            _reject_reused_session(session_dir)
+            reject_reused_session(session_dir)
         await asyncio.to_thread(_write_plan, session_dir, {"tasks": specs})
         started_at = time.time()
         _validate_provider_environment(specs, provider_environment, oauth_store=oauth_store)
