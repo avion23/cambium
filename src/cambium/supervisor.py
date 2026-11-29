@@ -17,7 +17,7 @@ Event records are stored and observed as emitted; nothing is masked.
 
 Workers additionally emit one ``usage_event`` per provider call
 (implementation plan step 3); the supervisor validates the field allowlist
-(``_invalid_usage_event_fields``) and persists the record through the same
+(``invalid_usage_event_fields``) and persists the record through the same
 EventStore path, so provider usage/quota evidence is durable.
 
 ``run_plan`` drives a multi-task plan and returns a ``PlanResult``;
@@ -56,7 +56,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import copy
-import fcntl
 import hashlib
 import importlib.util
 import json
@@ -65,102 +64,197 @@ import os
 import random
 import re
 import shlex
-import shutil
 import signal
-import sqlite3
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass, replace
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, cast
 
 from cambium.child_policy import ChildPolicyError, parse_child_policy
 from cambium.fencing import (
-    is_cache_artifact_path,
-    next_generation,
-    process_is_alive,
     read_generation,
-    write_generation,
 )
-from cambium.process_env import build_subprocess_env
 from cambium.provider_config import (
-    DEFAULT_PROVIDER_PATH,
-    AuthMode,
     load_providers,
 )
 
-from .auth import MIN_API_KEY_BYTES, AuthStore, oauth_env_suffix, scrub_environment
+from .auth import scrub_environment
 from .branch_state import BranchState, Identity, reduce
 from .checkpoints import (
     SHA256_HEX_RE,
     ContextForkError,
     cap_utf8,
-    fork_cache_compatible,
     load_turn_checkpoint,
-    provider_boundary,
-    provider_boundary_supports_cache_identity,
     safe_task_id,
     split_response_chunks,
-    validate_checkpoint_ref_shape,
     validate_epoch_checkpoint_data,
-    validate_provider_boundary,
     workspace_hash,
 )
 from .conversations import ConversationStore, ConversationStoreError
+from .event_replay import (
+    EventCursor as EventCursor,
+)
+from .event_replay import (
+    read_events as read_events,
+)
+from .event_replay import (
+    read_events_with_cursor as read_events_with_cursor,
+)
+from .event_replay import (
+    read_status_events as read_status_events,
+)
+from .event_replay import (
+    snapshot_event_positions as snapshot_event_positions,
+)
 from .ipc import MAX_LINE_BYTES, encode_message, write_frame
-from .jsonutil import reject_duplicate_keys, reject_json_constant
 from .merge import MergeConflictError, MergeSequencer
 from .oauth import (
-    DEFAULT_REFRESH_MARGIN_S,
-    OAuthError,
-    OAuthMissingError,
     OAuthStore,
-    TokenManager,
 )
-from .results import EXIT_CODES, Result, write_result
+from .results import EXIT_CODES, write_result
 from .routing import (
     DebtStore,
     LaneCapacityExhausted,
     LaneState,
-    ProviderDebt,
-    RoutingRequest,
-    provider_satisfies_request,
-    quota_status,
-    resolve_assignment,
-    validate_requirements,
 )
-from .situation import SECTION_ORDER
-from .store import (
-    CRITICAL_KINDS,
-    EventStore,
-    StoreError,
-    iter_event_pages,
-    max_event_seq_file,
-    read_events_file,
-)
+from .store import CRITICAL_KINDS, EventStore, StoreError
 from .summary_trunk import semantic_summary_messages
+from .supervisor_plan import (
+    MAX_SALVAGE_BYTES as MAX_SALVAGE_BYTES,
+)
+from .supervisor_plan import (
+    ConversationAppendError,
+    InvalidBaseCommitError,
+    NoCredentialFeasibleProvidersError,
+    PlanResult,
+    ResolverJoinInvariantError,
+    SessionAdmission,
+    SliceResult,
+    TaskResult,
+    WorktreeRecoveryError,
+    build_child_spec,
+    build_session_result,
+    declared_child_policy,
+    ensure_lanes,
+    fork_cache_compatible_supervisor,
+    plan_tasks,
+    pool_env_key,
+    preassign_lanes,
+    provider_config_path,
+    provider_env_keys,
+    reject_duplicate_task_ids,
+    reject_duplicate_task_ownership,
+    release_lane,
+    resolve_hierarchy,
+    resolve_model_candidates,
+    slice_to_plan_task,
+    strict_parent_envelope,
+    strip_sensitive_env,
+    task_result_to_slice_result,
+    validate_plan_task,
+    validate_provider_environment,
+    validate_task_repositories,
+    worker_environment,
+    write_plan,
+)
+from .supervisor_plan import (
+    DuplicateTaskIDError as DuplicateTaskIDError,
+)
+from .supervisor_plan import (
+    SessionAlreadyRunningError as SessionAlreadyRunningError,
+)
+from .supervisor_plan import (
+    reject_reused_session as check_unused_session,
+)
+from .supervisor_wire import (
+    DEFAULT_MAX_TOKENS as DEFAULT_MAX_TOKENS,
+)
+from .supervisor_wire import (
+    DEFAULT_MAX_TURNS,
+    DEFAULT_WALL_BUDGET_S,
+    HEARTBEAT_PHASES,
+    MAX_RESPONSE_DURABLE_SESSION_BYTES,
+    MAX_RESPONSE_SESSION_BYTES,
+    PROTO,
+    TOOL_LIFECYCLE_KINDS,
+    TOOL_OUTPUT_ARTIFACT_FIELDS,
+    TOOL_OUTPUT_DELTA_MAX_BYTES,
+    USAGE_EVENT_FORWARD_FIELDS,
+    batch_rejection_feedback,
+    bounded_result_string,
+    bounded_resume_envelope,
+    bounded_strict_envelope,
+    cfg_float,
+    claimed_identity_mismatch,
+    ensure_response_state,
+    envelope_text,
+    imported_context_epoch,
+    invalid_compaction_notice_fields,
+    invalid_context_checkpoint_fields,
+    invalid_context_epoch_advanced_fields,
+    invalid_propose_child_fields,
+    invalid_provider_boundary_degraded_fields,
+    invalid_result_envelope_fields,
+    invalid_tool_event_fields,
+    invalid_tool_lifecycle_fields,
+    invalid_tool_output_delta_fields,
+    invalid_usage_event_fields,
+    load_epoch_checkpoint_data,
+    load_epoch_checkpoint_messages,
+    make_sequenced_request_id,
+    prepare_child_budget,
+    proposal_parent_budget,
+    protocol_version_mismatch,
+    redacted_provider_metadata,
+    response_chunk_values,
+    result_identity_note,
+    sandbox_usage_reason,
+    success_invariant_violation,
+    terminal_action_for_event,
+    tool_lifecycle_recovery_reason,
+    validate_advanced_epoch_checkpoint,
+    wire_str,
+    worker_failure_reason,
+)
+from .supervisor_wire import (
+    reconstruct_response as reconstruct_response,
+)
+from .supervisor_worktree import (
+    WorktreeHost,
+    defer_worktree_salvage,
+    ensure_worktree,
+    git_sync,
+    kill_worker,
+    kill_worktree_process_groups,
+    probe_worktree_status,
+    prune_worktree,
+    reclaim_orphaned_worktrees,
+    recover_worktree,
+    resync_primary_worktree,
+    reuse_worktree,
+    salvage_worktree,
+    snapshot_primary_worktree,
+    status_line_is_fence,
+    verify_worktree_identity,
+    worktree_history_guard,
+)
 from .tasktree import (
     ENVELOPE_KEYS,
-    MAX_WIDTH,
     TaskKind,
     TaskTree,
     TaskTreeError,
     build_tree,
     ready_tasks,
-    topological_order,
 )
 from .textutil import sanitize_terminal_text
 from .worker import (
     MAX_ENVELOPE_FIELD_CHARS,
     MAX_ENVELOPE_ITEMS,
-    MAX_REJECTION_FEEDBACK_CHARS,
-    MAX_RESPONSE_CHUNK_BYTES,
     MAX_RESPONSE_CHUNKS,
     MAX_RESPONSE_DURABLE_CHUNKS,
     MAX_RESPONSE_DURABLE_TOTAL_BYTES,
@@ -169,7 +263,6 @@ from .worker import (
     AgentConfig,
 )
 
-PROTO = 1
 WORKER_STDIN_LIMIT = MAX_LINE_BYTES
 # Four full-cap messages bound each worker's decoded stdout backlog.
 WORKER_STDOUT_QUEUE_MAXSIZE = max(1, MAX_LINE_BYTES // (256 * 1024))
@@ -178,32 +271,27 @@ STDIN_WRITE_TIMEOUT_S = 5.0
 PONG_DEADLINE_S = 10.0
 DURABLE_EVENT_TIMEOUT_S = 5.0
 
-# Finish responses are transported as bounded ``response_chunk`` frames.  The
-# worker's per-generation ingress cap is also the response cap; this cumulative
-# session guard limits accepted chunk volume without constraining a single
-# answer below that cap. Every chunk is critical in the event store.
-MAX_RESPONSE_SESSION_BYTES = MAX_RESPONSE_TOTAL_BYTES * 16
-# Session-wide guard on durably published response bytes.
-MAX_RESPONSE_DURABLE_SESSION_BYTES = MAX_RESPONSE_SESSION_BYTES * 4
-
 # Index status pairs that porcelain v1 reports for unmerged (conflicted) paths.
 # Kept local to the supervisor because resolver staging uses a normal merge
 # worktree rather than the merge sequencer's rebase worktree.
 _RESOLVER_UNMERGED_PAIRS = frozenset({"DD", "AU", "UD", "UA", "DU", "AA", "UU"})
-_HEARTBEAT_PHASES = frozenset({"waiting", "thinking", "streaming"})
 
 EventSink = Callable[[dict[str, Any]], None | Awaitable[None]]
+
+_prepare_child_budget = prepare_child_budget
+_proposal_parent_budget = proposal_parent_budget
+_child_spec = build_child_spec
+_build_session_result = build_session_result
+_worker_environment = worker_environment
+reject_reused_session = check_unused_session
+_kill_worker = kill_worker
+_kill_worktree_process_groups = kill_worktree_process_groups
 
 # Session-tree kind for plan tasks that do not declare one. ``build_tree``
 # requires a kind per node; flat run_plan specs are code-editing tasks, so
 # FEATURE is the schema default. The proposal's own ``kind`` is always used
 # for admitted children.
 _DEFAULT_SESSION_KIND = TaskKind.FEATURE.value
-
-
-def make_sequenced_request_id(seq: int) -> str:
-    """Monotonic-ish request id. Not a ULID (no deps in the slice)."""
-    return f"{time.time_ns():x}-{seq:04x}"
 
 
 def _stdin_write_timeout_s() -> float:
@@ -230,1291 +318,6 @@ def _durable_event_timeout_s() -> float:
     return timeout if timeout > 0 else DURABLE_EVENT_TIMEOUT_S
 
 
-def _invalid_propose_child_fields(msg: dict[str, Any]) -> list[str]:
-    """Return propose_child fields whose values cannot be admitted."""
-    invalid: list[str] = []
-    for field in ("request_id", "parent_task_id", "child_task_id", "kind"):
-        value = msg.get(field)
-        if not isinstance(value, str) or not value:
-            invalid.append(field)
-    if not isinstance(msg.get("spec"), dict):
-        invalid.append("spec")
-    return invalid
-
-
-# Reflection remedy for a fully-rejected delegate batch. ``fresh`` children
-# have no checkpoint precondition (_pin_fork_child), while ``trunk`` needs an
-# exact compatible parent checkpoint and ``semantic`` a persisted summary-only
-# checkpoint.
-_REJECTION_REMEDY_TEXT = (
-    "Remedy: independent children should declare context_mode=fresh with "
-    "placement=inherit (no parent-checkpoint precondition); context_mode=trunk "
-    "requires an exact compatible parent checkpoint and context_mode=semantic "
-    "a persisted summary-only checkpoint; a retry must use a fresh child_task_id and file "
-    "ownership disjoint from every admitted task."
-)
-
-_MAX_REJECTION_FEEDBACK_REASONS = 4
-_MAX_REJECTION_FEEDBACK_MESSAGE_CHARS = 160
-
-
-def _batch_rejection_feedback(
-    proposal_count: int,
-    admitted_count: int,
-    rejections: Sequence[tuple[str, str]],
-) -> str | None:
-    """Build the one bounded correction a parent sees for a rejected batch.
-
-    Feedback only: admission verdicts are never changed. Returns None unless
-    every proposal of the batch was rejected, so partially-admitted and clean
-    batches add nothing to the parent context.
-    """
-    if proposal_count < 1 or admitted_count > 0:
-        return None
-    distinct: list[str] = []
-    for reason, message in rejections:
-        entry = f"{reason} ({message[:_MAX_REJECTION_FEEDBACK_MESSAGE_CHARS]})"
-        if entry not in distinct:
-            distinct.append(entry)
-    reasons = "; ".join(distinct[:_MAX_REJECTION_FEEDBACK_REASONS])
-    omitted = len(distinct) - _MAX_REJECTION_FEEDBACK_REASONS
-    if omitted > 0:
-        reasons += f"; (+{omitted} distinct reasons omitted)"
-    text = (
-        f"Delegation feedback: all {proposal_count} children proposed in the "
-        f"last delegate batch were rejected before spawn; none ran. "
-        f"Reasons: {reasons}. {_REJECTION_REMEDY_TEXT}"
-    )
-    return cap_utf8(text, MAX_REJECTION_FEEDBACK_CHARS)
-
-
-def _validate_child_budget_fields(spec: Mapping[str, Any]) -> None:
-    """Validate optional model-requested child budget fields at admission."""
-    max_turns = spec.get("max_turns")
-    if "max_turns" in spec and (type(max_turns) is not int or max_turns < 0):
-        raise ValueError("child max_turns must be an integer >= 0")
-    max_wall_s = spec.get("max_wall_s")
-    if "max_wall_s" in spec and (type(max_wall_s) is not int or max_wall_s < 30):
-        raise ValueError("child max_wall_s must be an integer >= 30")
-
-
-def _parent_budget_limits(
-    parent_spec: Mapping[str, Any], proposal: Mapping[str, Any]
-) -> dict[str, int | float | None]:
-    """Return the parent's remaining turn and wall budgets for one proposal.
-
-    ``None`` represents an unlimited turn budget; zero remains a distinct,
-    exhausted finite budget in proposal snapshots.
-    """
-    configured_turns = parent_spec.get("max_turns", DEFAULT_MAX_TURNS)
-    if type(configured_turns) is not int or configured_turns < 0:
-        configured_turns = DEFAULT_MAX_TURNS
-    configured_wall = _cfg_float(
-        dict(parent_spec), "max_wall_s", "CAMBIUM_WALL_BUDGET_S", DEFAULT_WALL_BUDGET_S
-    )
-    limits: dict[str, int | float | None] = {
-        "max_turns": configured_turns if configured_turns > 0 else None,
-        "max_wall_s": max(0.0, configured_wall),
-    }
-    snapshot = proposal.get("_parent_budget")
-    if isinstance(snapshot, dict):
-        for field in limits:
-            value = snapshot.get(field)
-            if field == "max_turns" and value is None:
-                limits[field] = None
-            elif (
-                type(value) in (int, float)
-                and math.isfinite(value)
-                and value >= 0
-            ):
-                limits[field] = value
-    return limits
-
-
-def _prepare_child_budget(
-    parent_spec: Mapping[str, Any], proposal: dict[str, Any]
-) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """Clamp requested child budgets and return the admission decision."""
-    raw_spec = proposal.get("spec")
-    if not isinstance(raw_spec, dict):
-        return proposal, None
-    _validate_child_budget_fields(raw_spec)
-    requested = {
-        field: raw_spec[field] for field in ("max_turns", "max_wall_s") if field in raw_spec
-    }
-    prepared = {**proposal, "_parent_budget": None}
-    if not requested:
-        prepared.pop("_parent_budget", None)
-        return prepared, None
-
-    limits = _parent_budget_limits(parent_spec, proposal)
-    admitted: dict[str, int | float] = {}
-    clamped: list[str] = []
-    for field, value in requested.items():
-        limit = limits[field]
-        if field == "max_turns" and limit is None:
-            # An unlimited parent neither consumes nor constrains child turns.
-            admitted[field] = value
-            continue
-        if limit is None or limit < 1:
-            raise ValueError(f"child {field} has no remaining parent budget")
-        # Zero is the public unlimited request. Under a finite parent, bound it
-        # by the remaining budget just like any other request above the limit.
-        effective = limit if field == "max_turns" and value == 0 else min(value, limit)
-        if effective != value:
-            clamped.append(field)
-        admitted[field] = effective
-    prepared["spec"] = {**raw_spec, **admitted}
-    prepared.pop("_parent_budget", None)
-    return prepared, {
-        "requested": requested,
-        "admitted": admitted,
-        "parent_remaining": {field: limits[field] for field in requested},
-        "clamped": clamped,
-    }
-
-
-def _proposal_parent_budget(state: Any) -> dict[str, int | float | None]:
-    """Snapshot a generation's remaining budget before buffering its proposal.
-
-    ``None`` represents an unlimited turn budget; finite exhaustion is retained
-    as zero so child admission can distinguish it from unlimited.
-    """
-    configured_turns = state.spec.get("max_turns", DEFAULT_MAX_TURNS)
-    if type(configured_turns) is not int or configured_turns < 0:
-        configured_turns = DEFAULT_MAX_TURNS
-    if configured_turns == 0:
-        remaining_turns = None
-    else:
-        current_turn = state.turn
-        if type(current_turn) is not int or current_turn < 0:
-            current_turn = 0
-        if current_turn == 0 and isinstance(state.envelope, dict):
-            result_turn = state.envelope.get("turn")
-            if type(result_turn) is int and result_turn >= 0:
-                current_turn = result_turn
-        remaining_turns = max(0, configured_turns - current_turn)
-    admission_deadline = getattr(state, "wall_admission_deadline", state.wall_deadline)
-    return {
-        "max_turns": remaining_turns,
-        "max_wall_s": max(0.0, admission_deadline - state.loop.time()),
-    }
-
-
-_CONTEXT_CHECKPOINT_FIELDS = frozenset(
-    {
-        "type",
-        "request_id",
-        "task_id",
-        "generation",
-        "epoch",
-        "turn",
-        "checkpoint_ref",
-        "cache_key",
-    }
-)
-_CACHE_KEY_FIELDS = frozenset(
-    {
-        "provider",
-        "model",
-        "cache_identity",
-        "protocol",
-        "reasoning_effort",
-        "system_sha256",
-        "tools_sha256",
-        "prefix_sha256",
-        "suffix_sha256",
-        "full_sha256",
-        "prefix_bytes",
-        "message_count",
-        "redacted",
-        "provider_boundary",
-    }
-)
-_CACHE_KEY_INT_FIELDS = ("prefix_bytes", "message_count")
-_CONTEXT_EPOCH_ADVANCED_FIELDS = frozenset(
-    {
-        "type",
-        "request_id",
-        "task_id",
-        "generation",
-        "epoch",
-        "turn",
-        "checkpoint_ref",
-        "cache_key",
-        "folded_from_epoch",
-        "reason",
-    }
-)
-_COMPACTION_NOTICE_FIELDS = frozenset(
-    {
-        "type",
-        "request_id",
-        "task_id",
-        "generation",
-        "epoch",
-        "reason",
-    }
-)
-_PROVIDER_BOUNDARY_DEGRADED_FIELDS = frozenset(
-    {"type", "request_id", "task_id", "generation", "error_type"}
-)
-
-
-def _invalid_context_checkpoint_fields(msg: dict[str, Any]) -> list[str]:
-    """Return context_checkpoint fields whose values must not enter the runtime.
-
-    Field names only; values are never echoed back. The checkpoint is the
-    fork/resume trust anchor, so unknown fields and malformed cache-key
-    values fail the whole message instead of being trimmed.
-    """
-    unknown = sorted(set(msg) - _CONTEXT_CHECKPOINT_FIELDS, key=str)
-    if unknown:
-        return unknown
-    cache_key = msg.get("cache_key")
-    if not isinstance(cache_key, dict):
-        return ["cache_key"]
-    invalid: list[str] = []
-    unknown_cache_key = sorted(set(cache_key) - _CACHE_KEY_FIELDS, key=str)
-    invalid.extend(f"cache_key.{field}" for field in unknown_cache_key)
-    for field in ("epoch", "turn"):
-        if not (type(msg.get(field)) is int and cast(int, msg.get(field)) > 0):
-            invalid.append(field)
-    checkpoint_ref = msg.get("checkpoint_ref")
-    if not isinstance(checkpoint_ref, str) or not checkpoint_ref:
-        invalid.append("checkpoint_ref")
-    for field in _CACHE_KEY_INT_FIELDS:
-        value = cache_key.get(field)
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            invalid.append(f"cache_key.{field}")
-    for field in ("provider", "model", "cache_identity", "protocol", "reasoning_effort"):
-        if field not in cache_key:
-            invalid.append(f"cache_key.{field}")
-            continue
-        value = cache_key.get(field)
-        if field in ("provider", "reasoning_effort"):
-            valid = value is None or (isinstance(value, str) and bool(value))
-        else:
-            valid = isinstance(value, str) and (field == "cache_identity" or bool(value))
-        if not valid:
-            invalid.append(f"cache_key.{field}")
-    required_digests = (
-        "system_sha256",
-        "tools_sha256",
-        "prefix_sha256",
-        "suffix_sha256",
-        "full_sha256",
-    )
-    for field in required_digests:
-        value = cache_key.get(field)
-        if field not in cache_key:
-            invalid.append(f"cache_key.{field}")
-        elif not isinstance(value, str) or SHA256_HEX_RE.match(value) is None:
-            invalid.append(f"cache_key.{field}")
-    if type(cache_key.get("redacted")) is not bool:
-        invalid.append("cache_key.redacted")
-    if "provider_boundary" not in cache_key:
-        invalid.append("cache_key.provider_boundary")
-    else:
-        try:
-            boundary = validate_provider_boundary(cache_key["provider_boundary"])
-            if not cache_key.get("cache_identity") and provider_boundary_supports_cache_identity(
-                boundary
-            ):
-                invalid.append("cache_key.cache_identity")
-        except ValueError:
-            invalid.append("cache_key.provider_boundary")
-    return invalid
-
-
-def _invalid_context_epoch_advanced_fields(msg: dict[str, Any]) -> list[str]:
-    """Return context_epoch_advanced fields whose values are invalid."""
-    unknown = sorted(set(msg) - _CONTEXT_EPOCH_ADVANCED_FIELDS, key=str)
-    if unknown:
-        return unknown
-    checkpoint = {
-        "type": "context_checkpoint",
-        "request_id": msg.get("request_id"),
-        "task_id": msg.get("task_id"),
-        "generation": msg.get("generation"),
-        "epoch": msg.get("epoch"),
-        "turn": msg.get("turn"),
-        "checkpoint_ref": msg.get("checkpoint_ref"),
-        "cache_key": msg.get("cache_key"),
-    }
-    invalid = _invalid_context_checkpoint_fields(checkpoint)
-    if msg.get("type") != "context_epoch_advanced":
-        invalid.append("type")
-    for field in ("request_id", "task_id", "checkpoint_ref"):
-        value = msg.get(field)
-        if not isinstance(value, str) or not value:
-            invalid.append(field)
-    for field in ("generation", "epoch", "turn", "folded_from_epoch"):
-        value = msg.get(field)
-        if type(value) is not int or value <= 0:
-            invalid.append(field)
-    if "reason" not in msg:
-        invalid.append("reason")
-    elif msg["reason"] is not None and not isinstance(msg["reason"], str):
-        invalid.append("reason")
-    return invalid
-
-
-def _invalid_compaction_notice_fields(msg: dict[str, Any], expected_type: str) -> list[str]:
-    """Return compaction notice fields whose values are invalid."""
-    unknown = sorted(set(msg) - _COMPACTION_NOTICE_FIELDS, key=str)
-    if unknown:
-        return unknown
-    invalid: list[str] = []
-    if msg.get("type") != expected_type:
-        invalid.append("type")
-    for field in ("request_id", "task_id"):
-        value = msg.get(field)
-        if not isinstance(value, str) or not value:
-            invalid.append(field)
-    for field in ("generation", "epoch"):
-        value = msg.get(field)
-        if type(value) is not int or value <= 0:
-            invalid.append(field)
-    reason = msg.get("reason")
-    if not isinstance(reason, str) or not reason:
-        invalid.append("reason")
-    return invalid
-
-
-def _invalid_provider_boundary_degraded_fields(msg: dict[str, Any]) -> list[str]:
-    """Return malformed provider-boundary degradation event fields."""
-    unknown = sorted(set(msg) - _PROVIDER_BOUNDARY_DEGRADED_FIELDS, key=str)
-    if unknown:
-        return unknown
-    invalid: list[str] = []
-    if msg.get("type") != "provider_boundary_degraded":
-        invalid.append("type")
-    for field in ("task_id", "error_type"):
-        if not isinstance(msg.get(field), str) or not msg[field]:
-            invalid.append(field)
-    if type(msg.get("generation")) is not int or msg["generation"] <= 0:
-        invalid.append("generation")
-    if (
-        "request_id" in msg
-        and msg["request_id"] is not None
-        and not isinstance(msg["request_id"], str)
-    ):
-        invalid.append("request_id")
-    return invalid
-
-
-def _epoch_checkpoint_path(session_dir: Path, task_id: str, checkpoint_ref: str) -> Path:
-    """Return one session-owned epoch checkpoint path after strict validation."""
-    try:
-        task_component, _epoch, _address_pre, _address_persisted = validate_checkpoint_ref_shape(
-            checkpoint_ref
-        )
-    except ValueError as exc:
-        raise ValueError("invalid checkpoint_ref path") from exc
-    if task_component != safe_task_id(task_id):
-        raise ValueError("checkpoint_ref task mismatch")
-
-    root = (Path(session_dir).resolve() / ".cambium" / "checkpoints").resolve()
-    relative = Path(checkpoint_ref)
-    current = root
-    for part in relative.parts:
-        current /= part
-        if current.is_symlink():
-            raise ValueError("checkpoint path is a symlink")
-    path = root / relative
-    if not path.is_relative_to(root):
-        raise ValueError("checkpoint_ref escapes the checkpoint root")
-    return path
-
-
-def _load_epoch_checkpoint_messages(
-    session_dir: Path, task_id: str, checkpoint_ref: str
-) -> dict[str, list[dict[str, str]]]:
-    """Load the raw message lists from one immutable epoch checkpoint."""
-    path = _epoch_checkpoint_path(session_dir, task_id, checkpoint_ref)
-    try:
-        if path.stat().st_size > MAX_LINE_BYTES * 4:
-            raise ValueError("checkpoint exceeds the size cap")
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise ValueError("checkpoint unreadable") from exc
-    if not isinstance(data, dict):
-        raise ValueError("checkpoint is not an object")
-
-    loaded: dict[str, list[dict[str, str]]] = {}
-    for field in ("provider_messages", "continuation_suffix"):
-        raw_messages = data.get(field)
-        if not isinstance(raw_messages, list):
-            raise ValueError(f"checkpoint {field} is invalid")
-        messages: list[dict[str, str]] = []
-        for message in raw_messages:
-            if (
-                not isinstance(message, dict)
-                or set(message) not in ({"role", "content"}, {"role", "content", "phase"})
-                or message.get("role") not in {"system", "user", "assistant", "tool"}
-                or (
-                    "phase" in message
-                    and (
-                        message.get("role") != "assistant"
-                        or message["phase"] not in {"commentary", "final_answer"}
-                    )
-                )
-                or not isinstance(message.get("content"), str)
-            ):
-                raise ValueError(f"checkpoint {field} contains an invalid message")
-            messages.append(dict(message))
-        loaded[field] = messages
-    if not loaded["provider_messages"]:
-        raise ValueError("checkpoint provider_messages is empty")
-    return loaded
-
-
-def _load_epoch_checkpoint_data(
-    session_dir: Path, task_id: str, checkpoint_ref: str
-) -> dict[str, Any]:
-    path = _epoch_checkpoint_path(session_dir, task_id, checkpoint_ref)
-    try:
-        if path.stat().st_size > MAX_LINE_BYTES * 4:
-            raise ValueError("checkpoint exceeds the size cap")
-        data = json.loads(
-            path.read_text(encoding="utf-8"),
-            object_pairs_hook=reject_duplicate_keys(
-                lambda _key: ValueError("checkpoint contains duplicate JSON fields")
-            ),
-            parse_constant=reject_json_constant(
-                lambda _value: ValueError("checkpoint contains non-standard JSON constant")
-            ),
-        )
-    except (OSError, ValueError) as exc:
-        raise ValueError("checkpoint unreadable") from exc
-    if not isinstance(data, dict):
-        raise ValueError("checkpoint is not an object")
-    return data
-
-
-def _imported_context_epoch(
-    session_dir: Path, descriptor: Mapping[str, Any]
-) -> dict[str, Any] | None:
-    """Recover the immutable epoch already imported for a new worker turn."""
-    checkpoint_ref = descriptor.get("checkpoint_ref")
-    if not isinstance(checkpoint_ref, str) or not checkpoint_ref:
-        return None
-    try:
-        source_task, _epoch, _pre, _persisted = validate_checkpoint_ref_shape(checkpoint_ref)
-        data = _load_epoch_checkpoint_data(session_dir, source_task, checkpoint_ref)
-        checkpoint = validate_epoch_checkpoint_data(data, checkpoint_ref)
-    except (OSError, TypeError, ValueError):
-        return None
-    cache_key = asdict(checkpoint.cache_key)
-    for field in (
-        "provider",
-        "model",
-        "cache_identity",
-        "system_sha256",
-        "tools_sha256",
-        "prefix_sha256",
-        "suffix_sha256",
-        "full_sha256",
-        "prefix_bytes",
-        "provider_boundary",
-    ):
-        if descriptor.get(field) != cache_key.get(field):
-            return None
-    return {
-        "epoch": checkpoint.epoch,
-        "turn": checkpoint.turn,
-        "checkpoint_ref": checkpoint_ref,
-        "cache_key": cache_key,
-    }
-
-
-def _validate_advanced_epoch_checkpoint(
-    session_dir: Path,
-    task_id: str,
-    generation: int,
-    msg: Mapping[str, Any],
-) -> None:
-    checkpoint_ref = msg["checkpoint_ref"]
-    data = _load_epoch_checkpoint_data(session_dir, task_id, checkpoint_ref)
-    checkpoint = validate_epoch_checkpoint_data(
-        data,
-        checkpoint_ref,
-        expected_task_id=task_id,
-        expected_generation=generation,
-    )
-    if (
-        checkpoint.epoch != msg["epoch"]
-        or checkpoint.turn != msg["turn"]
-        or asdict(checkpoint.cache_key) != msg["cache_key"]
-    ):
-        raise ValueError("checkpoint descriptor mismatch")
-
-
-def _wire_str(value: Any) -> str | None:
-    """Coerce an unvalidated wire value for a JSON-safe event payload."""
-    return value if isinstance(value, str) else None
-
-
-def _bounded_result_string(value: Any) -> str | None:
-    """Return a bounded UTF-8 string for rejected result metadata."""
-    if type(value) is not str:
-        return None
-    try:
-        return cap_utf8(value, MAX_ENVELOPE_FIELD_CHARS)
-    except UnicodeEncodeError:
-        return None
-
-
-def _protocol_version_mismatch(msg: dict[str, Any]) -> bool:
-    if msg.get("type") == "ready":
-        return msg.get("proto") != PROTO
-    return "proto" in msg and msg["proto"] != PROTO
-
-
-def _result_identity_note(msg: Mapping[str, Any], task_id: str, generation: int) -> str | None:
-    """Return why a result envelope fails worker identity, or None."""
-    # Result envelopes are terminal and cannot use the optional identity
-    # claims allowed on older/custom lifecycle messages. Require both fields
-    # and their canonical wire types before request correlation can admit one.
-    claimed_task = msg.get("task_id")
-    if type(claimed_task) is not str or claimed_task != task_id:
-        return "result task_id mismatch"
-    claimed_generation = msg.get("generation")
-    if type(claimed_generation) is not int or claimed_generation != generation:
-        return "result generation mismatch"
-    return None
-
-
-def _invalid_result_envelope_fields(msg: Mapping[str, Any]) -> list[str]:
-    """Validate only terminal fields consumed after the worker wire boundary.
-
-    Optional fields may be omitted, but every present field must have the
-    canonical type so malformed worker output cannot survive into merge/result
-    construction and fail later at a less precise boundary.
-    """
-    invalid: list[str] = []
-    if msg.get("status") not in {"succeeded", "failed", "cancelled", "suspended", "unresolvable"}:
-        invalid.append("status")
-    for field in ("summary", "diff", "unified_diff"):
-        if field in msg and not isinstance(msg[field], str):
-            invalid.append(field)
-    # Full user-facing text has exactly one transport: correlated bounded
-    # response_chunk frames. Result/control envelopes stay compact.
-    if "response" in msg:
-        invalid.append("response")
-    # ``response_valid`` is supervisor-owned replay metadata. A worker cannot
-    # assert it in a terminal envelope and thereby override local validation.
-    if "response_valid" in msg:
-        invalid.append("response_valid")
-    for field in ("response_chunk_count", "response_bytes"):
-        value = msg.get(field)
-        if field in msg and (
-            type(value) is not int
-            or value < 0
-            or value
-            > (MAX_RESPONSE_CHUNKS if field == "response_chunk_count" else MAX_RESPONSE_TOTAL_BYTES)
-        ):
-            invalid.append(field)
-    if "failure_reason" in msg and not (
-        msg["failure_reason"] is None or isinstance(msg["failure_reason"], str)
-    ):
-        invalid.append("failure_reason")
-    for field in ("diff_truncated", "requires_commit"):
-        if field in msg and type(msg[field]) is not bool:
-            invalid.append(field)
-    for field in ("commits", "files_changed"):
-        value = msg.get(field)
-        if field in msg and (
-            not isinstance(value, list) or not all(isinstance(item, str) for item in value)
-        ):
-            invalid.append(field)
-    if "suspension_reason" in msg and (
-        msg.get("status") != "suspended"
-        or msg["suspension_reason"] not in {
-            "compaction",
-            "turn_limit",
-            "token_budget",
-            "wall_clock",
-        }
-    ):
-        invalid.append("suspension_reason")
-    # A suspended worker may resume from a durable epoch checkpoint. Admit the
-    # optional resume coordinates only in canonical shape; run correlation
-    # stays enforced separately by _result_identity_note.
-    checkpoint_ref = msg.get("checkpoint_ref")
-    if "checkpoint_ref" in msg and (not isinstance(checkpoint_ref, str) or not checkpoint_ref):
-        invalid.append("checkpoint_ref")
-    epoch = msg.get("epoch")
-    if "epoch" in msg and (type(epoch) is not int or epoch < 0):
-        invalid.append("epoch")
-    return sorted(set(invalid))
-
-
-def _response_chunk_identity_matches(
-    msg: Mapping[str, Any], task_id: str, generation: int, request_id: str | None
-) -> bool:
-    """Return whether a response chunk claims this exact run identity."""
-    return (
-        isinstance(request_id, str)
-        and bool(request_id)
-        and msg.get("task_id") == task_id
-        and type(msg.get("generation")) is int
-        and msg.get("generation") == generation
-        and msg.get("request_id") == request_id
-    )
-
-
-def _response_chunk_values(
-    msg: Mapping[str, Any],
-    task_id: str,
-    generation: int,
-    request_id: str | None,
-    *,
-    max_chunks: int | None = None,
-) -> tuple[int, str, bool] | str:
-    """Validate one wire/event response chunk and return its bounded fields.
-
-    Identity is intentionally strict for this protocol. A response chunk
-    without all three identity fields is never admitted to assembly.
-    """
-    if not _response_chunk_identity_matches(msg, task_id, generation, request_id):
-        return "identity mismatch"
-    if max_chunks is None:
-        max_chunks = MAX_RESPONSE_CHUNKS
-    index = msg.get("chunk_index")
-    if type(index) is not int or index < 0 or index >= max_chunks:
-        return "chunk_index invalid"
-    text = msg.get("text")
-    if not isinstance(text, str) or not text:
-        return "text invalid"
-    try:
-        chunk_bytes = len(text.encode("utf-8"))
-    except UnicodeEncodeError:
-        return "text is not valid UTF-8"
-    if chunk_bytes > MAX_RESPONSE_CHUNK_BYTES:
-        return "text exceeds chunk cap"
-    final = msg.get("final")
-    if type(final) is not bool:
-        return "final invalid"
-    return index, text, final
-
-
-def reconstruct_response(
-    events: Iterable[Mapping[str, Any]],
-    task_id: str,
-    generation: int,
-    request_id: str,
-) -> tuple[str, bool]:
-    """Rebuild the valid durable response prefix for one correlated run.
-
-    Events are accepted only in zero-based contiguous order.  Exact duplicate
-    chunks are harmless; conflicting duplicates, gaps, malformed matching
-    chunks, and chunks after a terminal result stop assembly at the last valid
-    prefix.  ``complete`` is true only when a correlated successful ``result``
-    follows a contiguous final chunk sequence that was not later rejected by
-    supervisor lifecycle events. Result metadata must match the durable
-    sequence exactly, including its UTF-8 byte count.
-    """
-    if not isinstance(task_id, str) or not task_id:
-        return "", False
-    if type(generation) is not int or generation <= 0:
-        return "", False
-    if not isinstance(request_id, str) or not request_id:
-        return "", False
-
-    chunks: dict[int, tuple[str, bool]] = {}
-    expected_index = 0
-    total_bytes = 0
-    final_index: int | None = None
-    blocked = False
-    terminal_status: str | None = None
-    expected_count: int | None = None
-    expected_bytes: int | None = None
-    identity_fields = ("task_id", "generation", "request_id")
-    lifecycle_blocked = False
-    terminal_signature: tuple[Any, ...] | None = None
-    terminal_statuses = (
-        "succeeded",
-        "failed",
-        "cancelled",
-        "suspended",
-        "unresolvable",
-    )
-
-    def _result_signature(data: Mapping[str, Any]) -> tuple[tuple[Any, ...], bool]:
-        """Return terminal fields and whether any replay field is malformed."""
-        status = data.get("status")
-        response_valid_present = "response_valid" in data
-        response_valid = data.get("response_valid")
-        count_present = "response_chunk_count" in data
-        raw_count = data.get("response_chunk_count")
-        bytes_present = "response_bytes" in data
-        raw_bytes = data.get("response_bytes")
-        malformed = status not in terminal_statuses
-        malformed |= response_valid_present and type(response_valid) is not bool
-        malformed |= count_present and not (
-            type(raw_count) is int and 0 <= raw_count <= MAX_RESPONSE_DURABLE_CHUNKS
-        )
-        malformed |= bytes_present and not (
-            type(raw_bytes) is int and 0 <= raw_bytes <= MAX_RESPONSE_DURABLE_TOTAL_BYTES
-        )
-        return (
-            (
-                status,
-                response_valid_present,
-                response_valid,
-                count_present,
-                raw_count,
-                bytes_present,
-                raw_bytes,
-            ),
-            malformed,
-        )
-
-    def _lifecycle_targets(event: Mapping[str, Any]) -> bool:
-        if event.get("task_id") != task_id:
-            return False
-        event_generation = event.get("generation")
-        if event_generation is not None and (
-            type(event_generation) is not int or event_generation != generation
-        ):
-            return False
-        event_request_id = event.get("request_id")
-        return event_request_id is None or event_request_id == request_id
-
-    def _lifecycle_clear_targets(event: Mapping[str, Any]) -> bool:
-        # Acceptance markers must carry the exact generation. Failure markers
-        # may be task-level and are safe to apply broadly; a marker that lacks
-        # generation identity must never revive an older rejected generation.
-        return _lifecycle_targets(event) and type(event.get("generation")) is int
-
-    for event in events:
-        if not isinstance(event, Mapping):
-            continue
-        kind = event.get("kind")
-        if kind == "response_chunk":
-            payload = event.get("payload")
-            fields: Mapping[str, Any] = payload if isinstance(payload, Mapping) else event
-            candidate = dict(fields)
-            # EventStore keeps identity in the event envelope, separate from
-            # the redacted payload.  Missing envelope identity is malformed;
-            # never let payload-only claims bypass that trust boundary.
-            envelope_identity_present = all(event.get(key) is not None for key in identity_fields)
-            envelope_identity_matches = envelope_identity_present and (
-                _response_chunk_identity_matches(event, task_id, generation, request_id)
-            )
-            payload_identity_conflict = envelope_identity_present and any(
-                key in fields and fields[key] != event.get(key) for key in identity_fields
-            )
-            if payload_identity_conflict:
-                # The envelope is the trusted EventStore correlation. A
-                # target envelope with contradictory payload claims is
-                # tampered/malformed and blocks completion; a stale envelope
-                # remains ignorable and cannot inject text into this replay.
-                if envelope_identity_matches:
-                    blocked = True
-                continue
-            for key in identity_fields:
-                if envelope_identity_present:
-                    candidate[key] = event[key]
-            if terminal_status is not None or blocked:
-                if terminal_status is not None and envelope_identity_matches:
-                    parsed = _response_chunk_values(
-                        candidate,
-                        task_id,
-                        generation,
-                        request_id,
-                        max_chunks=MAX_RESPONSE_DURABLE_CHUNKS,
-                    )
-                    if not isinstance(parsed, str):
-                        index, text, final = parsed
-                        if index < expected_index and chunks.get(index) == (text, final):
-                            continue
-                    blocked = True
-                continue
-            if not envelope_identity_present:
-                if _response_chunk_identity_matches(candidate, task_id, generation, request_id):
-                    blocked = True
-                continue
-            parsed = _response_chunk_values(
-                candidate,
-                task_id,
-                generation,
-                request_id,
-                max_chunks=MAX_RESPONSE_DURABLE_CHUNKS,
-            )
-            if isinstance(parsed, str):
-                # Stale/mismatched records are ignored.  A matching malformed
-                # record blocks completion so it cannot be bypassed by later
-                # text in the durable stream.
-                if _response_chunk_identity_matches(candidate, task_id, generation, request_id):
-                    blocked = True
-                continue
-            index, text, final = parsed
-            if index < expected_index:
-                prior = chunks.get(index)
-                if prior == (text, final):
-                    continue
-                blocked = True
-                continue
-            if index != expected_index or final_index is not None:
-                blocked = True
-                continue
-            chunk_bytes = len(text.encode("utf-8"))
-            if total_bytes + chunk_bytes > MAX_RESPONSE_DURABLE_TOTAL_BYTES:
-                blocked = True
-                continue
-            chunks[index] = (text, final)
-            expected_index += 1
-            total_bytes += chunk_bytes
-            if final:
-                final_index = index
-            continue
-        if kind in {
-            "worker_failed",
-            "task_failed",
-            "worker_terminated",
-            "join_invariant_failed",
-            "merge_failed",
-        }:
-            payload = event.get("payload")
-            recoverable_merge_diagnostic = (
-                kind == "merge_failed"
-                and isinstance(payload, Mapping)
-                and payload.get("internal") is True
-                and payload.get("recoverable") is True
-            )
-            if _lifecycle_targets(event) and not recoverable_merge_diagnostic:
-                lifecycle_blocked = True
-            continue
-        if kind in {"merge_committed", "resolver_succeeded"}:
-            if _lifecycle_clear_targets(event):
-                lifecycle_blocked = False
-            continue
-        if kind == "exit":
-            if _lifecycle_targets(event):
-                payload = event.get("payload")
-                reason = payload.get("reason") if isinstance(payload, Mapping) else None
-                if reason not in {"done", "succeeded", "success"}:
-                    lifecycle_blocked = True
-            continue
-        if kind == "session_ended":
-            payload = event.get("payload")
-            if isinstance(payload, Mapping) and payload.get("session_status") == "cancelled":
-                lifecycle_blocked = True
-            statuses = payload.get("results") if isinstance(payload, Mapping) else None
-            if isinstance(statuses, Mapping) and task_id in statuses:
-                # This event has no generation identity. It can confirm a
-                # session-level failure, but a later successful generation
-                # must never revive an earlier rejected generation.
-                if statuses[task_id] != "succeeded":
-                    lifecycle_blocked = True
-            continue
-        if kind != "result":
-            continue
-        if event.get("task_id") != task_id or type(event.get("generation")) is not int:
-            continue
-        if event.get("generation") != generation or event.get("request_id") != request_id:
-            continue
-        payload = event.get("payload")
-        data: Mapping[str, Any] = payload if isinstance(payload, Mapping) else event
-        if any(key in data and data[key] != event.get(key) for key in identity_fields):
-            # Result payloads are redacted data, not a second correlation
-            # authority. Contradictory claims on an otherwise target result
-            # invalidate completion; stale/mismatched envelopes are ignored
-            # by the identity checks above.
-            blocked = True
-            if terminal_status is None:
-                terminal_status = "invalid"
-            continue
-        signature, malformed = _result_signature(data)
-        if terminal_status is not None:
-            # A byte-for-byte duplicate of an accepted terminal event is
-            # harmless. Any rejected, malformed, or conflicting target result
-            # must remain visible during replay so it cannot be skipped after
-            # an earlier success.
-            if (
-                not blocked
-                and not malformed
-                and terminal_signature is not None
-                and signature == terminal_signature
-            ):
-                continue
-            blocked = True
-            continue
-        if malformed:
-            blocked = True
-            terminal_status = "invalid"
-            terminal_signature = signature
-            continue
-        status = cast(str, signature[0])
-        terminal_status = status
-        terminal_signature = signature
-        if signature[1] and signature[2] is False:
-            blocked = True
-        raw_count = signature[4]
-        if signature[3]:
-            expected_count = raw_count
-        raw_bytes = signature[6]
-        if signature[5]:
-            expected_bytes = raw_bytes
-
-    text = "".join(chunks[index][0] for index in range(expected_index))
-    complete = terminal_status == "succeeded" and not blocked and not lifecycle_blocked
-    if complete and chunks:
-        complete = (
-            final_index == expected_index - 1
-            and expected_count is not None
-            and expected_count == expected_index
-            and expected_bytes is not None
-            and expected_bytes == total_bytes
-            and expected_bytes > 0
-        )
-    elif complete and (expected_count is not None or expected_bytes is not None):
-        complete = expected_count == 0 and expected_bytes == total_bytes == 0
-    return text, complete
-
-
-def _ensure_response_state(state: Any) -> None:
-    """Populate response fields for lightweight protocol-test state objects."""
-    if not hasattr(state, "response_chunks"):
-        state.response_chunks = {}
-    if not hasattr(state, "response_next_index"):
-        state.response_next_index = 0
-    if not hasattr(state, "response_bytes"):
-        state.response_bytes = 0
-    if not hasattr(state, "response_final_index"):
-        state.response_final_index = None
-    if not hasattr(state, "response_expected_count"):
-        state.response_expected_count = None
-    if not hasattr(state, "response_expected_bytes"):
-        state.response_expected_bytes = None
-    if not hasattr(state, "response_durable_chunks"):
-        state.response_durable_chunks = {}
-    if not hasattr(state, "response_durable_next_index"):
-        state.response_durable_next_index = 0
-    if not hasattr(state, "response_durable_bytes"):
-        state.response_durable_bytes = 0
-    if not hasattr(state, "response_durable_final_index"):
-        state.response_durable_final_index = None
-    if not hasattr(state, "response_flushed"):
-        state.response_flushed = False
-
-
-def _claimed_identity_mismatch(msg: Mapping[str, Any], task_id: str, generation: int) -> str | None:
-    """Return a claimed identity field that does not match this generation.
-
-    Worker identity fields are optional for compatibility with older/custom
-    workers. A non-null claim must still be exact; malformed generation values
-    are claims too and fail closed.
-    """
-    claimed_task = msg.get("task_id")
-    if claimed_task is not None and claimed_task != task_id:
-        return "task_id"
-    claimed_generation = msg.get("generation")
-    if claimed_generation is not None and (
-        isinstance(claimed_generation, bool)
-        or not isinstance(claimed_generation, int)
-        or claimed_generation != generation
-    ):
-        return "generation"
-    return None
-
-
-def _terminal_action_for_event(value: Any) -> dict[str, Any] | None:
-    """Project a worker terminal action into a small, bounded event payload."""
-    if not isinstance(value, Mapping):
-        return None
-    if value.get("type") != "finish" or type(value.get("objective_met")) is not bool:
-        return None
-    summary = value.get("summary")
-    if not isinstance(summary, str):
-        summary = ""
-    summary = _bounded_result_string(summary) or ""
-    summary_present = value.get("summary_present")
-    if type(summary_present) is not bool:
-        summary_present = bool(summary)
-    return {
-        "type": "finish",
-        "objective_met": value["objective_met"],
-        "summary_present": summary_present,
-        "summary": summary,
-    }
-
-
-_TOOL_EVENT_INT_FIELDS = ("batch_index", "batch_size", "turn", "output_bytes")
-_TOOL_EVENT_DURATION_FIELDS = ("duration_ms",)
-_TOOL_OUTPUT_ARTIFACT_FIELDS = ("output_ref", "output_sha256", "output_bytes")
-_TOOL_OUTPUT_REF_RE = re.compile(r"\.cambium/spill/run-[0-9]+-[0-9]+\.txt\Z")
-_TOOL_OUTPUT_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
-_TOOL_OUTPUT_DELTA_MAX_BYTES = 2048
-_TOOL_OUTPUT_STREAMS = frozenset({"stdout", "stderr"})
-_TOOL_LIFECYCLE_TOOL_ID_RE = re.compile(r"[0-9a-f]{64}\Z")
-_TOOL_LIFECYCLE_KINDS = frozenset({"tool_started", "tool_finished"})
-_USAGE_EVENT_FORWARD_FIELDS = frozenset(
-    {
-        "turn",
-        "provider",
-        "fell_back_from",
-        "model",
-        "usage",
-        "estimated_cost_usd",
-        "latency_s",
-        "retry_after_s",
-        "request_rate_status",
-        "account_quota_owner",
-        "prompt_prefix_bytes",
-        "provider_cache_hit",
-        "failure_reason",
-        "call_kind",
-        "active_context_bytes",
-        "active_context_messages",
-        "summary_trunk_bytes",
-        "summary_segments",
-        "raw_tail_bytes",
-        "epoch",
-        "fork_of",
-        "quota_windows",
-        "situation_frame_version",
-        "situation_frame_source_watermark",
-        "situation_frame_sha256",
-        "situation_frame_bytes",
-        "situation_frame_truncated_sections",
-    }
-)
-_MAX_TRUNCATED_SECTIONS = 16
-_SITUATION_SECTIONS = frozenset(SECTION_ORDER)
-
-
-def _invalid_tool_event_fields(msg: dict[str, Any]) -> list[str]:
-    """Return worker tool_event fields whose values must not enter durable events.
-
-    Only field names are reported; invalid values are never echoed back.
-    """
-    invalid: list[str] = []
-    for field in _TOOL_EVENT_INT_FIELDS:
-        if field in msg and not (type(msg[field]) is int and msg[field] >= 0):
-            invalid.append(field)
-    if "ok" in msg and type(msg["ok"]) is not bool:
-        invalid.append("ok")
-    for field in _TOOL_EVENT_DURATION_FIELDS:
-        value = msg.get(field)
-        if field in msg and not (
-            type(value) in (int, float)
-            and cast(int | float, value) >= 0
-            and math.isfinite(cast(int | float, value))
-        ):
-            invalid.append(field)
-    artifact_present = [field in msg for field in _TOOL_OUTPUT_ARTIFACT_FIELDS]
-    if any(artifact_present) and not all(artifact_present):
-        invalid.extend(
-            field
-            for field, present in zip(
-                _TOOL_OUTPUT_ARTIFACT_FIELDS,
-                artifact_present,
-                strict=True,
-            )
-            if not present
-        )
-    if "output_ref" in msg and (
-        not isinstance(msg["output_ref"], str)
-        or _TOOL_OUTPUT_REF_RE.fullmatch(msg["output_ref"]) is None
-    ):
-        invalid.append("output_ref")
-    if "output_sha256" in msg and (
-        not isinstance(msg["output_sha256"], str)
-        or _TOOL_OUTPUT_SHA256_RE.fullmatch(msg["output_sha256"]) is None
-    ):
-        invalid.append("output_sha256")
-    return sorted(set(invalid))
-
-
-def _invalid_tool_lifecycle_fields(msg: dict[str, Any]) -> list[str]:
-    """Validate the bounded worker-to-supervisor lifecycle envelope."""
-    expected = {
-        "type",
-        "task_id",
-        "generation",
-        "tool_id",
-        "batch_id",
-        "tool",
-        "turn",
-        "batch_index",
-        "batch_size",
-        "ok",
-        "duration_ms",
-    }
-    invalid = sorted(set(msg) - expected)
-    if not isinstance(msg.get("type"), str) or msg.get("type") not in _TOOL_LIFECYCLE_KINDS:
-        invalid.append("type")
-    for field in ("task_id", "tool", "tool_id", "batch_id"):
-        value = msg.get(field)
-        if not isinstance(value, str) or not value:
-            invalid.append(field)
-    for field in ("tool_id", "batch_id"):
-        value = msg.get(field)
-        if not isinstance(value, str) or _TOOL_LIFECYCLE_TOOL_ID_RE.fullmatch(value) is None:
-            invalid.append(field)
-    for field in ("generation", "turn", "batch_index", "batch_size"):
-        value = msg.get(field)
-        if type(value) is not int or value < 0 or (field == "generation" and value <= 0):
-            invalid.append(field)
-    if type(msg.get("batch_size")) is int and msg["batch_size"] < 1:
-        invalid.append("batch_size")
-    if type(msg.get("batch_index")) is int and type(msg.get("batch_size")) is int:
-        if msg["batch_index"] >= msg["batch_size"]:
-            invalid.append("batch_index")
-    if msg.get("type") == "tool_finished":
-        if type(msg.get("ok")) is not bool:
-            invalid.append("ok")
-        duration = msg.get("duration_ms")
-        if (
-            type(duration) not in (int, float)
-            or not math.isfinite(cast(int | float, duration))
-            or cast(int | float, duration) < 0
-        ):
-            invalid.append("duration_ms")
-    elif "ok" in msg or "duration_ms" in msg:
-        invalid.extend(field for field in ("ok", "duration_ms") if field in msg)
-    return sorted(set(invalid))
-
-
-def _invalid_tool_output_delta_fields(msg: dict[str, Any]) -> list[str]:
-    """Validate the bounded, non-terminal process-output wire message."""
-    allowed = {
-        "type",
-        "task_id",
-        "generation",
-        "tool",
-        "turn",
-        "stream",
-        "delta",
-        "monotonic_ms",
-    }
-    invalid = sorted(set(msg) - allowed)
-    for field in ("turn", "monotonic_ms"):
-        value = msg.get(field)
-        if field in msg and not (type(value) is int and value >= 0):
-            invalid.append(field)
-    tool = msg.get("tool")
-    if not isinstance(tool, str) or not tool:
-        invalid.append("tool")
-    if msg.get("stream") not in _TOOL_OUTPUT_STREAMS:
-        invalid.append("stream")
-    delta = msg.get("delta")
-    if (
-        not isinstance(delta, str)
-        or not delta
-        or len(delta.encode("utf-8", errors="replace")) > _TOOL_OUTPUT_DELTA_MAX_BYTES
-    ):
-        invalid.append("delta")
-    return sorted(set(invalid))
-
-
-def _invalid_usage_event_fields(msg: dict[str, Any]) -> list[str]:
-    """Return worker usage_event fields whose values must not enter durable events.
-
-    Field names only; values are never echoed back. Unknown fields fail the
-    whole event so a schema drift cannot smuggle data into the log. Known
-    usage counts must be finite and non-negative; rejecting the whole event
-    keeps invalid values out of the routing-debt ledger.
-    """
-    unknown = sorted(set(msg) - ({"type", "task_id", "generation"} | _USAGE_EVENT_FORWARD_FIELDS))
-    if unknown:
-        return unknown
-    invalid: list[str] = []
-    for field in (
-        "turn",
-        "prompt_prefix_bytes",
-        "active_context_bytes",
-        "active_context_messages",
-        "summary_trunk_bytes",
-        "summary_segments",
-        "raw_tail_bytes",
-        "epoch",
-        "situation_frame_version",
-        "situation_frame_source_watermark",
-        "situation_frame_bytes",
-    ):
-        if field in msg and not (type(msg[field]) is int and msg[field] >= 0):
-            invalid.append(field)
-    if "fork_of" in msg and not (type(msg["fork_of"]) is str and msg["fork_of"]):
-        invalid.append("fork_of")
-    sha256 = msg.get("situation_frame_sha256")
-    if "situation_frame_sha256" in msg and not (
-        type(sha256) is str and SHA256_HEX_RE.fullmatch(sha256)
-    ):
-        invalid.append("situation_frame_sha256")
-    truncated_sections = msg.get("situation_frame_truncated_sections")
-    if "situation_frame_truncated_sections" in msg and (
-        not isinstance(truncated_sections, list)
-        or len(truncated_sections) > _MAX_TRUNCATED_SECTIONS
-        or any(item not in _SITUATION_SECTIONS for item in truncated_sections)
-        or len(set(truncated_sections)) != len(truncated_sections)
-    ):
-        invalid.append("situation_frame_truncated_sections")
-    if "call_kind" in msg and msg["call_kind"] not in {"agent", "summary"}:
-        invalid.append("call_kind")
-    for field in ("estimated_cost_usd", "latency_s", "retry_after_s"):
-        value = msg.get(field)
-        if field in msg and not (
-            type(value) in (int, float)
-            and cast(int | float, value) >= 0
-            and math.isfinite(cast(int | float, value))
-        ):
-            invalid.append(field)
-    if "provider_cache_hit" in msg and type(msg["provider_cache_hit"]) is not bool:
-        invalid.append("provider_cache_hit")
-    for field in (
-        "provider",
-        "model",
-        "request_rate_status",
-        "account_quota_owner",
-        "failure_reason",
-        "fell_back_from",
-    ):
-        if field in msg and not (type(msg[field]) is str and msg[field]):
-            invalid.append(field)
-    quota_windows = msg.get("quota_windows")
-    if "quota_windows" in msg:
-        allowed_quota_fields = {
-            "provider",
-            "name",
-            "reset_at",
-            "allowance_tokens",
-            "used_tokens",
-            "allowance_requests",
-            "used_requests",
-            "reserve_fraction",
-            "remaining_tokens",
-            "remaining_requests",
-        }
-        if (
-            not isinstance(quota_windows, list)
-            or len(quota_windows) > 16
-            or any(
-                not isinstance(item, dict)
-                or set(item) - allowed_quota_fields
-                or not isinstance(item.get("provider"), str)
-                or not isinstance(item.get("name"), str)
-                for item in quota_windows
-            )
-        ):
-            invalid.append("quota_windows")
-
-    usage = msg.get("usage")
-    if "usage" in msg and (
-        not isinstance(usage, dict)
-        or any(
-            key not in _USAGE_EVENT_COUNT_FIELDS or not _valid_usage_count(value)
-            for key, value in usage.items()
-        )
-    ):
-        invalid.append("usage")
-    return invalid
-
-
 def _stdin_deadline(wall_deadline: float) -> float:
     loop = asyncio.get_running_loop()
     return min(wall_deadline, loop.time() + _stdin_write_timeout_s())
@@ -1523,146 +326,6 @@ def _stdin_deadline(wall_deadline: float) -> float:
 def _wall_timeout_detail(wall_budget: float, wall_deadline: float, restarts: int) -> str:
     elapsed = max(0.0, time.monotonic() - (wall_deadline - wall_budget))
     return f"timeout: wall (elapsed={elapsed:g}s > budget={wall_budget:g}s, restarts={restarts})"
-
-
-@dataclass(frozen=True, slots=True)
-class SliceResult:
-    """Outcome of one supervised worker run."""
-
-    status: str  # "succeeded" | "failed"
-    exit_code: int  # supervisor exit code: 0 only when everything succeeded
-    worker_exit_code: int | None = None
-    worker_status: str | None = None  # from the result_envelope (advisory)
-    merge_sha: str | None = None
-    timed_out: bool = False
-    timeout_phase: str | None = None  # ready | wall | heartbeat | pong | stdin | terminal
-
-
-def _status_line_is_fence(line: str) -> bool:
-    """Whether a porcelain status line only touches the supervisor's fence dir
-    or an incidental cache/build artifact of the agent's tool use."""
-    if len(line) < 4 or line[2] != " ":
-        return False
-    path = line[3:].strip()
-    if path == ".cambium" or path.startswith(".cambium/"):
-        return True
-    return is_cache_artifact_path(path)
-
-
-def _porcelain_path(line: str) -> str:
-    """Return the path portion of one v1 porcelain status line."""
-    if len(line) < 4 or line[2] != " ":
-        return ""
-    path = line[3:].strip()
-    if line[:2] in {"R ", "C "} and " -> " in path:
-        path = path.rsplit(" -> ", 1)[-1]
-    return path.strip('"')[:MAX_ENVELOPE_FIELD_CHARS]
-
-
-def _discard_cache_artifacts(worktree: Path, status_lines: Sequence[str]) -> None:
-    """Delete only cache paths Git just reported inside ``worktree``.
-
-    Normal cleanup deliberately treats these paths as disposable. Remove them
-    before asking Git for a non-forced worktree removal so Git and Cambium use
-    the same definition of a clean terminal tree.
-    """
-    root = worktree.resolve()
-    for line in status_lines:
-        if len(line) < 4 or line[2] != " ":
-            continue
-        relative = line[3:].strip()
-        if not is_cache_artifact_path(relative):
-            continue
-        target = worktree / relative
-        try:
-            target.parent.resolve().relative_to(root)
-        except (OSError, ValueError):
-            continue
-        try:
-            if target.is_symlink() or target.is_file():
-                target.unlink(missing_ok=True)
-            elif target.is_dir():
-                shutil.rmtree(target)
-        except OSError:
-            # Keep the non-forced Git removal as the final safety check. A
-            # cache path that cannot be removed therefore leaves the worktree
-            # registered instead of escalating cleanup to a destructive force.
-            continue
-
-
-def _bounded_salvage_diff(diff: bytes) -> tuple[bytes, bool]:
-    """Bound salvage bytes while retaining an explicit clipping marker."""
-    if len(diff) <= MAX_SALVAGE_BYTES:
-        return diff, False
-    keep = max(0, MAX_SALVAGE_BYTES - len(_SALVAGE_TRUNCATION_MARKER))
-    return diff[:keep] + _SALVAGE_TRUNCATION_MARKER, True
-
-
-def _write_salvage_artifacts(
-    directory: Path,
-    diff: bytes,
-    metadata: dict[str, Any],
-) -> None:
-    """Atomically publish one salvage diff and its metadata sidecar."""
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    files = {
-        directory / "workspace.diff": diff,
-        directory / "salvage.json": (json.dumps(metadata, sort_keys=True) + "\n").encode("utf-8"),
-    }
-    for target, content in files.items():
-        fd, temporary_name = tempfile.mkstemp(
-            prefix=f".{target.name}.", suffix=".tmp", dir=directory
-        )
-        temporary_path = Path(temporary_name)
-        published = False
-        try:
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(content)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary_path, target)
-            published = True
-        finally:
-            if not published:
-                try:
-                    temporary_path.unlink()
-                except FileNotFoundError:
-                    pass
-
-
-def _cfg_float(task_spec: dict[str, Any], key: str, env: str, default: float) -> float:
-    spec_value = task_spec.get(key)
-    value = spec_value if spec_value is not None else os.environ.get(env, default)
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError):
-        raise ValueError(f"invalid {key}: {value!r}") from None
-    if not math.isfinite(parsed):
-        raise ValueError(f"invalid {key}: value must be finite")
-    return parsed
-
-
-def _pool_env_key(env: dict[str, str]) -> frozenset[tuple[str, str]]:
-    """Env identity for pool matching, ignoring rebindable per-task values.
-
-    ``_worker_environment`` stamps values a rebind cannot change (the child's
-    env is fixed at spawn): a pooled worker may only serve a task whose
-    remaining env matches exactly. Two stamped values are excluded because
-    they are per-task/per-worktree by construction and rebinding re-sends the
-    full init:
-
-    - ``CAMBIUM_TASK_ID`` / ``CAMBIUM_GENERATION``: per-task identity, rebuilt
-      from the rebind init.
-    ``CAMBIUM_SESSION_ID``, ``CAMBIUM_PROVIDERS``, and the allowlisted
-    provider credentials remain in the key: a worker whose env cannot serve
-    the new task (different session, provider config, or credentials) is
-    never popped.
-    """
-    return frozenset(
-        (name, value)
-        for name, value in env.items()
-        if name not in ("CAMBIUM_TASK_ID", "CAMBIUM_GENERATION")
-    )
 
 
 async def _write_json(
@@ -1699,58 +362,6 @@ async def _write_json(
         return False
 
 
-async def _kill_worker(proc: asyncio.subprocess.Process) -> None:
-    """SIGKILL the worker's process group (worker is its own session/group leader)."""
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
-
-
-def _kill_worktree_process_groups(
-    worktree: Path, skip_groups: frozenset[int] = frozenset()
-) -> None:
-    """Kill process groups whose cwd is inside a tree before removing it.
-
-    Workers put their own process group in the tree, while fenced git helpers
-    may create descendant sessions of their own. The latter cannot be found
-    from the worker handle alone; on Linux, ``/proc/*/cwd`` gives us a bounded
-    best-effort sweep without adding a process-management dependency.
-
-    ``skip_groups`` excludes groups owned by the supervisor's warm pool: an
-    idle pooled worker keeps its cwd inside its finished task's worktree, but
-    it must survive pruning so a later task can rebind it (Eval-3 ADOPT).
-    """
-    if os.name != "posix":
-        return
-    root = Path(worktree).resolve()
-    own_group = os.getpgrp()
-    groups: set[int] = set()
-    proc_root = Path("/proc")
-    try:
-        entries = tuple(proc_root.iterdir())
-    except OSError:
-        return
-    for entry in entries:
-        if not entry.name.isdigit():
-            continue
-        try:
-            pid = int(entry.name)
-            cwd = Path(os.readlink(entry / "cwd")).resolve()
-            if not (cwd == root or cwd.is_relative_to(root)):
-                continue
-            pgid = os.getpgid(pid)
-        except (FileNotFoundError, PermissionError, OSError, ValueError):
-            continue
-        if pgid != own_group and pgid not in skip_groups:
-            groups.add(pgid)
-    for pgid in groups:
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
-
-
 async def run_session(
     session_dir: str | Path,
     task_spec: dict[str, Any],
@@ -1764,43 +375,9 @@ async def run_session(
     ``max_restarts=0``; the resulting :class:`TaskResult` is mapped back to
     :class:`SliceResult` to keep the public return shape.
     """
-    plan_task = _slice_to_plan_task(dict(task_spec))
+    plan_task = slice_to_plan_task(dict(task_spec))
     plan_result = await run_plan(session_dir, {"tasks": [plan_task]}, on_event=on_event)
-    return _task_result_to_slice_result(plan_result.results[0])
-
-
-def _slice_to_plan_task(spec: dict[str, Any]) -> dict[str, Any]:
-    """Map a slice-shaped task spec to a canonical one-task plan entry."""
-    plan_task = dict(spec)
-    if "scratch_repo" in plan_task:
-        plan_task["repo"] = str(Path(plan_task.pop("scratch_repo")).resolve())
-    if "wall_budget_s" in plan_task:
-        plan_task["max_wall_s"] = plan_task.pop("wall_budget_s")
-    if "spec" in plan_task:
-        plan_task["task"] = plan_task.pop("spec")
-    task = plan_task.get("task")
-    if not isinstance(task, str) or not task.strip():
-        raise ValueError("run_session requires a non-empty task")
-    plan_task.setdefault("max_restarts", 0)
-    return plan_task
-
-
-def _task_result_to_slice_result(result: TaskResult) -> SliceResult:
-    """Map one :class:`TaskResult` back to the historical slice shape.
-
-    ``TaskResult`` does not retain the worker's own exit code or wire status
-    token (the supervisor verdict is authoritative); those slice fields are
-    ``None``. Timeout state comes from the supervisor's typed deadline phase.
-    """
-    return SliceResult(
-        status=result.status,
-        exit_code=result.exit_code,
-        worker_exit_code=None,
-        worker_status=None,
-        merge_sha=result.merge_sha,
-        timed_out=result.timeout_phase is not None,
-        timeout_phase=result.timeout_phase,
-    )
+    return task_result_to_slice_result(plan_result.results[0])
 
 
 # =====================================================================
@@ -1822,10 +399,7 @@ def _task_result_to_slice_result(result: TaskResult) -> SliceResult:
 DEFAULT_READY_TIMEOUT_S = 10.0
 DEFAULT_HEARTBEAT_INTERVAL_S = 15.0
 DEFAULT_HEARTBEAT_TIMEOUT_S = 90.0
-DEFAULT_WALL_BUDGET_S = 18_000.0
 DEFAULT_MAX_RESTARTS = 3
-DEFAULT_MAX_TURNS = 2_000
-DEFAULT_MAX_TOKENS = 10_000_000
 RESTART_BASE_DELAY_S = 1.0
 RESTART_MAX_DELAY_S = 30.0
 EOF_GRACE_S = 5.0
@@ -1833,1535 +407,7 @@ WORKER_EXIT_WAIT_S = 10.0
 TERM_GRACE_S = 5.0
 MAX_PARSE_ERRORS = 500
 PROTO_UNKNOWN_REQUEST_ID = "PROTO_UNKNOWN_REQUEST_ID"
-MAX_SALVAGE_BYTES = 1_000_000
-_SALVAGE_TRUNCATION_MARKER = b"\n... [salvage truncated]\n"
 _CRITICAL_EVENT_KINDS = CRITICAL_KINDS | {"worktree_salvaged"}
-
-
-_ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
-_PROVIDER_METADATA_USAGE_FIELDS = frozenset(
-    {
-        "prompt_tokens",
-        "completion_tokens",
-        "total_tokens",
-        "input_tokens",
-        "output_tokens",
-        "cached_tokens",
-    }
-)
-_USAGE_EVENT_COUNT_FIELDS = _PROVIDER_METADATA_USAGE_FIELDS | {
-    "cache_read_input_tokens",
-    "cache_creation_input_tokens",
-}
-
-
-def _valid_usage_count(value: Any) -> bool:
-    """Return whether a provider token count is finite and non-negative."""
-    if isinstance(value, bool):
-        return False
-    if isinstance(value, int):
-        return value >= 0
-    return isinstance(value, float) and math.isfinite(value) and value >= 0
-
-
-def _provider_env_keys(spec: dict[str, Any]) -> frozenset[str]:
-    """Return only validated provider-key names declared by a task."""
-    values: list[Any] = []
-    explicit = spec.get("provider_env_keys")
-    if isinstance(explicit, list | tuple):
-        values.extend(explicit)
-    fanout_config = spec.get("fanout_config")
-    if isinstance(fanout_config, dict):
-        configured = fanout_config.get("provider_env_keys")
-        if isinstance(configured, list | tuple):
-            values.extend(configured)
-        providers = fanout_config.get("providers")
-        if isinstance(providers, list | tuple):
-            values.extend(
-                provider.get("api_key_env") for provider in providers if isinstance(provider, dict)
-            )
-    return frozenset(
-        value for value in values if isinstance(value, str) and _ENV_NAME_RE.fullmatch(value)
-    )
-
-
-def _provider_environment_value(key: str, provider_environment: Mapping[str, str] | None) -> object:
-    """Return the value that the worker environment would forward for *key*."""
-    if provider_environment is not None:
-        override = provider_environment.get(key)
-        if override is not None:
-            return override
-    return os.environ.get(key)
-
-
-def _provider_credential_ready_at_admission(
-    provider: Any,
-    provider_environment: Mapping[str, str] | None = None,
-    oauth_store: OAuthStore | None = None,
-) -> bool:
-    """Reuse one-shot credential readiness without changing process state."""
-    auth = getattr(provider, "auth", None)
-    if getattr(auth, "value", auth) == AuthMode.CODEX_CHATGPT.value:
-        if oauth_store is None:
-            from .oneshot import provider_credential_ready
-
-            return provider_credential_ready(provider, AuthStore())
-        store = oauth_store
-        try:
-            return store.read_document(provider.name) is not None
-        except OAuthMissingError:
-            return False
-
-    if getattr(auth, "value", auth) == AuthMode.NONE.value:
-        return True
-
-    env_name = getattr(provider, "api_key_env", "")
-    if provider_environment is not None and env_name in provider_environment:
-        return bool(provider_environment[env_name])
-
-    # oneshot owns the API-key/AuthStore readiness definition.  Keep this
-    # local import because oneshot imports this module for its run adapter.
-    from .oneshot import provider_credential_ready
-
-    return provider_credential_ready(provider, AuthStore())
-
-
-def _validate_provider_credential(value: object) -> None:
-    """Reject a credential that is unsafe to use as an unrestricted redaction needle."""
-    if not isinstance(value, str):
-        raise TypeError("provider credential must be a string")
-    try:
-        encoded = value.encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise ValueError("provider credential is not valid UTF-8") from exc
-    if len(encoded) < MIN_API_KEY_BYTES:
-        raise ValueError("provider credential is too short")
-
-
-def _fanout_provider_names(spec: Mapping[str, Any]) -> frozenset[str]:
-    """Provider names a task references through fanout_config or assignment."""
-    names: set[str] = set()
-    fanout_config = spec.get("fanout_config")
-    if isinstance(fanout_config, dict):
-        providers = fanout_config.get("providers")
-        if isinstance(providers, list | tuple):
-            names.update(
-                entry["name"]
-                for entry in providers
-                if isinstance(entry, dict) and isinstance(entry.get("name"), str)
-            )
-    assigned = spec.get("assigned_provider")
-    if isinstance(assigned, str):
-        names.add(assigned)
-    return frozenset(names)
-
-
-def _codex_oauth_provider_names(
-    spec: Mapping[str, Any], source: Mapping[str, str]
-) -> frozenset[str]:
-    """The authorized codex_chatgpt providers that need an OAuth token injected.
-
-    Identity is carried by provider name (``authorized_providers``) so OAuth
-    providers are never dropped the way env-key filtering dropped them. When a
-    task carries no authorized set (legacy plans), the referenced-provider
-    fallback preserves prior behavior; an explicit model pin limits the
-    unrestricted fanout fallback to matching providers. A config that cannot
-    be loaded yields no names: the worker's own config load surfaces file
-    errors at its boundary (transport authoritative), so this preflight only
-    adds the oauth-document gate on top of a loadable config.
-    """
-    try:
-        providers = load_providers(_provider_config_path(source, spec))
-    except (OSError, ValueError):
-        return frozenset()
-    codex = frozenset(
-        provider.name for provider in providers if provider.auth is AuthMode.CODEX_CHATGPT
-    )
-    authorized_raw = spec.get("authorized_providers")
-    authorized_explicit = spec.get("authorized_providers_explicit", bool(authorized_raw))
-    if isinstance(authorized_raw, list | tuple):
-        authorized = frozenset(name for name in authorized_raw if isinstance(name, str) and name)
-        # An explicit empty authorization is a deliberate deny-all set.  Only
-        # plans from before provider identities were carried use the legacy
-        # unrestricted fallback below.
-        if authorized_explicit or authorized:
-            return codex & authorized
-    referenced = _fanout_provider_names(spec)
-    if referenced:
-        return codex & referenced
-    # No explicit provider restriction: a pinned model narrows the OAuth
-    # providers to the same model the worker will route to. Without a model
-    # pin, the worker loads every configured provider and may cascade over any
-    # codex provider. Marker-mode tasks never build a router and stay empty.
-    fanout_config = spec.get("fanout_config")
-    if isinstance(fanout_config, dict) and fanout_config:
-        model = fanout_config.get("model")
-        if isinstance(model, str) and model:
-            return frozenset(
-                provider.name
-                for provider in providers
-                if provider.auth is AuthMode.CODEX_CHATGPT and provider.model == model
-            )
-        return codex
-    return frozenset()
-
-
-def _oauth_document_is_usable(doc: Any, *, now: float | None = None) -> bool:
-    """Local freshness gate: unexpired, or refreshable via a stored refresh token.
-
-    Never touches the network: an unexpired access token passes; an expired
-    one passes only when the stored document still carries a refresh token
-    (the transport refreshes at spawn, never per request).
-    """
-    if doc.expires_at - (time.time() if now is None else now) > DEFAULT_REFRESH_MARGIN_S:
-        return True
-    return bool(doc.refresh_token)
-
-
-def _require_oauth_document(provider: str, oauth_store: OAuthStore | None) -> None:
-    """Fail-closed preflight for one codex_chatgpt provider: LOCAL store read only."""
-    store = OAuthStore() if oauth_store is None else oauth_store
-    try:
-        doc = store.validate(provider)
-    except OAuthMissingError:
-        raise ValueError(
-            f"task references codex_chatgpt provider {provider!r} but no oauth "
-            "session is stored for it; run `cambium auth oauth --import-codex-cli` "
-            "or `cambium auth oauth <provider> --client-id ID`"
-        ) from None
-    except OAuthError as exc:
-        raise ValueError(
-            f"task references codex_chatgpt provider {provider!r} but the oauth "
-            f"store is invalid: {exc}"
-        ) from None
-    if not _oauth_document_is_usable(doc):
-        raise ValueError(
-            f"task references codex_chatgpt provider {provider!r} whose stored "
-            "oauth session is expired and has no usable refresh token"
-        )
-    if TokenManager(store=store, provider=provider, client_id=None).disabled(provider):
-        raise ValueError(
-            f"task references codex_chatgpt provider {provider!r} whose oauth "
-            "session is disabled (refresh was rejected); re-login is required"
-        )
-
-
-def _validate_provider_environment(
-    specs: list[dict[str, Any]],
-    provider_environment: Mapping[str, str] | None,
-    *,
-    oauth_store: OAuthStore | None = None,
-) -> None:
-    """Validate every non-missing value a declared provider key can forward.
-
-    OAuth preflight (fail closed): a task that references a codex_chatgpt
-    provider must have a present, unexpired-or-refreshable oauth document in
-    the LOCAL store; missing or corrupt credentials raise a clear ValueError.
-    The preflight is local-only (no network probe); the transport (worker
-    refresh at spawn) stays authoritative.
-    """
-    for spec in specs:
-        for key in _provider_env_keys(spec):
-            value = _provider_environment_value(key, provider_environment)
-            if value is not None:
-                _validate_provider_credential(value)
-        for provider in sorted(
-            _codex_oauth_provider_names(spec, provider_environment or os.environ)
-        ):
-            _require_oauth_document(provider, oauth_store)
-
-
-def _provider_config_path(source: Mapping[str, str], spec: Mapping[str, Any] | None = None) -> str:
-    """Resolve the absolute provider-config path a provider-mode worker loads."""
-    if spec is not None:
-        configured = spec.get("provider_config_path")
-        if isinstance(configured, str) and configured:
-            path = Path(configured).expanduser()
-            if not path.is_absolute():
-                path = Path.cwd() / path
-            return str(path.resolve())
-    configured = source.get("CAMBIUM_PROVIDERS")
-    if configured:
-        path = Path(configured).expanduser()
-    else:
-        path = DEFAULT_PROVIDER_PATH
-    if not path.is_absolute():
-        path = Path.cwd() / path
-    return str(path.resolve())
-
-
-def _oauth_worker_environment(
-    spec: dict[str, Any],
-    source: Mapping[str, str],
-    oauth_store: OAuthStore | None,
-) -> tuple[dict[str, str], list[str]]:
-    """Ensure-fresh at spawn for referenced codex providers.
-
-    Returns ``(env_additions, access_values)``: the former carries ONLY the
-    access token and account id as ``CAMBIUM_OAUTH_ACCESS_<PROVIDER>`` /
-    ``CAMBIUM_OAUTH_ACCOUNT_<PROVIDER>``; the refresh token never leaves the
-    supervisor process. A refresh at spawn is acceptable (never per request).
-    """
-    providers = _codex_oauth_provider_names(spec, source)
-    if not providers:
-        return {}, []
-    store = OAuthStore() if oauth_store is None else oauth_store
-    client_id = source.get("CAMBIUM_CODEX_CLIENT_ID") or None
-    additions: dict[str, str] = {}
-    access_values: list[str] = []
-    for provider in sorted(providers):
-        manager = TokenManager(store=store, provider=provider, client_id=client_id)
-        try:
-            access_token, account_id = manager.ensure_fresh()
-        except OAuthError as exc:
-            raise ValueError(
-                f"task references codex_chatgpt provider {provider!r} but its "
-                f"oauth session could not be ensured fresh: {exc}"
-            ) from None
-        additions[f"CAMBIUM_OAUTH_ACCESS_{oauth_env_suffix(provider)}"] = access_token
-        access_values.append(access_token)
-        if account_id:
-            additions[f"CAMBIUM_OAUTH_ACCOUNT_{oauth_env_suffix(provider)}"] = account_id
-    return additions, access_values
-
-
-def _worker_environment(
-    spec: dict[str, Any],
-    generation: int,
-    *,
-    session_dir: Path | None = None,
-    provider_environment: Mapping[str, str] | None = None,
-    oauth_store: OAuthStore | None = None,
-) -> dict[str, str]:
-    """Build a strict worker env with authorized provider credentials.
-
-    For a task that references a codex_chatgpt provider, the access token and
-    account id are ensured fresh once at spawn from the supervisor's
-    ``TokenManager`` and injected as ``CAMBIUM_OAUTH_ACCESS_<PROVIDER>`` /
-    ``CAMBIUM_OAUTH_ACCOUNT_<PROVIDER>``. Worker processes never receive the
-    refresh token.
-    """
-    _validate_provider_environment([spec], provider_environment, oauth_store=oauth_store)
-    source = dict(os.environ)
-    allowed_provider_keys = set(_provider_env_keys(spec))
-    if provider_environment is not None:
-        for name in allowed_provider_keys:
-            value = provider_environment.get(name)
-            if value is not None:
-                source[name] = value
-    oauth_environment, _oauth_access_values = _oauth_worker_environment(spec, source, oauth_store)
-    for name, value in oauth_environment.items():
-        source[name] = value
-        allowed_provider_keys.add(name)
-    overrides = {
-        "CAMBIUM_TASK_ID": spec["task_id"],
-        "CAMBIUM_GENERATION": str(generation),
-    }
-    if session_dir is not None:
-        overrides["CAMBIUM_SESSION_ID"] = str(session_dir.resolve())
-    worktree = Path(spec["worktree_path"]).resolve() if "worktree_path" in spec else None
-    env = _strip_sensitive_env(
-        source,
-        allowed_keys=allowed_provider_keys | {"CAMBIUM_LSP_COMMAND"},
-        worktree=worktree,
-        overrides=overrides,
-    )
-    if spec.get("fanout_config") is not None:
-        env["CAMBIUM_PROVIDERS"] = _provider_config_path(source, spec)
-    return env
-
-
-def _redacted_provider_metadata(value: Any) -> dict[str, Any] | None:
-    """Keep only scalar provider provenance safe for event serialization.
-
-    Invalid known usage counts are omitted at this untrusted result boundary;
-    no negative or non-finite count is serialized.
-    """
-    if not isinstance(value, dict):
-        return None
-    provider = value.get("provider")
-    model = value.get("model")
-    latency = value.get("latency_s")
-    if not isinstance(provider, str) or not isinstance(model, str):
-        return None
-    if isinstance(latency, bool) or not isinstance(latency, int | float):
-        return None
-    usage = value.get("usage")
-    if not isinstance(usage, dict):
-        usage = {}
-    usage_counts = {
-        key: count
-        for key, count in usage.items()
-        if key in _PROVIDER_METADATA_USAGE_FIELDS and _valid_usage_count(count)
-    }
-    metadata = {
-        "provider": provider,
-        "model": model,
-        "usage": usage_counts,
-        "latency_s": max(0.0, float(latency)),
-    }
-    fell_back_from = value.get("fell_back_from")
-    if isinstance(fell_back_from, str) and fell_back_from:
-        metadata["fell_back_from"] = fell_back_from
-    return metadata
-
-
-def _strip_sensitive_env(
-    env: dict[str, str],
-    *,
-    allowed_keys: Any = None,
-    worktree: Path | None = None,
-    overrides: dict[str, str] | None = None,
-) -> dict[str, str]:
-    """Build the strict child environment used by every supervisor spawn.
-
-    The historical name remains because it is part of the supervisor's
-    internal call-site contract.  This is now a fail-closed allowlist, not a
-    name-based secret scrub.
-    """
-    scrubbed = scrub_environment(env)
-    for name in allowed_keys or ():
-        if name in env:
-            scrubbed[name] = env[name]
-    return build_subprocess_env(
-        scrubbed,
-        allowed_keys=allowed_keys,
-        worktree=worktree,
-        overrides=overrides,
-    )
-
-
-def _interactive_turn_event_stores(session_dir: Path) -> list[tuple[int, Path]]:
-    """Return durable event stores for an interactive root, oldest first."""
-    stores: list[tuple[int, Path]] = []
-    try:
-        children = tuple(session_dir.iterdir())
-    except OSError:
-        return stores
-    for child in children:
-        match = re.fullmatch(r"turn-(\d+)", child.name)
-        if match is None or child.is_symlink() or not child.is_dir():
-            continue
-        number = int(match.group(1))
-        if child.name != f"turn-{number:04d}":
-            continue
-        event_db = child / ".cambium" / "events.db"
-        if not event_db.is_symlink() and event_db.is_file():
-            stores.append((number, event_db))
-    stores.sort(key=lambda item: item[0])
-    return stores
-
-
-def _interactive_event_timestamp(event: Mapping[str, Any]) -> float | None:
-    value = event.get("ts")
-    if isinstance(value, bool) or not isinstance(value, int | float | str):
-        return None
-    try:
-        timestamp = float(value)
-    except (OverflowError, ValueError):
-        return None
-    return timestamp if math.isfinite(timestamp) else None
-
-
-def _interactive_event_turn(event: Mapping[str, Any], fallback_turn: int) -> int:
-    payload = event.get("payload")
-    event_turn = payload.get("turn") if isinstance(payload, Mapping) else None
-    return event_turn if type(event_turn) is int and event_turn >= 0 else fallback_turn
-
-
-_INTERACTIVE_READ_BUSY_TIMEOUT_MS = 200
-_INTERACTIVE_READ_PAGE_SIZE = 4096
-_INTERACTIVE_ROOT_TASK_ID = "interactive-main"
-_STATUS_HISTORICAL_MARKER = "_status_historical"
-_STATUS_SESSION_BOUNDARY_KINDS = frozenset(
-    {"session_started", "session_resumed", "session_ended", "session_cancelled", "shutdown"}
-)
-
-
-@dataclass(frozen=True, slots=True)
-class EventCursor:
-    """Monotonic interactive replay state.
-
-    ``watermark`` is the number of events delivered through this cursor;
-    ``positions`` stores each source store's last delivered local ``seq``.
-    Sorting is only applied to newly read rows, so a late event with a lower
-    turn/payload sort key is delivered after the existing watermark instead of
-    being hidden behind it.  The legacy integer ``read_events`` API remains
-    available; monitors use this explicit cursor because one integer cannot
-    represent independent per-store positions.
-    """
-
-    watermark: int = 0
-    positions: tuple[tuple[str, int], ...] = ()
-
-    def position(self, store_key: str) -> int:
-        for key, sequence in self.positions:
-            if key == store_key:
-                return sequence
-        return 0
-
-
-def _cursor_positions(cursor: EventCursor) -> dict[str, int]:
-    if type(cursor.watermark) is not int or cursor.watermark < 0:
-        raise ValueError("event cursor watermark must be a non-negative integer")
-    positions: dict[str, int] = {}
-    for key, sequence in cursor.positions:
-        if not isinstance(key, str) or not key:
-            raise ValueError("event cursor store key must be a non-empty string")
-        if type(sequence) is not int or sequence < 0:
-            raise ValueError("event cursor position must be a non-negative integer")
-        positions[key] = sequence
-    return positions
-
-
-def _cursor_position_limits(
-    limits: Mapping[str, int] | Iterable[tuple[str, int]] | None,
-) -> dict[str, int] | None:
-    """Validate fixed per-store endpoints used by finite replay drains."""
-    if limits is None:
-        return None
-    entries = limits.items() if isinstance(limits, Mapping) else limits
-    validated: dict[str, int] = {}
-    for key, sequence in entries:
-        if not isinstance(key, str) or not key:
-            raise ValueError("event cursor limit store key must be a non-empty string")
-        if type(sequence) is not int or sequence < 0:
-            raise ValueError("event cursor limit must be a non-negative integer")
-        validated[key] = sequence
-    return validated
-
-
-def _interactive_store_key(turn: int) -> str:
-    return f"turn:{turn}"
-
-
-def _transient_event_store_lock(exc: StoreError) -> bool:
-    cause = exc.__cause__
-    return isinstance(cause, sqlite3.Error) and any(
-        marker in str(cause).lower() for marker in ("locked", "busy")
-    )
-
-
-def _read_interactive_events_with_cursor(
-    session_dir: Path,
-    cursor: EventCursor,
-    *,
-    max_positions: Mapping[str, int] | Iterable[tuple[str, int]] | None = None,
-) -> tuple[list[dict[str, Any]], EventCursor]:
-    """Read one globally bounded, turn-ordered page beyond each store cursor.
-
-    A full page from an earlier turn stops the scan before any later turn.  A
-    short page proves that store has reached its durable tail, so the
-    remaining capacity can be filled from subsequent stores.  ``max_positions``
-    is an optional fixed endpoint captured before a finite monitor drain;
-    rows appended after that endpoint are left for a later live poll.
-    """
-    positions = _cursor_positions(cursor)
-    limits = _cursor_position_limits(max_positions)
-    next_positions = dict(positions)
-    turn_stores = _interactive_turn_event_stores(session_dir)
-    records: list[tuple[int, int, float | None, int, dict[str, Any]]] = []
-    fallback_turn = turn_stores[-1][0] + 1 if turn_stores else 0
-    prefetched_turn: int | None = None
-    prefetched_page: list[dict[str, Any]] = []
-
-    # Find the first turn store that can actually contribute beyond this
-    # cursor.  Empty or already-drained early directories must not hide a
-    # parent record whose logical turn precedes the next non-empty turn.
-    for turn, event_db in turn_stores:
-        store_key = _interactive_store_key(turn)
-        if limits is not None and store_key not in limits:
-            continue
-        source_after = positions.get(store_key, 0)
-        source_limit = limits.get(store_key) if limits is not None else None
-        if source_limit is not None and source_after >= source_limit:
-            continue
-        try:
-            candidate_page = next(
-                iter_event_pages(
-                    event_db,
-                    after_seq=source_after,
-                    page_size=1,
-                    busy_timeout_ms=_INTERACTIVE_READ_BUSY_TIMEOUT_MS,
-                ),
-                [],
-            )
-        except StoreError as exc:
-            if _transient_event_store_lock(exc):
-                continue
-            raise
-        if source_limit is not None:
-            candidate_page = [event for event in candidate_page if event["seq"] <= source_limit]
-        if candidate_page:
-            prefetched_turn = turn
-            prefetched_page = candidate_page
-            break
-
-    # Parent-store compaction records normally follow the turn stores, but a
-    # legacy record can carry an earlier or equal logical turn.  Probe its
-    # ordered prefix before filling the page from turn stores so such a record
-    # cannot be stranded behind a full earlier-turn page.  Only the consumed prefix
-    # advances the parent cursor; the remainder is read below after turns.
-    root_event_db = session_dir / ".cambium" / "events.db"
-    root_after = positions.get("root", 0)
-    root_limit = limits.get("root") if limits is not None else None
-    if (
-        prefetched_turn is not None
-        and (limits is None or "root" in limits)
-        and (root_limit is None or root_after < root_limit)
-    ):
-        try:
-            root_probe = next(
-                iter_event_pages(
-                    root_event_db,
-                    after_seq=root_after,
-                    page_size=_INTERACTIVE_READ_PAGE_SIZE,
-                    busy_timeout_ms=_INTERACTIVE_READ_BUSY_TIMEOUT_MS,
-                ),
-                [],
-            )
-        except StoreError as exc:
-            if _transient_event_store_lock(exc):
-                root_probe = []
-            else:
-                raise
-        if root_limit is not None:
-            root_probe = [event for event in root_probe if event["seq"] <= root_limit]
-        early_root: list[dict[str, Any]] = []
-        first_turn = prefetched_turn
-        for event in root_probe:
-            if _interactive_event_turn(event, fallback_turn) > first_turn:
-                break
-            early_root.append(event)
-        if early_root:
-            root_after = early_root[-1]["seq"]
-            next_positions["root"] = root_after
-            records.extend(
-                (
-                    _interactive_event_turn(event, fallback_turn),
-                    event["seq"],
-                    _interactive_event_timestamp(event),
-                    1,
-                    event,
-                )
-                for event in early_root
-            )
-
-    for turn, event_db in turn_stores:
-        if limits is not None and _interactive_store_key(turn) not in limits:
-            continue
-        store_key = _interactive_store_key(turn)
-        source_after = positions.get(store_key, 0)
-        source_limit = limits.get(store_key) if limits is not None else None
-        first_page = prefetched_page if turn == prefetched_turn else None
-        while len(records) < _INTERACTIVE_READ_PAGE_SIZE:
-            page_size = _INTERACTIVE_READ_PAGE_SIZE - len(records)
-            if source_limit is not None and source_after >= source_limit:
-                break
-            prefetched = first_page is not None
-            if prefetched:
-                page = first_page
-                first_page = None
-                prefetched_page = []
-            else:
-                try:
-                    pages = iter_event_pages(
-                        event_db,
-                        after_seq=source_after,
-                        page_size=page_size,
-                        busy_timeout_ms=_INTERACTIVE_READ_BUSY_TIMEOUT_MS,
-                    )
-                    page = next(pages, [])
-                except StoreError as exc:
-                    if _transient_event_store_lock(exc):
-                        break
-                    raise
-            if not page:
-                break
-            if source_limit is not None:
-                page = [event for event in page if event["seq"] <= source_limit]
-            if page:
-                source_after = max(event["seq"] for event in page)
-                for event in page:
-                    records.append(
-                        (
-                            turn,
-                            event["seq"],
-                            _interactive_event_timestamp(event),
-                            0,
-                            event,
-                        )
-                    )
-            # The page size is the remaining global capacity.  A short page,
-            # or a page reaching a fixed endpoint, proves this source cannot
-            # contribute another row before the next source.
-            if prefetched:
-                continue
-            if len(page) < page_size or (
-                source_limit is not None and page[-1]["seq"] >= source_limit
-            ):
-                break
-        if source_after > positions.get(store_key, 0):
-            next_positions[store_key] = source_after
-        if len(records) >= _INTERACTIVE_READ_PAGE_SIZE:
-            break
-
-    # Read the legacy parent store only after turn-local rows have claimed
-    # this bounded page.  This prevents a large parent log with high logical
-    # turns from advancing its cursor past older turn-local rows.  Compact
-    # events still sort into their payload turn whenever capacity remains.
-    if len(records) < _INTERACTIVE_READ_PAGE_SIZE and (limits is None or "root" in limits):
-        root_limit = limits.get("root") if limits is not None else None
-        root_events: list[dict[str, Any]] = []
-        if root_limit is None or root_after < root_limit:
-            try:
-                root_pages = iter_event_pages(
-                    root_event_db,
-                    after_seq=root_after,
-                    page_size=_INTERACTIVE_READ_PAGE_SIZE - len(records),
-                    busy_timeout_ms=_INTERACTIVE_READ_BUSY_TIMEOUT_MS,
-                )
-                root_events = next(root_pages, [])
-            except StoreError as exc:
-                if not _transient_event_store_lock(exc):
-                    raise
-        if root_limit is not None:
-            root_events = [event for event in root_events if event["seq"] <= root_limit]
-        if root_events:
-            next_positions["root"] = max(event["seq"] for event in root_events)
-        for event in root_events:
-            logical_turn = _interactive_event_turn(event, fallback_turn)
-            records.append(
-                (
-                    logical_turn,
-                    event["seq"],
-                    _interactive_event_timestamp(event),
-                    1,
-                    event,
-                )
-            )
-
-    records.sort(
-        key=lambda item: (
-            item[0],
-            item[1],
-            item[2] is None,
-            item[2] if item[2] is not None else 0.0,
-            item[3],
-        )
-    )
-    merged: list[dict[str, Any]] = []
-    for offset, (_turn, _local_seq, _timestamp, _source, event) in enumerate(records, 1):
-        normalized = dict(event)
-        normalized["seq"] = cursor.watermark + offset
-        merged.append(normalized)
-    next_cursor = EventCursor(
-        watermark=cursor.watermark + len(merged),
-        positions=tuple(sorted(next_positions.items())),
-    )
-    return merged, next_cursor
-
-
-def read_events_with_cursor(
-    session_dir: Path | str,
-    cursor: EventCursor | None = None,
-    *,
-    max_positions: Mapping[str, int] | Iterable[tuple[str, int]] | None = None,
-) -> tuple[list[dict[str, Any]], EventCursor]:
-    """Replay one bounded page with a per-store monotonic cursor.
-
-    ``max_positions`` fences replay at fixed store endpoints.  It is intended
-    for finite snapshots such as monitor ``--once``; ordinary live polling
-    must leave it unset so late durable rows remain visible.
-    """
-    if cursor is None:
-        cursor = EventCursor()
-    if not isinstance(cursor, EventCursor):
-        raise TypeError("cursor must be an EventCursor")
-    return _read_interactive_events_with_cursor(
-        Path(session_dir), cursor, max_positions=max_positions
-    )
-
-
-def snapshot_event_positions(
-    session_dir: Path | str,
-    cursor: EventCursor | None = None,
-) -> tuple[tuple[str, int], ...]:
-    """Capture sequence endpoints for a finite replay snapshot.
-
-    The endpoints are sampled before draining.  A store that is temporarily
-    locked is fenced at its current cursor, preserving the existing fail-soft
-    lock handling instead of allowing a later append to make a one-shot drain
-    unbounded.
-    """
-    if cursor is None:
-        cursor = EventCursor()
-    if not isinstance(cursor, EventCursor):
-        raise TypeError("cursor must be an EventCursor")
-    positions = _cursor_positions(cursor)
-    session = Path(session_dir)
-
-    endpoints: dict[str, int] = {}
-    for turn, event_db in _interactive_turn_event_stores(session):
-        key = _interactive_store_key(turn)
-        try:
-            tail = max_event_seq_file(
-                event_db,
-                busy_timeout_ms=_INTERACTIVE_READ_BUSY_TIMEOUT_MS,
-            )
-            endpoints[key] = max(positions.get(key, 0), tail)
-        except StoreError as exc:
-            if not _transient_event_store_lock(exc):
-                raise
-            endpoints[key] = positions.get(key, 0)
-
-    root_key = "root"
-    root_event_db = session / ".cambium" / "events.db"
-    try:
-        tail = max_event_seq_file(
-            root_event_db,
-            busy_timeout_ms=_INTERACTIVE_READ_BUSY_TIMEOUT_MS,
-        )
-        endpoints[root_key] = max(positions.get(root_key, 0), tail)
-    except StoreError as exc:
-        if not _transient_event_store_lock(exc):
-            raise
-        endpoints[root_key] = positions.get(root_key, 0)
-    return tuple(sorted(endpoints.items()))
-
-
-def _read_interactive_events(session_dir: Path, after_seq: int) -> list[dict[str, Any]]:
-    """Replay the legacy integer-watermark view of interactive turn stores.
-
-    New monitor polling uses :func:`read_events_with_cursor`.  For this
-    compatibility API, turn stores without parent records translate the
-    integer watermark from a global event ordinal to each store's local
-    sequence.  Late inserts require the explicit cursor because an integer has
-    no room for one local position per store.
-    """
-    turn_stores = _interactive_turn_event_stores(session_dir)
-    if not turn_stores:
-        return read_events_file(session_dir / ".cambium" / "events.db", after_seq)
-
-    root_event_db = session_dir / ".cambium" / "events.db"
-    root_events: list[dict[str, Any]] = []
-    try:
-        root_events = read_events_file(
-            root_event_db,
-            busy_timeout_ms=_INTERACTIVE_READ_BUSY_TIMEOUT_MS,
-        )
-    except StoreError as exc:
-        if not _transient_event_store_lock(exc):
-            raise
-    if root_events:
-        # ``/compact`` is the one legacy path that can write the parent store;
-        # retain its historical ordering and filtering semantics.
-        records: list[tuple[int, int, float | None, int, dict[str, Any]]] = []
-        for turn, event_db in turn_stores:
-            try:
-                events = read_events_file(
-                    event_db,
-                    busy_timeout_ms=_INTERACTIVE_READ_BUSY_TIMEOUT_MS,
-                )
-            except StoreError as exc:
-                if not _transient_event_store_lock(exc):
-                    raise
-                continue
-            for event in events:
-                records.append((turn, event["seq"], _interactive_event_timestamp(event), 0, event))
-        fallback_turn = turn_stores[-1][0] + 1
-        for event in root_events:
-            payload = event.get("payload")
-            event_turn = payload.get("turn") if isinstance(payload, Mapping) else None
-            turn = event_turn if type(event_turn) is int and event_turn >= 0 else fallback_turn
-            records.append((turn, event["seq"], _interactive_event_timestamp(event), 1, event))
-        records.sort(
-            key=lambda item: (
-                item[0],
-                item[1],
-                item[2] is None,
-                item[2] if item[2] is not None else 0.0,
-                item[3],
-            )
-        )
-    else:
-        records = []
-        remaining = max(after_seq, 0)
-        for turn, event_db in turn_stores:
-            try:
-                local_after = 0
-                consumed = 0
-                if remaining:
-                    for page in iter_event_pages(
-                        event_db,
-                        page_size=_INTERACTIVE_READ_PAGE_SIZE,
-                        busy_timeout_ms=_INTERACTIVE_READ_BUSY_TIMEOUT_MS,
-                    ):
-                        take = min(remaining - consumed, len(page))
-                        if take:
-                            consumed += take
-                            local_after = page[take - 1]["seq"]
-                        if consumed == remaining:
-                            break
-                events = read_events_file(
-                    event_db,
-                    after_seq=local_after,
-                    busy_timeout_ms=_INTERACTIVE_READ_BUSY_TIMEOUT_MS,
-                )
-            except StoreError as exc:
-                if not _transient_event_store_lock(exc):
-                    raise
-                continue
-            remaining = max(remaining - consumed, 0)
-            records.extend(
-                (turn, event["seq"], _interactive_event_timestamp(event), 0, event)
-                for event in events
-            )
-
-    records.sort(
-        key=lambda item: (
-            item[0],
-            item[1],
-            item[2] is None,
-            item[2] if item[2] is not None else 0.0,
-            item[3],
-        )
-    )
-    merged: list[dict[str, Any]] = []
-    sequence_base = 0 if root_events else max(after_seq, 0)
-    for sequence, (_turn, _local_seq, _timestamp, _source, event) in enumerate(records, 1):
-        normalized = dict(event)
-        normalized["seq"] = sequence_base + sequence
-        merged.append(normalized)
-    return [event for event in merged if event["seq"] > after_seq]
-
-
-def read_events(session_dir: Path | str, after_seq: int | EventCursor = 0) -> list[dict[str, Any]]:
-    """Replay durable events; use :class:`EventCursor` for interactive polling.
-
-    Passing an ``int`` preserves the historical public replay contract.
-    Passing an ``EventCursor`` reads only rows newer than each store's local
-    cursor; :func:`read_events_with_cursor` also returns the updated cursor.
-    """
-    if isinstance(after_seq, EventCursor):
-        return read_events_with_cursor(session_dir, after_seq)[0]
-    return _read_interactive_events(Path(session_dir), after_seq)
-
-
-def read_status_events(session_dir: Path | str) -> list[dict[str, Any]]:
-    """Replay events for the session-status projection.
-
-    Interactive roots reuse ``interactive-main`` for every turn. The normal
-    replay stream keeps every turn because history consumers need that record;
-    status instead uses the newest root lifecycle while retaining child task
-    events and cumulative root usage from earlier turns. This projection
-    leaves :func:`read_events` unchanged for replay and monitoring callers;
-    retained historical usage rows carry an internal reducer marker so they
-    do not reopen the current lifecycle.
-    """
-    session = Path(session_dir)
-    turn_stores = _interactive_turn_event_stores(session)
-    if not turn_stores:
-        return read_events(session)
-
-    latest_turn = turn_stores[-1][0]
-    records: list[tuple[int, int, float | None, int, dict[str, Any]]] = []
-
-    def read_turn_store(event_db: Path) -> list[dict[str, Any]]:
-        try:
-            return read_events_file(
-                event_db,
-                busy_timeout_ms=_INTERACTIVE_READ_BUSY_TIMEOUT_MS,
-            )
-        except StoreError as exc:
-            if _transient_event_store_lock(exc):
-                return []
-            raise
-
-    # Child task ids are model-provided and a later interactive run may reuse
-    # one.  Exclude older lifecycle events for ids present in the latest turn
-    # so a terminal failure from an earlier run cannot make the new child
-    # sticky; retain their usage rows as cumulative evidence.
-    latest_events = read_turn_store(turn_stores[-1][1])
-    root_event_db = session / ".cambium" / "events.db"
-    try:
-        root_events = read_events_file(
-            root_event_db,
-            busy_timeout_ms=_INTERACTIVE_READ_BUSY_TIMEOUT_MS,
-        )
-    except StoreError as exc:
-        if _transient_event_store_lock(exc):
-            root_events = []
-        else:
-            raise
-    latest_child_ids: set[str] = set()
-
-    def add_latest_child_id(value: Any) -> None:
-        if isinstance(value, str) and value and value != _INTERACTIVE_ROOT_TASK_ID:
-            latest_child_ids.add(value)
-
-    for latest_event in latest_events:
-        add_latest_child_id(latest_event.get("task_id"))
-        latest_payload = latest_event.get("payload")
-        if not isinstance(latest_payload, Mapping):
-            continue
-        add_latest_child_id(latest_payload.get("child_task_id"))
-        latest_statuses = latest_payload.get("results")
-        if isinstance(latest_statuses, Mapping):
-            for raw_task_id in latest_statuses:
-                add_latest_child_id(raw_task_id)
-
-    for latest_event in root_events:
-        latest_payload = latest_event.get("payload")
-        latest_turn_value = (
-            latest_payload.get("turn") if isinstance(latest_payload, Mapping) else None
-        )
-        if type(latest_turn_value) is int and latest_turn_value < latest_turn:
-            continue
-        add_latest_child_id(latest_event.get("task_id"))
-        if not isinstance(latest_payload, Mapping):
-            continue
-        add_latest_child_id(latest_payload.get("child_task_id"))
-        latest_statuses = latest_payload.get("results")
-        if isinstance(latest_statuses, Mapping):
-            for raw_task_id in latest_statuses:
-                add_latest_child_id(raw_task_id)
-
-    def append_summary_children(event: Mapping[str, Any], *, turn: int, source: int) -> None:
-        payload = event.get("payload")
-        statuses = payload.get("results") if isinstance(payload, Mapping) else None
-        if not isinstance(statuses, Mapping):
-            return
-        for raw_task_id, raw_status in statuses.items():
-            if not isinstance(raw_task_id, str) or not raw_task_id:
-                continue
-            if raw_task_id == _INTERACTIVE_ROOT_TASK_ID or raw_task_id in latest_child_ids:
-                continue
-            if not isinstance(raw_status, str) or not raw_status:
-                continue
-            records.append(
-                (
-                    turn,
-                    event["seq"],
-                    _interactive_event_timestamp(event),
-                    source,
-                    {
-                        "kind": "result",
-                        "task_id": raw_task_id,
-                        "payload": {
-                            "parent_task_id": _INTERACTIVE_ROOT_TASK_ID,
-                            "status": raw_status,
-                        },
-                    },
-                )
-            )
-
-    def normalize_child_parent(event: Mapping[str, Any]) -> Mapping[str, Any]:
-        task_id = event.get("task_id")
-        if not isinstance(task_id, str) or not task_id or task_id == _INTERACTIVE_ROOT_TASK_ID:
-            return event
-        payload = event.get("payload")
-        if not isinstance(payload, Mapping):
-            return event
-        parent_task_id = payload.get("parent_task_id")
-        if isinstance(parent_task_id, str) and parent_task_id:
-            return event
-        normalized = dict(event)
-        normalized_payload = dict(payload)
-        normalized_payload["parent_task_id"] = _INTERACTIVE_ROOT_TASK_ID
-        normalized["payload"] = normalized_payload
-        return normalized
-
-    for turn, event_db in turn_stores:
-        events = latest_events if turn == latest_turn else read_turn_store(event_db)
-        for event in events:
-            if turn != latest_turn:
-                task_id = event.get("task_id")
-                kind = event.get("kind")
-                if kind in _STATUS_SESSION_BOUNDARY_KINDS:
-                    append_summary_children(event, turn=turn, source=0)
-                    continue
-                if task_id != _INTERACTIVE_ROOT_TASK_ID and task_id in latest_child_ids:
-                    if kind != "usage_event":
-                        continue
-                    event = dict(event)
-                    event[_STATUS_HISTORICAL_MARKER] = True
-                elif task_id == _INTERACTIVE_ROOT_TASK_ID and kind != "usage_event":
-                    continue
-                elif task_id == _INTERACTIVE_ROOT_TASK_ID:
-                    event = dict(event)
-                    event[_STATUS_HISTORICAL_MARKER] = True
-            event = normalize_child_parent(event)
-            records.append(
-                (
-                    turn,
-                    event["seq"],
-                    _interactive_event_timestamp(event),
-                    0,
-                    event,
-                )
-            )
-
-    # Manual context compaction can append records to the parent store. Apply
-    # the same projection when a row carries an explicit older turn; rows
-    # without a turn remain current parent history.
-    for event in root_events:
-        payload = event.get("payload")
-        event_turn = payload.get("turn") if isinstance(payload, Mapping) else None
-        if type(event_turn) is int and event_turn < latest_turn:
-            kind = event.get("kind")
-            task_id = event.get("task_id")
-            if kind in _STATUS_SESSION_BOUNDARY_KINDS:
-                append_summary_children(event, turn=event_turn, source=1)
-                continue
-            if task_id != _INTERACTIVE_ROOT_TASK_ID and task_id in latest_child_ids:
-                if kind != "usage_event":
-                    continue
-                event = dict(event)
-                event[_STATUS_HISTORICAL_MARKER] = True
-            elif task_id == _INTERACTIVE_ROOT_TASK_ID and kind != "usage_event":
-                continue
-            elif task_id == _INTERACTIVE_ROOT_TASK_ID:
-                event = dict(event)
-                event[_STATUS_HISTORICAL_MARKER] = True
-        event = normalize_child_parent(event)
-        has_event_turn = type(event_turn) is int and event_turn >= 0
-        logical_turn = event_turn if has_event_turn else latest_turn + 1
-        records.append(
-            (
-                logical_turn,
-                event["seq"],
-                _interactive_event_timestamp(event),
-                1,
-                event,
-            )
-        )
-
-    records.sort(
-        key=lambda item: (
-            item[0],
-            item[1],
-            item[2] is None,
-            item[2] if item[2] is not None else 0.0,
-            item[3],
-        )
-    )
-    merged: list[dict[str, Any]] = []
-    for sequence, (_turn, _local_seq, _timestamp, _source, event) in enumerate(records, 1):
-        normalized = dict(event)
-        normalized["seq"] = sequence
-        merged.append(normalized)
-    return merged
-
-
-@dataclass(frozen=True, slots=True)
-class TaskResult:
-    """Outcome of one planned task."""
-
-    task_id: str
-    status: str  # "succeeded" | "failed" | "suspended"
-    exit_code: int  # canonical root/session exit code
-    reason: str | None = None
-    merge_sha: str | None = None
-    restarts: int = 0
-    summary: str | None = None
-    provider: str | None = None
-    fell_back_from: str | None = None
-    salvage_ref: str | None = None
-    suspension_reason: str | None = None
-    resumable: bool | None = None
-    checkpoint_ref: str | None = None
-    worktree_path: str | None = None
-    progress: Mapping[str, Any] | None = None
-    resume_command: str | None = None
-    unified_diff: str = ""
-    diff_truncated: bool = False
-    files_changed: tuple[str, ...] = ()
-    timeout_phase: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class PlanResult:
-    """Aggregate outcome of a run_plan session."""
-
-    results: tuple[TaskResult, ...]
-
-    @property
-    def exit_code(self) -> int:
-        if not self.results:
-            return 1
-        if any(
-            result.status not in {"succeeded", "suspended"} and result.timeout_phase is None
-            for result in self.results
-        ):
-            return EXIT_CODES["failed"]
-        if any(result.timeout_phase is not None for result in self.results):
-            return EXIT_CODES["timeout"]
-        if all(r.status in {"succeeded", "suspended"} for r in self.results) and any(
-            r.status == "suspended" for r in self.results
-        ):
-            return EXIT_CODES["suspended"]
-        return EXIT_CODES["done"] if all(r.status == "succeeded" for r in self.results) else 1
-
-
-def _envelope_text(envelope: Mapping[str, Any] | None, key: str) -> str | None:
-    """Return one non-empty, already-redacted worker envelope string."""
-    value = envelope.get(key) if envelope is not None else None
-    return value if isinstance(value, str) and value else None
-
-
-def _worker_failure_reason(
-    envelope: Mapping[str, Any] | None,
-    fallback: str | None,
-    stderr_tail: str | None,
-) -> str | None:
-    """Prefer the worker's reason and retain the last redacted stderr line."""
-    reason = _envelope_text(envelope, "failure_reason") or fallback
-    if not stderr_tail:
-        return reason
-    detail = f"stderr: {stderr_tail}"
-    return f"{reason}; {detail}" if reason else detail
-
-
-def _sandbox_usage_reason(value: Any) -> str | None:
-    """Return a worker usage reason that carries the sandbox outcome."""
-    if not isinstance(value, str):
-        return None
-    lowered = value.casefold()
-    return value if "sandbox_restricted" in lowered else None
-
-
-def _finite_metric_score(value: Any) -> int | float | None:
-    """Return a JSON-safe metric score, never a non-finite number."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float) and math.isfinite(value):
-        return value
-    return None
-
-
-def _bounded_metric_value(value: Any, depth: int = 0) -> tuple[Any, bool]:
-    """Bound one JSON-like metric value without accepting NaN or infinity."""
-    if isinstance(value, str):
-        capped = cap_utf8(value, MAX_ENVELOPE_FIELD_CHARS)
-        return capped, capped != value
-    if value is None or isinstance(value, bool):
-        return value, False
-    if isinstance(value, int):
-        return value, False
-    if isinstance(value, float):
-        return (value, False) if math.isfinite(value) else (None, True)
-    if depth >= 3:
-        return None, True
-    if isinstance(value, list):
-        bounded: list[Any] = []
-        truncated = len(value) > MAX_ENVELOPE_ITEMS
-        for item in value[:MAX_ENVELOPE_ITEMS]:
-            safe, item_truncated = _bounded_metric_value(item, depth + 1)
-            bounded.append(safe)
-            truncated = truncated or item_truncated
-        return bounded, truncated
-    if isinstance(value, dict):
-        bounded_dict: dict[str, Any] = {}
-        truncated = False
-        for raw_key in sorted(value, key=lambda key: str(key))[:MAX_ENVELOPE_ITEMS]:
-            if not isinstance(raw_key, str):
-                truncated = True
-                continue
-            key = cap_utf8(raw_key, MAX_ENVELOPE_FIELD_CHARS)
-            safe, item_truncated = _bounded_metric_value(value[raw_key], depth + 1)
-            bounded_dict[key] = safe
-            truncated = truncated or item_truncated or key != raw_key
-        if len(value) > MAX_ENVELOPE_ITEMS:
-            truncated = True
-        return bounded_dict, truncated
-    return None, True
-
-
-def _bounded_metric_breakdown(value: Any) -> dict[str, Any]:
-    """Deterministically cap metric breakdowns to the envelope field budget.
-
-    ``metric_breakdown`` is part of the fixed nine-key envelope, so the
-    truncation marker lives inside the mapping instead of adding a tenth key.
-    Entries are considered in lexical key order and the marker is retained
-    whenever any entry or value was dropped.
-    """
-    if not isinstance(value, dict):
-        return {}
-    bounded: dict[str, Any] = {}
-    truncated = False
-    for raw_key in sorted(value, key=lambda key: str(key)):
-        if len(bounded) >= MAX_ENVELOPE_ITEMS - 1:
-            truncated = True
-            break
-        if not isinstance(raw_key, str):
-            truncated = True
-            continue
-        key = cap_utf8(raw_key, MAX_ENVELOPE_FIELD_CHARS)
-        safe, item_truncated = _bounded_metric_value(value[raw_key])
-        candidate = {**bounded, key: safe}
-        try:
-            encoded_size = len(
-                json.dumps(
-                    {**candidate, "_truncated": True},
-                    sort_keys=True,
-                    ensure_ascii=False,
-                    allow_nan=False,
-                ).encode("utf-8")
-            )
-        except (TypeError, ValueError, UnicodeEncodeError):
-            truncated = True
-            continue
-        if encoded_size > MAX_ENVELOPE_FIELD_CHARS:
-            truncated = True
-            continue
-        bounded = candidate
-        truncated = truncated or item_truncated or key != raw_key
-    if not truncated:
-        return bounded
-    bounded["_truncated"] = True
-    while len(bounded) > 1:
-        try:
-            encoded_size = len(
-                json.dumps(
-                    bounded,
-                    sort_keys=True,
-                    ensure_ascii=False,
-                    allow_nan=False,
-                ).encode("utf-8")
-            )
-        except (TypeError, ValueError, UnicodeEncodeError):
-            encoded_size = MAX_ENVELOPE_FIELD_CHARS + 1
-        if encoded_size <= MAX_ENVELOPE_FIELD_CHARS:
-            break
-        removable = next((key for key in reversed(list(bounded)) if key != "_truncated"), None)
-        if removable is None:
-            break
-        del bounded[removable]
-    return bounded if len(bounded) > 1 else {"_truncated": True}
-
-
-def _bounded_strict_envelope(envelope: Mapping[str, Any]) -> dict[str, Any]:
-    """Produce the bounded, exact nine-key parent-result envelope."""
-    raw_diff = envelope.get("unified_diff", envelope.get("diff", ""))
-    diff = raw_diff if isinstance(raw_diff, str) else ""
-    bounded_diff = cap_utf8(diff, MAX_ENVELOPE_FIELD_CHARS)
-    raw_summary = envelope.get("summary", "")
-    summary = raw_summary if isinstance(raw_summary, str) else ""
-    raw_status = envelope.get("status", "failed")
-    status = raw_status if isinstance(raw_status, str) else "failed"
-
-    def bounded_strings(value: Any) -> list[str]:
-        if not isinstance(value, list):
-            return []
-        return [
-            cap_utf8(item, MAX_ENVELOPE_FIELD_CHARS)
-            for item in value[:MAX_ENVELOPE_ITEMS]
-            if isinstance(item, str)
-        ]
-
-    parent_task_id = envelope.get("parent_task_id")
-    if not (parent_task_id is None or isinstance(parent_task_id, str)):
-        parent_task_id = None
-    return {
-        "parent_task_id": parent_task_id,
-        "unified_diff": bounded_diff,
-        "diff_truncated": bool(envelope.get("diff_truncated", False)) or bounded_diff != diff,
-        "summary": cap_utf8(summary, MAX_ENVELOPE_FIELD_CHARS),
-        "metric_score": _finite_metric_score(envelope.get("metric_score")),
-        "metric_breakdown": _bounded_metric_breakdown(envelope.get("metric_breakdown")),
-        "commits": bounded_strings(envelope.get("commits")),
-        "files_changed": bounded_strings(envelope.get("files_changed")),
-        "status": cap_utf8(status, MAX_ENVELOPE_FIELD_CHARS),
-    }
-
-
-def _bounded_resume_envelope(envelope: Mapping[str, Any]) -> dict[str, Any]:
-    """Normalize one child-result envelope to the strict parent-envelope caps."""
-    return _bounded_strict_envelope(envelope)
-
-
-def _success_invariant_violation(
-    spec: Mapping[str, Any], envelope: Mapping[str, Any], actual_head: str
-) -> bool:
-    """Return whether a successful envelope disagrees with its worktree."""
-    requires_commit = envelope.get("requires_commit", False)
-    if type(requires_commit) is not bool:
-        return True
-    commits = envelope.get("commits", [])
-    files_changed = envelope.get("files_changed", [])
-    unified_diff = envelope.get("diff", envelope.get("unified_diff", ""))
-    if (
-        not isinstance(commits, list)
-        or not all(isinstance(commit, str) for commit in commits)
-        or not isinstance(files_changed, list)
-        or not all(isinstance(path, str) for path in files_changed)
-        or not isinstance(unified_diff, str)
-    ):
-        return True
-    base_head = spec.get("base_commit")
-    if actual_head != base_head:
-        return not commits or commits[-1] != actual_head
-    return bool(commits) or bool(files_changed) or unified_diff != "" or requires_commit
-
-
-class DuplicateTaskIDError(ValueError):
-    """The plan cannot be dispatched because a task id is repeated."""
-
-
-class InvalidBaseCommitError(ValueError):
-    """A task base does not resolve to a commit in its repository."""
-
-
-class NoCredentialFeasibleProvidersError(ValueError):
-    """No authorized provider has a credential usable at admission."""
-
-
-class WorktreeRecoveryError(RuntimeError):
-    """A destructive worktree recovery command failed."""
-
-
-def _tool_lifecycle_recovery_reason(
-    events: Sequence[Mapping[str, Any]], task_id: str
-) -> str | None:
-    """Return a fail-closed reason for an effectful lifecycle past a checkpoint.
-
-    A finished operation is replay-safe only when a later durable turn
-    checkpoint covers its turn.  Any malformed, duplicate, unfinished, or
-    checkpoint-less lifecycle is ambiguous and blocks automatic recovery.
-    """
-    lifecycle: dict[str, dict[str, Any]] = {}
-    checkpoints: list[tuple[int, int]] = []
-    for event in events:
-        if event.get("task_id") != task_id:
-            continue
-        kind = event.get("kind")
-        seq = event.get("seq")
-        payload = event.get("payload")
-        if type(seq) is not int or seq <= 0 or not isinstance(payload, Mapping):
-            if kind in _TOOL_LIFECYCLE_KINDS:
-                return "ambiguous_effectful_tool_lifecycle"
-            continue
-        if kind == "checkpoint":
-            turn = payload.get("turn")
-            if type(turn) is int and turn >= 0:
-                checkpoints.append((seq, turn))
-            continue
-        if kind not in _TOOL_LIFECYCLE_KINDS:
-            continue
-        tool_id = payload.get("tool_id")
-        turn = payload.get("turn")
-        if (
-            not isinstance(tool_id, str)
-            or _TOOL_LIFECYCLE_TOOL_ID_RE.fullmatch(tool_id) is None
-            or type(turn) is not int
-            or turn < 0
-        ):
-            return "ambiguous_effectful_tool_lifecycle"
-        state = lifecycle.get(tool_id)
-        if kind == "tool_started":
-            if state is not None:
-                return "ambiguous_effectful_tool_lifecycle"
-            lifecycle[tool_id] = {"turn": turn, "started_seq": seq, "finished_seq": None}
-        elif state is None or state["finished_seq"] is not None:
-            return "ambiguous_effectful_tool_lifecycle"
-        else:
-            state["finished_seq"] = seq
-            state["finished_turn"] = turn
-    for state in lifecycle.values():
-        finished_seq = state["finished_seq"]
-        if finished_seq is None:
-            return "ambiguous_effectful_tool_lifecycle"
-        turn = state.get("finished_turn", state["turn"])
-        covered = any(
-            seq > finished_seq and checkpoint_turn >= turn for seq, checkpoint_turn in checkpoints
-        )
-        if not covered:
-            return "ambiguous_effectful_tool_lifecycle"
-    return None
-
-
-class ResolverJoinInvariantError(RuntimeError):
-    """A resolver lost the parent join barrier before its ref publication."""
-
-
-class ConversationAppendError(RuntimeError):
-    """A revision could not be persisted to the conversation store."""
-
-
-class SessionAlreadyRunningError(RuntimeError):
-    """Another supervisor already owns the requested session."""
-
-
-class _SessionAdmission:
-    """Process-wide and cross-process ownership of one session directory.
-
-    The lock file also carries the owning supervisor PID. ``flock`` releases
-    automatically after SIGKILL, but the PID remains durable long enough for
-    the next supervisor to identify and reclaim the interrupted session.
-    """
-
-    def __init__(self, session_dir: Path) -> None:
-        self._path = session_dir.resolve() / ".cambium" / "session.lock"
-        self._fd: int | None = None
-        self.previous_owner_pid: int | None = None
-
-    @staticmethod
-    def _read_owner_pid(fd: int) -> int | None:
-        try:
-            os.lseek(fd, 0, os.SEEK_SET)
-            raw = os.read(fd, 64).decode("ascii").strip()
-            pid = int(raw, 10)
-        except (OSError, UnicodeError, ValueError):
-            return None
-        return pid if pid > 0 else None
-
-    @staticmethod
-    def _write_owner_pid(fd: int, pid: int | None) -> None:
-        value = "" if pid is None else f"{pid}\n"
-        encoded = value.encode("ascii")
-        os.ftruncate(fd, 0)
-        os.lseek(fd, 0, os.SEEK_SET)
-        if encoded:
-            os.write(fd, encoded)
-        os.fsync(fd)
-
-    def acquire(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(self._path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.previous_owner_pid = self._read_owner_pid(fd)
-            self._write_owner_pid(fd, os.getpid())
-        except BlockingIOError as exc:
-            os.close(fd)
-            raise SessionAlreadyRunningError(
-                f"session is already running: {self._path.parent.parent}"
-            ) from exc
-        except Exception:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
-            raise
-        self._fd = fd
-
-    def release(self) -> None:
-        if self._fd is None:
-            return
-        fd = self._fd
-        self._fd = None
-        try:
-            try:
-                self._write_owner_pid(fd, None)
-            except OSError:
-                pass
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
 
 
 @dataclass(slots=True)
@@ -3604,6 +650,14 @@ class _Runtime:
         """
         return self._last_envelope
 
+    @property
+    def task_envelopes(self) -> Mapping[str, dict[str, Any]]:
+        return self._task_envelopes
+
+    @property
+    def primary_worktree_states(self) -> Mapping[str, dict[str, Any]]:
+        return self._primary_worktree_states
+
     # -- event path ---------------------------------------------------------
 
     def _next_rid(self) -> str:
@@ -3684,263 +738,33 @@ class _Runtime:
         for record, observer_failure_is_fatal in deferred:
             await self._notify_observer(record, observer_failure_is_fatal)
 
-    async def reclaim_orphaned_worktrees(self, specs: list[dict[str, Any]]) -> None:
-        """Reclaim worktrees left by a supervisor that died without cleanup.
+    def _worktree_host(self) -> WorktreeHost:
+        return WorktreeHost(
+            session_dir=self._session_dir,
+            store=self._store,
+            handles=self._handles,
+            results=self._results,
+            salvage_refs=self._salvage_refs,
+            salvaged_generations=self._salvaged_generations,
+            primary_worktree_states=self._primary_worktree_states,
+            session_tasks=self._session_tasks,
+            pool=self._pool,
+            worktree_lock=self._worktree_lock,
+            worker_exit_wait_s=WORKER_EXIT_WAIT_S,
+            emit=self.emit,
+            notify_deferred_observers=self._notify_deferred_observers,
+            retain_salvage_ref=self._retain_salvage_ref,
+            git=self._git,
+            git_stdout=self._git_stdout,
+            kill_worker_fn=_kill_worker,
+            kill_process_groups_fn=_kill_worktree_process_groups,
+        )
 
-        ``flock`` makes a session lock immediately available after SIGKILL, but
-        the PID written to that lock survives. A new owner can therefore make a
-        causal startup decision instead of guessing from a directory's mtime:
-        only a dead previous owner triggers this destructive pass, while the
-        event stream supplies the audit sequence for each terminated task. The
-        normal terminal cleanup contract (including
-        deferred dirty evidence trees) is untouched for completed sessions.
-        """
+    async def reclaim_orphaned_worktrees(self, specs: list[dict[str, Any]]) -> None:
+        """Reclaim worktrees left by a supervisor that died without cleanup."""
         owner_pid = self._orphan_owner_pid
         self._orphan_owner_pid = None
-        if owner_pid is None or process_is_alive(owner_pid):
-            return
-
-        events = await asyncio.to_thread(self._store.events_after, 0)
-        terminal_session_seqs = [
-            event["seq"]
-            for event in events
-            if event.get("kind") == "session_ended" and type(event.get("seq")) is int
-        ]
-        last_session_end = max(terminal_session_seqs, default=0)
-        post_crash = [
-            event
-            for event in events
-            if type(event.get("seq")) is int and event["seq"] > last_session_end
-        ]
-        task_events: dict[str, list[dict[str, Any]]] = {}
-        active_kinds = frozenset(
-            {
-                "task_assigned",
-                "spawned",
-                "init",
-                "ready",
-                "run_task",
-                "heartbeat",
-                "timeout",
-                "result",
-                "exit",
-                "worker_failed",
-                "task_failed",
-                "merge_started",
-                "merge_committed",
-            }
-        )
-        for event in post_crash:
-            task_id = event.get("task_id")
-            if isinstance(task_id, str) and event.get("kind") in active_kinds:
-                task_events.setdefault(task_id, []).append(event)
-
-        # A crash can happen between worktree creation and task_assigned. In
-        # that case the stale owner is the only durable ownership evidence, so
-        # inspect every path in the accepted plan. Once a task event exists,
-        # retain its event sequence numbers in the termination marker for
-        # audit/replay consumers.
-        for spec in specs:
-            task_id = spec["task_id"]
-            history = task_events.get(task_id, [])
-            worktree = Path(spec["worktree_path"]).resolve()
-            if not history and not worktree.exists():
-                continue
-            ready_events = [
-                event
-                for event in history
-                if event.get("kind") in {"ready", "reuse_ready"}
-                and isinstance(event.get("payload", {}).get("pid"), int)
-            ]
-            worker_pid = ready_events[-1]["payload"]["pid"] if ready_events else None
-            generations = [
-                event["generation"] for event in history if type(event.get("generation")) is int
-            ]
-            terminated_event_seqs = [
-                event["seq"] for event in history if type(event.get("seq")) is int
-            ]
-            await self.emit(
-                "worker_terminated",
-                task_id=task_id,
-                generation=max(generations, default=None),
-                pid=worker_pid,
-                supervisor_pid=owner_pid,
-                status="terminated",
-                reason="orphaned_supervisor",
-                terminated_event_seqs=terminated_event_seqs[-MAX_ENVELOPE_ITEMS:],
-                terminated_event_count=len(terminated_event_seqs),
-            )
-            await self._prune_worktree(spec, force=True)
-
-            # ``_prune_worktree`` intentionally ignores an unregistered path;
-            # remove a session-owned directory left between ``git worktree
-            # add`` and registration only after confirming it is still not a
-            # registered worktree. This closes the crash window before the
-            # first durable worker event without touching another worktree.
-            if worktree.exists():
-                repo = Path(spec["repo"]).resolve()
-                listing = await self._git(repo, "worktree", "list", "--porcelain", check=False)
-                if listing.returncode == 0:
-                    registered = any(
-                        line.startswith("worktree ")
-                        and Path(line.removeprefix("worktree ").strip()).resolve() == worktree
-                        for line in listing.stdout.splitlines()
-                    )
-                    if not registered:
-                        salvage_generation = max(generations, default=1) or 1
-                        identity_verified = False
-                        status_known = False
-                        dirty = False
-                        try:
-                            await self._verify_worktree_identity(spec)
-                            identity_verified = True
-                            status = await self._git(
-                                worktree,
-                                "status",
-                                "--porcelain=v1",
-                                "--untracked-files=all",
-                                "--ignored=matching",
-                                check=False,
-                            )
-                            status_known = status.returncode == 0
-                            dirty = status_known and any(
-                                not _status_line_is_fence(line)
-                                for line in status.stdout.splitlines()
-                            )
-                        except Exception:
-                            # Unknown identity or status is never authority to
-                            # remove this path, even if Git found an ancestor.
-                            status_known = False
-
-                        if not identity_verified or not status_known or dirty:
-                            salvage_ref = (
-                                Path("salvage")
-                                / safe_task_id(task_id)
-                                / str(salvage_generation)
-                                / "workspace.diff"
-                            ).as_posix()
-                            try:
-                                preview_ref = await self._salvage_worktree(
-                                    spec, generation=salvage_generation
-                                )
-                                if isinstance(preview_ref, str):
-                                    salvage_ref = preview_ref
-                            except Exception:
-                                # Preview capture is best effort; cleanup is not.
-                                pass
-
-                            salvage_directory = self._session_dir.resolve() / Path(
-                                salvage_ref
-                            ).parent
-                            metadata_path = salvage_directory / "salvage.json"
-                            try:
-                                metadata = json.loads(
-                                    metadata_path.read_text(encoding="utf-8")
-                                )
-                            except (OSError, ValueError, UnicodeDecodeError):
-                                metadata = {}
-                            if not isinstance(metadata, dict):
-                                metadata = {}
-                            metadata["complete_work_retained"] = False
-                            metadata["worktree_path"] = spec["worktree_path"]
-                            metadata.setdefault("task_id", task_id)
-                            metadata.setdefault("generation", salvage_generation)
-                            try:
-                                preview = (
-                                    salvage_directory / "workspace.diff"
-                                ).read_bytes()
-                            except OSError:
-                                preview = b""
-                            await asyncio.to_thread(
-                                _write_salvage_artifacts,
-                                salvage_directory,
-                                preview,
-                                metadata,
-                            )
-                            reason = (
-                                "dirty" if identity_verified and status_known else "status_unknown"
-                            )
-                            await self.emit(
-                                "worktree_cleanup_deferred",
-                                task_id=task_id,
-                                path=spec["worktree_path"],
-                                salvage_ref=salvage_ref,
-                                reason=reason,
-                            )
-                            continue
-
-                        async def defer_orphan_cleanup(
-                            reason: str,
-                            *,
-                            spec: dict = spec,
-                            task_id: str = task_id,
-                            salvage_generation: int = salvage_generation,
-                        ) -> None:
-                            spec["_defer_cleanup"] = True
-                            salvage_ref = (
-                                Path("salvage")
-                                / safe_task_id(task_id)
-                                / str(salvage_generation)
-                                / "workspace.diff"
-                            ).as_posix()
-                            try:
-                                preview_ref = await self._salvage_worktree(
-                                    spec, generation=salvage_generation
-                                )
-                                if isinstance(preview_ref, str):
-                                    salvage_ref = preview_ref
-                            except Exception:
-                                pass
-                            self._retain_salvage_ref(task_id, salvage_ref)
-                            salvage_directory = (
-                                self._session_dir.resolve() / Path(salvage_ref).parent
-                            )
-                            metadata_path = salvage_directory / "salvage.json"
-                            try:
-                                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-                            except (OSError, ValueError, UnicodeDecodeError):
-                                metadata = {}
-                            if not isinstance(metadata, dict):
-                                metadata = {}
-                            metadata["complete_work_retained"] = False
-                            metadata["worktree_path"] = spec["worktree_path"]
-                            metadata.setdefault("task_id", task_id)
-                            metadata.setdefault("generation", salvage_generation)
-                            try:
-                                preview = (salvage_directory / "workspace.diff").read_bytes()
-                            except OSError:
-                                preview = b""
-                            await asyncio.to_thread(
-                                _write_salvage_artifacts, salvage_directory, preview, metadata
-                            )
-                            await self.emit(
-                                "worktree_cleanup_deferred",
-                                task_id=task_id,
-                                path=spec["worktree_path"],
-                                salvage_ref=salvage_ref,
-                                reason=reason,
-                            )
-
-                        # A clean tree can still contain unaccepted history or an
-                        # active Git operation; validate before removing the path.
-                        history_reason = await self._worktree_history_guard(
-                            repo, worktree, spec["branch"], spec["base_commit"],
-                            base_is_published=bool(spec.get("_base_is_published", True)),
-                        )
-                        if history_reason:
-                            await defer_orphan_cleanup(history_reason)
-                            continue
-                        shutil.rmtree(worktree, ignore_errors=True)
-                        await self._git(repo, "worktree", "prune", check=False)
-                        # Revalidate the task ref immediately before deletion.
-                        history_reason = await self._worktree_history_guard(
-                            repo, worktree, spec["branch"], spec["base_commit"],
-                            base_is_published=bool(spec.get("_base_is_published", True)),
-                        )
-                        if history_reason:
-                            await defer_orphan_cleanup(history_reason)
-                            continue
-                        await self._git(repo, "branch", "-D", spec["branch"], check=False)
+        await reclaim_orphaned_worktrees(self._worktree_host(), specs, owner_pid)
 
     async def start(self) -> None:
         return
@@ -4098,19 +922,7 @@ class _Runtime:
     def _git_sync(
         self, path: Path, args: tuple[str, ...], check: bool
     ) -> subprocess.CompletedProcess[str]:
-        result = subprocess.run(
-            ["git", "-C", str(path), *args],
-            capture_output=True,
-            text=True,
-            env=_strip_sensitive_env(scrub_environment(), worktree=path),
-            start_new_session=True,
-        )
-        if check and result.returncode != 0:
-            raise RuntimeError(
-                f"git {args[0]} failed (rc={result.returncode}) in {path}: "
-                f"{(result.stderr + result.stdout).strip()[:512]}"
-            )
-        return result
+        return git_sync(path, args, check)
 
     async def _git(
         self, path: Path, *args: str, check: bool = True
@@ -4122,46 +934,7 @@ class _Runtime:
         return result.stdout.strip() or None
 
     async def _verify_worktree_identity(self, spec: Mapping[str, Any]) -> None:
-        """Refuse to inspect or destroy a directory Git resolves to another worktree."""
-        try:
-            repo = Path(spec["repo"]).resolve()
-            worktree = Path(spec["worktree_path"]).resolve()
-            top = await self._git(
-                worktree,
-                "rev-parse",
-                "--path-format=absolute",
-                "--show-toplevel",
-                check=False,
-            )
-            worktree_common = await self._git(
-                worktree,
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-common-dir",
-                check=False,
-            )
-            repo_common = await self._git(
-                repo,
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-common-dir",
-                check=False,
-            )
-            top_path = Path(top.stdout.strip()).resolve()
-            worktree_common_path = Path(worktree_common.stdout.strip()).resolve()
-            repo_common_path = Path(repo_common.stdout.strip()).resolve()
-        except (OSError, RuntimeError, ValueError, UnicodeError, subprocess.SubprocessError):
-            raise WorktreeRecoveryError(
-                f"cannot establish Git identity for worktree directory: {spec['worktree_path']}"
-            ) from None
-        if top.returncode != 0 or worktree_common.returncode != 0 or repo_common.returncode != 0:
-            raise WorktreeRecoveryError(
-                f"cannot establish Git identity for worktree directory: {worktree}"
-            )
-        if top_path != worktree or worktree_common_path != repo_common_path:
-            raise WorktreeRecoveryError(
-                f"worktree directory is not registered with the configured repository: {worktree}"
-            )
+        await verify_worktree_identity(self._worktree_host(), spec)
 
     async def _worktree_history_guard(
         self,
@@ -4173,272 +946,18 @@ class _Runtime:
         allow_missing_branch: bool = False,
         base_is_published: bool = True,
     ) -> str | None:
-        """Return why destructive cleanup is unsafe, failing closed on Git errors."""
-        markers = (
-            "rebase-merge",
-            "rebase-apply",
-            "MERGE_HEAD",
-            "CHERRY_PICK_HEAD",
-            "REVERT_HEAD",
-            "BISECT_LOG",
-            "sequencer",
+        return await worktree_history_guard(
+            self._worktree_host(),
+            repo,
+            worktree,
+            branch,
+            base_commit,
+            allow_missing_branch=allow_missing_branch,
+            base_is_published=base_is_published,
         )
-        try:
-            base_result = await self._git(
-                repo, "rev-parse", "--verify", f"{base_commit}^{{commit}}", check=False
-            )
-            if base_result.returncode != 0 or not base_result.stdout.strip():
-                return "history_unknown"
-            validated_base = base_result.stdout.strip()
-            has_worktree = worktree.exists()
-            if has_worktree:
-                git_dir_result = await self._git(
-                    worktree, "rev-parse", "--path-format=absolute", "--git-dir", check=False
-                )
-                if git_dir_result.returncode != 0 or not git_dir_result.stdout.strip():
-                    return "history_unknown"
-                git_dir = Path(git_dir_result.stdout.strip())
-                common_result = await self._git(
-                    worktree,
-                    "rev-parse",
-                    "--path-format=absolute",
-                    "--git-common-dir",
-                    check=False,
-                )
-                if common_result.returncode != 0 or not common_result.stdout.strip():
-                    return "history_unknown"
-                common_dir = Path(common_result.stdout.strip())
-                for marker in markers:
-                    result = await self._git(
-                        worktree,
-                        "rev-parse",
-                        "--path-format=absolute",
-                        "--git-path",
-                        marker,
-                        check=False,
-                    )
-                    if result.returncode != 0 or not result.stdout.strip():
-                        return "history_unknown"
-                    marker_path = Path(result.stdout.strip())
-                    candidates = (
-                        (marker_path,)
-                        if marker_path.is_absolute()
-                        else (
-                            marker_path,
-                            git_dir / marker_path,
-                            common_dir / marker_path,
-                            worktree / marker_path,
-                        )
-                    )
-                    if any(path.exists() for path in candidates):
-                        return "git_operation"
-
-            branch_ref = branch if branch.startswith("refs/") else f"refs/heads/{branch}"
-            commits: list[str] = []
-            if has_worktree:
-                head = await self._git(
-                    worktree, "rev-parse", "--verify", "HEAD^{commit}", check=False
-                )
-                if head.returncode != 0 or not head.stdout.strip():
-                    return "history_unknown"
-                commits.append(head.stdout.strip())
-            ref_presence = await self._git(
-                repo, "show-ref", "--verify", "--quiet", branch_ref, check=False
-            )
-            if ref_presence.returncode == 1 and allow_missing_branch:
-                # The caller may permit this only at the imminent new-branch gate.
-                return None if not commits else await self._accepted_history_reason(
-                    repo, commits, validated_base, base_is_published
-                )
-            if ref_presence.returncode != 0:
-                return "history_unknown"
-            ref = await self._git(
-                repo, "rev-parse", "--verify", f"{branch_ref}^{{commit}}", check=False
-            )
-            if ref.returncode != 0 or not ref.stdout.strip():
-                return "history_unknown"
-            commits.append(ref.stdout.strip())
-            task_spec = next(
-                (
-                    cast(dict[str, Any], entry["spec"])
-                    for entry in self._session_tasks
-                    if isinstance(entry, dict)
-                    and isinstance(entry.get("spec"), dict)
-                    and entry["spec"].get("branch") == branch
-                    and Path(str(entry["spec"].get("worktree_path", ""))).resolve()
-                    == worktree.resolve()
-                ),
-                None,
-            )
-            publication_source_head = None
-            if has_worktree and len(commits) == 2 and commits[0] == commits[1]:
-                publication_source_head = commits[0]
-            elif not has_worktree and len(commits) == 1:
-                # Prune rechecks the branch after removing its worktree. At that
-                # point the branch ref is the remaining exact source-HEAD fence.
-                publication_source_head = commits[0]
-            if (
-                task_spec is not None
-                and publication_source_head is not None
-                and await self._accepted_publication_matches(
-                    repo, task_spec, publication_source_head
-                )
-            ):
-                return None
-            return await self._accepted_history_reason(
-                repo, commits, validated_base, base_is_published
-            )
-        except (OSError, RuntimeError, ValueError, UnicodeError, subprocess.SubprocessError):
-            return "history_unknown"
-
-    async def _accepted_publication_matches(
-        self, repo: Path, task_spec: dict[str, Any], source_head: str
-    ) -> bool:
-        """Return whether durable evidence accepts this exact task branch tip."""
-        task_id = task_spec.get("task_id")
-        branch = task_spec.get("branch")
-        if not isinstance(task_id, str) or not isinstance(branch, str) or self._store is None:
-            return False
-        result = self._results.get(task_id)
-        if result is None or result.status != "succeeded" or not result.merge_sha:
-            return False
-        try:
-            events = await asyncio.to_thread(self._store.events_after, 0)
-            for event in events:
-                if event.get("task_id") != task_id:
-                    continue
-                kind = event.get("kind")
-                payload = event.get("payload")
-                if not isinstance(payload, dict) or payload.get("new") != result.merge_sha:
-                    continue
-                if kind == "merge_committed":
-                    matches = payload.get("branch") == branch
-                elif kind == "child_integrated":
-                    matches = payload.get("child_branch") == branch
-                else:
-                    continue
-                if not matches or payload.get("source_head") != source_head:
-                    continue
-                if kind == "child_integrated":
-                    return True
-                ancestry = await self._git(
-                    repo,
-                    "merge-base",
-                    "--is-ancestor",
-                    result.merge_sha,
-                    "refs/heads/main",
-                    check=False,
-                )
-                if ancestry.returncode == 0:
-                    return True
-                if ancestry.returncode != 1:
-                    return False
-            return False
-        except (
-            OSError,
-            RuntimeError,
-            StoreError,
-            TypeError,
-            ValueError,
-            subprocess.SubprocessError,
-        ):
-            return False
-
-    async def _accepted_history_reason(
-        self,
-        repo: Path,
-        commits: Sequence[str],
-        base_commit: str,
-        base_is_published: bool = True,
-    ) -> str | None:
-        for commit in commits:
-            if commit == base_commit and base_is_published:
-                continue
-            ancestry = await self._git(
-                repo, "merge-base", "--is-ancestor", commit, "refs/heads/main", check=False
-            )
-            if ancestry.returncode == 1:
-                return "unaccepted_commit"
-            if ancestry.returncode != 0:
-                return "history_unknown"
-        return None
-
-    async def _git_diff_bytes(self, worktree: Path, base_commit: str) -> bytes:
-        """Return tracked and untracked non-cache edits for salvage artifacts."""
-        result = await asyncio.to_thread(
-            subprocess.run,
-            [
-                "git",
-                "-C",
-                str(worktree),
-                "diff",
-                "--no-ext-diff",
-                "--no-color",
-                "--binary",
-                base_commit,
-                "--",
-            ],
-            capture_output=True,
-            env=_strip_sensitive_env(scrub_environment(), worktree=worktree),
-            start_new_session=True,
-        )
-        if result.returncode != 0:
-            raise WorktreeRecoveryError(f"git diff failed during salvage (rc={result.returncode})")
-        diffs = [result.stdout]
-        untracked = await self._git(
-            worktree, "ls-files", "--others", "--exclude-standard", "-z", check=False
-        )
-        if untracked.returncode != 0:
-            raise WorktreeRecoveryError("git ls-files failed during salvage")
-        for path in untracked.stdout.split("\0"):
-            if not path or _status_line_is_fence(f"?? {path}"):
-                continue
-            added = await asyncio.to_thread(
-                subprocess.run,
-                [
-                    "git",
-                    "diff",
-                    "--no-index",
-                    "--no-ext-diff",
-                    "--no-color",
-                    "--binary",
-                    "--",
-                    "/dev/null",
-                    path,
-                ],
-                cwd=worktree,
-                capture_output=True,
-                env=_strip_sensitive_env(scrub_environment(), worktree=worktree),
-                start_new_session=True,
-            )
-            if added.returncode not in {0, 1}:
-                raise WorktreeRecoveryError(
-                    f"git diff failed during untracked salvage (rc={added.returncode})"
-                )
-            diffs.append(added.stdout)
-        return b"".join(diffs)
 
     async def _snapshot_primary_worktree(self, repo: Path) -> dict[str, Any] | None:
-        """Capture caller-owned primary-main state before ref publication."""
-        branch = await self._git_stdout(
-            repo, "symbolic-ref", "--quiet", "--short", "HEAD", check=False
-        )
-        if branch != "main":
-            return None
-        status = await self._git(
-            repo,
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-            "--ignored=matching",
-            check=False,
-        )
-        if status.returncode != 0:
-            return {"repo": str(repo), "error": "status_failed", "lines": []}
-        lines = [
-            line for line in status.stdout.splitlines() if line and not _status_line_is_fence(line)
-        ]
-        return {"repo": str(repo), "error": None, "lines": lines}
+        return await snapshot_primary_worktree(self._worktree_host(), repo)
 
     async def _resync_primary_worktree(
         self,
@@ -4451,118 +970,16 @@ class _Runtime:
         generation: int,
         deferred_observers: list[tuple[dict[str, Any], bool]],
     ) -> None:
-        """Refresh a clean checked-out ``main`` without touching caller state."""
-        if snapshot is None:
-            return
-        state: dict[str, Any] = {
-            "repo": str(repo),
-            "stale": False,
-            "resynced": False,
-            "dirty_paths": [],
-        }
-        self._primary_worktree_states[task_id] = state
-
-        async def stale(reason: str, lines: Sequence[str] = ()) -> None:
-            paths = list(dict.fromkeys(path for line in lines if (path := _porcelain_path(line))))[
-                :MAX_ENVELOPE_ITEMS
-            ]
-            summary = cap_utf8(
-                "main worktree is stale after publishing "
-                f"refs/heads/main {old_ref[:12]} -> {new_ref[:12]}; "
-                "caller-owned edits were preserved"
-                + (f" ({'; '.join(lines[:MAX_ENVELOPE_ITEMS])})" if lines else ""),
-                MAX_ENVELOPE_FIELD_CHARS,
-            )
-            state.update(
-                {
-                    "stale": True,
-                    "reason": reason,
-                    "dirty_paths": paths,
-                    "summary": summary,
-                }
-            )
-            await self.emit(
-                "main_worktree_stale",
-                task_id=task_id,
-                repo=str(repo),
-                old=old_ref,
-                new=new_ref,
-                reason=reason,
-                dirty=True,
-                dirty_paths=paths,
-                files_changed=paths,
-                summary=summary,
-                generation=generation,
-                _deferred_observers=deferred_observers,
-            )
-
-        try:
-            if snapshot.get("error") is not None:
-                await stale(str(snapshot["error"]))
-                return
-            initial_lines = snapshot.get("lines")
-            if isinstance(initial_lines, list) and initial_lines:
-                await stale("caller_changes", initial_lines)
-                return
-            branch = await self._git_stdout(
-                repo, "symbolic-ref", "--quiet", "--short", "HEAD", check=False
-            )
-            if branch != "main":
-                await stale("branch_changed")
-                return
-            for args in (
-                ("diff", "--no-ext-diff", "--quiet", old_ref, "--"),
-                ("diff", "--cached", "--no-ext-diff", "--quiet", old_ref, "--"),
-            ):
-                result = await self._git(repo, *args, check=False)
-                if result.returncode not in (0, 1):
-                    await stale("diff_failed")
-                    return
-                if result.returncode == 1:
-                    status = await self._git(
-                        repo,
-                        "status",
-                        "--porcelain=v1",
-                        "--untracked-files=all",
-                        "--ignored=matching",
-                        check=False,
-                    )
-                    lines = (
-                        [
-                            line
-                            for line in status.stdout.splitlines()
-                            if line and not _status_line_is_fence(line)
-                        ]
-                        if status.returncode == 0
-                        else []
-                    )
-                    await stale("caller_changes_after_snapshot", lines)
-                    return
-            for args in (
-                ("ls-files", "--others", "--exclude-standard", "-z"),
-                ("ls-files", "--others", "--ignored", "--exclude-standard", "-z"),
-            ):
-                untracked = await self._git(repo, *args, check=False)
-                if untracked.returncode != 0:
-                    await stale("untracked_check_failed")
-                    return
-                paths = [
-                    path
-                    for path in untracked.stdout.split("\0")
-                    if path and not _status_line_is_fence(f"?? {path}")
-                ]
-                if paths:
-                    await stale("caller_changes_after_snapshot", [f"?? {path}" for path in paths])
-                    return
-            refreshed = await self._git(
-                repo, "read-tree", "-m", "-u", old_ref, new_ref, check=False
-            )
-            if refreshed.returncode != 0:
-                await stale("read_tree_failed")
-                return
-            state["resynced"] = True
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-            await stale("resync_failed")
+        await resync_primary_worktree(
+            self._worktree_host(),
+            repo,
+            old_ref,
+            new_ref,
+            snapshot=snapshot,
+            task_id=task_id,
+            generation=generation,
+            deferred_observers=deferred_observers,
+        )
 
     def _retain_salvage_ref(self, task_id: str, salvage_ref: str) -> None:
         self._salvage_refs[task_id] = salvage_ref
@@ -4588,87 +1005,13 @@ class _Runtime:
         deferred_observers: list[tuple[dict[str, Any], bool]] | None = None,
         include_empty: bool = False,
     ) -> str | None:
-        """Capture a dirty worktree before recovery or terminal cleanup."""
-        task_id = spec["task_id"]
-        worktree = Path(spec["worktree_path"]).resolve()
-        if generation is None:
-            handle = self._handles.get(task_id)
-            generation = handle.generation if handle is not None else read_generation(worktree)
-        generation = generation or 1
-        key = (task_id, generation)
-        existing = self._salvage_refs.get(task_id)
-        if key in self._salvaged_generations:
-            return existing
-        if not worktree.is_dir():
-            return None
-        # This helper is also called directly by recovery/cleanup paths. Do not
-        # let Git's ancestor discovery turn an unrelated directory into an
-        # apparently clean worktree and thereby bless its later deletion.
-        await self._verify_worktree_identity(spec)
-        salvage_ref = Path("salvage") / safe_task_id(task_id) / str(generation) / "workspace.diff"
-        directory = self._session_dir.resolve() / salvage_ref.parent
-        status = await self._git(
-            worktree,
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-            "--ignored=matching",
-            check=False,
-        )
-        if status.returncode != 0:
-            return None
-        dirty = any(not _status_line_is_fence(line) for line in status.stdout.splitlines())
-        base_commit = spec.get("base_commit")
-        base = base_commit if isinstance(base_commit, str) and base_commit else "HEAD"
-        diff = await self._git_diff_bytes(worktree, base)
-        if not dirty and not diff and not include_empty:
-            return None
-        changed = await self._git(
-            worktree,
-            "diff",
-            "--name-only",
-            "--no-ext-diff",
-            "-z",
-            base,
-            "--",
-            check=False,
-        )
-        paths = set(changed.stdout.split("\0")) if changed.returncode == 0 else set()
-        paths.update(
-            path
-            for line in status.stdout.splitlines()
-            if (path := _porcelain_path(line)) and not _status_line_is_fence(line)
-        )
-        files_changed = [
-            cap_utf8(path, MAX_ENVELOPE_FIELD_CHARS)
-            for path in sorted(paths)
-            if path and not _status_line_is_fence(f"?? {path}")
-        ][:MAX_ENVELOPE_ITEMS]
-        bounded, truncated = _bounded_salvage_diff(diff)
-        metadata = {
-            "task_id": task_id,
-            "generation": generation,
-            "base_commit": base,
-            "branch": spec["branch"],
-            "captured_at": time.time(),
-            "truncated": truncated,
-            "complete_work_retained": False,
-            "worktree_path": spec["worktree_path"],
-            "files_changed": files_changed,
-        }
-        await asyncio.to_thread(_write_salvage_artifacts, directory, bounded, metadata)
-        salvage_ref_text = salvage_ref.as_posix()
-        self._salvaged_generations.add(key)
-        self._retain_salvage_ref(task_id, salvage_ref_text)
-        await self.emit(
-            "worktree_salvaged",
-            task_id=task_id,
+        return await salvage_worktree(
+            self._worktree_host(),
+            spec,
             generation=generation,
-            path=salvage_ref_text,
-            bytes=len(bounded),
-            _deferred_observers=deferred_observers,
+            deferred_observers=deferred_observers,
+            include_empty=include_empty,
         )
-        return salvage_ref_text
 
     def _latest_turn_checkpoint(self, spec: Mapping[str, Any]) -> tuple[str, dict[str, Any]] | None:
         """Return the newest usable ordinary turn checkpoint for a task."""
@@ -4803,7 +1146,7 @@ class _Runtime:
             task_id = spec.get("task_id")
             if not isinstance(task_id, str) or task_id in self._results:
                 continue
-            reason = _tool_lifecycle_recovery_reason(events, task_id)
+            reason = tool_lifecycle_recovery_reason(events, task_id)
             if reason is None:
                 continue
             await self.emit("worker_failed", task_id=task_id, reason=reason)
@@ -4863,796 +1206,16 @@ class _Runtime:
         }
 
     async def _reuse_worktree(self, spec: dict[str, Any], generation: int) -> int:
-        """Advance only the fence for a checkpoint-bound restart."""
-        async with self._worktree_lock:
-            worktree = Path(spec["worktree_path"]).resolve()
-            if not worktree.exists():
-                return await self._ensure_worktree_locked(spec, generation)
-            persisted_generation = await asyncio.to_thread(next_generation, worktree)
-            new_generation = max(persisted_generation, generation)
-            await asyncio.to_thread(write_generation, worktree, new_generation)
-            return new_generation
-
-    @staticmethod
-    def _registered_worktree_paths(listing: str) -> set[Path]:
-        paths: set[Path] = set()
-        for field in listing.split("\0"):
-            if field.startswith("worktree "):
-                paths.add(Path(field.removeprefix("worktree ")).resolve())
-        return paths
-
-    # -- worktree lifecycle --------------------------------------------------
+        return await reuse_worktree(self._worktree_host(), spec, generation)
 
     async def _ensure_worktree(self, spec: dict[str, Any]) -> int:
-        async with self._worktree_lock:
-            return await self._ensure_worktree_locked(spec)
-
-    async def _ensure_worktree_locked(
-        self, spec: dict[str, Any], generation: int | None = None
-    ) -> int:
-        repo = Path(spec["repo"]).resolve()
-        worktree = Path(spec["worktree_path"]).resolve()
-        if worktree == repo:
-            raise WorktreeRecoveryError(f"worktree_path must not be the repo itself: {worktree}")
-        branch = spec["branch"]
-        base = spec["base_commit"]
-        if not worktree.exists():
-            await self._git(repo, "worktree", "prune", check=False)
-        listing = await self._git_stdout(repo, "worktree", "list", "--porcelain", "-z") or ""
-        if worktree in self._registered_worktree_paths(listing):
-            return await self._recover_worktree_locked(spec, generation)
-        stale_generation = 0
-        if worktree.exists():
-            salvage_generation = generation or 1
-            identity_verified = False
-            status_known = False
-            dirty = False
-            try:
-                # Git may discover the configured ancestor repo through ignored
-                # session directories. Establish that this path is the actual
-                # worktree before trusting Git's status for replacement.
-                await self._verify_worktree_identity(spec)
-                identity_verified = True
-                stale_generation = await asyncio.to_thread(read_generation, worktree)
-                salvage_generation = stale_generation or salvage_generation
-                status = await self._git(
-                    worktree,
-                    "status",
-                    "--porcelain=v1",
-                    "--untracked-files=all",
-                    "--ignored=matching",
-                    check=False,
-                )
-                status_known = status.returncode == 0
-                dirty = status_known and any(
-                    not _status_line_is_fence(line) for line in status.stdout.splitlines()
-                )
-            except Exception:
-                # Identity/status uncertainty cannot authorize deleting the path.
-                status_known = False
-
-            if not identity_verified or not status_known or dirty:
-                salvage_ref = (
-                    Path("salvage")
-                    / safe_task_id(spec["task_id"])
-                    / str(salvage_generation)
-                    / "workspace.diff"
-                ).as_posix()
-                try:
-                    preview_ref = await self._salvage_worktree(
-                        spec, generation=salvage_generation
-                    )
-                    if isinstance(preview_ref, str):
-                        salvage_ref = preview_ref
-                except Exception:
-                    # A bounded, redacted preview is best effort; never let a
-                    # failed identity/status check turn into destructive cleanup.
-                    pass
-
-                salvage_directory = self._session_dir.resolve() / Path(salvage_ref).parent
-                metadata_path = salvage_directory / "salvage.json"
-                try:
-                    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-                except (OSError, ValueError, UnicodeDecodeError):
-                    metadata = {}
-                if not isinstance(metadata, dict):
-                    metadata = {}
-                metadata["complete_work_retained"] = False
-                metadata["worktree_path"] = spec["worktree_path"]
-                metadata.setdefault("task_id", spec["task_id"])
-                metadata.setdefault("generation", salvage_generation)
-                try:
-                    diff = (salvage_directory / "workspace.diff").read_bytes()
-                except OSError:
-                    diff = b""
-                await asyncio.to_thread(
-                    _write_salvage_artifacts, salvage_directory, diff, metadata
-                )
-                reason = "dirty" if identity_verified and status_known else "status_unknown"
-                await self.emit(
-                    "worktree_cleanup_deferred",
-                    task_id=spec["task_id"],
-                    path=spec["worktree_path"],
-                    salvage_ref=salvage_ref,
-                    reason=reason,
-                )
-                raise WorktreeRecoveryError(
-                    f"worktree replacement deferred ({reason}); changes left in {worktree}"
-                )
-
-            # Only a safe task history may be replaced; force never bypasses this.
-            # A confirmed absent ref is acceptable only at this creation gate.
-            history_reason = await self._worktree_history_guard(
-                repo, worktree, branch, base, allow_missing_branch=True,
-                base_is_published=bool(spec.get("_base_is_published", True)),
-            )
-            if history_reason:
-                spec["_defer_cleanup"] = True
-                salvage_ref = (
-                    Path("salvage")
-                    / safe_task_id(spec["task_id"])
-                    / str(salvage_generation)
-                    / "workspace.diff"
-                ).as_posix()
-                try:
-                    preview_ref = await self._salvage_worktree(
-                        spec, generation=salvage_generation
-                    )
-                    if isinstance(preview_ref, str):
-                        salvage_ref = preview_ref
-                except Exception:
-                    pass
-                self._retain_salvage_ref(spec["task_id"], salvage_ref)
-                await self.emit(
-                    "worktree_cleanup_deferred",
-                    task_id=spec["task_id"],
-                    path=spec["worktree_path"],
-                    salvage_ref=salvage_ref,
-                    reason=history_reason,
-                )
-                raise WorktreeRecoveryError(
-                    f"worktree replacement deferred ({history_reason}); changes left in {worktree}"
-                )
-            shutil.rmtree(worktree, ignore_errors=True)
-        await self._git(repo, "worktree", "prune", check=False)
-        # Recheck the branch tip immediately before deletion. This also guards
-        # the absent-path case, where there is no worktree HEAD to inspect; a
-        # confirmed absent ref is safe here because the next step creates it.
-        history_reason = await self._worktree_history_guard(
-            repo, worktree, branch, base, allow_missing_branch=True,
-            base_is_published=bool(spec.get("_base_is_published", True)),
-        )
-        if history_reason:
-            spec["_defer_cleanup"] = True
-            raise WorktreeRecoveryError(
-                f"worktree replacement deferred ({history_reason}); branch was retained"
-            )
-        await self._git(repo, "branch", "-D", branch, check=False)
-        result = await self._git(
-            repo, "worktree", "add", "-b", branch, str(worktree), base, check=False
-        )
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"worktree add for {branch} failed: {(result.stderr + result.stdout).strip()[:512]}"
-            )
-        initial_generation = max(generation or 1, stale_generation + 1, 1)
-        await asyncio.to_thread(write_generation, worktree, initial_generation)
-        return initial_generation
+        return await ensure_worktree(self._worktree_host(), spec)
 
     async def _recover_worktree(self, spec: dict[str, Any], generation: int | None = None) -> int:
-        async with self._worktree_lock:
-            return await self._recover_worktree_locked(spec, generation)
-
-    async def _recover_worktree_locked(
-        self, spec: dict[str, Any], generation: int | None = None
-    ) -> int:
-        """Worktree recovery before a respawn (arch §7.5): reset + clean."""
-        repo = Path(spec["repo"]).resolve()
-        worktree = Path(spec["worktree_path"]).resolve()
-        if worktree == repo:
-            raise WorktreeRecoveryError(f"worktree_path must not be the repo itself: {worktree}")
-        await self._git(repo, "worktree", "prune", check=False)
-        if not worktree.exists():
-            return await self._ensure_worktree_locked(spec, generation)
-
-        salvage_generation = read_generation(worktree) or generation or 1
-        clean = False
-        status_known = False
-        try:
-            await self._verify_worktree_identity(spec)
-            status = await self._git(
-                worktree,
-                "status",
-                "--porcelain=v1",
-                "--untracked-files=all",
-                "--ignored=matching",
-                check=False,
-            )
-            status_known = status.returncode == 0
-            clean = status_known and all(
-                _status_line_is_fence(line) for line in status.stdout.splitlines()
-            )
-        except Exception:
-            # An identity or status failure cannot authorize destructive recovery.
-            status_known = False
-
-        async def defer_recovery(status_known: bool, *, reason: str | None = None) -> None:
-            salvage_ref = (
-                Path("salvage")
-                / safe_task_id(spec["task_id"])
-                / str(salvage_generation)
-                / "workspace.diff"
-            ).as_posix()
-            try:
-                preview_ref = await self._salvage_worktree(
-                    spec, generation=salvage_generation
-                )
-                if isinstance(preview_ref, str):
-                    salvage_ref = preview_ref
-            except Exception:
-                # A failed identity/status/salvage attempt still produces an
-                # incomplete diagnostic and must never authorize destructive recovery.
-                pass
-
-            salvage_directory = self._session_dir.resolve() / Path(salvage_ref).parent
-            metadata_path = salvage_directory / "salvage.json"
-            try:
-                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError, UnicodeDecodeError):
-                metadata = {}
-            if not isinstance(metadata, dict):
-                metadata = {}
-            metadata["complete_work_retained"] = False
-            metadata["worktree_path"] = spec["worktree_path"]
-            metadata.setdefault("task_id", spec["task_id"])
-            metadata.setdefault("generation", salvage_generation)
-            try:
-                diff = (salvage_directory / "workspace.diff").read_bytes()
-            except OSError:
-                diff = b""
-            await asyncio.to_thread(
-                _write_salvage_artifacts, salvage_directory, diff, metadata
-            )
-            deferred_reason = reason or ("status_unknown" if not status_known else "dirty")
-            if deferred_reason in {
-                "head_unknown",
-                "unaccepted_commit",
-                "git_operation",
-                "history_unknown",
-                "unsafe_history",
-            }:
-                spec["_defer_cleanup"] = True
-                self._retain_salvage_ref(spec["task_id"], salvage_ref)
-            await self.emit(
-                "worktree_cleanup_deferred",
-                task_id=spec["task_id"],
-                path=spec["worktree_path"],
-                salvage_ref=salvage_ref,
-                reason=deferred_reason,
-            )
-            raise WorktreeRecoveryError(
-                f"worktree recovery deferred ({deferred_reason}); changes left in {worktree}"
-            )
-
-        history_reason = await self._worktree_history_guard(
-            repo, worktree, spec["branch"], spec["base_commit"],
-            base_is_published=bool(spec.get("_base_is_published", True)),
-        )
-        if history_reason:
-            await defer_recovery(status_known, reason=history_reason)
-
-        if not status_known or not clean:
-            await defer_recovery(status_known)
-
-        # Invalidate before quiescing writers so cooperative helpers cannot
-        # publish through the old generation while they are being terminated.
-        # next_generation advances the durable fence; preserve a newer caller
-        # generation as well. A failed fence write always fails closed.
-        try:
-            persisted_generation = await asyncio.to_thread(next_generation, worktree)
-            new_generation = max(persisted_generation, generation or 0)
-            await asyncio.to_thread(write_generation, worktree, new_generation)
-        except (OSError, RuntimeError, ValueError):
-            await defer_recovery(False, reason="status_unknown")
-
-        quiescent = True
-        handle = self._handles.get(spec["task_id"])
-        if handle is not None and handle.proc is not None:
-            # The task's worker owns a process group and can write anywhere in
-            # its worktree; kill and reap it before the cwd-based descendant sweep.
-            await _kill_worker(handle.proc)
-            try:
-                await asyncio.wait_for(handle.proc.wait(), WORKER_EXIT_WAIT_S)
-            except (TimeoutError, ProcessLookupError, OSError):
-                quiescent = False
-
-        # The sweep catches detached helpers with cwd inside this worktree. On
-        # Linux it uses /proc; it cannot discover writers whose cwd is elsewhere,
-        # and on platforms without /proc its coverage is unavailable. Preserve
-        # unrelated warm-pool workers: their idle cwd may still be this tree.
-        pooled_pgids = frozenset(
-            entry.proc.pid
-            for entry in self._pool
-            if entry.proc.returncode is None
-            and (handle is None or handle.proc is None or entry.proc.pid != handle.proc.pid)
-        )
-        try:
-            await asyncio.to_thread(_kill_worktree_process_groups, worktree, pooled_pgids)
-        except Exception:
-            quiescent = False
-
-        # The sweep sends SIGKILL but does not itself wait for detached groups
-        # to exit. On Linux, poll the same cwd-based process set until gone so
-        # the final status check follows actual quiescence, not just signal send.
-        # Outside /proc systems the sweep is best-effort only, so fail closed.
-        def worktree_processes_remain() -> bool | None:
-            if os.name != "posix":
-                return None
-            proc_root = Path("/proc")
-            try:
-                entries = tuple(proc_root.iterdir())
-            except OSError:
-                return None
-            own_group = os.getpgrp()
-            for entry in entries:
-                if not entry.name.isdigit():
-                    continue
-                try:
-                    pid = int(entry.name)
-                    cwd = Path(os.readlink(entry / "cwd")).resolve()
-                    if cwd != worktree and not cwd.is_relative_to(worktree):
-                        continue
-                    pgid = os.getpgid(pid)
-                except (FileNotFoundError, PermissionError, OSError, ValueError):
-                    continue
-                if pgid != own_group and pgid not in pooled_pgids:
-                    return True
-            return False
-
-        if quiescent:
-            deadline = asyncio.get_running_loop().time() + WORKER_EXIT_WAIT_S
-            while True:
-                try:
-                    remaining_writers = await asyncio.to_thread(worktree_processes_remain)
-                except Exception:
-                    remaining_writers = None
-                if remaining_writers is None:
-                    quiescent = False
-                    break
-                if not remaining_writers:
-                    break
-                if asyncio.get_running_loop().time() >= deadline:
-                    quiescent = False
-                    break
-                await asyncio.sleep(0.01)
-
-        # Never abort an operator-owned Git operation. Recheck after quiescing
-        # writers and defer before the final status gate/reset if one is active.
-        history_reason = await self._worktree_history_guard(
-            repo, worktree, spec["branch"], spec["base_commit"],
-            base_is_published=bool(spec.get("_base_is_published", True)),
-        )
-        if history_reason:
-            await defer_recovery(status_known and quiescent, reason=history_reason)
-
-        final_status_known = False
-        final_clean = False
-        try:
-            await self._verify_worktree_identity(spec)
-            final_status = await self._git(
-                worktree,
-                "status",
-                "--porcelain=v1",
-                "--untracked-files=all",
-                "--ignored=matching",
-                check=False,
-            )
-            final_status_known = final_status.returncode == 0
-            final_clean = final_status_known and all(
-                _status_line_is_fence(line) for line in final_status.stdout.splitlines()
-            )
-        except Exception:
-            # Identity/status failure after quiescence cannot authorize reset.
-            final_status_known = False
-
-        if not final_status_known or not final_clean or not quiescent:
-            await defer_recovery(final_status_known and quiescent)
-
-        # Revalidate history after the final status and immediately before
-        # reset. Any HEAD/ref commit explicitly proven to be on main is safe,
-        # even when it is not byte-for-byte equal to the original base.
-        history_reason = await self._worktree_history_guard(
-            repo, worktree, spec["branch"], spec["base_commit"],
-            base_is_published=bool(spec.get("_base_is_published", True)),
-        )
-        if history_reason:
-            await defer_recovery(final_status_known and quiescent, reason=history_reason)
-
-        # The final identity/status/history checks above are deliberately after
-        # writer quiescence and immediately precede the destructive reset/clean.
-        for args in (
-            ("reset", "--hard", spec["base_commit"]),
-            ("clean", "-fd", "-e", ".cambium/"),
-        ):
-            result = await self._git(worktree, *args, check=False)
-            if result.returncode != 0:
-                detail = (result.stderr + result.stdout).strip()[:512]
-                raise WorktreeRecoveryError(
-                    f"git {args[0]} failed during recovery (rc={result.returncode}) "
-                    f"in {worktree}: {detail}"
-                )
-        await self.emit(
-            "recover",
-            task_id=spec["task_id"],
-            generation=new_generation,
-            base_commit=spec["base_commit"],
-        )
-        return new_generation
+        return await recover_worktree(self._worktree_host(), spec, generation)
 
     async def _prune_worktree(self, spec: dict[str, Any], *, force: bool = False) -> None:
-        """Remove a terminal task's worker worktree and branch.
-
-        Ordinary failures retain dirty trees as evidence. Cancellation is the
-        explicit force path: invalidate the generation before killing the worker,
-        then retain dirty worktrees in place as evidence.
-        """
-        task_id = spec["task_id"]
-        repo = Path(spec["repo"]).resolve()
-        worktree = Path(spec["worktree_path"]).resolve()
-        branch = spec["branch"]
-
-        deferred: list[tuple[dict[str, Any], bool]] = []
-        try:
-            async with self._worktree_lock:
-                listing = await self._git(repo, "worktree", "list", "--porcelain", check=False)
-                if listing.returncode != 0:
-                    await self.emit(
-                        "worktree_cleanup_deferred",
-                        task_id=task_id,
-                        reason="list_failed",
-                        _deferred_observers=deferred,
-                    )
-                    return
-                registered = any(
-                    line.startswith("worktree ")
-                    and Path(line[len("worktree ") :].strip()).resolve() == worktree
-                    for line in listing.stdout.splitlines()
-                )
-                if not registered:
-                    return
-                await self._git(repo, "worktree", "prune", check=False)
-                if worktree == repo:
-                    await self.emit(
-                        "worktree_cleanup_deferred",
-                        task_id=task_id,
-                        reason="repo_path",
-                        _deferred_observers=deferred,
-                    )
-                    return
-                if branch != "main":
-                    branch_ref = f"branch refs/heads/{branch}"
-                    for block in listing.stdout.split("\n\n"):
-                        lines = block.splitlines()
-                        path_line = next(
-                            (line for line in lines if line.startswith("worktree ")), None
-                        )
-                        if path_line is None:
-                            continue
-                        registered_path = Path(path_line[len("worktree ") :].strip()).resolve()
-                        if registered_path != worktree and branch_ref in lines:
-                            await self.emit(
-                                "worktree_cleanup_deferred",
-                                task_id=task_id,
-                                reason="branch_in_use",
-                                _deferred_observers=deferred,
-                            )
-                            return
-
-                handle = self._handles.get(task_id)
-                cleanup_generation = (
-                    handle.generation if handle is not None else read_generation(worktree)
-                )
-                salvage_generation = cleanup_generation or 1
-                salvage_ref = None
-
-                async def defer_history(reason: str) -> None:
-                    spec["_defer_cleanup"] = True
-                    expected_ref = (
-                        Path("salvage")
-                        / safe_task_id(task_id)
-                        / str(salvage_generation)
-                        / "workspace.diff"
-                    ).as_posix()
-                    retained_ref = expected_ref
-                    try:
-                        preview_ref = await self._salvage_worktree(
-                            spec,
-                            generation=salvage_generation,
-                            deferred_observers=deferred,
-                        )
-                        if isinstance(preview_ref, str):
-                            retained_ref = preview_ref
-                    except (
-                        OSError,
-                        RuntimeError,
-                        TypeError,
-                        ValueError,
-                        subprocess.SubprocessError,
-                    ):
-                        pass
-                    self._retain_salvage_ref(task_id, retained_ref)
-                    salvage_directory = self._session_dir.resolve() / Path(retained_ref).parent
-                    metadata_path = salvage_directory / "salvage.json"
-                    try:
-                        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-                    except (OSError, ValueError, UnicodeDecodeError):
-                        metadata = {}
-                    if not isinstance(metadata, dict):
-                        metadata = {}
-                    metadata["complete_work_retained"] = False
-                    metadata["worktree_path"] = spec["worktree_path"]
-                    metadata.setdefault("task_id", task_id)
-                    metadata.setdefault("generation", salvage_generation)
-                    try:
-                        preview = (salvage_directory / "workspace.diff").read_bytes()
-                    except OSError:
-                        preview = b""
-                    await asyncio.to_thread(
-                        _write_salvage_artifacts, salvage_directory, preview, metadata
-                    )
-                    await self.emit(
-                        "worktree_cleanup_deferred",
-                        task_id=task_id,
-                        path=spec["worktree_path"],
-                        salvage_ref=retained_ref,
-                        reason=reason,
-                        _deferred_observers=deferred,
-                    )
-
-                if not force:
-                    history_reason = await self._worktree_history_guard(
-                        repo,
-                        worktree,
-                        branch,
-                        spec["base_commit"],
-                        base_is_published=bool(spec.get("_base_is_published", True)),
-                    )
-                    if history_reason:
-                        await defer_history(history_reason)
-                        return
-                    salvage_ref = await self._salvage_worktree(
-                        spec,
-                        generation=salvage_generation,
-                        deferred_observers=deferred,
-                    )
-                    history_reason = await self._worktree_history_guard(
-                        repo,
-                        worktree,
-                        branch,
-                        spec["base_commit"],
-                        base_is_published=bool(spec.get("_base_is_published", True)),
-                    )
-                    if history_reason:
-                        await defer_history(history_reason)
-                        return
-
-                generation_invalidated = False
-                if force:
-                    try:
-                        # Cancellation invalidates the durable fence before
-                        # killing descendants, so a detached child that wins a
-                        # process-group race cannot write with its old token.
-                        await asyncio.to_thread(next_generation, worktree)
-                        generation_invalidated = True
-                    except (OSError, RuntimeError, ValueError):
-                        await self.emit(
-                            "worktree_cleanup_deferred",
-                            task_id=task_id,
-                            reason="generation_invalidation_failed",
-                            _deferred_observers=deferred,
-                        )
-                        return
-                if handle is not None and handle.proc is not None:
-                    await _kill_worker(handle.proc)
-                    # SIGKILL was sent above; reap the owned worker before
-                    # any history decision or worktree cleanup can proceed.
-                    try:
-                        await handle.proc.wait()
-                    except (ProcessLookupError, OSError):
-                        pass
-                # Pooled workers keep their cwd inside their finished
-                # worktree; killing them here would silently disable reuse
-                # for every later task in the session.
-                pooled_pgids = frozenset(
-                    entry.proc.pid for entry in self._pool if entry.proc.returncode is None
-                )
-                await asyncio.to_thread(_kill_worktree_process_groups, worktree, pooled_pgids)
-                status = await self._git(
-                    worktree,
-                    "status",
-                    "--porcelain=v1",
-                    "--untracked-files=all",
-                    check=False,
-                )
-                if status.returncode != 0:
-                    await self.emit(
-                        "worktree_cleanup_deferred",
-                        task_id=task_id,
-                        reason="status_failed",
-                        _deferred_observers=deferred,
-                    )
-                    return
-                status_lines = status.stdout.splitlines()
-                dirty_paths = [
-                    line for line in status_lines if not _status_line_is_fence(line)
-                ]
-                if force and dirty_paths:
-                    expected_salvage_ref = (
-                        Path("salvage")
-                        / safe_task_id(task_id)
-                        / str(salvage_generation)
-                        / "workspace.diff"
-                    ).as_posix()
-                    try:
-                        salvage_ref = await self._salvage_worktree(
-                            spec,
-                            generation=salvage_generation,
-                            deferred_observers=deferred,
-                        )
-                        if not isinstance(salvage_ref, str):
-                            salvage_ref = expected_salvage_ref
-                        salvage_directory = self._session_dir.resolve() / Path(salvage_ref).parent
-                        metadata_path = salvage_directory / "salvage.json"
-                        try:
-                            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-                        except (OSError, ValueError, UnicodeDecodeError):
-                            metadata = {}
-                        if not isinstance(metadata, dict):
-                            metadata = {}
-                        metadata["complete_work_retained"] = False
-                        metadata["worktree_path"] = spec["worktree_path"]
-                        metadata.setdefault("task_id", task_id)
-                        metadata.setdefault("generation", salvage_generation)
-                        try:
-                            diff = (salvage_directory / "workspace.diff").read_bytes()
-                        except OSError:
-                            diff = b""
-                        await asyncio.to_thread(
-                            _write_salvage_artifacts, salvage_directory, diff, metadata
-                        )
-                    except (
-                        OSError,
-                        RuntimeError,
-                        TypeError,
-                        ValueError,
-                        subprocess.SubprocessError,
-                    ):
-                        await self.emit(
-                            "worktree_cleanup_deferred",
-                            task_id=task_id,
-                            path=spec["worktree_path"],
-                            salvage_ref=expected_salvage_ref,
-                            reason="salvage_failed",
-                            _deferred_observers=deferred,
-                        )
-                        return
-                    await self.emit(
-                        "worktree_cleanup_deferred",
-                        task_id=task_id,
-                        path=spec["worktree_path"],
-                        salvage_ref=salvage_ref,
-                        reason="dirty",
-                        _deferred_observers=deferred,
-                    )
-                    return
-                if not force and (
-                    spec.get("_defer_cleanup") is True
-                    or any(not _status_line_is_fence(line) for line in status_lines)
-                ):
-                    await self.emit(
-                        "worktree_cleanup_deferred",
-                        task_id=task_id,
-                        reason="dirty",
-                        _deferred_observers=deferred,
-                    )
-                    return
-                # Writers are quiescent and the tree is clean; validate history
-                # again immediately before advancing its fence or removing it.
-                history_reason = await self._worktree_history_guard(
-                    repo, worktree, branch, spec["base_commit"],
-                    base_is_published=bool(spec.get("_base_is_published", True)),
-                )
-                if history_reason:
-                    await defer_history(history_reason)
-                    return
-                if not generation_invalidated:
-                    try:
-                        # Invalidate the durable token while the tree is still
-                        # registered, then remove the fence and worktree. A
-                        # stale worker that survived the process-group sweep
-                        # can no longer pass its next fenced write check.
-                        await asyncio.to_thread(next_generation, worktree)
-                        generation_invalidated = True
-                    except (OSError, RuntimeError, ValueError):
-                        await self.emit(
-                            "worktree_cleanup_deferred",
-                            task_id=task_id,
-                            reason="generation_invalidation_failed",
-                            _deferred_observers=deferred,
-                        )
-                        return
-                fence_dir = worktree / ".cambium"
-                if fence_dir.is_dir():
-                    shutil.rmtree(fence_dir, ignore_errors=True)
-                if not force:
-                    await asyncio.to_thread(_discard_cache_artifacts, worktree, status_lines)
-                remove_args = (
-                    ("worktree", "remove", "--force", str(worktree))
-                    if force
-                    else ("worktree", "remove", str(worktree))
-                )
-                removed = await self._git(repo, *remove_args, check=False)
-                if removed.returncode != 0:
-                    await self.emit(
-                        "worktree_cleanup_deferred",
-                        task_id=task_id,
-                        reason="remove_failed",
-                        _deferred_observers=deferred,
-                    )
-                    return
-                if branch != "main":
-                    history_reason = await self._worktree_history_guard(
-                        repo, worktree, branch, spec["base_commit"],
-                        base_is_published=bool(spec.get("_base_is_published", True)),
-                    )
-                    if history_reason:
-                        restored = await self._git(
-                            repo, "worktree", "add", str(worktree), branch, check=False
-                        )
-                        if restored.returncode != 0:
-                            restored = await self._git(
-                                repo,
-                                "worktree",
-                                "add",
-                                "--detach",
-                                str(worktree),
-                                branch,
-                                check=False,
-                            )
-                        await defer_history(history_reason)
-                        return
-                    deleted = await self._git(repo, "branch", "-D", branch, check=False)
-                    if deleted.returncode != 0:
-                        restored = await self._git(
-                            repo, "worktree", "add", str(worktree), branch, check=False
-                        )
-                        if restored.returncode != 0:
-                            restored = await self._git(
-                                repo,
-                                "worktree",
-                                "add",
-                                "--detach",
-                                str(worktree),
-                                branch,
-                                check=False,
-                            )
-                        await self.emit(
-                            "worktree_cleanup_deferred",
-                            task_id=task_id,
-                            reason="branch_delete_failed",
-                            restored=restored.returncode == 0,
-                            _deferred_observers=deferred,
-                        )
-                        return
-                await self._git(repo, "worktree", "prune", check=False)
-                await self.emit(
-                    "worktree_pruned",
-                    task_id=task_id,
-                    branch=branch,
-                    _deferred_observers=deferred,
-                )
-        finally:
-            await self._notify_deferred_observers(deferred)
+        await prune_worktree(self._worktree_host(), spec, force=force)
 
     # -- spawn environment ---------------------------------------------------
 
@@ -5665,14 +1228,14 @@ class _Runtime:
                     "cambium.worker module is not installed; add 'worker' (a script "
                     "path or the literal 'cambium.worker') to the plan task"
                 )
-            return [sys.executable, "-u", "-m", "cambium.worker"]
-        return [sys.executable, "-u", str(worker)]
+            return [sys.executable, "-P", "-u", "-m", "cambium.worker"]
+        return [sys.executable, "-P", "-u", str(worker)]
 
     def _worker_env(self: _Runtime | None, spec: dict[str, Any], generation: int) -> dict[str, str]:
         session_dir = self._session_dir if self is not None else None
         provider_environment = self._provider_environment if self is not None else None
         oauth_store = self._oauth_store if self is not None else None
-        return _worker_environment(
+        return worker_environment(
             spec,
             generation,
             session_dir=session_dir,
@@ -5797,7 +1360,7 @@ class _Runtime:
         one. Used both for the parent envelope admitted into a child's
         context and for a dynamic child's own upward result.
         """
-        values = _bounded_strict_envelope(
+        values = bounded_strict_envelope(
             {
                 "parent_task_id": spec.get("parent_task_id"),
                 "unified_diff": msg.get("diff", ""),
@@ -5934,7 +1497,7 @@ class _Runtime:
             )
             return []
         try:
-            child_spec = _child_spec(self._session_dir, parent_spec, proposal, parent_envelope)
+            child_spec = build_child_spec(self._session_dir, parent_spec, proposal, parent_envelope)
             if private_integration_base is not None:
                 if Path(child_spec["repo"]).resolve() != Path(parent_spec["repo"]).resolve():
                     raise ValueError("a suspended parent and its child must share one repository")
@@ -5964,7 +1527,7 @@ class _Runtime:
             )
             return []
         try:
-            _reject_duplicate_task_ownership(
+            reject_duplicate_task_ownership(
                 [*(task["spec"] for task in self._session_tasks), child_spec]
             )
         except (KeyError, TypeError, ValueError) as exc:
@@ -6168,7 +1731,7 @@ class _Runtime:
             self._child_tasks[parent_task_id] = [
                 future for future in futures if future is not completion
             ]
-        _release_lane(self._lanes, child_spec)
+        release_lane(self._lanes, child_spec)
         self._lane_changed.set()
 
     def _child_results_for_resume(
@@ -6245,7 +1808,7 @@ class _Runtime:
             if len(child_results) >= MAX_ENVELOPE_ITEMS:
                 truncated = True
                 continue
-            child_results.append(_bounded_resume_envelope(envelope))
+            child_results.append(bounded_resume_envelope(envelope))
             emitted_child_ids.append(child_id)
             usage = usage_by_child.get(child_id)
             snapshot = usage.to_dict() if usage is not None and usage.calls else None
@@ -6302,7 +1865,7 @@ class _Runtime:
         provider/model. An undeclared child keeps the automatic
         compatibility resolution (exact fork when legal, otherwise semantic).
         """
-        declared = _declared_child_policy(child_spec)
+        declared = declared_child_policy(child_spec)
         if not self._context_reuse:
             if declared is not None and declared[0] in {"trunk", "semantic"}:
                 raise ChildPolicyError(
@@ -6349,7 +1912,7 @@ class _Runtime:
                     semantic_error = "parent checkpoint reference is missing"
                 else:
                     try:
-                        checkpoint_data = _load_epoch_checkpoint_data(
+                        checkpoint_data = load_epoch_checkpoint_data(
                             self._session_dir, parent_task_id, checkpoint_ref
                         )
                         checkpoint = validate_epoch_checkpoint_data(
@@ -6409,7 +1972,7 @@ class _Runtime:
         if not isinstance(epoch, dict):
             return
         authorized = frozenset(child_spec.get("authorized_providers") or ())
-        compatible, reason = _fork_cache_compatible_supervisor(child_spec, epoch, authorized)
+        compatible, reason = fork_cache_compatible_supervisor(child_spec, epoch, authorized)
         semantic_reuse = (
             not compatible
             and isinstance(cache_key, dict)
@@ -6469,7 +2032,7 @@ class _Runtime:
         if not isinstance(cache_key, dict):
             return False
         authorized = frozenset(child_spec.get("authorized_providers") or ())
-        compatible, _reason = _fork_cache_compatible_supervisor(child_spec, epoch, authorized)
+        compatible, _reason = fork_cache_compatible_supervisor(child_spec, epoch, authorized)
         if not compatible:
             return False
         self._apply_exact_fork(child_spec, epoch, parent_task_id, child_task_id, kind, cache_key)
@@ -6652,12 +2215,12 @@ class _Runtime:
         """Durably reject proposals that cannot cross a terminal boundary."""
         for proposal in proposals:
             proposal = {**proposal, "request_id": self._next_rid()}
-            child_task_id = _wire_str(proposal.get("child_task_id"))
-            child_kind = _wire_str(proposal.get("kind"))
+            child_task_id = wire_str(proposal.get("child_task_id"))
+            child_kind = wire_str(proposal.get("kind"))
             await self.emit(
                 "child_rejected",
                 task_id=parent_task_id,
-                request_id=_wire_str(proposal.get("request_id")),
+                request_id=wire_str(proposal.get("request_id")),
                 parent_task_id=parent_task_id,
                 child_task_id=child_task_id,
                 child_kind=child_kind,
@@ -6670,7 +2233,7 @@ class _Runtime:
                     parent_task_id=parent_task_id,
                     child_task_id=child_task_id,
                     child_kind=child_kind,
-                    request_id=_wire_str(proposal.get("request_id")),
+                    request_id=wire_str(proposal.get("request_id")),
                     reason=reason,
                     proposal=proposal,
                 )
@@ -6732,7 +2295,7 @@ class _Runtime:
             raise ValueError("assigned provider lane reservation requires a provider")
         lane = self._lanes.get(provider_name)
         if lane is None:
-            providers = load_providers(_provider_config_path(os.environ, spec))
+            providers = load_providers(provider_config_path(os.environ, spec))
             configured = next(
                 (provider for provider in providers if provider.name == provider_name),
                 None,
@@ -6745,7 +2308,7 @@ class _Runtime:
                 # instead of inventing a lane from incomplete information.
                 spec.pop("_supervisor_pinned_lane", None)
                 return
-            _ensure_lanes(self._lanes, [configured])
+            ensure_lanes(self._lanes, [configured])
             lane = self._lanes[provider_name]
         retry_after_count = 0
         if self._debt_store is not None:
@@ -6798,7 +2361,7 @@ class _Runtime:
         fanout_config has no pinned model (solution C), and books the chosen
         provider's lane +1 in_flight (H1). Supervisor-owned exact/inherit pins
         reserve their already-selected provider through the same lane before
-        worker admission. Tasks pre-assigned by ``_preassign_lanes`` already
+        worker admission. Tasks pre-assigned by ``preassign_lanes`` already
         hold their lane reservation.
         """
         if spec.get("_supervisor_pinned_lane"):
@@ -6806,7 +2369,7 @@ class _Runtime:
             return
         if self._debt_store is None:
             return
-        if _resolve_model_candidates(
+        if resolve_model_candidates(
             spec,
             self._debt_store.as_mapping(),
             self._lanes,
@@ -6850,7 +2413,7 @@ class _Runtime:
             return
         try:
             checkpoint = await asyncio.to_thread(
-                _load_epoch_checkpoint_messages,
+                load_epoch_checkpoint_messages,
                 self._session_dir,
                 task_id,
                 checkpoint_ref,
@@ -6926,7 +2489,7 @@ class _Runtime:
         else:
             status = "failed" if result.status != "succeeded" else "succeeded"
             reason = result.reason or "child failed"
-        return _bounded_strict_envelope(
+        return bounded_strict_envelope(
             {
                 "parent_task_id": parent_task_id,
                 "unified_diff": "",
@@ -6954,7 +2517,7 @@ class _Runtime:
             task_id=task_id,
             request_id=request_id,
             generation=generation,
-            **_bounded_resume_envelope(envelope),
+            **bounded_resume_envelope(envelope),
         )
 
     async def _complete_child(self, spec: dict[str, Any], *, cancelled: bool) -> None:
@@ -7059,7 +2622,7 @@ class _Runtime:
                 # Lane release (H1): only an explicit ownership token may
                 # decrement a lane.  Provider identity alone does not prove
                 # ownership.
-                _release_lane(self._lanes, spec)
+                release_lane(self._lanes, spec)
                 self._lane_changed.set()
                 result = self._results.get(task_id)
                 if cancelled or (result is not None and result.status != "succeeded"):
@@ -7135,22 +2698,22 @@ class _Runtime:
         repo = Path(spec["repo"])
         worktree = Path(spec["worktree_path"])
         max_restarts = int(spec.get("max_restarts", DEFAULT_MAX_RESTARTS))
-        ready_timeout = _cfg_float(
+        ready_timeout = cfg_float(
             spec, "ready_timeout_s", "CAMBIUM_READY_TIMEOUT_S", DEFAULT_READY_TIMEOUT_S
         )
-        heartbeat_interval = _cfg_float(
+        heartbeat_interval = cfg_float(
             spec,
             "heartbeat_interval_s",
             "CAMBIUM_HEARTBEAT_INTERVAL_S",
             DEFAULT_HEARTBEAT_INTERVAL_S,
         )
-        heartbeat_timeout = _cfg_float(
+        heartbeat_timeout = cfg_float(
             spec,
             "heartbeat_timeout_s",
             "CAMBIUM_HEARTBEAT_TIMEOUT_S",
             DEFAULT_HEARTBEAT_TIMEOUT_S,
         )
-        wall_budget = _cfg_float(spec, "max_wall_s", "CAMBIUM_WALL_BUDGET_S", DEFAULT_WALL_BUDGET_S)
+        wall_budget = cfg_float(spec, "max_wall_s", "CAMBIUM_WALL_BUDGET_S", DEFAULT_WALL_BUDGET_S)
         # Cache-first: one absolute deadline accounts for every suspend/resume
         # cycle and the time spent waiting for children. The window STARTS
         # when the first generation actually runs (the task may wait through
@@ -7328,7 +2891,7 @@ class _Runtime:
                 raise WorktreeRecoveryError(
                     f"durable pause checkpoint/workspace mismatch; retained at {worktree}"
                 )
-            lifecycle_reason = _tool_lifecycle_recovery_reason(events, task_id)
+            lifecycle_reason = tool_lifecycle_recovery_reason(events, task_id)
             if lifecycle_reason is not None:
                 raise WorktreeRecoveryError(
                     f"durable pause has {lifecycle_reason}; worktree retained at {worktree}"
@@ -7462,7 +3025,7 @@ class _Runtime:
                 sanitized_envelope: dict[str, Any] | None = None
                 if outcome.envelope is not None and outcome.correlated:
                     sanitized_envelope = dict(outcome.envelope)
-                    worker_summary = _envelope_text(sanitized_envelope, "summary")
+                    worker_summary = envelope_text(sanitized_envelope, "summary")
                     # A correlated envelope from a crashed generation is only
                     # provisional. Retain it for the result only after that
                     # generation supplied its required terminal exit message.
@@ -7491,7 +3054,7 @@ class _Runtime:
                         if outcome.envelope is not None
                         else {}
                     )
-                    decision_failure_reason = _envelope_text(sanitized_envelope, "failure_reason")
+                    decision_failure_reason = envelope_text(sanitized_envelope, "failure_reason")
                     if (
                         envelope_status == "suspended"
                         and self._context_reuse
@@ -7558,7 +3121,7 @@ class _Runtime:
                             else None
                         )
                         lifecycle_events = await asyncio.to_thread(self._store.events_after, 0)
-                        lifecycle_reason = _tool_lifecycle_recovery_reason(
+                        lifecycle_reason = tool_lifecycle_recovery_reason(
                             lifecycle_events, task_id
                         )
                         if (
@@ -7738,7 +3301,7 @@ class _Runtime:
                             if spec.get("_lane_reserved")
                             else None
                         )
-                        _release_lane(self._lanes, spec)
+                        release_lane(self._lanes, spec)
                         self._lane_changed.set()
                         child_ids, batch_rejections = await self._admit_generation_children(
                             spec,
@@ -7751,7 +3314,7 @@ class _Runtime:
                         # one bounded correction naming the reasons and the
                         # applicable remedy. Feedback only — the verdicts and
                         # the emitted events above are unchanged.
-                        rejection_feedback = _batch_rejection_feedback(
+                        rejection_feedback = batch_rejection_feedback(
                             len(outcome.proposals), len(child_ids), batch_rejections
                         )
                         remaining = deadline - time.monotonic()
@@ -7822,7 +3385,7 @@ class _Runtime:
                     if envelope_status != "succeeded":
                         failure_reason = (
                             outcome.reason
-                            or _envelope_text(sanitized_envelope, "failure_reason")
+                            or envelope_text(sanitized_envelope, "failure_reason")
                             or "worker_verdict_failed"
                         )
                         await self._reject_child_proposals(
@@ -7858,7 +3421,7 @@ class _Runtime:
                     if (
                         integrity == "worker_tree_dirty"
                         and head is not None
-                        and _success_invariant_violation(
+                        and success_invariant_violation(
                             spec,
                             cast(dict[str, Any], outcome.envelope),
                             head,
@@ -7888,7 +3451,7 @@ class _Runtime:
                             summary=worker_summary,
                         )
                         return
-                    if _success_invariant_violation(
+                    if success_invariant_violation(
                         spec,
                         cast(dict[str, Any], outcome.envelope),
                         cast(str, head),
@@ -8096,7 +3659,7 @@ class _Runtime:
                     )
                     return
                 lifecycle_events = await asyncio.to_thread(self._store.events_after, 0)
-                lifecycle_reason = _tool_lifecycle_recovery_reason(lifecycle_events, task_id)
+                lifecycle_reason = tool_lifecycle_recovery_reason(lifecycle_events, task_id)
                 if lifecycle_reason is not None:
                     await self.emit(
                         "worker_failed",
@@ -8170,7 +3733,7 @@ class _Runtime:
         """Return a matching live pooled process, or ``None`` to spawn fresh.
 
         Matching requires the exact spawn command and the task env modulo the
-        per-task overrides (``_pool_env_key``): a pooled worker's env is fixed
+        per-task overrides (``pool_env_key``): a pooled worker's env is fixed
         at spawn, so a rebind is only valid when the new task's env is
         identical on every key the worker can observe. Entries whose process
         died while idle are dropped silently. Synchronous (no awaits) so
@@ -8179,7 +3742,7 @@ class _Runtime:
         if not self._pool:
             return None
         want_cmd = tuple(cmd)
-        want_env = _pool_env_key(env)
+        want_env = pool_env_key(env)
         for index in range(len(self._pool) - 1, -1, -1):
             entry = self._pool[index]
             if entry.cmd != want_cmd or entry.env_key != want_env:
@@ -8207,7 +3770,7 @@ class _Runtime:
         if len(self._pool) >= self._warm_pool_size:
             await self._kill_pooled(proc)
             return
-        self._pool.append(_PooledWorker(proc=proc, cmd=tuple(cmd), env_key=_pool_env_key(env)))
+        self._pool.append(_PooledWorker(proc=proc, cmd=tuple(cmd), env_key=pool_env_key(env)))
 
     @staticmethod
     async def _kill_pooled(proc: asyncio.subprocess.Process) -> None:
@@ -8329,7 +3892,7 @@ class _Runtime:
             init_msg["worker_reuse"] = True
         if spec.get("fanout_config") is not None:
             init_msg["fanout_config"] = spec["fanout_config"]
-            init_msg["provider_env_keys"] = sorted(_provider_env_keys(spec))
+            init_msg["provider_env_keys"] = sorted(provider_env_keys(spec))
         required_context_mode = spec.get("_required_context_mode")
         if required_context_mode is not None:
             init_msg["required_context_mode"] = required_context_mode
@@ -8475,7 +4038,7 @@ class _Runtime:
         if self._context_reuse and task_id not in self._task_epochs:
             descriptor = spec.get("context_fork")
             if isinstance(descriptor, Mapping):
-                imported_epoch = _imported_context_epoch(self._session_dir, descriptor)
+                imported_epoch = imported_context_epoch(self._session_dir, descriptor)
                 if imported_epoch is not None:
                     self._task_epochs[task_id] = imported_epoch
         return _GenerationState(
@@ -8663,7 +4226,7 @@ class _Runtime:
                 break
             if response is None:
                 break
-            if _protocol_version_mismatch(response):
+            if protocol_version_mismatch(response):
                 state.protocol_failure = "PROTO_VERSION_MISMATCH"
                 await self.emit(
                     "protocol",
@@ -8693,7 +4256,7 @@ class _Runtime:
                     got=response.get("request_id"),
                 )
                 continue
-            if _claimed_identity_mismatch(response, state.task_id, state.generation) is not None:
+            if claimed_identity_mismatch(response, state.task_id, state.generation) is not None:
                 await self.emit(
                     "protocol",
                     task_id=state.task_id,
@@ -8819,7 +4382,7 @@ class _Runtime:
             )
             await _kill_worker(state.proc)
             return True
-        if _claimed_identity_mismatch(msg, state.task_id, state.generation) is not None:
+        if claimed_identity_mismatch(msg, state.task_id, state.generation) is not None:
             state.protocol_reason = "ready_identity_mismatch"
             await self.emit(
                 "protocol",
@@ -8915,7 +4478,7 @@ class _Runtime:
         Chunks stay inside the supervisor until the final marker arrives; the
         complete response is then persisted and sent to observers.
         """
-        _ensure_response_state(state)
+        ensure_response_state(state)
         if (
             getattr(state, "protocol_failure", None) is not None
             or getattr(state, "envelope", None) is not None
@@ -8923,7 +4486,7 @@ class _Runtime:
             return await self._reject_response_chunk(
                 state, "response_chunk rejected: generation is already terminal"
             )
-        parsed = _response_chunk_values(msg, state.task_id, state.generation, state.run_rid)
+        parsed = response_chunk_values(msg, state.task_id, state.generation, state.run_rid)
         if isinstance(parsed, str):
             return await self._reject_response_chunk(
                 state,
@@ -8998,7 +4561,7 @@ class _Runtime:
         stops before a terminal envelope can be accepted; any already durable
         chunks form a safe replay prefix.
         """
-        _ensure_response_state(state)
+        ensure_response_state(state)
         if state.response_flushed:
             return False
         if state.response_next_index <= 0:
@@ -9053,7 +4616,7 @@ class _Runtime:
     @staticmethod
     def _response_completion_error(state: _GenerationState, status: Any) -> str | None:
         """Return a terminal response completeness error, if one exists."""
-        _ensure_response_state(state)
+        ensure_response_state(state)
         if status != "succeeded":
             return None
         chunk_count = getattr(state, "response_expected_count", None)
@@ -9081,10 +4644,10 @@ class _Runtime:
         return None
 
     async def _handle_result_message(self, state: _GenerationState, msg: dict[str, Any]) -> None:
-        _ensure_response_state(state)
-        identity_note = _result_identity_note(msg, state.task_id, state.generation)
+        ensure_response_state(state)
+        identity_note = result_identity_note(msg, state.task_id, state.generation)
         request_id = msg.get("request_id")
-        protocol_request_id = _bounded_result_string(request_id)
+        protocol_request_id = bounded_result_string(request_id)
         request_correlated = (
             type(state.run_rid) is str
             and bool(state.run_rid)
@@ -9122,7 +4685,7 @@ class _Runtime:
                 generation=state.generation,
                 note="duplicate result envelope ignored",
             )
-        invalid_fields = _invalid_result_envelope_fields(msg)
+        invalid_fields = invalid_result_envelope_fields(msg)
         response_accepted = (
             state.correlated
             and identity_note is None
@@ -9149,7 +4712,7 @@ class _Runtime:
             if state.response_next_index > 0 and not state.response_flushed:
                 if await self._flush_response_chunks(state):
                     response_accepted = False
-        result_payload: dict[str, Any] = {"status": _bounded_result_string(msg.get("status"))}
+        result_payload: dict[str, Any] = {"status": bounded_result_string(msg.get("status"))}
         if state.response_flushed:
             result_payload["response_chunk_count"] = state.response_durable_next_index
             result_payload["response_bytes"] = state.response_durable_bytes
@@ -9175,7 +4738,7 @@ class _Runtime:
             # remains exclusively in accepted response_chunk events.
             result_payload["response_valid"] = False
         if response_accepted:
-            provider_metadata = _redacted_provider_metadata(msg.get("provider_metadata"))
+            provider_metadata = redacted_provider_metadata(msg.get("provider_metadata"))
             if provider_metadata is not None:
                 result_payload["provider_metadata"] = provider_metadata
             # Forward only the validated suspension resume coordinates.
@@ -9184,7 +4747,7 @@ class _Runtime:
             for field in ("suspension_reason", "checkpoint_ref", "epoch"):
                 if field in msg and field not in invalid_fields:
                     result_payload[field] = msg[field]
-        terminal_action = _terminal_action_for_event(msg.get("terminal_action"))
+        terminal_action = terminal_action_for_event(msg.get("terminal_action"))
         if terminal_action is not None:
             result_payload["terminal_action"] = terminal_action
         await self.emit(
@@ -9248,7 +4811,7 @@ class _Runtime:
     async def _handle_context_checkpoint_message(
         self, state: _GenerationState, msg: dict[str, Any]
     ) -> None:
-        invalid = _invalid_context_checkpoint_fields(msg)
+        invalid = invalid_context_checkpoint_fields(msg)
         if invalid:
             await self.emit(
                 "protocol",
@@ -9291,7 +4854,7 @@ class _Runtime:
     async def _handle_context_epoch_advanced_message(
         self, state: _GenerationState, msg: dict[str, Any]
     ) -> None:
-        invalid = _invalid_context_epoch_advanced_fields(msg)
+        invalid = invalid_context_epoch_advanced_fields(msg)
         if invalid:
             await self.emit(
                 "protocol",
@@ -9326,7 +4889,7 @@ class _Runtime:
             return
         try:
             await asyncio.to_thread(
-                _validate_advanced_epoch_checkpoint,
+                validate_advanced_epoch_checkpoint,
                 self._session_dir,
                 state.task_id,
                 state.generation,
@@ -9358,7 +4921,7 @@ class _Runtime:
     async def _handle_compaction_notice_message(
         self, state: _GenerationState, msg: dict[str, Any], event_type: str
     ) -> None:
-        invalid = _invalid_compaction_notice_fields(msg, event_type)
+        invalid = invalid_compaction_notice_fields(msg, event_type)
         if invalid:
             await self.emit(
                 "protocol",
@@ -9390,7 +4953,7 @@ class _Runtime:
     async def _handle_provider_boundary_degraded_message(
         self, state: _GenerationState, msg: dict[str, Any]
     ) -> None:
-        invalid = _invalid_provider_boundary_degraded_fields(msg)
+        invalid = invalid_provider_boundary_degraded_fields(msg)
         if invalid:
             await self.emit(
                 "protocol",
@@ -9421,7 +4984,7 @@ class _Runtime:
     async def _handle_propose_child_message(
         self, state: _GenerationState, msg: dict[str, Any]
     ) -> None:
-        invalid_fields = _invalid_propose_child_fields(msg)
+        invalid_fields = invalid_propose_child_fields(msg)
         if invalid_fields:
             await self.emit(
                 "protocol",
@@ -9499,7 +5062,7 @@ class _Runtime:
         phase = msg.get("phase")
         # Keep the worker sub-phase separate from the ready/run lifecycle phase.
         state.heartbeat_phase = phase
-        if type(phase) is str and phase in _HEARTBEAT_PHASES:
+        if type(phase) is str and phase in HEARTBEAT_PHASES:
             forwarded["phase"] = phase
             revision = msg.get("phase_revision")
             if type(revision) is int and revision >= 0:
@@ -9550,7 +5113,7 @@ class _Runtime:
                 expected_generation=state.generation,
             )
             return
-        invalid_fields = _invalid_usage_event_fields(msg)
+        invalid_fields = invalid_usage_event_fields(msg)
         if invalid_fields:
             await self.emit(
                 "protocol",
@@ -9560,8 +5123,8 @@ class _Runtime:
                 fields=invalid_fields,
             )
             return
-        state.sandbox_failure_reason = _sandbox_usage_reason(msg.get("failure_reason"))
-        forwarded = {field: msg[field] for field in _USAGE_EVENT_FORWARD_FIELDS if field in msg}
+        state.sandbox_failure_reason = sandbox_usage_reason(msg.get("failure_reason"))
+        forwarded = {field: msg[field] for field in USAGE_EVENT_FORWARD_FIELDS if field in msg}
         await self.emit(
             "usage_event",
             task_id=state.task_id,
@@ -9591,10 +5154,10 @@ class _Runtime:
             if (not provider_changed or genuine_fallback) and (
                 provider_changed or not spec.get("_lane_reserved")
             ):
-                providers = load_providers(_provider_config_path(os.environ, spec))
+                providers = load_providers(provider_config_path(os.environ, spec))
                 configured = next((p for p in providers if p.name == served), None)
                 if configured is not None:
-                    _release_lane(self._lanes, spec)
+                    release_lane(self._lanes, spec)
                     spec["assigned_provider"] = served
                     spec["fanout_config"] = {
                         **(spec.get("fanout_config") or {}),
@@ -9613,7 +5176,7 @@ class _Runtime:
     ) -> None:
         mtype = msg.get("type")
         if mtype == "tool_output_delta":
-            invalid_fields = _invalid_tool_output_delta_fields(msg)
+            invalid_fields = invalid_tool_output_delta_fields(msg)
             if invalid_fields:
                 await self.emit(
                     "protocol",
@@ -9636,13 +5199,13 @@ class _Runtime:
                 tool=msg["tool"],
                 turn=event_turn,
                 stream=msg["stream"],
-                delta=cap_utf8(delta, _TOOL_OUTPUT_DELTA_MAX_BYTES),
+                delta=cap_utf8(delta, TOOL_OUTPUT_DELTA_MAX_BYTES),
                 monotonic_ms=msg.get("monotonic_ms"),
             )
             return
         forwarded = {"tool": msg.get("tool"), "cmd": msg.get("cmd")}
         if mtype == "tool_event":
-            invalid_fields = _invalid_tool_event_fields(msg)
+            invalid_fields = invalid_tool_event_fields(msg)
             if invalid_fields:
                 await self.emit(
                     "protocol",
@@ -9658,7 +5221,7 @@ class _Runtime:
             for field in ("batch_index", "batch_size", "ok", "duration_ms", "turn"):
                 if field in msg:
                     forwarded[field] = msg[field]
-            if all(field in msg for field in _TOOL_OUTPUT_ARTIFACT_FIELDS):
+            if all(field in msg for field in TOOL_OUTPUT_ARTIFACT_FIELDS):
                 await self.emit(
                     "tool_output_artifact",
                     task_id=state.task_id,
@@ -9688,8 +5251,8 @@ class _Runtime:
         self, state: _GenerationState, msg: dict[str, Any]
     ) -> None:
         """Durably record one effectful-tool phase, then acknowledge it."""
-        invalid_fields = _invalid_tool_lifecycle_fields(msg)
-        identity_note = _claimed_identity_mismatch(msg, state.task_id, state.generation)
+        invalid_fields = invalid_tool_lifecycle_fields(msg)
+        identity_note = claimed_identity_mismatch(msg, state.task_id, state.generation)
         if invalid_fields or identity_note is not None:
             # Sticky, like the sibling failure paths below: without the mark a
             # raced terminal envelope from this generation could still be
@@ -9845,7 +5408,7 @@ class _Runtime:
         if mtype == "usage_event":
             await self._handle_usage_event_message(state, msg)
             return False
-        if isinstance(mtype, str) and mtype in _TOOL_LIFECYCLE_KINDS:
+        if isinstance(mtype, str) and mtype in TOOL_LIFECYCLE_KINDS:
             await self._handle_tool_lifecycle_message(state, msg)
             return False
         if mtype in ("tool_event", "tool_output_delta", "pong"):
@@ -9887,7 +5450,7 @@ class _Runtime:
         self, state: _GenerationState, msg: dict[str, Any]
     ) -> bool:
         mtype = msg.get("type")
-        if _protocol_version_mismatch(msg):
+        if protocol_version_mismatch(msg):
             state.protocol_failure = "PROTO_VERSION_MISMATCH"
             await self.emit(
                 "protocol",
@@ -9904,7 +5467,7 @@ class _Runtime:
         # strict three-field fence in _handle_result_message; ready performs
         # its request check before its dedicated identity fence.
         if mtype not in ("ready", "result", "result_envelope"):
-            identity_field = _claimed_identity_mismatch(msg, state.task_id, state.generation)
+            identity_field = claimed_identity_mismatch(msg, state.task_id, state.generation)
             if identity_field is not None:
                 await self.emit(
                     "protocol",
@@ -10018,7 +5581,7 @@ class _Runtime:
             reason = "message_too_long"
         elif clean:
             reason = (
-                _worker_failure_reason(
+                worker_failure_reason(
                     dict(state.envelope) if state.envelope is not None else None,
                     None,
                     state.stderr_tail,
@@ -10043,7 +5606,7 @@ class _Runtime:
         else:
             reason = "result_request_id_mismatch"
         if not clean:
-            reason = _worker_failure_reason(
+            reason = worker_failure_reason(
                 dict(state.envelope) if state.envelope is not None else None,
                 reason,
                 state.stderr_tail,
@@ -10128,7 +5691,7 @@ class _Runtime:
         )
         if status.returncode != 0:
             return "worker_status_failed"
-        if any(not _status_line_is_fence(line) for line in status.stdout.splitlines()):
+        if any(not status_line_is_fence(line) for line in status.stdout.splitlines()):
             return "worker_tree_dirty"
         return None
 
@@ -10351,7 +5914,7 @@ class _Runtime:
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
             return
         if status.returncode != 0 or any(
-            not _status_line_is_fence(line) for line in status.stdout.splitlines()
+            not status_line_is_fence(line) for line in status.stdout.splitlines()
         ):
             return
         try:
@@ -10470,7 +6033,7 @@ class _Runtime:
         integration_head: str,
     ) -> dict[str, str]:
         """Build bounded intent summaries for both sides of a conflict."""
-        worker_intent = _envelope_text(envelope, "summary")
+        worker_intent = envelope_text(envelope, "summary")
         if worker_intent is None:
             worker_intent = spec.get("task") if isinstance(spec.get("task"), str) else None
         if worker_intent is None:
@@ -10584,7 +6147,7 @@ class _Runtime:
         # A resolver is not a provider-scheduling escape hatch: it inherits
         # the parent's authorization and any already-assigned provider.
         resolver_spec["resolver_max_attempts"] = max_attempts
-        return _validate_plan_task(self._session_dir, resolver_spec)
+        return validate_plan_task(self._session_dir, resolver_spec)
 
     async def _prepare_resolver_worktree(self, spec: dict[str, Any]) -> None:
         """Seed a fresh resolver branch with the unresolved two-parent merge."""
@@ -10603,77 +6166,26 @@ class _Runtime:
                 raise RuntimeError("no refs/heads/main to seed resolver staging")
             spec["base_commit"] = integration_head
             salvage_generation = read_generation(worktree) or 1
-            identity_verified = False
-            status_known = False
-            dirty = False
-            try:
-                await self._verify_worktree_identity(spec)
-                identity_verified = True
-                status = await self._git(
-                    worktree,
-                    "status",
-                    "--porcelain=v1",
-                    "--untracked-files=all",
-                    "--ignored=matching",
-                    check=False,
-                )
-                status_known = status.returncode == 0
-                dirty = status_known and any(
-                    not _status_line_is_fence(line) for line in status.stdout.splitlines()
-                )
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-                status_known = False
-
+            host = self._worktree_host()
+            identity_verified, status_known, dirty = await probe_worktree_status(host, spec)
             history_reason = await self._worktree_history_guard(
-                repo, worktree, spec["branch"], spec["base_commit"],
+                repo,
+                worktree,
+                spec["branch"],
+                spec["base_commit"],
                 base_is_published=bool(spec.get("_base_is_published", True)),
             )
             if history_reason:
                 status_known = False
                 dirty = False
             if not status_known or dirty:
-                salvage_ref = (
-                    Path("salvage")
-                    / safe_task_id(spec["task_id"])
-                    / str(salvage_generation)
-                    / "workspace.diff"
-                ).as_posix()
-                if identity_verified:
-                    try:
-                        preview_ref = await self._salvage_worktree(
-                            spec, generation=salvage_generation
-                        )
-                        if isinstance(preview_ref, str):
-                            salvage_ref = preview_ref
-                    except Exception:
-                        pass
-                salvage_directory = self._session_dir.resolve() / Path(salvage_ref).parent
-                try:
-                    metadata = json.loads(
-                        (salvage_directory / "salvage.json").read_text(encoding="utf-8")
-                    )
-                except (OSError, ValueError, UnicodeDecodeError):
-                    metadata = {}
-                if not isinstance(metadata, dict):
-                    metadata = {}
-                metadata["complete_work_retained"] = False
-                metadata["worktree_path"] = spec["worktree_path"]
-                metadata.setdefault("task_id", spec["task_id"])
-                metadata.setdefault("generation", salvage_generation)
-                try:
-                    diff = (salvage_directory / "workspace.diff").read_bytes()
-                except OSError:
-                    diff = b""
-                await asyncio.to_thread(
-                    _write_salvage_artifacts, salvage_directory, diff, metadata
-                )
                 reason = history_reason or ("dirty" if status_known else "status_unknown")
-                await self.emit(
-                    "worktree_cleanup_deferred",
-                    task_id=spec["task_id"],
-                    path=spec["worktree_path"],
-                    salvage_ref=salvage_ref,
+                await defer_worktree_salvage(
+                    host,
+                    spec,
+                    salvage_generation=salvage_generation,
                     reason=reason,
+                    attempt_salvage=identity_verified,
                 )
                 raise WorktreeRecoveryError(
                     f"resolver worktree reseed deferred ({reason}); changes left in {worktree}"
@@ -10967,7 +6479,7 @@ class _Runtime:
                 last_reason = "resolver_merge_failed"
             else:
                 last_reason = (
-                    _envelope_text(resolver_envelope, "failure_reason")
+                    envelope_text(resolver_envelope, "failure_reason")
                     if resolver_envelope is not None
                     else None
                 ) or (
@@ -10985,7 +6497,7 @@ class _Runtime:
                 max_attempts=max_attempts,
                 status=last_status,
                 reason=last_reason,
-                summary=_envelope_text(resolver_envelope, "summary"),
+                summary=envelope_text(resolver_envelope, "summary"),
                 conflicted_files=resolver_spec["conflicted_files"],
                 diff_evidence=resolver_spec["diff_evidence"],
             )
@@ -11443,1300 +6955,6 @@ class _Runtime:
         return staging_tip
 
 
-def reject_reused_session(session_dir: str | Path) -> None:
-    """Reject a session leaf that already contains run artifacts.
-
-    The explicit one-shot session contract (``oneshot.run_oneshot``) rejects a
-    reused leaf; the check is re-verified here while the caller holds the
-    session admission lock so a leaf that became used while the caller waited
-    (TOCTOU across provider resolution) is rejected before any write.
-    """
-    path = Path(session_dir).resolve()
-    artifacts = (
-        path / "plan.json",
-        path / ".cambium" / "events.db",
-        path / ".cambium" / "result.json",
-    )
-    if any(artifact.exists() for artifact in artifacts):
-        raise ValueError(f"one-shot session directory has already been used: {path}")
-
-
-def _write_plan(session_dir: Path, plan: dict[str, Any]) -> Path:
-    """Persist the accepted plan once as ``<session_dir>/plan.json``.
-
-    Mirrors the ``cambium.results.write_result`` JSON conventions:
-    ``mkstemp`` in the target directory, compact ``ensure_ascii=False`` /
-    ``allow_nan=False`` JSON with a trailing newline and fsync. The caller
-    holds the session lock. A resume accepts the byte-identical manifest but
-    never replaces it.
-    """
-    target = Path(session_dir) / "plan.json"
-    content = (
-        json.dumps(
-            plan,
-            ensure_ascii=False,
-            allow_nan=False,
-            separators=(",", ":"),
-        )
-        + "\n"
-    )
-    if target.exists():
-        existing_bytes = target.read_bytes()
-        if existing_bytes == content.encode("utf-8"):
-            return target
-        try:
-            existing_plan = json.loads(existing_bytes)
-            existing_specs = [
-                _validate_plan_task(session_dir, task) for task in _plan_tasks(existing_plan)
-            ]
-        except (TypeError, ValueError):
-            existing_specs = []
-        if plan == {"tasks": existing_specs}:
-            return target
-        raise ValueError("session plan.json does not match the submitted plan")
-    fd, temporary_name = tempfile.mkstemp(
-        prefix=f".{target.name}.", suffix=".tmp", dir=Path(session_dir)
-    )
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.chmod(temporary, 0o600)
-        os.link(temporary, target)
-        temporary.unlink()
-        directory_fd = os.open(Path(session_dir), os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
-    finally:
-        try:
-            temporary.unlink()
-        except FileNotFoundError:
-            pass
-    return target
-
-
-def _plan_tasks(plan: dict[str, Any] | list[dict[str, Any]]) -> list[dict[str, Any]]:
-    if isinstance(plan, dict):
-        tasks = plan.get("tasks")
-        if not isinstance(tasks, list):
-            raise ValueError("plan dict must contain a 'tasks' list")
-        return list(tasks)
-    if isinstance(plan, list | tuple):
-        return list(plan)
-    raise ValueError("plan must be a dict with 'tasks' or a list of task specs")
-
-
-_ROUTING_REQUIREMENT_KEYS = frozenset(
-    {
-        "quality",
-        "min_context_window",
-        "needs_native_tools",
-        "needs_python_tool",
-        "allow_paid",
-        "allow_free",
-    }
-)
-
-
-def _task_requirements(spec: Mapping[str, Any]) -> dict[str, Any]:
-    """Normalize task and fanout requirement declarations into one contract."""
-    merged: dict[str, Any] = {}
-    fanout_config = spec.get("fanout_config")
-    if isinstance(fanout_config, dict):
-        section = fanout_config
-        for nested_key in ("diffundo", "router"):
-            nested = fanout_config.get(nested_key)
-            if isinstance(nested, dict):
-                section = nested
-                break
-        nested_requirements = fanout_config.get("requirements")
-        if nested_requirements is None:
-            nested_requirements = section.get("requirements")
-        if nested_requirements is not None:
-            merged.update(validate_requirements(nested_requirements))
-        for key in _ROUTING_REQUIREMENT_KEYS:
-            value = fanout_config.get(key)
-            if value is None:
-                value = section.get(key)
-            if value is not None:
-                merged[key] = value
-    task_requirements = spec.get("requirements")
-    if task_requirements is not None:
-        merged.update(validate_requirements(task_requirements))
-    return validate_requirements(merged)
-
-
-def _validate_plan_task(session_dir: Path, task: dict[str, Any]) -> dict[str, Any]:
-    """Path safety and required-field checks for one plan task."""
-    session_root = Path(session_dir).resolve()
-    if not isinstance(task, dict):
-        raise ValueError("plan task must be an object")
-    spec = dict(task)
-    task_id = spec.get("task_id")
-    if not isinstance(task_id, str) or not task_id:
-        raise ValueError("plan task requires 'task_id'")
-    task_text = spec.get("task")
-    if not isinstance(task_text, str) or not task_text.strip():
-        raise ValueError(f"task {task_id} requires a non-empty 'task'")
-    if "repo" not in spec:
-        raise ValueError(f"task {task_id} requires 'repo'")
-    if "worktree_path" not in spec:
-        raise ValueError(f"task {task_id} requires 'worktree_path'")
-    if "branch" not in spec:
-        raise ValueError(f"task {task_id} requires 'branch'")
-    if not isinstance(spec["branch"], str) or not spec["branch"]:
-        raise ValueError(f"task {task_id} branch must be a non-empty name")
-    worktree = Path(spec["worktree_path"]).resolve()
-    if not worktree.is_relative_to(session_root):
-        raise ValueError(f"worktree_path {worktree} is outside the session dir {session_root}")
-    spec["repo"] = str(Path(spec["repo"]).resolve())
-    spec["worktree_path"] = str(worktree)
-    if Path(spec["repo"]).resolve() == worktree:
-        raise ValueError(f"task {task_id}: worktree_path must not be the repo itself ({worktree})")
-    provider_env_keys = spec.get("provider_env_keys", ())
-    if isinstance(provider_env_keys, str | bytes):
-        raise ValueError(f"task {task_id} provider_env_keys must be a list of names")
-    if not isinstance(provider_env_keys, list | tuple):
-        raise ValueError(f"task {task_id} provider_env_keys must be a list of names")
-    spec["provider_env_keys"] = list(provider_env_keys)
-    authorized_providers = spec.get("authorized_providers", ())
-    if (
-        isinstance(authorized_providers, str | bytes)
-        or not isinstance(authorized_providers, list | tuple)
-        or not all(isinstance(name, str) and name for name in authorized_providers)
-    ):
-        raise ValueError(f"task {task_id} authorized_providers must be a list of names")
-    spec["authorized_providers"] = list(authorized_providers)
-    spec["authorized_providers_explicit"] = bool(
-        spec.get("authorized_providers_explicit", "authorized_providers" in task)
-    )
-    model_candidates = spec.get("model_candidates")
-    if model_candidates is not None:
-        if (
-            not isinstance(model_candidates, list | tuple)
-            or not model_candidates
-            or not all(isinstance(model, str) and bool(model.strip()) for model in model_candidates)
-        ):
-            raise ValueError(
-                f"task {task_id} model_candidates must be a non-empty list of model ids"
-            )
-        spec["model_candidates"] = list(model_candidates)
-    try:
-        requirements = _task_requirements(spec)
-    except ValueError as exc:
-        raise ValueError(f"task {task_id}: {exc}") from exc
-    if requirements:
-        spec["requirements"] = requirements
-    else:
-        spec.pop("requirements", None)
-    spec.setdefault("base_commit", None)
-    # Internal ownership token.  A provider identity alone does not prove
-    # that this task booked a lane; releases use this flag to stay balanced
-    # for explicit and cache-pinned tasks.
-    spec["_lane_reserved"] = False
-    spec.setdefault("write_marker", True)
-    if not isinstance(spec["write_marker"], bool):
-        raise ValueError(f"task {task_id} write_marker must be a boolean")
-    if "resolver_child_enabled" in spec and type(spec["resolver_child_enabled"]) is not bool:
-        raise ValueError(f"task {task_id} resolver_child_enabled must be a boolean")
-    if "_provider_pinned" in spec and type(spec["_provider_pinned"]) is not bool:
-        raise ValueError(f"task {task_id} _provider_pinned must be a boolean")
-    spec.setdefault("_provider_pinned", False)
-    if spec["_provider_pinned"] and not isinstance(spec.get("assigned_provider"), str):
-        raise ValueError(f"task {task_id} provider pin requires assigned_provider")
-    for key in ("resolver_max_attempts", "resolver_attempts"):
-        if key in spec and (type(spec[key]) is not int or spec[key] < 0):
-            raise ValueError(f"task {task_id} {key} must be a non-negative int")
-    return spec
-
-
-def _reject_duplicate_task_ownership(specs: Sequence[Mapping[str, Any]]) -> None:
-    """Reject worktree and branch aliases before any task can reset a tree."""
-    _reject_duplicate_task_ids(specs)
-    worktrees: dict[Path, str] = {}
-    branches: dict[tuple[Path, str], str] = {}
-    for spec in specs:
-        task_id = str(spec.get("task_id", "<unknown>"))
-        worktree = Path(spec["worktree_path"]).resolve()
-        previous = worktrees.get(worktree)
-        if previous is not None:
-            raise ValueError(
-                f"duplicate worktree_path {str(worktree)!r} for tasks {previous!r} and {task_id!r}"
-            )
-        worktrees[worktree] = task_id
-        repo = Path(spec["repo"]).resolve()
-        branch = spec["branch"]
-        branch_key = (repo, branch)
-        previous = branches.get(branch_key)
-        if previous is not None:
-            raise ValueError(
-                f"duplicate branch {branch!r} in repository {str(repo)!r} for "
-                f"tasks {previous!r} and {task_id!r}"
-            )
-        branches[branch_key] = task_id
-
-
-def _validate_task_repositories(specs: Sequence[Mapping[str, Any]]) -> None:
-    """Verify plan repositories without changing their files or Git metadata."""
-    for spec in specs:
-        task_id = spec["task_id"]
-        repo = Path(spec["repo"])
-        if not repo.is_dir():
-            raise ValueError(f"task {task_id} repo is not a directory")
-        probe = subprocess.run(
-            ["git", "-C", str(repo), "rev-parse", "--verify", "HEAD^{commit}"],
-            capture_output=True,
-            text=True,
-            env=_strip_sensitive_env(scrub_environment(), worktree=repo),
-        )
-        if probe.returncode != 0:
-            raise ValueError(f"task {task_id} repo must contain a git commit")
-
-
-def _ensure_lanes(lanes: dict[str, LaneState], providers: Sequence[Any]) -> None:
-    """Use configured rate and concurrent capacity as separate resources."""
-    for provider in providers:
-        if provider.name not in lanes:
-            lanes[provider.name] = LaneState.from_provider(provider)
-
-
-def _resolve_model_candidates(
-    spec: dict[str, Any],
-    debt: Mapping[str, Any],
-    lanes: dict[str, LaneState],
-    *,
-    provider_environment: Mapping[str, str] | None = None,
-    oauth_store: OAuthStore | None = None,
-) -> bool:
-    """Resolve a task's (provider, model) when it declares ``model_candidates``
-    and its fanout_config carries no pinned model.
-
-    The pure pick lives in :func:`cambium.routing.resolve_assignment`; this
-    function loads the provider config, restricts the pool to the task's
-    authorized provider identities (carried by name, so OAuth providers are
-    never dropped the way env-key filtering dropped them), intersects that set
-    with credential readiness, and applies the returned assignment to ``spec``
-    at the runtime edge (mutates ``fanout_config`` and records
-    ``assigned_provider``). Returns True when an assignment was written; pinned
-    tasks and tasks without a fanout_config are left untouched and return False.
-    """
-    fanout_config = spec.get("fanout_config")
-    candidates = spec.get("model_candidates")
-    if (
-        not isinstance(fanout_config, dict)
-        or bool(fanout_config.get("model"))
-        or not isinstance(candidates, list)
-        or not candidates
-    ):
-        return False
-    providers = load_providers(_provider_config_path(os.environ, spec))
-    authorized_raw = spec.get("authorized_providers")
-    authorized_explicit = spec.get("authorized_providers_explicit", "authorized_providers" in spec)
-    authorized = (
-        frozenset(name for name in authorized_raw if isinstance(name, str) and name)
-        if isinstance(authorized_raw, list | tuple) and (authorized_explicit or authorized_raw)
-        else None
-    )
-    if authorized is None:
-        # Legacy auto-mode plans carried only env-key names. Keep them working
-        # by deriving identity from the env keys, but prefer the explicit
-        # authorized carrier when present (OAuth providers have no env name).
-        authorized_provider_keys = _provider_env_keys(spec)
-        if authorized_provider_keys:
-            authorized = frozenset(
-                provider.name
-                for provider in providers
-                if provider.api_key_env in authorized_provider_keys
-            )
-    if authorized is not None:
-        feasible: list[Any] = []
-        infeasible: list[tuple[str, str]] = []
-        for provider in providers:
-            if provider.name not in authorized:
-                continue
-            if not getattr(provider, "enabled", True):
-                continue
-            if not _provider_credential_ready_at_admission(
-                provider,
-                provider_environment,
-                oauth_store,
-            ):
-                infeasible.append((provider.name, "credential unavailable"))
-                continue
-            feasible.append(provider)
-        if infeasible:
-            recorded = spec.setdefault("_provider_infeasible", [])
-            if not isinstance(recorded, list):
-                recorded = spec["_provider_infeasible"] = []
-            known = {
-                item[0]
-                for item in recorded
-                if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str)
-            }
-            for provider_name, reason in infeasible:
-                if provider_name not in known:
-                    recorded.append((provider_name, reason))
-                    known.add(provider_name)
-        if not feasible:
-            raise NoCredentialFeasibleProvidersError()
-        providers = feasible
-        authorized = frozenset(provider.name for provider in feasible)
-        spec["authorized_providers"] = [provider.name for provider in feasible]
-    # A caller-pinned tier is a hard constraint: only providers in that tier
-    # may serve the task, so the assignment can never contradict it.
-    raw_pinned_tier = fanout_config.get("tier")
-    pinned_tier = raw_pinned_tier if isinstance(raw_pinned_tier, str) and raw_pinned_tier else None
-    _ensure_lanes(lanes, providers)
-    from .provider_scheduler import QuotaLedgerError, read_quota_snapshots
-
-    try:
-        quota_windows = read_quota_snapshots()
-    except QuotaLedgerError:
-        # An unavailable observation is unknown; it must not become a gate.
-        quota_windows = ()
-    requirements = spec.get("requirements")
-    spread_from = spec.get("spread_from_provider")
-    spread_providers = (
-        [provider for provider in providers if provider.name != spread_from]
-        if isinstance(spread_from, str) and spread_from
-        else providers
-    )
-
-    def _resolve(pool: list[Any]) -> Any:
-        try:
-            return resolve_assignment(
-                pool,
-                candidates,
-                debt,
-                lanes,
-                requirements=requirements if requirements else None,
-                authorized=authorized,
-                pinned_tier=pinned_tier,
-                quota_windows=quota_windows,
-            )
-        except LaneCapacityExhausted:
-            raise
-        except ValueError as exc:
-            raise ValueError(
-                f"task {spec.get('task_id')}: provider assignment failed: {exc}"
-            ) from exc
-
-    # Spread is a strong soft preference: consume another feasible provider
-    # lane when one exists, otherwise fall back to the full feasible set so
-    # spread can never turn a feasible task into an unnecessary failure.
-    if spread_providers is providers:
-        assignment = _resolve(providers)
-    else:
-        required = validate_requirements(requirements)
-        request = RoutingRequest(
-            model="",
-            allow_model_substitution=True,
-            required_context_tokens=required.get("min_context_window", 0),
-            quality=required.get("quality"),
-            needs_python_tool=required.get("needs_python_tool", False),
-            allow_paid=required.get("allow_paid", True),
-            allow_free=required.get("allow_free", True),
-        )
-        matching = [
-            p
-            for p in providers
-            if p.model in candidates
-            and (pinned_tier is None or p.tier.value == pinned_tier)
-            and provider_satisfies_request(p, request)
-        ]
-        other = [p for p in matching if p.name != spread_from]
-        idle_other = [p for p in other if lanes[p.name].in_flight == 0]
-        idle = [p for p in matching if lanes[p.name].in_flight == 0]
-        # Prefer unused capacity, not several siblings piled onto the one
-        # non-parent lane while the suspended parent's lane sits idle.
-        assignment = None
-        for pool in (idle_other, idle, other, providers):
-            if pool:
-                assignment = _resolve(pool)
-            if assignment is not None:
-                break
-    if assignment is None:
-        timestamp = time.time()
-        resets: list[float] = []
-        for provider in providers:
-            if provider.model not in candidates:
-                continue
-            current = debt.get(provider.name)
-            retry_at = getattr(current, "retry_at", None)
-            _pressure, blocked, _reset = quota_status(provider.name, quota_windows, now=timestamp)
-            ready = max(retry_at or 0.0, blocked or 0.0)
-            lane = lanes[provider.name]
-            if lane.request_slots is not None and lane.request_slots < 1:
-                ready = max(
-                    ready,
-                    timestamp + (1 - lane.request_slots) * 60 / lane.requests_per_minute,
-                )
-            if ready > timestamp:
-                resets.append(ready)
-        raise LaneCapacityExhausted(
-            "waiting for an eligible provider lane or quota reset",
-            retry_at=min(resets) if resets else None,
-        )
-    # Record only admission-time evidence. If another provider is statically
-    # eligible but blocked by current quota/capacity/cooldown, leave the fact
-    # unknown rather than turning temporary pressure into a durable false.
-    required = validate_requirements(requirements)
-    capability_request = RoutingRequest(
-        model="",
-        allow_model_substitution=True,
-        required_context_tokens=required.get("min_context_window", 0),
-        quality=required.get("quality"),
-        needs_python_tool=required.get("needs_python_tool", False),
-        allow_paid=required.get("allow_paid", True),
-        allow_free=required.get("allow_free", True),
-    )
-    alternate_matches = [
-        provider
-        for provider in providers
-        if provider.name != assignment.provider
-        and provider.model in candidates
-        and (pinned_tier is None or provider.tier.value == pinned_tier)
-        and provider_satisfies_request(provider, capability_request)
-    ]
-    if not alternate_matches:
-        spec["_alternative_lane_available"] = False
-    else:
-        evidence_lanes = copy.deepcopy(lanes)
-        alternate = resolve_assignment(
-            alternate_matches,
-            candidates,
-            debt,
-            evidence_lanes,
-            requirements=requirements if requirements else None,
-            authorized=authorized,
-            pinned_tier=pinned_tier,
-            quota_windows=quota_windows,
-        )
-        if alternate is None:
-            spec.pop("_alternative_lane_available", None)
-        else:
-            spec["_alternative_lane_available"] = True
-
-    # The (provider, model, tier) assignment is one atomic unit: the worker
-    # routes calls by tier, so the assigned provider's tier must be the call
-    # tier or the assignment is filtered out before any request is sent.
-    spec["fanout_config"] = {
-        **fanout_config,
-        "model": assignment.model,
-        "tier": assignment.tier,
-    }
-    spec["assigned_provider"] = assignment.provider
-    return True
-
-
-def _preassign_lanes(
-    specs: Sequence[dict[str, Any]],
-    debt: Mapping[str, ProviderDebt] | None,
-    lanes: dict[str, LaneState],
-    *,
-    provider_environment: Mapping[str, str] | None = None,
-    oauth_store: OAuthStore | None = None,
-) -> None:
-    """Batch-aware (provider, model) pre-assignment for a plan wave (H1).
-
-    Resolves every un-pinned ``model_candidates`` task in ONE pass, in plan
-    order, against a batch debt view seeded from the ledger snapshot plus the
-    lanes, so concurrent admissions in the same wave spread across providers
-    instead of all picking the same max-min winner (the known C limitation).
-    Each pre-assigned task folds +1 request (0 tokens) into the batch view and
-    reserves +1 in_flight on its chosen lane; ``supervise_task`` releases the
-    reservation when the task completes. Tasks left untouched here (pinned,
-    no fanout_config, or already finished before the pass) resolve at
-    admission against the live ledger instead.
-    """
-    batch_debt = {name: replace(entry) for name, entry in (debt or {}).items()}
-    for spec in specs:
-        try:
-            assigned = _resolve_model_candidates(
-                spec,
-                batch_debt,
-                lanes,
-                provider_environment=provider_environment,
-                oauth_store=oauth_store,
-            )
-        except LaneCapacityExhausted:
-            continue
-        except NoCredentialFeasibleProvidersError:
-            continue
-        if not assigned:
-            continue
-        provider_name = spec["assigned_provider"]
-        lanes[provider_name].in_flight += 1
-        spec["_lane_reserved"] = True
-        entry = batch_debt.get(provider_name)
-        if entry is None:
-            entry = batch_debt[provider_name] = ProviderDebt()
-        entry.requests += 1
-
-
-def _release_lane(lanes: dict[str, LaneState], spec: Mapping[str, Any]) -> None:
-    """Release a task's lane reservation (H1).
-
-    Every supervised task that holds one (batch pre-assignment or
-    admission-time assignment) frees it exactly once on every exit path —
-    success, failure, exception, and cancellation. Tasks without an
-    ``assigned_provider`` never held a reservation.
-    """
-    if not spec.get("_lane_reserved", False):
-        return
-    assigned = spec.get("assigned_provider")
-    if not isinstance(assigned, str):
-        if isinstance(spec, dict):
-            spec["_lane_reserved"] = False
-        return
-    lane = lanes.get(assigned)
-    if lane is not None and lane.in_flight > 0:
-        lane.in_flight -= 1
-    if isinstance(spec, dict):
-        spec["_lane_reserved"] = False
-
-
-def _declared_child_policy(
-    child_spec: Mapping[str, Any],
-) -> tuple[str, str] | None:
-    """Return the child's declared (context_mode, placement), or None.
-
-    Absent or malformed declarations fall back to automatic compatibility
-    resolution; explicit values must already have passed ``parse_child_policy``
-    at admission (which rejects ``trunk + spread``).
-    """
-    mode = child_spec.get("context_mode")
-    placement = child_spec.get("placement")
-    if mode is None and placement is None:
-        return None
-    if not isinstance(mode, str) or not isinstance(placement, str):
-        return None
-    if mode not in {"trunk", "semantic", "fresh"}:
-        return None
-    if placement not in {"inherit", "spread"}:
-        return None
-    return mode, placement
-
-
-def _fork_cache_compatible_supervisor(
-    child_spec: dict[str, Any],
-    epoch: Mapping[str, Any],
-    authorized_providers: frozenset[str],
-) -> tuple[bool, str | None]:
-    """Compare the active provider boundary before pinning an exact child."""
-    compatible, reason = fork_cache_compatible(child_spec, epoch, authorized_providers)
-    if not compatible:
-        return False, reason
-    cache_key = epoch.get("cache_key")
-    if not isinstance(cache_key, dict):
-        return False, "epoch has no cache_key"
-    provider = cache_key.get("provider")
-    if not isinstance(provider, str):
-        return False, "epoch provider is invalid"
-
-    fanout = child_spec.get("fanout_config")
-    fanout = fanout if isinstance(fanout, dict) else {}
-    configured_provider = child_spec.get("assigned_provider")
-    if configured_provider is None:
-        for key in ("provider", "primary_provider"):
-            if isinstance(fanout.get(key), str):
-                configured_provider = fanout[key]
-                break
-        if configured_provider is None:
-            providers = fanout.get("providers")
-            names = (
-                [
-                    entry.get("name")
-                    for entry in providers
-                    if isinstance(entry, dict) and isinstance(entry.get("name"), str)
-                ]
-                if isinstance(providers, list | tuple)
-                else []
-            )
-            if len(names) == 1:
-                configured_provider = names[0]
-    if isinstance(configured_provider, str) and configured_provider != provider:
-        return False, "child provider differs from the epoch provider"
-
-    configured_providers = fanout.get("providers")
-    if isinstance(configured_providers, list | tuple):
-        provider_names = {
-            entry.get("name")
-            for entry in configured_providers
-            if isinstance(entry, dict) and isinstance(entry.get("name"), str)
-        }
-        if provider not in provider_names:
-            return False, "epoch provider is not an active child candidate"
-
-    config_path = _provider_config_path(os.environ, child_spec)
-    try:
-        configured = next(
-            item for item in load_providers(Path(config_path)) if item.name == provider
-        )
-    except (OSError, StopIteration, TypeError, ValueError):
-        return False, "provider configuration is unavailable"
-    if not configured.enabled:
-        return False, "epoch provider is disabled"
-
-    try:
-        active_boundary = provider_boundary(
-            SimpleNamespace(
-                provider_env_keys=tuple(sorted(_provider_env_keys(child_spec))),
-                authorized_providers=tuple(child_spec.get("authorized_providers", ())),
-                authorized_providers_explicit=bool(
-                    child_spec.get("authorized_providers_explicit")
-                ),
-            ),
-            configured,
-            provider_config_path=Path(config_path),
-        )
-        checkpoint_boundary = validate_provider_boundary(
-            dict(cache_key.get("provider_boundary"))
-        )
-    except (AttributeError, TypeError, ValueError):
-        return False, "provider boundary is unavailable"
-
-    for field, expected in checkpoint_boundary.items():
-        actual = active_boundary[field]
-        if field in {"provider_env_keys", "authorized_providers"}:
-            expected = None if expected is None else sorted(expected)
-            actual = None if actual is None else sorted(actual)
-        if actual != expected:
-            return False, f"provider boundary mismatch for {field}"
-    return True, None
-
-
-def _child_spec(
-    session_dir: Path,
-    parent_spec: dict[str, Any],
-    proposal: dict[str, Any],
-    parent_envelope: dict[str, Any],
-) -> dict[str, Any]:
-    """Build the spawnable child spec: its own spec plus the parent envelope.
-
-    The child context is limited to its own proposed spec fields, its tree
-    identity (``task_id``/``kind``/``parent_task_id``), and the parent's
-    redacted strict-key envelope. ``_validate_plan_task`` applies the same
-    path-safety and required-field checks as a plan task; the child's
-    ``parent_envelope`` is carried only into its own run payload and is never
-    broadcast to siblings. Raises ``ValueError`` when the proposal spec is
-    not a valid task spec.
-    """
-    raw = proposal.get("spec")
-    if not isinstance(raw, dict):
-        raise ValueError("child proposal spec must be an object")
-    child_spec = copy.deepcopy(raw)
-    child_spec.pop("context_fork", None)
-    child_spec.pop("summary_trunk_ref", None)
-    child_spec.pop("resume", None)
-    child_spec["task_id"] = proposal["child_task_id"]
-    child_spec["kind"] = proposal["kind"]
-    child_spec["parent_task_id"] = parent_spec["task_id"]
-    component = safe_task_id(proposal["child_task_id"])
-    child_spec.setdefault("repo", parent_spec["repo"])
-    child_spec.setdefault("worktree_path", str(session_dir / "children" / component))
-    child_spec.setdefault("branch", f"{parent_spec['branch']}--{component}")
-    for field in (
-        "base_commit",
-        "worker",
-        "max_turns",
-        "max_wall_s",
-        "max_tokens",
-        "max_restarts",
-        "write_marker",
-        "model_candidates",
-        "requirements",
-        "fanout_config",
-        "_provider_pinned",
-    ):
-        if field == "fanout_config" and (
-            raw.get("worker", parent_spec.get("worker")) != parent_spec.get("worker")
-        ):
-            continue
-        if field in parent_spec and field not in child_spec:
-            child_spec[field] = copy.deepcopy(parent_spec[field])
-    # An independent branch may use a different model/tier. Preserve explicit
-    # child constraints, not the parent's incidental admission assignment.
-    if child_spec.get("placement") == "spread" and not child_spec.get("_provider_pinned"):
-        fanout = child_spec.get("fanout_config")
-        explicit = raw.get("fanout_config", {})
-        if isinstance(fanout, dict) and isinstance(explicit, dict):
-            for field in ("model", "tier", "provider", "assigned_provider"):
-                if field not in explicit:
-                    fanout.pop(field, None)
-
-    # Children inherit, never exceed, the parent's environment and provider
-    # authorization.  Reject a widening request instead of silently trimming
-    # it: silent trimming turns a malformed proposal into a different task.
-    parent_keys = set(parent_spec.get("provider_env_keys") or ())
-    raw_keys = child_spec.get("provider_env_keys")
-    if raw_keys is None:
-        child_keys = set(parent_keys)
-    elif isinstance(raw_keys, list | tuple):
-        child_keys = set(raw_keys)
-    else:
-        raise ValueError("child provider_env_keys must be a list of names")
-    if not all(isinstance(key, str) for key in child_keys):
-        raise ValueError("child provider_env_keys must contain only names")
-    if not child_keys.issubset(parent_keys):
-        raise ValueError("child provider_env_keys would widen parent authorization")
-    child_spec["provider_env_keys"] = sorted(child_keys & parent_keys)
-
-    parent_authorized = set(parent_spec.get("authorized_providers") or ())
-    parent_authorized_explicit = bool(
-        parent_spec.get("authorized_providers_explicit", "authorized_providers" in parent_spec)
-    )
-    raw_authorized = child_spec.get("authorized_providers")
-    if raw_authorized is None:
-        requested_authorized = set(parent_authorized)
-        child_authorized_explicit = parent_authorized_explicit
-    elif isinstance(raw_authorized, list | tuple):
-        requested_authorized = set(raw_authorized)
-        child_authorized_explicit = True
-    else:
-        raise ValueError("child authorized_providers must be a list of names")
-    if not all(isinstance(name, str) and name for name in requested_authorized):
-        raise ValueError("child authorized_providers must contain only names")
-    if parent_authorized_explicit and not requested_authorized.issubset(parent_authorized):
-        raise ValueError("child authorized_providers would widen parent authorization")
-    if parent_authorized and not requested_authorized.issubset(parent_authorized):
-        raise ValueError("child authorized_providers would widen parent authorization")
-    # An empty parent set is unrestricted only for legacy plans.  Preserve an
-    # explicit empty child set as a deny-all narrowing rather than falling back
-    # to every provider visible in the worker's config.
-    child_spec["authorized_providers"] = sorted(
-        requested_authorized & parent_authorized if parent_authorized else requested_authorized
-    )
-    child_spec["authorized_providers_explicit"] = child_authorized_explicit
-
-    parent_configured_path = parent_spec.get("provider_config_path")
-    child_configured_path = child_spec.get("provider_config_path")
-    if child_configured_path is not None:
-        if not isinstance(child_configured_path, str) or not child_configured_path:
-            raise ValueError("child provider_config_path must be a non-empty path")
-        if not isinstance(parent_configured_path, str) or not parent_configured_path:
-            raise ValueError("child provider_config_path override is forbidden")
-        if (
-            Path(child_configured_path).expanduser().resolve()
-            != Path(parent_configured_path).expanduser().resolve()
-        ):
-            raise ValueError("child provider_config_path override is forbidden")
-    if isinstance(parent_configured_path, str) and parent_configured_path:
-        child_spec["provider_config_path"] = parent_configured_path
-
-    parent_fanout = parent_spec.get("fanout_config")
-    parent_fanout = parent_fanout if isinstance(parent_fanout, dict) else {}
-    child_fanout = child_spec.get("fanout_config")
-    if child_fanout is not None and not isinstance(child_fanout, dict):
-        raise ValueError("child fanout_config must be an object")
-    if isinstance(child_fanout, dict):
-        child_fanout = copy.deepcopy(child_fanout)
-        parent_nested_keys = set(parent_fanout.get("provider_env_keys") or ())
-        nested_keys = child_fanout.get("provider_env_keys")
-        if nested_keys is None:
-            nested_keys = parent_nested_keys
-        elif not isinstance(nested_keys, list | tuple):
-            raise ValueError("child fanout_config.provider_env_keys must be a list")
-        nested_key_set = set(nested_keys)
-        if not all(isinstance(key, str) for key in nested_key_set):
-            raise ValueError("child fanout_config.provider_env_keys must contain names")
-        if not nested_key_set.issubset(parent_keys | parent_nested_keys):
-            raise ValueError(
-                "child fanout_config.provider_env_keys would widen parent authorization"
-            )
-        child_fanout["provider_env_keys"] = sorted(
-            nested_key_set & (parent_keys | parent_nested_keys)
-        )
-
-        parent_providers = parent_fanout.get("providers")
-        child_providers = child_fanout.get("providers")
-        if isinstance(parent_providers, list | tuple):
-            parent_provider_names = {
-                entry.get("name")
-                for entry in parent_providers
-                if isinstance(entry, dict) and isinstance(entry.get("name"), str)
-            }
-            if child_providers is None:
-                child_fanout["providers"] = copy.deepcopy(list(parent_providers))
-            elif not isinstance(child_providers, list | tuple):
-                raise ValueError("child fanout_config.providers must be a list")
-            else:
-                child_provider_names = {
-                    entry.get("name")
-                    for entry in child_providers
-                    if isinstance(entry, dict) and isinstance(entry.get("name"), str)
-                }
-                if not child_provider_names.issubset(parent_provider_names):
-                    raise ValueError("child fanout_config.providers would widen parent identity")
-                child_fanout["providers"] = [
-                    copy.deepcopy(entry)
-                    for entry in parent_providers
-                    if isinstance(entry, dict) and entry.get("name") in child_provider_names
-                ]
-        elif child_providers is not None:
-            if not isinstance(child_providers, list | tuple):
-                raise ValueError("child fanout_config.providers must be a list")
-            child_provider_names = {
-                entry.get("name")
-                for entry in child_providers
-                if isinstance(entry, dict) and isinstance(entry.get("name"), str)
-            }
-            allowed_names = parent_authorized | {
-                value
-                for value in (parent_spec.get("assigned_provider"),)
-                if isinstance(value, str) and not parent_authorized_explicit
-            }
-            if not child_provider_names.issubset(allowed_names):
-                raise ValueError("child fanout_config.providers would widen parent identity")
-        child_spec["fanout_config"] = child_fanout
-
-    if parent_spec.get("_provider_pinned") and isinstance(parent_fanout, dict):
-        child_fanout = child_spec.get("fanout_config")
-        if isinstance(child_fanout, dict):
-            for field in ("model", "tier"):
-                pinned = parent_fanout.get(field)
-                requested = child_fanout.get(field)
-                if pinned is not None and requested is not None and requested != pinned:
-                    raise ValueError(f"child fanout_config.{field} conflicts with the run pin")
-                if pinned is not None:
-                    child_fanout[field] = pinned
-
-    parent_assigned = parent_spec.get("assigned_provider")
-    child_assigned = child_spec.get("assigned_provider")
-    if child_assigned is not None and not isinstance(child_assigned, str):
-        raise ValueError("child assigned_provider must be a provider name")
-    if parent_spec.get("_provider_pinned") and isinstance(parent_assigned, str):
-        if child_assigned is not None and child_assigned != parent_assigned:
-            raise ValueError("child assigned_provider conflicts with the run's pinned provider")
-        child_spec["assigned_provider"] = parent_assigned
-    elif isinstance(parent_assigned, str) and child_assigned is None:
-        child_spec["assigned_provider"] = parent_assigned
-    if (
-        isinstance(child_spec.get("assigned_provider"), str)
-        and parent_authorized
-        and child_spec["assigned_provider"] not in parent_authorized
-    ):
-        raise ValueError("child assigned_provider is not authorized by the parent")
-    # Children cannot mutate a session's selected prompt, including exact forks.
-    if "prompt_policy" in parent_spec:
-        child_spec["prompt_policy"] = copy.deepcopy(parent_spec["prompt_policy"])
-    else:
-        child_spec.pop("prompt_policy", None)
-    child_spec["parent_envelope"] = parent_envelope
-    validated = _validate_plan_task(session_dir, child_spec)
-    parent_worktree = Path(parent_spec["worktree_path"]).resolve()
-    if Path(validated["worktree_path"]).resolve() == parent_worktree:
-        raise ValueError("child worktree_path duplicates the parent's worktree")
-    if (
-        Path(validated["repo"]).resolve() == Path(parent_spec["repo"]).resolve()
-        and validated["branch"] == parent_spec["branch"]
-    ):
-        raise ValueError("child branch duplicates the parent's branch")
-    return validated
-
-
-def _reject_duplicate_task_ids(tasks: Sequence[Mapping[str, Any]]) -> None:
-    """Reject duplicate IDs before validation can create session side effects."""
-    seen: set[str] = set()
-    namespaces: dict[str, str] = {}
-    for index, task in enumerate(tasks):
-        if not isinstance(task, dict):
-            continue
-        task_id = task.get("task_id")
-        if isinstance(task_id, str) and task_id in seen:
-            raise DuplicateTaskIDError(f"duplicate task_id {task_id!r} at tasks[{index}]")
-        if isinstance(task_id, str):
-            namespace = safe_task_id(task_id)
-            previous = namespaces.get(namespace)
-            if previous is not None:
-                raise DuplicateTaskIDError(
-                    f"checkpoint namespace collision for tasks {previous!r} and {task_id!r}"
-                )
-            namespaces[namespace] = task_id
-            seen.add(task_id)
-
-
-def _task_canonical_status(result: TaskResult) -> str:
-    """Map one supervisor TaskResult verdict to a canonical root status.
-
-    The supervisor verdict is authoritative: a worker ``succeeded`` maps to
-    ``done`` after either the merge passed or the worker branch was already at
-    the resolved base. A supervisor-reported timeout phase maps to
-    ``timeout`` independently of diagnostic reason text.
-    """
-    if result.status == "succeeded":
-        return "done"
-    if result.status == "suspended":
-        return "suspended"
-    if result.timeout_phase is not None:
-        return "timeout"
-    return "failed"
-
-
-def _aggregate_reason(results: list[TaskResult]) -> str | None:
-    failures = [f"{r.task_id}: {r.reason or 'failed'}" for r in results if r.status != "succeeded"]
-    if not failures:
-        return None
-    return "; ".join(failures)
-
-
-def _has_suspended_recovery(result: TaskResult) -> bool:
-    return (
-        result.status == "suspended"
-        and result.resumable is True
-        and result.suspension_reason in {"compaction", "turn_limit", "token_budget", "wall_clock"}
-        and isinstance(result.checkpoint_ref, str)
-        and bool(result.checkpoint_ref)
-        and isinstance(result.salvage_ref, str)
-        and bool(result.salvage_ref)
-        and isinstance(result.worktree_path, str)
-        and Path(result.worktree_path).is_absolute()
-        and isinstance(result.resume_command, str)
-        and bool(result.resume_command)
-    )
-
-
-def _aggregate_suspended_progress(results: Sequence[TaskResult]) -> dict[str, Any] | None:
-    turns_used = 0
-    tokens_used = 0
-    tokens_known = True
-    commits: list[str] = []
-    for result in results:
-        progress = result.progress
-        if not isinstance(progress, Mapping) or set(progress) != {
-            "turns_used",
-            "tokens_used",
-            "commits_so_far",
-            "next_action",
-        }:
-            return None
-        turns = progress["turns_used"]
-        tokens = progress["tokens_used"]
-        evidence = progress["commits_so_far"]
-        if (
-            type(turns) is not int
-            or turns < 0
-            or (tokens is not None and (type(tokens) is not int or tokens < 0))
-            or not isinstance(evidence, list | tuple)
-            or not all(isinstance(commit, str) for commit in evidence)
-            or progress["next_action"] != "resume_from_checkpoint"
-        ):
-            return None
-        turns_used += turns
-        if tokens is None:
-            tokens_known = False
-        else:
-            tokens_used += tokens
-        commits.extend(evidence)
-    return {
-        "turns_used": turns_used,
-        "tokens_used": tokens_used if tokens_known else None,
-        "commits_so_far": [
-            cap_utf8(commit, 80) for commit in commits[-MAX_ENVELOPE_ITEMS:]
-        ],
-        "next_action": "resume_from_checkpoint",
-    }
-
-
-def _build_session_result(
-    runtime: _Runtime,
-    session_dir: Path,
-    started_at: float,
-    *,
-    cancelled: bool,
-) -> Result:
-    """Construct the canonical root result for one finished session.
-
-    One task combines the retained sanitized terminal envelope fields with
-    the authoritative supervisor verdict; flat multi-task sessions write an
-    aggregate status record without inventing a root.
-    """
-    session_dir = Path(session_dir)
-    results = list(runtime.plan_result().results)
-    ended_at = time.time()
-    task_result = results[0] if len(results) == 1 else None
-    task_progress = task_result.progress if task_result is not None else None
-    failure_reason: str | None
-    if cancelled:
-        status = "cancelled"
-        failure_reason = "cancelled"
-        envelope = None
-        task_result = None
-        task_progress = None
-    elif len(results) == 1:
-        task_result = results[0]
-        status = _task_canonical_status(task_result)
-        failure_reason = None if status == "done" else task_result.reason
-        envelope = runtime.last_envelope
-    else:
-        canonical = [_task_canonical_status(result) for result in results]
-        if any(item == "failed" for item in canonical):
-            status = "failed"
-        elif any(item == "timeout" for item in canonical):
-            status = "timeout"
-        elif any(item == "suspended" for item in canonical):
-            status = "suspended"
-        else:
-            status = "done"
-        failure_reason = None if status == "done" else _aggregate_reason(results)
-        envelope = None
-        if status == "suspended":
-            paused_results = sorted(
-                (result for result in results if result.status == "suspended"),
-                key=lambda result: result.task_id,
-            )
-            aggregate_progress = _aggregate_suspended_progress(paused_results)
-            if (
-                not paused_results
-                or any(not _has_suspended_recovery(result) for result in paused_results)
-                or aggregate_progress is None
-            ):
-                status = "failed"
-                failure_reason = "aggregate suspension recovery coordinates are incomplete"
-            else:
-                task_result = paused_results[0]
-                task_progress = aggregate_progress
-    provider: str | None = None
-    fell_back_from: str | None = None
-    if envelope is not None:
-        commits = envelope.get("commits", ())
-        files_changed = envelope.get("files_changed", ())
-        unified_diff = envelope.get("diff", "")
-        diff_truncated = envelope.get("diff_truncated", False)
-        summary = envelope.get("summary", "")
-        metadata = envelope.get("provider_metadata")
-        if isinstance(metadata, dict):
-            raw_provider = metadata.get("provider")
-            raw_origin = metadata.get("fell_back_from")
-            provider = raw_provider if isinstance(raw_provider, str) else None
-            fell_back_from = raw_origin if isinstance(raw_origin, str) else None
-    else:
-        commits = ()
-        files_changed = ()
-        unified_diff = ""
-        diff_truncated = False
-        summary = ""
-    if not cancelled and len(results) > 1:
-        commits = tuple(
-            dict.fromkeys(
-                result.merge_sha
-                for result in results
-                if result.status == "succeeded" and result.merge_sha
-            )
-        )
-        paths: list[str] = []
-        diff_parts: list[str] = []
-        diff_truncated = False
-        for result in results:
-            if result.status == "succeeded":
-                envelope = runtime._task_envelopes.get(result.task_id)
-                if isinstance(envelope, Mapping):
-                    reported_paths = envelope.get("files_changed")
-                    if isinstance(reported_paths, list):
-                        paths.extend(path for path in reported_paths if isinstance(path, str))
-                    worker_diff = envelope.get("diff")
-                    if isinstance(worker_diff, str) and worker_diff:
-                        diff_parts.append(f"# task {result.task_id}\n{worker_diff}")
-                    diff_truncated = diff_truncated or envelope.get("diff_truncated") is True
-            elif result.salvage_ref is not None:
-                paths.extend(result.files_changed)
-                if result.unified_diff:
-                    diff_parts.append(
-                        f"# task {result.task_id} retained work\n{result.unified_diff}"
-                    )
-                diff_truncated = diff_truncated or result.diff_truncated
-        files_changed = tuple(
-            dict.fromkeys(cap_utf8(path, MAX_ENVELOPE_FIELD_CHARS) for path in paths)
-        )
-        if diff_parts:
-            combined_diff = "\n".join(diff_parts)
-            unified_diff = cap_utf8(combined_diff, MAX_SALVAGE_BYTES)
-            diff_truncated = diff_truncated or unified_diff != combined_diff
-    stale_states = [runtime._primary_worktree_states.get(result.task_id) for result in results]
-    stale_states = [
-        state for state in stale_states if isinstance(state, dict) and state.get("stale") is True
-    ]
-    if stale_states:
-        stale_paths = [
-            path
-            for state in stale_states
-            for path in state.get("dirty_paths", ())
-            if isinstance(path, str) and path
-        ]
-        if isinstance(files_changed, list | tuple):
-            files_changed = tuple(dict.fromkeys((*files_changed, *stale_paths)))
-        if "content matches HEAD exactly" in summary:
-            summary = summary.replace(
-                "content matches HEAD exactly",
-                "worker worktree content matches HEAD exactly",
-            )
-        stale_summary = next(
-            (
-                state.get("summary")
-                for state in stale_states
-                if isinstance(state.get("summary"), str) and state.get("summary")
-            ),
-            None,
-        )
-        if stale_summary is not None:
-            summary = f"{summary.rstrip()} | {stale_summary}" if summary.strip() else stale_summary
-    if len(results) == 1 and task_result is not None:
-        if task_result.salvage_ref is not None:
-            unified_diff = task_result.unified_diff
-            diff_truncated = task_result.diff_truncated
-            files_changed = task_result.files_changed
-        if task_result.status != "succeeded":
-            commits = ()
-            if task_result.salvage_ref is None:
-                files_changed = ()
-                unified_diff = ""
-                diff_truncated = False
-        elif task_result.salvage_ref is None and not unified_diff and task_result.unified_diff:
-            unified_diff = task_result.unified_diff
-            diff_truncated = task_result.diff_truncated
-    projection_result = task_result
-    if not cancelled and projection_result is None:
-        projection_result = next(
-            (
-                result
-                for result in sorted(results, key=lambda result: result.task_id)
-                if result.salvage_ref is not None and result.worktree_path is not None
-            ),
-            None,
-        )
-    recovery_claim = status == "suspended" and task_result is not None
-    return Result(
-        status=status,
-        exit_code=EXIT_CODES[status],
-        commits=commits,
-        files_changed=files_changed,
-        unified_diff=unified_diff,
-        diff_truncated=diff_truncated,
-        summary=summary,
-        metric_score=0.0,
-        metric_breakdown={},
-        parent_task_id=None,
-        event_log_ref=f"sqlite:{session_dir / '.cambium' / 'events.db'}",
-        session_id=str(session_dir.resolve()),
-        started_at=started_at,
-        ended_at=ended_at,
-        failure_reason=failure_reason,
-        provider=provider,
-        fell_back_from=fell_back_from,
-        suspension_reason=(
-            task_result.suspension_reason if recovery_claim and task_result is not None else None
-        ),
-        resumable=(
-            True
-            if recovery_claim
-            else False
-            if projection_result is not None and projection_result.salvage_ref is not None
-            else None
-        ),
-        checkpoint_ref=(
-            task_result.checkpoint_ref if recovery_claim and task_result is not None else None
-        ),
-        salvage_ref=(projection_result.salvage_ref if projection_result is not None else None),
-        worktree_path=(
-            projection_result.worktree_path if projection_result is not None else None
-        ),
-        progress=task_progress if recovery_claim else None,
-        resume_command=(
-            task_result.resume_command if recovery_claim and task_result is not None else None
-        ),
-    )
-
-
-# =====================================================================
-# Static ready-node waves (implementation-plan §1).
-#
-# When a plan supplies dependency specs (``depends_on``), the harness owns one
-# explicit validated ``TaskTree`` and dispatches static ready-node waves: only
-# nodes whose dependencies finished are admitted per wave, the wave's
-# concurrency is bounded by the width limit, and a failed node cascades so its
-# descendants are never spawned. A flat plan (no ``depends_on``) keeps the
-# unbounded one-TaskGroup fan-out path. See ``docs/architecture/architecture.md``
-# §3 (production hierarchy and admission).
-# =====================================================================
-
-
-def _has_dependencies(spec: dict[str, Any]) -> bool:
-    deps = spec.get("depends_on")
-    return isinstance(deps, list) and len(deps) > 0
-
-
-def _resolve_width(max_width: int | None, plan: dict[str, Any] | list[dict[str, Any]]) -> int:
-    """Resolve the per-wave dispatch width: parameter, then plan field, then default."""
-    if isinstance(max_width, int) and not isinstance(max_width, bool) and max_width > 0:
-        return max_width
-    if isinstance(plan, dict):
-        field = plan.get("max_width")
-        if isinstance(field, int) and not isinstance(field, bool) and field > 0:
-            return field
-    return MAX_WIDTH
-
-
-def _resolve_hierarchy(
-    specs: list[dict[str, Any]],
-    plan: dict[str, Any] | list[dict[str, Any]],
-    max_width: int | None,
-) -> tuple[TaskTree | None, int | None]:
-    """Return ``(tree, width_limit)`` for the plan, or ``(None, None)`` for flat.
-
-    A plan where any task carries ``depends_on`` is built into one validated
-    rooted ``TaskTree`` (single root, no multi-parent, no cycle, depth/width
-    bounds) before the session is admitted, so a malformed hierarchy raises
-    ``TaskTreeError`` with no worker side effect. A flat plan returns the
-    unbounded fast path.
-    """
-    if not any(_has_dependencies(spec) for spec in specs):
-        return None, None
-    tree_payload = {
-        "tasks": [
-            {
-                "task_id": spec["task_id"],
-                "kind": spec.get("kind", "feature"),
-                "depends_on": list(spec.get("depends_on") or []),
-                "spec": spec,
-            }
-            for spec in specs
-        ]
-    }
-    tree = build_tree(tree_payload)
-    topological_order(tree)  # dispatch-time cycle re-check (architecture §18.1 DS-M6)
-    return tree, _resolve_width(max_width, plan)
-
-
-def _strict_parent_envelope(
-    envelope: dict[str, Any] | None, parent_task_id: str | None
-) -> dict[str, Any]:
-    """Project a retained worker envelope into the strict upward key set.
-
-    The strict key set is ``tasktree.ENVELOPE_KEYS`` (architecture §3.7 I2.7,
-    mirrored by ``tasktree.upward_result``). The worker envelope carries
-    ``diff`` where the strict set carries ``unified_diff``; missing fields
-    default to empty containers or ``None`` so a child can never receive a key
-    outside the set or an unbounded transcript.
-    """
-    src = envelope or {}
-    values = {
-        "parent_task_id": parent_task_id,
-        "unified_diff": src.get("unified_diff", src.get("diff", "")),
-        "diff_truncated": src.get("diff_truncated", False),
-        "summary": src.get("summary", ""),
-        "metric_score": src.get("metric_score", None),
-        "metric_breakdown": src.get("metric_breakdown", {}),
-        "commits": list(src.get("commits", ())),
-        "files_changed": list(src.get("files_changed", ())),
-        "status": src.get("status", ""),
-    }
-    return {key: copy.deepcopy(values[key]) for key in ENVELOPE_KEYS}
-
-
 async def _run_wave_bounded(
     runtime: _Runtime, specs: list[dict[str, Any]], width_limit: int | None
 ) -> None:
@@ -12822,7 +7040,7 @@ async def _dispatch_static_waves(
             spec = dict(node.spec)
             parent_id = node.parent_task_id
             envelope = runtime._task_envelopes.get(parent_id) if parent_id else None
-            spec["parent_envelope"] = _strict_parent_envelope(envelope, parent_id)
+            spec["parent_envelope"] = strict_parent_envelope(envelope, parent_id)
             wave_specs.append(spec)
 
         await _run_wave_bounded(runtime, wave_specs, width_limit)
@@ -12921,9 +7139,9 @@ async def run_plan(
             if type(plan_resolver_attempts) is not int or plan_resolver_attempts < 0:
                 raise ValueError("plan resolver_max_attempts must be a non-negative int")
             resolver_max_attempts = plan_resolver_attempts
-    tasks = _plan_tasks(plan)
-    _reject_duplicate_task_ids(tasks)
-    specs = [_validate_plan_task(session_dir, t) for t in tasks]
+    tasks = plan_tasks(plan)
+    reject_duplicate_task_ids(tasks)
+    specs = [validate_plan_task(session_dir, t) for t in tasks]
     from .prompts import load_policy, validate_policy
 
     policy = None
@@ -12938,7 +7156,7 @@ async def run_plan(
         spec["prompt_policy"] = validate_policy(selected)
     if not specs:
         raise ValueError("plan contains no tasks")
-    _reject_duplicate_task_ownership(specs)
+    reject_duplicate_task_ownership(specs)
     if max_concurrent_tasks is not None and (
         type(max_concurrent_tasks) is not int or max_concurrent_tasks < 0
     ):
@@ -12948,18 +7166,18 @@ async def run_plan(
     if type(warm_pool_size) is not int or warm_pool_size < 0:
         raise ValueError("warm_pool_size must be a non-negative int")
 
-    _validate_provider_environment(specs, provider_environment, oauth_store=oauth_store)
-    _validate_task_repositories(specs)
-    tree, width_limit = _resolve_hierarchy(specs, plan, max_width)
+    validate_provider_environment(specs, provider_environment, oauth_store=oauth_store)
+    validate_task_repositories(specs)
+    tree, width_limit = resolve_hierarchy(specs, plan, max_width)
 
-    admission = _SessionAdmission(session_dir)
+    admission = SessionAdmission(session_dir)
     admission.acquire()
     try:
         if reject_reused_session:
-            reject_reused_session(session_dir)
-        await asyncio.to_thread(_write_plan, session_dir, {"tasks": specs})
+            check_unused_session(session_dir)
+        await asyncio.to_thread(write_plan, session_dir, {"tasks": specs})
         started_at = time.time()
-        _validate_provider_environment(specs, provider_environment, oauth_store=oauth_store)
+        validate_provider_environment(specs, provider_environment, oauth_store=oauth_store)
         store = EventStore(session_dir / ".cambium" / "events.db")
         # Usage-debt ledger for admission balancing (solution C): load the
         # persisted state once, feed it live from usage_event rows, and
@@ -13019,7 +7237,7 @@ async def run_plan(
                 # persisted debt snapshot plus the lanes, so concurrent
                 # admissions in this wave spread across providers. Tree-path
                 # waves resolve at admission against the live ledger instead.
-                _preassign_lanes(
+                preassign_lanes(
                     [spec for spec in specs if spec["task_id"] not in runtime._results],
                     debt_store.as_mapping(),
                     runtime._lanes,
@@ -13062,7 +7280,7 @@ async def run_plan(
                         else "ended"
                     )
                 )
-        result = _build_session_result(runtime, session_dir, started_at, cancelled=cancelled)
+        result = build_session_result(runtime, session_dir, started_at, cancelled=cancelled)
         session_id = str(session_dir.resolve())
         await asyncio.to_thread(write_result, result, session_dir, session_id=session_id)
         if cancelled:
@@ -13083,7 +7301,7 @@ def _ensure_repo_initialized(repo: Path) -> None:
     rc = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "--verify", "refs/heads/main"],
         capture_output=True,
-        env=_strip_sensitive_env(scrub_environment(), worktree=repo),
+        env=strip_sensitive_env(scrub_environment(), worktree=repo),
     )
     if rc.returncode != 0:
         _sh("git", "-C", str(repo), "commit", "--allow-empty", "-m", "cambium initial")
@@ -13120,7 +7338,7 @@ def _sh(*args: str, cwd: str | Path | None = None) -> None:
         cwd=cwd,
         check=True,
         capture_output=True,
-        env=_strip_sensitive_env(
+        env=strip_sensitive_env(
             scrub_environment(), worktree=Path(cwd) if cwd is not None else None
         ),
     )
@@ -13219,18 +7437,18 @@ def main(argv: list[str] | None = None) -> int:
             plan = json.loads(Path(args.plan).read_text())
         elif args.task_spec:
             task_spec = json.loads(Path(args.task_spec).read_text())
-            plan = {"tasks": [_slice_to_plan_task(task_spec)]}
+            plan = {"tasks": [slice_to_plan_task(task_spec)]}
         else:
             task_spec = _builtin_demo_spec(session_dir)
             _bootstrap_demo_repo(Path(task_spec["repo"]), task_spec["target_file"])
-            plan = {"tasks": [_slice_to_plan_task(task_spec)]}
-        tasks = _plan_tasks(plan)
-        _reject_duplicate_task_ids(tasks)
+            plan = {"tasks": [slice_to_plan_task(task_spec)]}
+        tasks = plan_tasks(plan)
+        reject_duplicate_task_ids(tasks)
         if not tasks:
             raise ValueError("plan contains no tasks")
-        specs = [_validate_plan_task(session_dir, task) for task in tasks]
-        _reject_duplicate_task_ownership(specs)
-        _validate_task_repositories(specs)
+        specs = [validate_plan_task(session_dir, task) for task in tasks]
+        reject_duplicate_task_ownership(specs)
+        validate_task_repositories(specs)
         try:
             return asyncio.run(
                 _amain_plan(
