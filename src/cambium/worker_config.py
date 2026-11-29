@@ -13,7 +13,7 @@ import subprocess
 import time
 import zlib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from enum import IntEnum, StrEnum
 from pathlib import Path
@@ -130,7 +130,6 @@ class ChildProposalError(ValueError):
     """A declared child proposal set failed schema validation."""
 
 
-_MISSING = object()
 
 _FORK_DESCRIPTOR_KEYS = frozenset(
     {
@@ -309,19 +308,7 @@ def validate_context_fork(value: Any) -> dict[str, Any] | None:
     boundary = validate_provider_boundary(value.get("provider_boundary"))
     if not cache_identity and provider_boundary_supports_cache_identity(boundary):
         raise ContextForkError("context_fork 'cache_identity' is required for this provider")
-    return {
-        "checkpoint_ref": checkpoint_ref,
-        "provider": provider,
-        "model": model,
-        "cache_identity": cache_identity,
-        "system_sha256": value["system_sha256"],
-        "tools_sha256": value["tools_sha256"],
-        "prefix_sha256": value["prefix_sha256"],
-        "suffix_sha256": value["suffix_sha256"],
-        "full_sha256": value["full_sha256"],
-        "prefix_bytes": prefix_bytes,
-        "provider_boundary": boundary,
-    }
+    return {**value, "provider_boundary": boundary}
 
 
 def validate_summary_trunk_ref(value: Any) -> str | None:
@@ -417,12 +404,9 @@ def validate_resume(value: Any) -> dict[str, Any] | None:
     validated_results = _validate_resume_child_results(value.get("child_results"))
     child_ids = _validate_resume_child_ids(value.get("child_ids"), len(validated_results))
     child_usage = _validate_resume_child_usage(value.get("child_usage"), len(child_ids))
-    truncated = value.get("child_results_truncated")
-    if type(truncated) is not bool:
-        raise ContextForkError("resume 'child_results_truncated' must be a boolean")
-    workspace_changed = value.get("workspace_changed")
-    if type(workspace_changed) is not bool:
-        raise ContextForkError("resume 'workspace_changed' must be a boolean")
+    for key in ("child_results_truncated", "workspace_changed"):
+        if type(value.get(key)) is not bool:
+            raise ContextForkError(f"resume {key!r} must be a boolean")
     feedback = value.get("rejection_feedback")
     if feedback is not None and (
         not isinstance(feedback, str)
@@ -433,16 +417,8 @@ def validate_resume(value: Any) -> dict[str, Any] | None:
             "resume 'rejection_feedback' must be None or a non-empty string "
             f"of at most {MAX_REJECTION_FEEDBACK_CHARS} characters"
         )
-    return {
-        "checkpoint_ref": checkpoint_ref,
-        "epoch": epoch,
-        "child_ids": child_ids,
-        "child_usage": child_usage,
-        "child_results": validated_results,
-        "child_results_truncated": truncated,
-        "workspace_changed": workspace_changed,
-        "rejection_feedback": feedback,
-    }
+    return {**value, "child_ids": child_ids, "child_usage": child_usage,
+            "child_results": validated_results}
 
 
 def validate_finite_json(value: Any, location: str, *, depth: int = 0) -> None:
@@ -455,15 +431,13 @@ def validate_finite_json(value: Any, location: str, *, depth: int = 0) -> None:
         if not math.isfinite(value):
             raise ParentEnvelopeError(f"{location} must be finite")
         return
+    if type(value) in (list, dict) and len(value) > MAX_ENVELOPE_ITEMS:
+        raise ParentEnvelopeError(f"{location} exceeds the item cap")
     if type(value) is list:
-        if len(value) > MAX_ENVELOPE_ITEMS:
-            raise ParentEnvelopeError(f"{location} exceeds the item cap")
         for index, item in enumerate(value):
             validate_finite_json(item, f"{location}[{index}]", depth=depth + 1)
         return
     if type(value) is dict:
-        if len(value) > MAX_ENVELOPE_ITEMS:
-            raise ParentEnvelopeError(f"{location} exceeds the item cap")
         for key, item in value.items():
             if type(key) is not str:
                 raise ParentEnvelopeError(f"{location} keys must be strings")
@@ -472,28 +446,21 @@ def validate_finite_json(value: Any, location: str, *, depth: int = 0) -> None:
     raise ParentEnvelopeError(f"{location} contains an unsupported JSON value")
 
 
-def _validate_envelope_text_fields(value: dict[str, Any]) -> dict[str, str]:
-    result: dict[str, str] = {}
+def _validate_envelope_text_fields(value: dict[str, Any]) -> None:
     for key in _ENVELOPE_TEXT_KEYS:
-        field = value.get(key, _MISSING)
-        if field is _MISSING:
-            raise ParentEnvelopeError(f"parent_envelope missing required key {key!r}")
+        field = value[key]
         if type(field) is not str:
             raise ParentEnvelopeError(
                 f"parent_envelope {key!r} must be a string, got {type(field).__name__}"
             )
         if len(field.encode("utf-8")) > MAX_ENVELOPE_FIELD_CHARS:
             raise ParentEnvelopeError(f"parent_envelope {key!r} exceeds the field cap")
-        result[key] = field
-    return result
 
 
 def _validate_envelope_list_fields(value: dict[str, Any]) -> dict[str, list[str]]:
     result: dict[str, list[str]] = {}
     for key in _ENVELOPE_LIST_KEYS:
-        field = value.get(key, _MISSING)
-        if field is _MISSING:
-            raise ParentEnvelopeError(f"parent_envelope missing required key {key!r}")
+        field = value[key]
         if not isinstance(field, list):
             raise ParentEnvelopeError(
                 f"parent_envelope {key!r} must be a list, got {type(field).__name__}"
@@ -542,31 +509,22 @@ def validate_parent_envelope(value: Any) -> dict[str, Any] | None:
     if not isinstance(value, dict):
         raise ParentEnvelopeError(f"parent_envelope must be an object, got {type(value).__name__}")
     _validate_exact_keys(value, _ENVELOPE_KEYS, "parent_envelope", ParentEnvelopeError)
-    parent_task_id = value.get("parent_task_id", _MISSING)
-    if parent_task_id is _MISSING or not (
-        parent_task_id is None or (type(parent_task_id) is str and bool(parent_task_id))
-    ):
+    parent_task_id = value["parent_task_id"]
+    if parent_task_id is not None and not (type(parent_task_id) is str and parent_task_id):
         raise ParentEnvelopeError("parent_envelope 'parent_task_id' must be a string or null")
-    diff_truncated = value.get("diff_truncated", _MISSING)
+    diff_truncated = value["diff_truncated"]
     if type(diff_truncated) is not bool:
         raise ParentEnvelopeError("parent_envelope 'diff_truncated' must be a boolean")
-    metric_score = value.get("metric_score", _MISSING)
-    if metric_score is _MISSING or not (
-        metric_score is None
-        or (
-            type(metric_score) in (int, float)
-            and not isinstance(metric_score, bool)
-            and (type(metric_score) is int or math.isfinite(metric_score))
-        )
+    metric_score = value["metric_score"]
+    if metric_score is not None and not (
+        type(metric_score) is int or (type(metric_score) is float and math.isfinite(metric_score))
     ):
         raise ParentEnvelopeError("parent_envelope 'metric_score' must be a number or null")
+    _validate_envelope_text_fields(value)
     validated: dict[str, Any] = {
-        "parent_task_id": parent_task_id,
-        **_validate_envelope_text_fields(value),
+        **value,
         **_validate_envelope_list_fields(value),
-        "diff_truncated": diff_truncated,
-        "metric_score": metric_score,
-        "metric_breakdown": _validate_metric_breakdown(value.get("metric_breakdown", _MISSING)),
+        "metric_breakdown": _validate_metric_breakdown(value["metric_breakdown"]),
     }
     if not any(validated.values()):
         return None
@@ -1101,99 +1059,135 @@ class AgentConfig:
         heartbeat_interval_s = heartbeat.get("interval_s") if isinstance(heartbeat, dict) else None
         budget = init.get("budget")
         budget_values = budget if isinstance(budget, Mapping) else {}
-        max_wall_s = budget_values.get("max_wall_s")
-        wall_deadlines = _wall_deadline_pair(budget_values, "init.budget")
         worktree = init.get("worktree")
         base_commit = init.get("base_commit")
         task = init.get("spec")
-        task_id = init.get("task_id", "unknown")
-        if type(task_id) is not str or not task_id:
-            raise ValueError("init task_id must be a non-empty string")
         assigned_provider = init.get("assigned_provider")
         if assigned_provider is not None and (
             type(assigned_provider) is not str or not assigned_provider
         ):
             raise ValueError("init assigned_provider must be a string")
-        env_keys = provider_env_keys(init.get("provider_env_keys"))
-        authorized_raw = init.get("authorized_providers")
-        authorized_providers = provider_env_keys(authorized_raw)
-        authorized_explicit = init.get("authorized_providers_explicit")
-        if authorized_explicit is None:
-            authorized_explicit = authorized_raw is not None and "authorized_providers" in init
-        elif authorized_raw is None:
-            authorized_explicit = False
-        if type(authorized_explicit) is not bool:
-            raise ValueError("init authorized_providers_explicit must be a boolean")
         debt = init.get("debt")
         if debt is not None and not isinstance(debt, dict):
             raise ValueError("init debt must be a mapping")
         session_id = os.environ.get("CAMBIUM_SESSION_ID")
-        checkpoint_root = (
-            Path(session_id).resolve() / ".cambium" / "checkpoints" if session_id else None
-        )
-        max_transcript_chars = _positive_int(
-            init.get("max_transcript_chars"),
-            "init max_transcript_chars",
-            MAX_TRANSCRIPT_CHARS,
-        )
-        rolling_threshold_high = _rolling_compact_threshold(init, max_transcript_chars, "init")
-        progress_window = _progress_window(init, "init")
-        budget_window = (
-            budget_window_descriptor(init["budget_window"], "init")
-            if "budget_window" in init
-            else None
-        )
-        fanout = provider_fanout_config(init)
-        return cls(
-            task_id=task_id,
-            generation=_positive_int(init.get("generation"), "init generation", 1),
+        return cls._from_payload(
+            init, "init", budget_values,
             task=task if isinstance(task, str) else "",
             worktree=Path(worktree) if isinstance(worktree, str) else None,
             base_commit=base_commit if isinstance(base_commit, str) else None,
-            fanout_config=fanout,
             assigned_provider=assigned_provider,
-            authorized_providers=authorized_providers,
-            authorized_providers_explicit=authorized_explicit,
             debt=debt or None,
-            max_turns=_positive_int(
-                init.get("max_turns"), "init max_turns", DEFAULT_MAX_TURNS, allow_zero=True
-            ),
-            max_tokens=_positive_int(
-                init.get("max_tokens"), "init max_tokens", DEFAULT_MAX_TOKENS, allow_zero=True
-            ),
             shell_permission=shell_permission,
             network_permission=network_permission,
             heartbeat_interval_s=_positive_float(
                 heartbeat_interval_s, "init heartbeat.interval_s", HEARTBEAT_INTERVAL_S
             ),
-            max_wall_s=_positive_float(max_wall_s, "init budget.max_wall_s", DEFAULT_MAX_WALL_S),
-            checkpoint_root=checkpoint_root,
-            wall_admission_deadline=(
-                wall_deadlines[0] if wall_deadlines is not None else None
+            checkpoint_root=(
+                Path(session_id).resolve() / ".cambium" / "checkpoints" if session_id else None
             ),
-            wall_hard_deadline=(wall_deadlines[1] if wall_deadlines is not None else None),
             fresh_budget_window=_strict_bool(
                 init.get("fresh_budget_window"), "init fresh_budget_window"
             ),
+            budget_window=(
+                budget_window_descriptor(init["budget_window"], "init")
+                if "budget_window" in init else None
+            ),
+        )
+
+    @classmethod
+    def _from_payload(
+        cls,
+        values: dict[str, Any],
+        source: str,
+        budget: Mapping[str, Any],
+        *,
+        task: str,
+        worktree: Path | None,
+        base_commit: str | None,
+        assigned_provider: str | None = None,
+        debt: Mapping[str, Any] | None = None,
+        shell_permission: bool = False,
+        network_permission: bool = False,
+        heartbeat_interval_s: float = HEARTBEAT_INTERVAL_S,
+        checkpoint_root: Path | None = None,
+        fresh_budget_window: bool = False,
+        budget_window: dict[str, Any] | None = None,
+        resume: dict[str, Any] | None = None,
+    ) -> AgentConfig:
+        task_id = values.get("task_id", "unknown")
+        if type(task_id) is not str or not task_id:
+            raise ValueError(f"{source} task_id must be a non-empty string")
+        authorized_raw = values.get("authorized_providers")
+        authorized_explicit = values.get("authorized_providers_explicit")
+        if authorized_explicit is None:
+            authorized_explicit = authorized_raw is not None
+        elif authorized_raw is None:
+            authorized_explicit = False
+        if type(authorized_explicit) is not bool:
+            raise ValueError(f"{source} authorized_providers_explicit must be a boolean")
+        max_transcript_chars = _positive_int(
+            values.get("max_transcript_chars"), f"{source} max_transcript_chars",
+            MAX_TRANSCRIPT_CHARS,
+        )
+        budget_source = "init budget." if source == "init" else "run_task "
+        deadline_source = "init.budget" if source == "init" else source
+        wall_deadlines = _wall_deadline_pair(budget, deadline_source)
+        fanout = provider_fanout_config(values)
+        return cls(
+            task_id=task_id,
+            generation=_positive_int(values.get("generation"), f"{source} generation", 1),
+            task=task,
+            worktree=worktree,
+            base_commit=base_commit,
+            fanout_config=fanout,
+            assigned_provider=assigned_provider,
+            authorized_providers=provider_env_keys(authorized_raw),
+            authorized_providers_explicit=authorized_explicit,
+            debt=debt,
+            max_turns=_positive_int(
+                values.get("max_turns"), f"{source} max_turns", DEFAULT_MAX_TURNS, allow_zero=True
+            ),
+            max_tokens=_positive_int(
+                values.get("max_tokens"), f"{source} max_tokens",
+                DEFAULT_MAX_TOKENS, allow_zero=True
+            ),
+            shell_permission=shell_permission,
+            network_permission=network_permission,
+            heartbeat_interval_s=heartbeat_interval_s,
+            max_wall_s=_positive_float(
+                budget.get("max_wall_s"), f"{budget_source}max_wall_s", DEFAULT_MAX_WALL_S
+            ),
+            checkpoint_root=checkpoint_root,
+            wall_admission_deadline=wall_deadlines[0] if wall_deadlines else None,
+            wall_hard_deadline=wall_deadlines[1] if wall_deadlines else None,
+            fresh_budget_window=fresh_budget_window,
             budget_window=budget_window,
-            cast_policy=_cast_policy(init.get("cast_policy"), "init"),
-            requirements=task_requirements(init, fanout),
-            requires_commit=_strict_bool(init.get("requires_commit"), "init requires_commit"),
+            cast_policy=_cast_policy(values.get("cast_policy"), source),
+            requirements=task_requirements(values, fanout),
+            requires_commit=_strict_bool(
+                values.get("requires_commit"), f"{source} requires_commit"
+            ),
             max_transcript_chars=max_transcript_chars,
-            provider_env_keys=env_keys,
-            parent_envelope=validate_parent_envelope(init.get("parent_envelope")),
+            provider_env_keys=provider_env_keys(values.get("provider_env_keys")),
+            parent_envelope=validate_parent_envelope(values.get("parent_envelope")),
             prompt_policy=(
-                validate_policy(init["prompt_policy"]) if "prompt_policy" in init else None
+                validate_policy(values["prompt_policy"]) if "prompt_policy" in values else None
             ),
-            context_reuse=_strict_bool(init.get("context_reuse"), "init context_reuse"),
-            rolling_compact=_strict_bool(init.get("rolling_compact", True), "init rolling_compact"),
-            rolling_compact_threshold_high=rolling_threshold_high,
+            context_reuse=_strict_bool(values.get("context_reuse"), f"{source} context_reuse"),
+            rolling_compact=_strict_bool(
+                values.get("rolling_compact", True), f"{source} rolling_compact"
+            ),
+            rolling_compact_threshold_high=_rolling_compact_threshold(
+                values, max_transcript_chars, source
+            ),
             required_context_mode=validate_required_context_mode(
-                init.get("required_context_mode"), "init"
+                values.get("required_context_mode"), source
             ),
-            context_fork=validate_context_fork(init.get("context_fork")),
-            summary_trunk_ref=validate_summary_trunk_ref(init.get("summary_trunk_ref")),
-            progress_window=progress_window,
+            context_fork=validate_context_fork(values.get("context_fork")),
+            summary_trunk_ref=validate_summary_trunk_ref(values.get("summary_trunk_ref")),
+            resume=resume,
+            progress_window=_progress_window(values, source),
         )
 
 
@@ -1206,177 +1200,75 @@ def merge_task_config(
         init_budget if isinstance(init_budget, Mapping) else {}, "init.budget"
     )
     run_wall_deadlines = _wall_deadline_pair(run, "run_task")
-    if init_wall_deadlines is not None:
-        wall_admission_deadline, wall_hard_deadline = init_wall_deadlines
-    elif run_wall_deadlines is not None:
-        wall_admission_deadline, wall_hard_deadline = run_wall_deadlines
-    else:
-        wall_admission_deadline = config.wall_admission_deadline
-        wall_hard_deadline = config.wall_hard_deadline
-    max_turns = config.max_turns
-    if "max_turns" not in init:
-        max_turns = _positive_int(
-            run.get("max_turns"), "run_task max_turns", DEFAULT_MAX_TURNS, allow_zero=True
-        )
-    max_tokens = config.max_tokens
-    if "max_tokens" not in init:
-        max_tokens = _positive_int(
-            run.get("max_tokens"), "run_task max_tokens", DEFAULT_MAX_TOKENS, allow_zero=True
-        )
-    max_wall_s = config.max_wall_s
-    init_provided_wall = isinstance(init_budget, dict) and "max_wall_s" in init_budget
-    if not init_provided_wall:
-        max_wall_s = _positive_float(
+    wall_admission_deadline, wall_hard_deadline = (
+        init_wall_deadlines or run_wall_deadlines
+        or (config.wall_admission_deadline, config.wall_hard_deadline)
+    )
+    overrides: dict[str, Any] = {}
+    for key, default, allow_zero in (
+        ("max_turns", DEFAULT_MAX_TURNS, True),
+        ("max_tokens", DEFAULT_MAX_TOKENS, True),
+        ("progress_window", DEFAULT_PROGRESS_WINDOW, False),
+    ):
+        if key not in init:
+            overrides[key] = _positive_int(
+                run.get(key), f"run_task {key}", default, allow_zero=allow_zero
+            )
+    if not (isinstance(init_budget, dict) and "max_wall_s" in init_budget):
+        overrides["max_wall_s"] = _positive_float(
             run.get("max_wall_s"), "run_task max_wall_s", DEFAULT_MAX_WALL_S
         )
+    for key in ("requires_commit", "rolling_compact"):
+        if key not in init and (key == "requires_commit" or key in run):
+            overrides[key] = _strict_bool(run.get(key), f"run_task {key}")
+    if "cast_policy" not in init and "cast_policy" in run:
+        overrides["cast_policy"] = _cast_policy(run.get("cast_policy"), "run_task")
     worktree = config.worktree
     if worktree is None and isinstance(run.get("worktree_path"), str):
         worktree = Path(run["worktree_path"])
     base_commit = config.base_commit or run.get("base_commit")
-    task = config.task if config.task.strip() else str(run.get("task", ""))
     fanout_config = config.fanout_config or provider_fanout_config(run)
-    requirements = config.requirements
-    if requirements is None:
-        requirements = task_requirements(run, fanout_config)
-    requires_commit = config.requires_commit
-    if "requires_commit" not in init:
-        requires_commit = _strict_bool(run.get("requires_commit"), "run_task requires_commit")
-    parent_envelope = config.parent_envelope or validate_parent_envelope(
-        run.get("parent_envelope")
-    )
-    resume = config.resume or validate_resume(run.get("resume"))
-    summary_trunk_ref = config.summary_trunk_ref or validate_summary_trunk_ref(
-        run.get("summary_trunk_ref")
-    )
-    cast_policy = config.cast_policy
-    if "cast_policy" not in init and "cast_policy" in run:
-        cast_policy = _cast_policy(run.get("cast_policy"), "run_task")
-    rolling_compact = config.rolling_compact
-    if "rolling_compact" not in init and "rolling_compact" in run:
-        rolling_compact = _strict_bool(run.get("rolling_compact"), "run_task rolling_compact")
-    threshold_values: dict[str, Any] = {
-        "rolling_compact_threshold_high": config.rolling_compact_threshold_high,
+    threshold_values = {
+        "rolling_compact_threshold_high": (
+            config.rolling_compact_threshold_high
+            if "rolling_compact_threshold_high" in init
+            else run.get("rolling_compact_threshold_high")
+        )
     }
-    if "rolling_compact_threshold_high" not in init:
-        threshold_values["rolling_compact_threshold_high"] = run.get(
-            "rolling_compact_threshold_high"
-        )
-    rolling_threshold_high = _rolling_compact_threshold(
-        threshold_values, config.max_transcript_chars, "run_task"
-    )
-    progress_window = config.progress_window
-    if "progress_window" not in init:
-        progress_window = _positive_int(
-            run.get("progress_window"),
-            "run_task progress_window",
-            DEFAULT_PROGRESS_WINDOW,
-        )
-    return AgentConfig(
-        task_id=config.task_id,
-        generation=config.generation,
-        task=task,
+    return replace(
+        config,
+        task=config.task if config.task.strip() else str(run.get("task", "")),
         worktree=worktree,
         base_commit=base_commit if isinstance(base_commit, str) else None,
         fanout_config=fanout_config,
-        assigned_provider=config.assigned_provider,
-        authorized_providers=config.authorized_providers,
-        authorized_providers_explicit=config.authorized_providers_explicit,
-        debt=config.debt,
-        max_turns=max_turns,
-        max_tokens=max_tokens,
-        shell_permission=config.shell_permission,
-        network_permission=config.network_permission,
-        heartbeat_interval_s=config.heartbeat_interval_s,
-        max_wall_s=max_wall_s,
-        checkpoint_root=config.checkpoint_root,
         wall_admission_deadline=wall_admission_deadline,
         wall_hard_deadline=wall_hard_deadline,
-        fresh_budget_window=config.fresh_budget_window,
-        budget_window=config.budget_window,
-        cast_policy=cast_policy,
-        requirements=requirements,
-        requires_commit=requires_commit,
-        max_transcript_chars=config.max_transcript_chars,
-        provider_env_keys=config.provider_env_keys,
-        parent_envelope=parent_envelope,
-        prompt_policy=config.prompt_policy,
-        context_reuse=config.context_reuse,
-        rolling_compact=rolling_compact,
-        rolling_compact_threshold_high=rolling_threshold_high,
-        required_context_mode=config.required_context_mode,
-        context_fork=config.context_fork,
-        summary_trunk_ref=summary_trunk_ref,
-        resume=resume,
-        progress_window=progress_window,
+        requirements=(
+            config.requirements if config.requirements is not None
+            else task_requirements(run, fanout_config)
+        ),
+        parent_envelope=config.parent_envelope or validate_parent_envelope(
+            run.get("parent_envelope")
+        ),
+        rolling_compact_threshold_high=_rolling_compact_threshold(
+            threshold_values, config.max_transcript_chars, "run_task"
+        ),
+        summary_trunk_ref=config.summary_trunk_ref or validate_summary_trunk_ref(
+            run.get("summary_trunk_ref")
+        ),
+        resume=config.resume or validate_resume(run.get("resume")),
+        **overrides,
     )
 
 
 def config_from_run(run: dict[str, Any]) -> AgentConfig:
     """Fallback config when do_work is invoked directly (no init message)."""
-    env_keys = provider_env_keys(run.get("provider_env_keys"))
-    task_id = run.get("task_id", "unknown")
-    if type(task_id) is not str or not task_id:
-        raise ValueError("run_task task_id must be a non-empty string")
-    authorized_raw = run.get("authorized_providers")
-    authorized_explicit = run.get("authorized_providers_explicit")
-    if authorized_explicit is None:
-        authorized_explicit = authorized_raw is not None and "authorized_providers" in run
-    elif authorized_raw is None:
-        authorized_explicit = False
-    if type(authorized_explicit) is not bool:
-        raise ValueError("run_task authorized_providers_explicit must be a boolean")
-    max_transcript_chars = _positive_int(
-        run.get("max_transcript_chars"),
-        "run_task max_transcript_chars",
-        MAX_TRANSCRIPT_CHARS,
-    )
-    rolling_threshold_high = _rolling_compact_threshold(run, max_transcript_chars, "run_task")
-    progress_window = _progress_window(run, "run_task")
-    wall_deadlines = _wall_deadline_pair(run, "run_task")
-    fanout = provider_fanout_config(run)
-    return AgentConfig(
-        task_id=task_id,
-        generation=_positive_int(run.get("generation"), "run_task generation", 1),
+    return AgentConfig._from_payload(
+        run, "run_task", run,
         task=str(run.get("task", "")),
         worktree=(
             Path(run["worktree_path"]) if isinstance(run.get("worktree_path"), str) else None
         ),
         base_commit=run.get("base_commit"),
-        fanout_config=fanout,
-        assigned_provider=None,
-        authorized_providers=provider_env_keys(run.get("authorized_providers")),
-        authorized_providers_explicit=authorized_explicit,
-        debt=None,
-        max_turns=_positive_int(
-            run.get("max_turns"), "run_task max_turns", DEFAULT_MAX_TURNS, allow_zero=True
-        ),
-        max_tokens=_positive_int(
-            run.get("max_tokens"), "run_task max_tokens", DEFAULT_MAX_TOKENS, allow_zero=True
-        ),
-        shell_permission=False,
-        network_permission=False,
-        heartbeat_interval_s=HEARTBEAT_INTERVAL_S,
-        max_wall_s=_positive_float(
-            run.get("max_wall_s"), "run_task max_wall_s", DEFAULT_MAX_WALL_S
-        ),
-        checkpoint_root=None,
-        wall_admission_deadline=wall_deadlines[0] if wall_deadlines is not None else None,
-        wall_hard_deadline=wall_deadlines[1] if wall_deadlines is not None else None,
-        cast_policy=_cast_policy(run.get("cast_policy"), "run_task"),
-        requirements=task_requirements(run, fanout),
-        requires_commit=_strict_bool(run.get("requires_commit"), "run_task requires_commit"),
-        max_transcript_chars=max_transcript_chars,
-        provider_env_keys=env_keys,
-        parent_envelope=validate_parent_envelope(run.get("parent_envelope")),
-        prompt_policy=(validate_policy(run["prompt_policy"]) if "prompt_policy" in run else None),
-        context_reuse=_strict_bool(run.get("context_reuse"), "run_task context_reuse"),
-        rolling_compact=_strict_bool(run.get("rolling_compact", True), "run_task rolling_compact"),
-        rolling_compact_threshold_high=rolling_threshold_high,
-        required_context_mode=validate_required_context_mode(
-            run.get("required_context_mode"), "run_task"
-        ),
-        context_fork=validate_context_fork(run.get("context_fork")),
-        summary_trunk_ref=validate_summary_trunk_ref(run.get("summary_trunk_ref")),
         resume=validate_resume(run.get("resume")),
-        progress_window=progress_window,
     )
