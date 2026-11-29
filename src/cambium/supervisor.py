@@ -40,14 +40,6 @@ that same strict key set and reaches only its parent. Top-level flat fan-out
 is unchanged; plan tasks without an explicit ``kind`` default to the session
 kind for tree validation only.
 
-Conversation persistence (implementation-plan step 2, item 24): ``run_plan``
-accepts an optional ``conversations`` flag that opens ``ConversationStore`` at
-``<session_dir>/.cambium/conversations.db`` with the same session lifecycle as
-the event store. Every admitted/rejected revision is also appended to the
-conversation store (one row per revision, ``node_id`` = child task id, parent
-task in ``meta``); a store open failure raises and a store append failure is
-never silent. With conversations disabled, ``run_plan`` is byte-for-byte the
-historical behavior.
 """
 
 from __future__ import annotations
@@ -85,7 +77,6 @@ from .checkpoints import (
     safe_task_id,
     workspace_hash,
 )
-from .conversations import ConversationStore
 from .event_replay import (
     EventCursor as EventCursor,
 )
@@ -313,7 +304,6 @@ class _Runtime:
         max_concurrent_tasks: int | None = 0,
         debt_store: DebtStore | None = None,
         oauth_store: OAuthStore | None = None,
-        conversations: Any = None,
         warm_pool_size: int = 0,
         context_reuse: bool = True,
         resolver_child_enabled: bool = False,
@@ -362,7 +352,6 @@ class _Runtime:
         # this runtime (shutdown kills every pooled process).
         self._warm_pool_size = warm_pool_size
         self._pool: list[PooledWorker] = []
-        self._conversations = conversations
         self._orphan_owner_pid = orphan_owner_pid
         # Cache-first context reuse (step 2): session-level flag; per-parent
         # epoch checkpoints keyed by task id, the admitted child ids per
@@ -540,7 +529,6 @@ class _Runtime:
         return ChildAdmissionHost(
             session_dir=self._session_dir,
             store=self._store,
-            conversations=self._conversations,
             debt_store=self._debt_store,
             oauth_store=self._oauth_store,
             provider_environment=self._provider_environment,
@@ -701,8 +689,6 @@ class _Runtime:
         except BaseException:
             pass
         await asyncio.to_thread(self._store.close)
-        if self._conversations is not None:
-            await asyncio.to_thread(self._conversations.close)
 
     def plan_result(self) -> PlanResult:
         results: list[TaskResult] = []
@@ -1850,8 +1836,10 @@ class _Runtime:
                 summary=worker_summary,
             )
             return False
+        assigned_provider = spec.get("assigned_provider")
         leased_lane = (
-            self._lanes.get(spec.get("assigned_provider")) if spec.get("_lane_reserved") else None
+            self._lanes.get(assigned_provider)
+            if spec.get("_lane_reserved") and isinstance(assigned_provider, str) else None
         )
         release_lane(self._lanes, spec)
         self._lane_changed.set()
@@ -3015,7 +3003,7 @@ async def _shutdown_plan_runtime(
         if debt_store.dirty:
             try:
                 await asyncio.to_thread(debt_store.save)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 # A ledger save failure (disk full, permissions) must never
                 # discard the session result: report and continue. Emitted
                 # while the event store is still open — after shutdown the
@@ -3079,11 +3067,9 @@ async def run_plan(
     The supervisor's own reconciliation path (re-running a session) keeps the
     default ``False``.
 
-    ``conversations=True`` opens
-    ``ConversationStore`` at ``<session_dir>/.cambium/conversations.db`` for the
-    session (closed on shutdown) and appends one row per admitted/rejected
-    revision. Conversations and the warm pool default off; context reuse
-    defaults on and can be disabled by internal callers. Conflict resolver
+    ``conversations`` is accepted for compatibility and ignored.
+    The warm pool defaults off; context reuse defaults on and can be disabled
+    by internal callers. Conflict resolver
     children are opt-in through ``resolver_child_enabled`` and are capped at
     one attempt by default via ``resolver_max_attempts``.
 
@@ -3137,15 +3123,6 @@ async def run_plan(
             debt_store.load()
         except OSError as exc:
             routing_state_load_error = exc
-        conversations_store = None
-        try:
-            if conversations:
-                conversations_store = ConversationStore(
-                    session_dir / ".cambium" / "conversations.db"
-                )
-        except BaseException:
-            await asyncio.to_thread(store.close)
-            raise
         runtime = _Runtime(
             session_dir,
             store,
@@ -3154,7 +3131,6 @@ async def run_plan(
             max_concurrent_tasks=max_concurrent_tasks,
             debt_store=debt_store,
             oauth_store=oauth_store,
-            conversations=conversations_store,
             warm_pool_size=warm_pool_size,
             context_reuse=context_reuse,
             resolver_child_enabled=resolver_child_enabled,
@@ -3252,7 +3228,7 @@ async def _amain_plan(
     session_dir: Path,
     plan: dict[str, Any],
     *,
-    conversations: bool = False,
+    conversations: bool | None = None,
     max_concurrent_tasks: int = 0,
     warm_pool_size: int = 0,
     context_reuse: bool = True,
@@ -3267,7 +3243,6 @@ async def _amain_plan(
             session_dir,
             plan,
             on_event=print_event,
-            conversations=conversations,
             max_concurrent_tasks=max_concurrent_tasks,
             warm_pool_size=warm_pool_size,
             context_reuse=context_reuse,
@@ -3316,12 +3291,6 @@ def main(argv: list[str] | None = None) -> int:
         help="maximum reusable idle workers (default: 0)",
     )
     parser.add_argument(
-        "--conversations",
-        action="store_true",
-        help="persist child-revision conversations at "
-        "<session-dir>/.cambium/conversations.db for the session",
-    )
-    parser.add_argument(
         "--max-workers",
         type=int,
         default=0,
@@ -3358,7 +3327,6 @@ def main(argv: list[str] | None = None) -> int:
                 _amain_plan(
                     session_dir,
                     plan,
-                    conversations=args.conversations,
                     max_concurrent_tasks=args.max_workers,
                     warm_pool_size=args.warm_pool_size,
                 )

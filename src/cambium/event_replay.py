@@ -666,13 +666,7 @@ def _project_historical_status_event(
             records, event, turn=turn, source=source, latest_child_ids=latest_child_ids
         )
         return None
-    if task_id != _INTERACTIVE_ROOT_TASK_ID and task_id in latest_child_ids:
-        if kind != "usage_event":
-            return None
-        tagged = dict(event)
-        tagged[_STATUS_HISTORICAL_MARKER] = True
-        return tagged
-    if task_id == _INTERACTIVE_ROOT_TASK_ID:
+    if task_id == _INTERACTIVE_ROOT_TASK_ID or task_id in latest_child_ids:
         if kind != "usage_event":
             return None
         tagged = dict(event)
@@ -715,8 +709,8 @@ def read_status_events(session_dir: Path | str) -> list[dict[str, Any]]:
                     latest_child_ids=latest_child_ids,
                     records=records,
                 )
-                if projected is None:
-                    continue
+            if projected is None:
+                continue
             event = _normalize_child_parent(projected)
             records.append(
                 (turn, event["seq"], _interactive_event_timestamp(event), 0, event)
@@ -737,8 +731,7 @@ def read_status_events(session_dir: Path | str) -> list[dict[str, Any]]:
             if projected is None:
                 continue
         event = _normalize_child_parent(projected)
-        has_event_turn = type(event_turn) is int and event_turn >= 0
-        logical_turn = event_turn if has_event_turn else latest_turn + 1
+        logical_turn = _interactive_event_turn(raw_event, latest_turn + 1)
         records.append(
             (logical_turn, event["seq"], _interactive_event_timestamp(event), 1, event)
         )

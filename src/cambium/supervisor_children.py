@@ -22,12 +22,10 @@ from cambium.provider_config import load_providers
 
 from .branch_state import BranchState, Identity, reduce
 from .checkpoints import MAX_ENVELOPE_ITEMS, cap_utf8, validate_epoch_checkpoint_data
-from .conversations import ConversationStoreError
 from .oauth import OAuthStore
 from .routing import DebtStore, LaneCapacityExhausted, LaneState
 from .summary_trunk import semantic_summary_messages
 from .supervisor_plan import (
-    ConversationAppendError,
     TaskResult,
     build_child_spec,
     declared_child_policy,
@@ -42,7 +40,6 @@ from .supervisor_wire import (
     bounded_resume_envelope,
     bounded_strict_envelope,
     load_epoch_checkpoint_data,
-    load_epoch_checkpoint_messages,
     prepare_child_budget,
     wire_str,
 )
@@ -56,7 +53,6 @@ class ChildAdmissionHost:
 
     session_dir: Path
     store: Any
-    conversations: Any
     debt_store: DebtStore | None
     oauth_store: OAuthStore | None
     provider_environment: Mapping[str, str] | None
@@ -125,7 +121,6 @@ async def _reject_child_proposal(
     request_id: str,
     reason: str,
     message: str,
-    proposal: dict[str, Any],
     rejections: list[tuple[str, str]] | None,
 ) -> list[str]:
     if rejections is not None:
@@ -139,16 +134,6 @@ async def _reject_child_proposal(
         child_kind=kind,
         reason=reason,
         message=message[:512],
-    )
-    await record_revision_conversation(
-        host,
-        outcome="rejected",
-        parent_task_id=parent_task_id,
-        child_task_id=child_task_id,
-        child_kind=kind,
-        request_id=request_id,
-        reason=reason,
-        proposal=proposal,
     )
     return []
 
@@ -236,7 +221,6 @@ async def admit_child(
     parent_task_id = parent_spec["task_id"]
     child_task_id = proposal["child_task_id"]
     kind = proposal["kind"]
-    original_proposal = proposal
     validated, rejection = validate_child_admission(
         host,
         parent_spec,
@@ -245,7 +229,7 @@ async def admit_child(
         private_integration_base=private_integration_base,
     )
     if rejection is not None:
-        reason, message, rejected_proposal = rejection
+        reason, message, _ = rejection
         return await _reject_child_proposal(
             host,
             parent_task_id=parent_task_id,
@@ -254,10 +238,10 @@ async def admit_child(
             request_id=request_id,
             reason=reason,
             message=message,
-            proposal=rejected_proposal,
             rejections=rejections,
         )
-    assert validated is not None
+    assert validated is not None and host.task_group is not None
+    task_group = host.task_group
     child_spec, proposal, budget_decision = validated
 
     # Append synchronously before the first await so concurrent proposals
@@ -274,15 +258,6 @@ async def admit_child(
     )
     try:
         await pin_fork_child(host, child_spec, parent_task_id, child_task_id, kind)
-        await record_revision_conversation(
-            host,
-            outcome="admitted",
-            parent_task_id=parent_task_id,
-            child_task_id=child_task_id,
-            child_kind=kind,
-            request_id=request_id,
-            proposal=original_proposal,
-        )
         # This is the durable-before-spawn barrier.  A child is not an
         # admitted runtime object until this critical event succeeds.
         admitted_payload: dict[str, Any] = {
@@ -306,7 +281,6 @@ async def admit_child(
             request_id=request_id,
             reason=admission_error.__class__.__name__,
             message=str(admission_error),
-            proposal=proposal,
             rejections=rejections,
         )
     except BaseException as admission_error:
@@ -322,7 +296,6 @@ async def admit_child(
                 request_id=request_id,
                 reason="AdmissionPersistenceFailed",
                 message=str(admission_error),
-                proposal=proposal,
                 rejections=None,
             )
         except BaseException:
@@ -339,7 +312,7 @@ async def admit_child(
     host.child_parent[child_task_id] = parent_task_id
     child_coroutine = host.supervise_task(child_spec)
     try:
-        host.child_runners[child_task_id] = host.task_group.create_task(child_coroutine)
+        host.child_runners[child_task_id] = task_group.create_task(child_coroutine)
     except BaseException as create_error:
         child_coroutine.close()
         reason = str(create_error)[:512]
@@ -358,16 +331,6 @@ async def admit_child(
                 child_kind=kind,
                 reason="ChildSpawnFailed",
                 message=reason,
-            )
-            await record_revision_conversation(
-                host,
-                outcome="failed",
-                parent_task_id=parent_task_id,
-                child_task_id=child_task_id,
-                child_kind=kind,
-                request_id=request_id,
-                reason="ChildSpawnFailed",
-                proposal=proposal,
             )
         finally:
             rollback_child_admission(host, parent_task_id, child_task_id, child_spec)
@@ -829,49 +792,6 @@ async def _emit_child_fork_event(
     )
 
 
-async def record_revision_conversation(
-    host: ChildAdmissionHost,
-    *,
-    outcome: str,
-    parent_task_id: str,
-    child_task_id: str,
-    child_kind: str | None,
-    request_id: str | None,
-    reason: str | None = None,
-    proposal: dict[str, Any],
-) -> None:
-    """Durably append one conversation row per admitted/rejected revision.
-
-    One ``kind="system"`` row per revision, keyed by ``node_id`` = child
-    task id; the parent task is recorded in ``meta`` (the schema's
-    ``parent_id`` column is a row id, not a task id). A
-    store failure raises — the boundary never silently succeeds.
-    """
-    if host.conversations is None:
-        return
-    record: dict[str, Any] = {
-        "outcome": outcome,
-        "parent_task_id": parent_task_id,
-        "child_task_id": child_task_id,
-        "child_kind": child_kind,
-        "request_id": request_id,
-    }
-    if reason is not None:
-        record["reason"] = reason
-    record["proposal"] = dict(proposal)
-    try:
-        await asyncio.to_thread(
-            host.conversations.append,
-            child_task_id,
-            "system",
-            json.dumps(record, sort_keys=True, default=str),
-            kind="system",
-            meta={"parent_task_id": parent_task_id},
-        )
-    except (ConversationStoreError, RuntimeError) as exc:
-        raise ConversationAppendError("conversation store append failed") from exc
-
-
 def take_generation_proposals(
     host: ChildAdmissionHost, task_id: str, generation: int
 ) -> tuple[dict[str, Any], ...]:
@@ -912,17 +832,6 @@ async def reject_child_proposals(
             reason=reason,
             message=message,
         )
-        if child_task_id is not None:
-            await record_revision_conversation(
-                host,
-                outcome="rejected",
-                parent_task_id=parent_task_id,
-                child_task_id=child_task_id,
-                child_kind=child_kind,
-                request_id=wire_str(proposal.get("request_id")),
-                reason=reason,
-                proposal=proposal,
-            )
 
 
 async def admit_generation_children(
@@ -1089,40 +998,6 @@ async def _await_lane(
                     raise TimeoutError(
                         "provider capacity wait exceeded task wall budget"
                     ) from exc
-
-
-async def record_context_checkpoint_conversation(
-    host: ChildAdmissionHost, task_id: str, checkpoint_ref: str, epoch: int
-) -> None:
-    """Append one redacted raw row for every message in an epoch checkpoint."""
-    if host.conversations is None:
-        return
-    try:
-        checkpoint = await asyncio.to_thread(
-            load_epoch_checkpoint_messages,
-            host.session_dir,
-            task_id,
-            checkpoint_ref,
-        )
-    except (OSError, ValueError) as exc:
-        raise ConversationAppendError("conversation checkpoint load failed") from exc
-
-    meta = {"checkpoint_ref": checkpoint_ref, "epoch": epoch}
-    for message in (
-        *checkpoint["provider_messages"],
-        *checkpoint["continuation_suffix"],
-    ):
-        try:
-            await asyncio.to_thread(
-                host.conversations.append,
-                task_id,
-                message["role"],
-                message["content"],
-                kind="turn",
-                meta=meta,
-            )
-        except (ConversationStoreError, RuntimeError) as exc:
-            raise ConversationAppendError("conversation store append failed") from exc
 
 
 def capture_child_result(
