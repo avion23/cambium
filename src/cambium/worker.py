@@ -118,7 +118,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from itertools import count
 from pathlib import Path
 from typing import Any, cast
@@ -2877,6 +2877,123 @@ async def _run_agent_loop(  # pyright: ignore[reportGeneralTypeIssues]
         )
 
 
+async def _load_provider_boundaries(
+    writer: asyncio.StreamWriter | None,
+    config: AgentConfig,
+    run: dict[str, Any],
+) -> tuple[dict[str, tuple[str, str | None]], dict[str, dict[str, Any]]] | None:
+    """Resolve provider compatibility and boundaries with bounded degradation retries."""
+    provider_compat: dict[str, tuple[str, str | None]] = {}
+    provider_boundaries: dict[str, dict[str, Any]] = {}
+    consecutive_degradations = 0
+    for _attempt in range(MAX_CONSECUTIVE_PROVIDER_BOUNDARY_DEGRADATIONS):
+        try:
+            configured_provider_path = provider_path()
+            configured_providers = load_providers(configured_provider_path)
+        except Exception as exc:
+            consecutive_degradations += 1
+            provider_compat = {}
+            provider_boundaries = {}
+            if writer is not None:
+                await emit_provider_boundary_degraded(writer, config, run, exc)
+            if consecutive_degradations >= MAX_CONSECUTIVE_PROVIDER_BOUNDARY_DEGRADATIONS:
+                return None
+            continue
+        for provider in configured_providers:
+            try:
+                name = provider.name
+                compatibility = (provider.protocol.value, provider.reasoning_effort)
+                boundary = provider_boundary(
+                    config, provider, provider_config_path=configured_provider_path
+                )
+            except Exception as exc:
+                consecutive_degradations += 1
+                if writer is not None:
+                    await emit_provider_boundary_degraded(writer, config, run, exc)
+                if consecutive_degradations >= MAX_CONSECUTIVE_PROVIDER_BOUNDARY_DEGRADATIONS:
+                    return None
+                continue
+            provider_compat[name] = compatibility
+            provider_boundaries[name] = boundary
+            consecutive_degradations = 0
+        break
+    return provider_compat, provider_boundaries
+
+
+def _apply_suspended_outcome(
+    outcome: dict[str, Any], loop_outcome: dict[str, Any]
+) -> dict[str, Any]:
+    epoch = loop_outcome.get("epoch")
+    checkpoint_ref = loop_outcome.get("checkpoint_ref")
+    if type(epoch) is not int or epoch <= 0 or not isinstance(checkpoint_ref, str):
+        return _loop_failure_outcome(
+            {
+                "status": "failed",
+                "failure_reason": "suspension snapshot has no context checkpoint",
+            }
+        )
+    outcome.update(
+        status=TaskStatus.SUSPENDED.value,
+        failure_reason=None,
+        epoch=epoch,
+        checkpoint_ref=checkpoint_ref,
+        summary=loop_outcome.get("summary", "")[:MAX_SUMMARY_CHARS],
+    )
+    response = loop_outcome.get("response")
+    if isinstance(response, str) and response:
+        outcome["response"] = response
+    return outcome
+
+
+async def _publish_finalized_outcome(
+    *,
+    writer: asyncio.StreamWriter | None,
+    config: AgentConfig,
+    run: dict[str, Any],
+    stop: threading.Event,
+    loop_status: str,
+    loop_outcome: dict[str, Any],
+    outcome: dict[str, Any],
+) -> dict[str, Any]:
+    # ``stop`` may be set while the synchronous finalizer is staging or
+    # committing.  Re-check before publishing the outcome so a cancellation
+    # racing finalization can never become a successful terminal result.
+    if stop.is_set() and outcome.get("status") == TaskStatus.SUCCEEDED.value:
+        outcome["status"] = TaskStatus.CANCELLED.value
+        outcome["failure_reason"] = "task cancelled during finalization"
+    if loop_status == TaskStatus.SUSPENDED.value and outcome["status"] == "succeeded":
+        outcome = _apply_suspended_outcome(outcome, loop_outcome)
+        if outcome["status"] == "failed":
+            return outcome
+    if stop.is_set() and outcome.get("status") in {
+        TaskStatus.SUCCEEDED.value,
+        TaskStatus.SUSPENDED.value,
+    }:
+        outcome["status"] = TaskStatus.CANCELLED.value
+        outcome["failure_reason"] = "task cancelled during finalization"
+    final_checkpoint = outcome.pop("_checkpoint_path", None)
+    terminal_checkpoint = outcome.pop("_context_checkpoint", None)
+    if writer is not None and final_checkpoint is not None:
+        await emit_checkpoint(
+            writer,
+            config,
+            loop_outcome.get("turn", 0),
+            Path(final_checkpoint),
+            outcome.get("commits", []),
+        )
+    if writer is not None and terminal_checkpoint is not None:
+        await emit_context_checkpoint(
+            writer, config, terminal_checkpoint, request_id=run.get("request_id")
+        )
+    if stop.is_set() and outcome.get("status") in {
+        TaskStatus.SUCCEEDED.value,
+        TaskStatus.SUSPENDED.value,
+    }:
+        outcome["status"] = TaskStatus.CANCELLED.value
+        outcome["failure_reason"] = "task cancelled before terminal result"
+    return outcome
+
+
 async def _do_provider_work(
     run: dict[str, Any],
     config: AgentConfig,
@@ -2929,52 +3046,16 @@ async def _do_provider_work(
                 "requires_commit": config.requires_commit,
             }
         )
-    provider_compat: dict[str, tuple[str, str | None]] = {}
-    provider_boundaries: dict[str, dict[str, Any]] = {}
-    consecutive_degradations = 0
-    for _attempt in range(MAX_CONSECUTIVE_PROVIDER_BOUNDARY_DEGRADATIONS):
-        try:
-            configured_provider_path = provider_path()
-            configured_providers = load_providers(configured_provider_path)
-        except Exception as exc:
-            consecutive_degradations += 1
-            provider_compat = {}
-            provider_boundaries = {}
-            if writer is not None:
-                await emit_provider_boundary_degraded(writer, config, run, exc)
-            if consecutive_degradations >= MAX_CONSECUTIVE_PROVIDER_BOUNDARY_DEGRADATIONS:
-                return _loop_failure_outcome(
-                    {
-                        "status": "failed",
-                        "failure_reason": "provider boundary degraded too many times",
-                        "requires_commit": config.requires_commit,
-                    }
-                )
-            continue
-        for provider in configured_providers:
-            try:
-                name = provider.name
-                compatibility = (provider.protocol.value, provider.reasoning_effort)
-                boundary = provider_boundary(
-                    config, provider, provider_config_path=configured_provider_path
-                )
-            except Exception as exc:
-                consecutive_degradations += 1
-                if writer is not None:
-                    await emit_provider_boundary_degraded(writer, config, run, exc)
-                if consecutive_degradations >= MAX_CONSECUTIVE_PROVIDER_BOUNDARY_DEGRADATIONS:
-                    return _loop_failure_outcome(
-                        {
-                            "status": "failed",
-                            "failure_reason": "provider boundary degraded too many times",
-                            "requires_commit": config.requires_commit,
-                        }
-                    )
-                continue
-            provider_compat[name] = compatibility
-            provider_boundaries[name] = boundary
-            consecutive_degradations = 0
-        break
+    loaded_boundaries = await _load_provider_boundaries(writer, config, run)
+    if loaded_boundaries is None:
+        return _loop_failure_outcome(
+            {
+                "status": "failed",
+                "failure_reason": "provider boundary degraded too many times",
+                "requires_commit": config.requires_commit,
+            }
+        )
+    provider_compat, provider_boundaries = loaded_boundaries
     worker_identity = secrets.token_hex(16)
     loop_outcome = await _run_agent_loop(
         config=config,
@@ -3017,58 +3098,189 @@ async def _do_provider_work(
         stop=stop,
         loop_outcome=loop_outcome,
     )
-    # ``stop`` may be set while the synchronous finalizer is staging or
-    # committing.  Re-check before publishing the outcome so a cancellation
-    # racing finalization can never become a successful terminal result.
-    if stop.is_set() and outcome.get("status") == TaskStatus.SUCCEEDED.value:
-        outcome["status"] = TaskStatus.CANCELLED.value
-        outcome["failure_reason"] = "task cancelled during finalization"
-    if loop_status == TaskStatus.SUSPENDED.value and outcome["status"] == "succeeded":
-        epoch = loop_outcome.get("epoch")
-        checkpoint_ref = loop_outcome.get("checkpoint_ref")
-        if type(epoch) is not int or epoch <= 0 or not isinstance(checkpoint_ref, str):
-            return _loop_failure_outcome(
-                {
-                    "status": "failed",
-                    "failure_reason": "suspension snapshot has no context checkpoint",
-                }
+    return await _publish_finalized_outcome(
+        writer=writer,
+        config=config,
+        run=run,
+        stop=stop,
+        loop_status=loop_status,
+        loop_outcome=loop_outcome,
+        outcome=outcome,
+    )
+
+
+def _collect_worktree_changes(worktree: Path) -> tuple[list[str], list[str], str | None]:
+    """Return ``(changed, unstaged, failure_reason)`` excluding ``.cambium``/cache artifacts."""
+    status_proc = subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "-z",
+        ],
+        cwd=worktree,
+        capture_output=True,
+        text=True,
+        env=scrub_environment(),
+    )
+    if status_proc.returncode != 0:
+        return [], [], f"git status failed: {status_proc.stderr.strip()}"
+    changed: list[str] = []
+    unstaged: list[str] = []
+    records = iter(status_proc.stdout.split("\0"))
+    for record in records:
+        if not record:
+            continue
+        path = record[3:] if len(record) > 3 else ""
+        paths = [path]
+        if any(code in {"R", "C"} for code in record[:2]):
+            paths.append(next(records, ""))
+        excluded = any(
+            item == ".cambium" or item.startswith(".cambium/") or is_cache_artifact_path(item)
+            for item in paths
+        )
+        # Commit consumes the entire index, including paths skipped below.
+        # Fail without resetting the index or deleting the worker's data.
+        if excluded and record[0] not in {" ", "?"}:
+            return (
+                [],
+                [],
+                "worktree contains a staged excluded artifact; refusing to publish",
             )
-        outcome.update(
-            status=TaskStatus.SUSPENDED.value,
-            failure_reason=None,
-            epoch=epoch,
-            checkpoint_ref=checkpoint_ref,
-            summary=loop_outcome.get("summary", "")[:MAX_SUMMARY_CHARS],
+        if not path or excluded:
+            continue
+        changed.append(path)
+        # Already-staged deletions have no remaining path for git add.
+        if record[1] != " ":
+            unstaged.append(path)
+    return changed, unstaged, None
+
+
+def _resolve_and_verify_base_head(
+    worktree: Path, scratch: Path, config: AgentConfig
+) -> tuple[str | None, str | None]:
+    """Resolve ``base_commit`` and verify worktree ``HEAD`` did not advance unfenced."""
+    base_commit = config.base_commit
+    if not base_commit:
+        rc, base, err = git("rev-parse", "main", cwd=scratch)
+        if rc != 0:
+            return None, f"no main branch in scratch repo: {err}"
+        base_commit = base
+    rc, head_sha, err = git("rev-parse", "HEAD", cwd=worktree)
+    if rc != 0:
+        return None, f"cannot resolve worktree HEAD: {err}"
+    rc, resolved_base, err = git(
+        "rev-parse", "--verify", f"{base_commit}^{{commit}}", cwd=worktree
+    )
+    if rc != 0:
+        return None, f"cannot resolve base_commit {base_commit}: {err}"
+    if head_sha != resolved_base:
+        return (
+            None,
+            f"worktree HEAD {head_sha} advanced beyond base_commit "
+            f"{resolved_base}; refusing to publish unverified changes",
         )
-        response = loop_outcome.get("response")
-        if isinstance(response, str) and response:
-            outcome["response"] = response
-    if stop.is_set() and outcome.get("status") in {
-        TaskStatus.SUCCEEDED.value,
-        TaskStatus.SUSPENDED.value,
-    }:
-        outcome["status"] = TaskStatus.CANCELLED.value
-        outcome["failure_reason"] = "task cancelled during finalization"
-    final_checkpoint = outcome.pop("_checkpoint_path", None)
-    terminal_checkpoint = outcome.pop("_context_checkpoint", None)
-    if writer is not None and final_checkpoint is not None:
-        await emit_checkpoint(
-            writer,
-            config,
-            loop_outcome.get("turn", 0),
-            Path(final_checkpoint),
-            outcome.get("commits", []),
+    return resolved_base, None
+
+
+def _workspace_differs_from_base(worktree: Path, resolved_base: str) -> tuple[bool, str | None]:
+    workspace_differs = False
+    for diff_args in (
+        ("diff", "--quiet", resolved_base),
+        ("diff", "--cached", "--quiet", resolved_base),
+    ):
+        diff_rc, _diff, diff_err = git(*diff_args, cwd=worktree)
+        if diff_rc == 1:
+            workspace_differs = True
+        elif diff_rc != 0:
+            return False, f"git diff failed while checking base_commit: {diff_err}"
+    return workspace_differs, None
+
+
+def _commit_fenced_changes(
+    *,
+    worktree: Path,
+    generation: int,
+    worker_identity: str,
+    config: AgentConfig,
+    unstaged: Sequence[str],
+    resolved_base: str,
+) -> tuple[str | None, str, bool, str | None]:
+    for path in unstaged:
+        require_generation(worktree, generation)
+        rc, _out, err = fenced_git(worktree, generation, "add", "--", path, cwd=worktree)
+        if rc != 0:
+            reason = (
+                "requires_commit unmet"
+                if config.requires_commit
+                else f"git add failed for {path}: {err}"
+            )
+            return None, "", False, reason
+    require_generation(worktree, generation)
+    rc, _out, err = fenced_git(
+        worktree,
+        generation,
+        "commit",
+        "-m",
+        f"cambium-agent: {config.task_id}",
+        "-m",
+        f"Cambium-Worker-Generation: {generation}\nCambium-Worker-Identity: {worker_identity}",
+        cwd=worktree,
+    )
+    if rc != 0:
+        reason = "requires_commit unmet" if config.requires_commit else f"commit failed: {err}"
+        return None, "", False, reason
+    sha_rc, sha, sha_err = git("rev-parse", "HEAD", cwd=worktree)
+    if sha_rc != 0 or sha == resolved_base:
+        reason = (
+            "requires_commit unmet"
+            if config.requires_commit
+            else f"cannot resolve committed HEAD: {sha_err}"
         )
-    if writer is not None and terminal_checkpoint is not None:
-        await emit_context_checkpoint(
-            writer, config, terminal_checkpoint, request_id=run.get("request_id")
+        return None, "", False, reason
+    _rc, diff, _err = git("diff", f"{resolved_base}..HEAD", cwd=worktree)
+    diff, diff_truncated = cap_diff(diff)
+    return sha, diff, diff_truncated, None
+
+
+def _finalize_noop_worktree(
+    *,
+    outcome: dict[str, Any],
+    config: AgentConfig,
+    worktree: Path,
+    generation: int,
+    resolved_base: str,
+    loop_outcome: dict[str, Any],
+    write_terminal_epoch: Callable[[], ContextCheckpoint | None],
+) -> dict[str, Any]:
+    if config.requires_commit:
+        workspace_differs, diff_error = _workspace_differs_from_base(worktree, resolved_base)
+        outcome["failure_reason"] = (
+            diff_error
+            if diff_error is not None
+            else (
+                "requires_commit unmet"
+                if workspace_differs
+                else "requires_commit unmet: no changes"
+            )
         )
-    if stop.is_set() and outcome.get("status") in {
-        TaskStatus.SUCCEEDED.value,
-        TaskStatus.SUSPENDED.value,
-    }:
-        outcome["status"] = TaskStatus.CANCELLED.value
-        outcome["failure_reason"] = "task cancelled before terminal result"
+        return outcome
+    require_generation(worktree, generation)
+    terminal_checkpoint = write_terminal_epoch()
+    outcome.update(
+        status="succeeded",
+        failure_reason=None,
+        commits=[],
+        files_changed=[],
+        diff="",
+        diff_truncated=False,
+        summary=(loop_outcome.get("summary") or f"completed {config.task_id}")[:MAX_SUMMARY_CHARS],
+    )
+    if terminal_checkpoint is not None:
+        outcome["_context_checkpoint"] = terminal_checkpoint
     return outcome
 
 
@@ -3084,14 +3296,6 @@ def _finalize_worktree(
 ) -> dict[str, Any]:
     """Stage the agent's changed files (excluding ``.cambium/``) and make at
     most ONE fenced worker-owned commit with generation + identity trailers.
-    A clean worktree succeeds as a no-op only when ``requires_commit`` is false
-    and HEAD still resolves to the base commit; such a true no-op receives no
-    empty commit and writes no ordinary final checkpoint. Returns the
-    result-envelope shape: model summary +
-    cumulative safe provider metadata.
-
-    The commit message, envelope, state paths, and provider metadata are all
-    worker-authored; no model-controlled value reaches any of them.
     """
     outcome: dict[str, Any] = {
         "status": "failed",
@@ -3124,159 +3328,38 @@ def _finalize_worktree(
             outcome["status"] = "cancelled"
             return outcome
         require_generation(worktree, generation)
-        scratch = Path(run["scratch_repo"]).resolve()
-        base_commit = config.base_commit
-        if not base_commit:
-            rc, base, err = git("rev-parse", "main", cwd=scratch)
-            if rc != 0:
-                outcome["failure_reason"] = f"no main branch in scratch repo: {err}"
-                return outcome
-            base_commit = base
-        rc, head_sha, err = git("rev-parse", "HEAD", cwd=worktree)
-        if rc != 0:
-            outcome["failure_reason"] = f"cannot resolve worktree HEAD: {err}"
+        resolved_base, base_error = _resolve_and_verify_base_head(
+            worktree, Path(run["scratch_repo"]).resolve(), config
+        )
+        if base_error is not None or resolved_base is None:
+            outcome["failure_reason"] = base_error
             return outcome
         require_generation(worktree, generation)
-        status_proc = subprocess.run(
-            [
-                "git",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "status",
-                "--porcelain=v1",
-                "--untracked-files=all",
-                "-z",
-            ],
-            cwd=worktree,
-            capture_output=True,
-            text=True,
-            env=scrub_environment(),
-        )
-        if status_proc.returncode != 0:
-            outcome["failure_reason"] = f"git status failed: {status_proc.stderr.strip()}"
+        changed, unstaged, status_error = _collect_worktree_changes(worktree)
+        if status_error is not None:
+            outcome["failure_reason"] = status_error
             return outcome
-        changed: list[str] = []
-        unstaged: list[str] = []
-        records = iter(status_proc.stdout.split("\0"))
-        for record in records:
-            if not record:
-                continue
-            path = record[3:] if len(record) > 3 else ""
-            paths = [path]
-            if any(code in {"R", "C"} for code in record[:2]):
-                paths.append(next(records, ""))
-            excluded = any(
-                item == ".cambium" or item.startswith(".cambium/") or is_cache_artifact_path(item)
-                for item in paths
-            )
-            # Commit consumes the entire index, including paths skipped below.
-            # Fail without resetting the index or deleting the worker's data.
-            if excluded and record[0] not in {" ", "?"}:
-                outcome["failure_reason"] = (
-                    "worktree contains a staged excluded artifact; refusing to publish"
-                )
-                return outcome
-            if not path or excluded:
-                continue
-            changed.append(path)
-            # Already-staged deletions have no remaining path for git add.
-            if record[1] != " ":
-                unstaged.append(path)
-        # A provider can commit directly (e.g. via permitted shell): HEAD then
-        # no longer matches the base commit, whether or not the worktree is
-        # dirty. Never publish such unfenced commits — the fenced-commit path
-        # would stack a fenced commit on top of them and the supervisor would
-        # merge both. Resolve the base once and require worktree HEAD to equal
-        # it on every publish path.
-        rc, resolved_base, err = git(
-            "rev-parse", "--verify", f"{base_commit}^{{commit}}", cwd=worktree
-        )
-        if rc != 0:
-            outcome["failure_reason"] = f"cannot resolve base_commit {base_commit}: {err}"
-            return outcome
-        if head_sha != resolved_base:
-            outcome["failure_reason"] = (
-                f"worktree HEAD {head_sha} advanced beyond base_commit "
-                f"{resolved_base}; refusing to publish unverified changes"
-            )
-            return outcome
-        workspace_differs = bool(changed)
-        if not workspace_differs and config.requires_commit:
-            for diff_args in (
-                ("diff", "--quiet", resolved_base),
-                ("diff", "--cached", "--quiet", resolved_base),
-            ):
-                diff_rc, _diff, diff_err = git(*diff_args, cwd=worktree)
-                if diff_rc == 1:
-                    workspace_differs = True
-                elif diff_rc != 0:
-                    outcome["failure_reason"] = (
-                        f"git diff failed while checking base_commit: {diff_err}"
-                    )
-                    return outcome
         if not changed:
-            if config.requires_commit:
-                outcome["failure_reason"] = (
-                    "requires_commit unmet"
-                    if workspace_differs
-                    else "requires_commit unmet: no changes"
-                )
-                return outcome
-            require_generation(worktree, generation)
-            terminal_checkpoint = _write_terminal_epoch()
-            # True no-op: no ordinary final checkpoint is written. The summary
-            # stays in the envelope, while context reuse still records the
-            # terminal provider-turn boundary.
-            outcome.update(
-                status="succeeded",
-                failure_reason=None,
-                commits=[],
-                files_changed=[],
-                diff="",
-                diff_truncated=False,
-                summary=(loop_outcome.get("summary") or f"completed {config.task_id}")[
-                    :MAX_SUMMARY_CHARS
-                ],
+            return _finalize_noop_worktree(
+                outcome=outcome,
+                config=config,
+                worktree=worktree,
+                generation=generation,
+                resolved_base=resolved_base,
+                loop_outcome=loop_outcome,
+                write_terminal_epoch=_write_terminal_epoch,
             )
-            if terminal_checkpoint is not None:
-                outcome["_context_checkpoint"] = terminal_checkpoint
-            return outcome
-        for path in unstaged:
-            require_generation(worktree, generation)
-            rc, _out, err = fenced_git(worktree, generation, "add", "--", path, cwd=worktree)
-            if rc != 0:
-                outcome["failure_reason"] = (
-                    "requires_commit unmet"
-                    if config.requires_commit
-                    else f"git add failed for {path}: {err}"
-                )
-                return outcome
-        require_generation(worktree, generation)
-        rc, _out, err = fenced_git(
-            worktree,
-            generation,
-            "commit",
-            "-m",
-            f"cambium-agent: {config.task_id}",
-            "-m",
-            f"Cambium-Worker-Generation: {generation}\nCambium-Worker-Identity: {worker_identity}",
-            cwd=worktree,
+        sha, diff, diff_truncated, commit_error = _commit_fenced_changes(
+            worktree=worktree,
+            generation=generation,
+            worker_identity=worker_identity,
+            config=config,
+            unstaged=unstaged,
+            resolved_base=resolved_base,
         )
-        if rc != 0:
-            outcome["failure_reason"] = (
-                "requires_commit unmet" if config.requires_commit else f"commit failed: {err}"
-            )
+        if commit_error is not None or sha is None:
+            outcome["failure_reason"] = commit_error
             return outcome
-        sha_rc, sha, sha_err = git("rev-parse", "HEAD", cwd=worktree)
-        if sha_rc != 0 or sha == resolved_base:
-            outcome["failure_reason"] = (
-                "requires_commit unmet"
-                if config.requires_commit
-                else f"cannot resolve committed HEAD: {sha_err}"
-            )
-            return outcome
-        _rc, diff, _err = git("diff", f"{resolved_base}..HEAD", cwd=worktree)
-        diff, diff_truncated = cap_diff(diff)
         require_generation(worktree, generation)
         final_checkpoint = write_checkpoint_file(
             config,
@@ -3799,190 +3882,354 @@ async def _fatal(writer: asyncio.StreamWriter, msg: Any, message: str) -> int:
     return 1
 
 
-async def run(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> int:
-    """The worker wire loop. Returns the process exit code."""
-    init_timeout = env_float("CAMBIUM_INIT_TIMEOUT_S", INIT_TIMEOUT_S)
-    idle_timeout = env_float("CAMBIUM_IDLE_TIMEOUT_S", IDLE_TIMEOUT_S)
+@dataclass
+class _WireSession:
+    first: dict[str, Any]
+    init_rid: str
+    task_id: str
+    generation: int
+    init_fanout_config: Any
+    init_config: AgentConfig
+    worker_reuse: bool
+    current: asyncio.Task[dict[str, Any]] | None = None
+    current_request_id: str | None = None
+    lifecycle_ack_waiters: dict[tuple[str, str], asyncio.Future[dict[str, Any]]] = None  # type: ignore[assignment]
+    stop: threading.Event = None  # type: ignore[assignment]
 
-    try:
-        first = await asyncio.wait_for(read_message(reader), timeout=init_timeout)
-    except TimeoutError:
-        return await _fatal(writer, {}, "init timeout: no init message within deadline")
-    except MessageTooLong:
-        return await _fatal(writer, {}, "wire line exceeded the length cap")
-    if first is None:
-        return 1
-    if not isinstance(first, dict) or first.get("type") != "init" or "request_id" not in first:
-        return await _fatal(writer, first, "expected init as the first message")
+    def __post_init__(self) -> None:
+        if self.lifecycle_ack_waiters is None:
+            self.lifecycle_ack_waiters = {}
+        if self.stop is None:
+            self.stop = threading.Event()
 
-    init_rid = first["request_id"]
-    task_id = first.get("task_id", "unknown")
-    generation = first.get("generation", 1)
-    init_fanout_config = first.get("fanout_config")
-    if isinstance(generation, bool) or not isinstance(generation, int) or generation <= 0:
-        return await _fatal(writer, first, "init generation must be a positive integer")
-    try:
-        init_config = AgentConfig.from_init(first)
-    except ValueError as exc:
-        return await _fatal(writer, first, f"invalid init config: {exc}")
+
+async def _send_ready(
+    writer: asyncio.StreamWriter,
+    *,
+    request_id: str,
+    task_id: str,
+    generation: int,
+    proto: Any,
+) -> None:
     await send(
         writer,
         {
             "type": "ready",
-            "request_id": init_rid,
+            "request_id": request_id,
             "task_id": task_id,
             "pid": os.getpid(),
             "generation": generation,
-            "proto": first.get("proto", PROTO),
+            "proto": proto,
             "monotonic_ms": _monotonic_ms(),
         },
     )
-    # Worker-reuse opt-in (eval-3 ADOPT): when the init asks for it, the
-    # worker stays alive after the task and waits for a rebind init on stdin
-    # instead of exiting. The single-init exit behavior below is unchanged
-    # when this flag is absent.
-    worker_reuse = bool(first.get("worker_reuse"))
 
-    current: asyncio.Task[dict[str, Any]] | None = None
-    current_request_id: str | None = None
-    lifecycle_ack_waiters: dict[tuple[str, str], asyncio.Future[dict[str, Any]]] = {}
-    stop = threading.Event()
+
+async def _send_exit(
+    writer: asyncio.StreamWriter, *, task_id: str, generation: int, reason: str
+) -> None:
+    await send(
+        writer,
+        {
+            "type": "exit_message",
+            "task_id": task_id,
+            "generation": generation,
+            "reason": reason,
+            "monotonic_ms": _monotonic_ms(),
+        },
+    )
+
+
+async def _resolve_tool_lifecycle_ack(
+    writer: asyncio.StreamWriter,
+    msg: dict[str, Any],
+    session: _WireSession,
+    *,
+    require_running: bool,
+) -> int | None:
+    phase = msg.get("phase")
+    tool_id = msg.get("tool_id")
+    if not isinstance(phase, str) or not isinstance(tool_id, str):
+        return await _fatal(writer, msg, "malformed tool lifecycle acknowledgement")
+    waiter = session.lifecycle_ack_waiters.get((phase, tool_id))
+    if (
+        (require_running and session.current is None)
+        or waiter is None
+        or msg.get("task_id") != session.task_id
+        or msg.get("generation") != session.generation
+    ):
+        return await _fatal(writer, msg, "unknown or stale tool lifecycle acknowledgement")
+    if not waiter.done():
+        waiter.set_result(msg)
+    return None
+
+
+async def _handle_completed_task(
+    writer: asyncio.StreamWriter,
+    session: _WireSession,
+    read_task: asyncio.Task[Any],
+    read_done: bool,
+) -> int | None:
+    """Finalize a finished ``session.current`` task; return an exit code or ``None`` to reuse."""
+    task = session.current
+    assert task is not None
+    session.current = None
+    session.current_request_id = None
+    ready_control: dict[str, Any] | None = None
+    if read_done:
+        try:
+            candidate = read_task.result()
+        except BaseException:
+            candidate = None
+        if isinstance(candidate, dict):
+            if candidate.get("type") == "tool_lifecycle_ack":
+                rc = await _resolve_tool_lifecycle_ack(
+                    writer, candidate, session, require_running=False
+                )
+                if rc is not None:
+                    return rc
+            else:
+                ready_control = candidate
+            if _cancel_control_message(candidate):
+                _request_stop(session.stop)
+    read_task.cancel()
+    try:
+        await read_task
+    except BaseException:
+        pass
+    try:
+        outcome = task.result()
+    except Exception as exc:
+        return await _fatal(writer, {}, f"task crashed: {exc}")
+    if ready_control is not None and ready_control.get("type") in {"cancel", "shutdown"}:
+        await _send_ok(writer, ready_control, session.task_id, session.generation)
+    await _emit_terminal_outcome(writer, outcome, stop=session.stop)
+    if ready_control is not None and ready_control.get("type") == "shutdown":
+        await _send_exit(
+            writer,
+            task_id=outcome["task_id"],
+            generation=outcome["generation"],
+            reason="shutdown",
+        )
+        return 0
+    if not session.worker_reuse:
+        await _send_exit(
+            writer,
+            task_id=outcome["task_id"],
+            generation=outcome["generation"],
+            reason=_exit_reason(outcome["status"]),
+        )
+        return 0
+    await send(
+        writer,
+        {
+            "type": "reuse_ready",
+            "task_id": outcome["task_id"],
+            "generation": outcome["generation"],
+            "pid": os.getpid(),
+            "monotonic_ms": _monotonic_ms(),
+        },
+    )
+    return None
+
+
+async def _handle_rebind_init(
+    writer: asyncio.StreamWriter, msg: dict[str, Any], session: _WireSession
+) -> int | None:
+    if not session.worker_reuse:
+        return await _fatal(writer, msg, "init after init (reuse not enabled)")
+    if session.current is not None:
+        return await _fatal(writer, msg, "init while a task is already running")
+    if "request_id" not in msg:
+        return await _fatal(writer, msg, "init without a request_id")
+    new_generation = msg.get("generation", 1)
+    if (
+        isinstance(new_generation, bool)
+        or not isinstance(new_generation, int)
+        or new_generation <= 0
+    ):
+        return await _fatal(writer, msg, "init generation must be a positive integer")
+    try:
+        new_config = AgentConfig.from_init(msg)
+    except ValueError as exc:
+        return await _fatal(writer, msg, f"invalid init config: {exc}")
+    if new_config.worktree is not None:
+        try:
+            os.chdir(new_config.worktree)
+        except OSError as exc:
+            return await _fatal(writer, msg, f"worktree chdir failed: {exc}")
+    session.first = msg
+    session.init_rid = msg["request_id"]
+    session.task_id = msg.get("task_id", "unknown")
+    session.generation = new_generation
+    session.init_fanout_config = msg.get("fanout_config")
+    session.init_config = new_config
+    session.worker_reuse = bool(msg.get("worker_reuse"))
+    session.stop = threading.Event()
+    session.lifecycle_ack_waiters = {}
+    await _send_ready(
+        writer,
+        request_id=session.init_rid,
+        task_id=session.task_id,
+        generation=session.generation,
+        proto=msg.get("proto", PROTO),
+    )
+    return None
+
+
+async def _handle_run_task_message(
+    writer: asyncio.StreamWriter, msg: dict[str, Any], session: _WireSession
+) -> int | None:
+    if session.current is not None:
+        return await _fatal(writer, msg, "run_task while a task is already running")
+    if "request_id" not in msg:
+        return await _fatal(writer, msg, "run_task without a request_id")
+    if msg.get("generation", session.generation) != session.generation:
+        return await _fatal(writer, msg, "run_task generation does not match init")
+    task_run = {**msg, "generation": session.generation}
+    session.stop = threading.Event()
+    if session.init_fanout_config is not None:
+        task_run["fanout_config"] = session.init_fanout_config
+    task_config = merge_task_config(session.init_config, session.first, task_run)
+    session.current_request_id = msg["request_id"]
+    session.current = asyncio.create_task(
+        _run_task(
+            writer,
+            task_run,
+            session.task_id,
+            session.generation,
+            session.stop,
+            task_config,
+            session.lifecycle_ack_waiters,
+        )
+    )
+    return None
+
+
+async def _handle_wire_message(
+    writer: asyncio.StreamWriter, msg: Any, session: _WireSession
+) -> int | None:
+    mtype = msg.get("type") if isinstance(msg, dict) else None
+    if mtype == "tool_lifecycle_ack":
+        return await _resolve_tool_lifecycle_ack(writer, msg, session, require_running=True)
+    if mtype == "init":
+        return await _handle_rebind_init(writer, msg, session)
+    if mtype == "run_task":
+        return await _handle_run_task_message(writer, msg, session)
+    if mtype == "check_health":
+        await _send_ok(writer, msg, session.task_id, session.generation)
+        return None
+    if mtype == "ping":
+        await _send_pong(writer, msg, session.task_id, session.generation)
+        return None
+    if mtype == "steer":
+        payload = msg.get("payload") or {}
+        if isinstance(payload, dict) and payload.get("action") == "cancel":
+            logger.info("steer: cancel requested")
+            _request_stop(session.stop)
+        else:
+            logger.info("steer (v2.1 hook; continuing)")
+        return None
+    if mtype == "cancel":
+        logger.info("cancel: aborting current task")
+        await _send_ok(writer, msg, session.task_id, session.generation)
+        _request_stop(session.stop)
+        return None
+    if mtype == "shutdown":
+        await _send_ok(writer, msg, session.task_id, session.generation)
+        if session.current is not None:
+            _request_stop(session.stop)
+            task = session.current
+            session.current = None
+            request_id = session.current_request_id
+            session.current_request_id = None
+            outcome = await _await_on_shutdown(
+                task, session.task_id, session.generation, request_id
+            )
+            await _emit_terminal_outcome(writer, outcome, stop=session.stop)
+        await _send_exit(
+            writer, task_id=session.task_id, generation=session.generation, reason="shutdown"
+        )
+        return 0
+    return await _fatal(writer, msg, f"unknown message type {mtype!r}")
+
+
+async def _open_wire_session(
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, init_timeout: float
+) -> tuple[_WireSession | None, int]:
+    try:
+        first = await asyncio.wait_for(read_message(reader), timeout=init_timeout)
+    except TimeoutError:
+        return None, await _fatal(writer, {}, "init timeout: no init message within deadline")
+    except MessageTooLong:
+        return None, await _fatal(writer, {}, "wire line exceeded the length cap")
+    if first is None:
+        return None, 1
+    if not isinstance(first, dict) or first.get("type") != "init" or "request_id" not in first:
+        return None, await _fatal(writer, first, "expected init as the first message")
+    generation = first.get("generation", 1)
+    if isinstance(generation, bool) or not isinstance(generation, int) or generation <= 0:
+        return None, await _fatal(writer, first, "init generation must be a positive integer")
+    try:
+        init_config = AgentConfig.from_init(first)
+    except ValueError as exc:
+        return None, await _fatal(writer, first, f"invalid init config: {exc}")
+    session = _WireSession(
+        first=first,
+        init_rid=first["request_id"],
+        task_id=first.get("task_id", "unknown"),
+        generation=generation,
+        init_fanout_config=first.get("fanout_config"),
+        init_config=init_config,
+        worker_reuse=bool(first.get("worker_reuse")),
+    )
+    await _send_ready(
+        writer,
+        request_id=session.init_rid,
+        task_id=session.task_id,
+        generation=session.generation,
+        proto=first.get("proto", PROTO),
+    )
+    return session, 0
+
+
+async def run(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> int:
+    """The worker wire loop. Returns the process exit code."""
+    init_timeout = env_float("CAMBIUM_INIT_TIMEOUT_S", INIT_TIMEOUT_S)
+    idle_timeout = env_float("CAMBIUM_IDLE_TIMEOUT_S", IDLE_TIMEOUT_S)
+    session, init_rc = await _open_wire_session(reader, writer, init_timeout)
+    if session is None:
+        return init_rc
 
     while True:
-        # The idle deadline only applies BETWEEN tasks: while a task runs the
-        # supervisor sends no steering messages, and a slow model (e.g. max-
-        # reasoning luna) can legitimately run far past the idle timeout. A
-        # timeout mid-task would abort the run and exit "idle" with no result
-        # envelope. With a task in flight the read simply waits.
-        read_timeout = None if current is not None else idle_timeout
+        read_timeout = None if session.current is not None else idle_timeout
         read_task = asyncio.create_task(
             asyncio.wait_for(read_message(reader), timeout=read_timeout)
         )
-        pending = {read_task}
-        if current is not None:
-            pending.add(current)
+        pending: set[asyncio.Task[Any]] = {read_task}
+        if session.current is not None:
+            pending.add(session.current)
         done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
 
-        if current is not None and current in done:
-            task = current
-            current = None
-            current_request_id = None
-            ready_control: dict[str, Any] | None = None
-            if read_task in done:
-                try:
-                    candidate = read_task.result()
-                except BaseException:
-                    candidate = None
-                if isinstance(candidate, dict):
-                    if candidate.get("type") == "tool_lifecycle_ack":
-                        phase = candidate.get("phase")
-                        tool_id = candidate.get("tool_id")
-                        if not isinstance(phase, str) or not isinstance(tool_id, str):
-                            return await _fatal(
-                                writer,
-                                candidate,
-                                "malformed tool lifecycle acknowledgement",
-                            )
-                        waiter = lifecycle_ack_waiters.get((phase, tool_id))
-                        if (
-                            waiter is None
-                            or candidate.get("task_id") != task_id
-                            or candidate.get("generation") != generation
-                        ):
-                            return await _fatal(
-                                writer,
-                                candidate,
-                                "unknown or stale tool lifecycle acknowledgement",
-                            )
-                        if not waiter.done():
-                            waiter.set_result(candidate)
-                    else:
-                        ready_control = candidate
-                    if _cancel_control_message(candidate):
-                        # A control message and the task can complete in the
-                        # same event-loop turn. Record cancellation before
-                        # terminal serialization so success cannot win the
-                        # race merely because ``current`` was checked first.
-                        _request_stop(stop)
-            read_task.cancel()
-            try:
-                await read_task
-            except BaseException:
-                pass
-            try:
-                outcome = task.result()
-            except Exception as exc:
-                return await _fatal(writer, {}, f"task crashed: {exc}")
-            if ready_control is not None and ready_control.get("type") in {"cancel", "shutdown"}:
-                await _send_ok(writer, ready_control, task_id, generation)
-            # ``_run_task`` sets this event in its heartbeat cleanup even on a
-            # normal success. ``_emit_terminal_outcome`` checks only the
-            # explicit external-cancellation marker, so ordinary heartbeat
-            # shutdown does not turn a successful task into a cancellation.
-            await _emit_terminal_outcome(writer, outcome, stop=stop)
-            if ready_control is not None and ready_control.get("type") == "shutdown":
-                await send(
-                    writer,
-                    {
-                        "type": "exit_message",
-                        "task_id": outcome["task_id"],
-                        "generation": outcome["generation"],
-                        "reason": "shutdown",
-                        "monotonic_ms": _monotonic_ms(),
-                    },
-                )
-                return 0
-            if not worker_reuse:
-                await send(
-                    writer,
-                    {
-                        "type": "exit_message",
-                        "task_id": outcome["task_id"],
-                        "generation": outcome["generation"],
-                        "reason": _exit_reason(outcome["status"]),
-                        "monotonic_ms": _monotonic_ms(),
-                    },
-                )
-                return 0
-            # Reuse path: report ready-for-reuse and loop back to read the
-            # next init instead of exiting. All per-task state (agent loop,
-            # transcript, tool state, LM clients) is rebuilt from the new
-            # init's config on rebind.
-            await send(
-                writer,
-                {
-                    "type": "reuse_ready",
-                    "task_id": outcome["task_id"],
-                    "generation": outcome["generation"],
-                    "pid": os.getpid(),
-                    "monotonic_ms": _monotonic_ms(),
-                },
-            )
+        if session.current is not None and session.current in done:
+            rc = await _handle_completed_task(writer, session, read_task, read_task in done)
+            if rc is not None:
+                return rc
             continue
 
         try:
             msg = read_task.result()
         except TimeoutError:
-            # No message from the supervisor within the idle deadline: the
-            # supervisor is presumed gone. Abort any current task and exit
-            # gracefully (documented in the module docstring).
-            _request_stop(stop)
-            if current is not None:
-                task = current
-                current = None
+            _request_stop(session.stop)
+            if session.current is not None:
+                task = session.current
+                session.current = None
                 try:
                     await task
                 except BaseException:
                     pass
-            await send(
-                writer,
-                {
-                    "type": "exit_message",
-                    "task_id": task_id,
-                    "generation": generation,
-                    "reason": "idle",
-                    "monotonic_ms": _monotonic_ms(),
-                },
+            await _send_exit(
+                writer, task_id=session.task_id, generation=session.generation, reason="idle"
             )
             return 0
         except MessageTooLong:
@@ -3991,157 +4238,16 @@ async def run(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> int
             return await _fatal(writer, {}, f"wire read failed: {exc}")
 
         if msg is None:
-            if worker_reuse and current is None:
-                # stdin closed while idle between tasks (supervisor closed the
-                # pipe or exited): a pooled worker exits cleanly.
+            if session.worker_reuse and session.current is None:
                 return 0
-            # stdin closed: no further requests can arrive.
-            await send(
-                writer,
-                {
-                    "type": "exit_message",
-                    "task_id": task_id,
-                    "generation": generation,
-                    "reason": "crash",
-                    "monotonic_ms": _monotonic_ms(),
-                },
+            await _send_exit(
+                writer, task_id=session.task_id, generation=session.generation, reason="crash"
             )
             return 1
 
-        mtype = msg.get("type") if isinstance(msg, dict) else None
-        if mtype == "tool_lifecycle_ack":
-            phase = msg.get("phase")
-            tool_id = msg.get("tool_id")
-            if not isinstance(phase, str) or not isinstance(tool_id, str):
-                return await _fatal(writer, msg, "malformed tool lifecycle acknowledgement")
-            waiter = lifecycle_ack_waiters.get((phase, tool_id))
-            if (
-                current is None
-                or waiter is None
-                or msg.get("task_id") != task_id
-                or msg.get("generation") != generation
-            ):
-                return await _fatal(writer, msg, "unknown or stale tool lifecycle acknowledgement")
-            if not waiter.done():
-                waiter.set_result(msg)
-            continue
-        if mtype == "init":
-            # Rebind: only a reuse-enabled worker accepts a second init. The
-            # rebind re-sends the FULL init (worktree, spec, fanout_config,
-            # assigned_provider, budgets, permissions), so every per-task
-            # client is rebuilt from the new config; nothing is carried over.
-            if not worker_reuse:
-                return await _fatal(writer, msg, "init after init (reuse not enabled)")
-            if current is not None:
-                return await _fatal(writer, msg, "init while a task is already running")
-            if "request_id" not in msg:
-                return await _fatal(writer, msg, "init without a request_id")
-            new_generation = msg.get("generation", 1)
-            if (
-                isinstance(new_generation, bool)
-                or not isinstance(new_generation, int)
-                or new_generation <= 0
-            ):
-                return await _fatal(writer, msg, "init generation must be a positive integer")
-            try:
-                new_config = AgentConfig.from_init(msg)
-            except ValueError as exc:
-                return await _fatal(writer, msg, f"invalid init config: {exc}")
-            if new_config.worktree is not None:
-                try:
-                    os.chdir(new_config.worktree)
-                except OSError as exc:
-                    return await _fatal(writer, msg, f"worktree chdir failed: {exc}")
-            first = msg
-            init_rid = msg["request_id"]
-            task_id = msg.get("task_id", "unknown")
-            generation = new_generation
-            init_fanout_config = msg.get("fanout_config")
-            init_config = new_config
-            worker_reuse = bool(msg.get("worker_reuse"))
-            stop = threading.Event()
-            lifecycle_ack_waiters = {}
-            await send(
-                writer,
-                {
-                    "type": "ready",
-                    "request_id": init_rid,
-                    "task_id": task_id,
-                    "pid": os.getpid(),
-                    "generation": generation,
-                    "proto": msg.get("proto", PROTO),
-                    "monotonic_ms": _monotonic_ms(),
-                },
-            )
-            continue
-        if mtype == "run_task":
-            if current is not None:
-                return await _fatal(writer, msg, "run_task while a task is already running")
-            if "request_id" not in msg:
-                return await _fatal(writer, msg, "run_task without a request_id")
-            claimed_generation = msg.get("generation", generation)
-            if claimed_generation != generation:
-                return await _fatal(writer, msg, "run_task generation does not match init")
-            msg = {**msg, "generation": generation}
-            stop = threading.Event()
-            task_run = dict(msg)
-            if init_fanout_config is not None:
-                # Provider configuration belongs to init. It is kept in the
-                # worker's local task context and never sent back over IPC.
-                task_run["fanout_config"] = init_fanout_config
-            task_config = merge_task_config(init_config, first, task_run)
-            current_request_id = msg["request_id"]
-            current = asyncio.create_task(
-                _run_task(
-                    writer,
-                    task_run,
-                    task_id,
-                    generation,
-                    stop,
-                    task_config,
-                    lifecycle_ack_waiters,
-                )
-            )
-        elif mtype == "check_health":
-            await _send_ok(writer, msg, task_id, generation)
-        elif mtype == "ping":
-            await _send_pong(writer, msg, task_id, generation)
-        elif mtype == "steer":
-            payload = msg.get("payload") or {}
-            # Structured parse: only an exact {"action": "cancel"} aborts.
-            # Free text containing the word "cancel" must NOT abort.
-            if isinstance(payload, dict) and payload.get("action") == "cancel":
-                logger.info("steer: cancel requested")
-                _request_stop(stop)
-            else:
-                logger.info("steer (v2.1 hook; continuing)")
-        elif mtype == "cancel":
-            logger.info("cancel: aborting current task")
-            await _send_ok(writer, msg, task_id, generation)
-            _request_stop(stop)
-        elif mtype == "shutdown":
-            await _send_ok(writer, msg, task_id, generation)
-            if current is not None:
-                _request_stop(stop)
-                task = current
-                current = None
-                request_id = current_request_id
-                current_request_id = None
-                outcome = await _await_on_shutdown(task, task_id, generation, request_id)
-                await _emit_terminal_outcome(writer, outcome, stop=stop)
-            await send(
-                writer,
-                {
-                    "type": "exit_message",
-                    "task_id": task_id,
-                    "generation": generation,
-                    "reason": "shutdown",
-                    "monotonic_ms": _monotonic_ms(),
-                },
-            )
-            return 0
-        else:
-            return await _fatal(writer, msg, f"unknown message type {mtype!r}")
+        rc = await _handle_wire_message(writer, msg, session)
+        if rc is not None:
+            return rc
 
 
 class _WriterProtocol(asyncio.streams.FlowControlMixin):
