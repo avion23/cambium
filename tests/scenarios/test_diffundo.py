@@ -1328,7 +1328,7 @@ def test_default_pause_timeout_waits_out_shared_transient_429_cooldown(
         )
         sibling = Diffundo((prov,), quota_ledger=ledger)
         result = asyncio.run(sibling.call(ProviderTier.FAST, PROMPT, call_budget_s=5.0))
-        assert result.text == "ok"
-        assert len(server.requests) == 1
+        assert result.content == "ok"
+        assert len(server.calls) == 1
     finally:
         server.close()
