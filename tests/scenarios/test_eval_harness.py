@@ -1,0 +1,560 @@
+"""Tests for session inspection, eval_suite validation, hillclimb comparison, and CLI."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+from cambium import cli
+from cambium.benchmark import load_cases, write_json_report
+from cambium.eval_harness import (
+    DEFAULT_EVAL_SUITE,
+    LOW_N_VERDICT,
+    SINGLE_RUN_WARNING,
+    compare_runs,
+    format_comparison,
+    format_session_report,
+    inspect_session,
+)
+from cambium.store import EventStore
+
+
+def _write_events(db_path: Path, events: list[dict[str, Any]]) -> None:
+    store = EventStore(db_path)
+    try:
+        for event in events:
+            store.append(event)
+    finally:
+        store.close()
+
+
+def test_inspect_session_single_pass_all_metrics_and_turns(tmp_path: Path) -> None:
+    session_dir = tmp_path / "session"
+    db_path = session_dir / ".cambium" / "events.db"
+    events = [
+        {
+            "kind": "task_assigned",
+            "task_id": "root",
+            "monotonic_ms": 1_000,
+            "payload": {"task_id": "root"},
+        },
+        {
+            "kind": "usage_event",
+            "task_id": "root",
+            "monotonic_ms": 2_000,
+            "payload": {
+                "turn": 1,
+                "call_kind": "agent",
+                "provider": "zai",
+                "model": "glm-4.7",
+                "latency_s": 2.0,
+                "estimated_cost_usd": 0.01,
+                "provider_cache_hit": True,
+                "raw_tail_bytes": 1200,
+                "summary_trunk_bytes": 400,
+                "usage": {
+                    "input_tokens": 1000,
+                    "output_tokens": 200,
+                    "cached_tokens": 600,
+                },
+            },
+        },
+        {
+            "kind": "tool_event",
+            "task_id": "root",
+            "monotonic_ms": 2_500,
+            "payload": {"tool": "read_batch", "cmd": "a.py", "ok": True, "turn": 1},
+        },
+        {
+            "kind": "tool_event",
+            "task_id": "root",
+            "monotonic_ms": 2_600,
+            "payload": {"tool": "read_batch", "cmd": "a.py", "ok": True, "turn": 1},
+        },
+        {
+            "kind": "tool_event",
+            "task_id": "root",
+            "monotonic_ms": 2_700,
+            "payload": {"tool": "repo_query", "cmd": "foo", "ok": True, "turn": 1},
+        },
+        {
+            "kind": "tool_event",
+            "task_id": "root",
+            "monotonic_ms": 2_800,
+            "payload": {"tool": "repo_query", "cmd": "foo", "ok": True, "turn": 2},
+        },
+        {
+            "kind": "tool_event",
+            "task_id": "root",
+            "monotonic_ms": 2_900,
+            "payload": {"tool": "run_shell", "cmd": "pytest", "ok": False, "turn": 2},
+        },
+        {
+            "kind": "log",
+            "task_id": "root",
+            "monotonic_ms": 3_000,
+            "payload": {"message": "invalid_action: bad json"},
+        },
+        {
+            "kind": "compaction_deferred",
+            "task_id": "root",
+            "monotonic_ms": 3_100,
+            "payload": {"turn": 1},
+        },
+        {
+            "kind": "usage_event",
+            "task_id": "root",
+            "monotonic_ms": 4_000,
+            "payload": {
+                "turn": 2,
+                "call_kind": "summary",
+                "provider": "openai",
+                "model": "gpt-5",
+                "latency_s": 3.0,
+                "estimated_cost_usd": 0.02,
+                "provider_cache_hit": False,
+                "fell_back_from": "zai",
+                "raw_tail_bytes": 2400,
+                "summary_trunk_bytes": 900,
+                "usage": {
+                    "prompt_tokens": 500,
+                    "completion_tokens": 100,
+                    "prompt_tokens_details": {"cached_tokens": 200},
+                },
+            },
+        },
+        {
+            "kind": "context_epoch_advanced",
+            "task_id": "root",
+            "monotonic_ms": 4_100,
+            "payload": {"turn": 2, "reason": "rolling threshold"},
+        },
+        {
+            "kind": "context_epoch_advanced",
+            "task_id": "root",
+            "monotonic_ms": 4_200,
+            "payload": {"turn": 2, "reason": "manual K0 rollover"},
+        },
+        {
+            "kind": "compaction_failed",
+            "task_id": "root",
+            "monotonic_ms": 4_300,
+            "payload": {"turn": 2, "reason": "schema"},
+        },
+        {
+            "kind": "context_fork",
+            "task_id": "root",
+            "monotonic_ms": 4_400,
+            "payload": {"child_task_id": "c1"},
+        },
+        {
+            "kind": "context_fork_skipped",
+            "task_id": "root",
+            "monotonic_ms": 4_500,
+            "payload": {"child_task_id": "c2"},
+        },
+        {
+            "kind": "child_admitted",
+            "task_id": "root",
+            "monotonic_ms": 4_600,
+            "payload": {"child_task_id": "c1"},
+        },
+        {
+            "kind": "child_integrated",
+            "task_id": "root",
+            "monotonic_ms": 4_700,
+            "payload": {"child_task_id": "c1"},
+        },
+        {
+            "kind": "child_failed",
+            "task_id": "root",
+            "monotonic_ms": 4_800,
+            "payload": {"child_task_id": "c2"},
+        },
+        {
+            "kind": "child_rejected",
+            "task_id": "root",
+            "monotonic_ms": 4_900,
+            "payload": {"child_task_id": "c3"},
+        },
+        {
+            "kind": "heartbeat",
+            "task_id": "root",
+            "monotonic_ms": 5_000,
+            "payload": {"turn": 2},
+        },
+        {
+            "kind": "merge_started",
+            "task_id": "root",
+            "monotonic_ms": 5_500,
+            "payload": {"branch": "task/root"},
+        },
+        {
+            "kind": "merge_committed",
+            "task_id": "root",
+            "monotonic_ms": 6_000,
+            "payload": {"branch": "task/root"},
+        },
+        {
+            "kind": "result",
+            "task_id": "root",
+            "monotonic_ms": 7_000,
+            "payload": {"status": "succeeded"},
+        },
+    ]
+    _write_events(db_path, events)
+
+    metrics = inspect_session(session_dir)
+    assert metrics["db_count"] == 1
+    assert metrics["event_count"] == len(events)
+    assert metrics["tasks_started"] == 1
+    assert metrics["tasks_succeeded"] == 1
+    assert metrics["tasks_failed"] == 0
+    assert metrics["tasks_suspended"] == 0
+    assert metrics["merges_started"] == 1
+    assert metrics["merges_committed"] == 1
+    assert metrics["status"] == "succeeded"
+    assert metrics["wall_s"] == 6.0
+    assert metrics["turns"] == 2
+    assert metrics["calls_total"] == 2
+    assert metrics["agent_calls"] == 1
+    assert metrics["summary_calls"] == 1
+    assert metrics["input_tokens"] == 1500
+    assert metrics["cached_tokens"] == 800
+    assert metrics["uncached_input_tokens"] == 700
+    assert metrics["output_tokens"] == 300
+    assert math.isclose(metrics["cache_hit_rate"], 800 / 1500)
+    assert metrics["cache_evidence_events"] == 2
+    assert metrics["cache_hit_events"] == 1
+    assert math.isclose(metrics["reported_hit_rate"], 0.5)
+    # 10*1500 + 10*300 - 9*800 = 15000 + 3000 - 7200 = 10800
+    assert metrics["effective_tokens_d10"] == 10800
+    assert metrics["effective_tokens_d"] == 1080.0
+    assert math.isclose(metrics["output_tokens_per_s"], 300 / 5.0)
+    assert math.isclose(metrics["cost_usd"], 0.03)
+    assert metrics["folds_succeeded"] == 1
+    assert metrics["k0_rollovers"] == 1
+    assert metrics["folds_deferred"] == 1
+    assert metrics["folds_failed"] == 1
+    assert metrics["max_raw_tail_bytes"] == 2400
+    assert metrics["max_summary_trunk_bytes"] == 900
+    assert metrics["context_forks"] == 1
+    assert metrics["context_fork_skipped"] == 1
+    assert metrics["children_admitted"] == 1
+    assert metrics["children_integrated"] == 1
+    assert metrics["children_failed"] == 1
+    assert metrics["children_rejected"] == 1
+    assert metrics["tool_calls"] == 5
+    assert metrics["tool_failures"] == 1
+    assert metrics["invalid_actions"] == 1
+    assert metrics["fallbacks"] == 1
+    assert metrics["read_repeats"] == 2
+    assert metrics["heartbeats"] == 1
+    assert metrics["providers"] == ["openai", "zai"]
+    assert metrics["models"] == ["glm-4.7", "gpt-5"]
+    assert len(metrics["turn_rows"]) == 2
+    assert metrics["turn_rows"][0]["index"] == 1
+    assert metrics["turn_rows"][1]["fell_back_from"] == "zai"
+
+    report = format_session_report(metrics, show_turns=True)
+    assert "status=succeeded" in report
+    assert "D=1080.0" in report
+    assert "folds=1 k0=1" in report
+    assert "read_repeats=2" in report
+    assert "Turns:" in report
+    assert "[fb:zai]" in report
+
+
+def _eval_summary(
+    tag: str,
+    cases_spec: list[tuple[str, list[tuple[bool, float, float, float | None]]]],
+) -> dict[str, Any]:
+    cases: dict[str, Any] = {}
+    for cid, trials_spec in cases_spec:
+        trials = [
+            {
+                "repeat": idx,
+                "passed": passed,
+                "wall_s": wall_s,
+                "calls": 4,
+                "effective_tokens_d": d_val,
+                "cache_hit_rate": cache_rate,
+                "folds_succeeded": 0,
+                "invalid_actions": 0,
+            }
+            for idx, (passed, wall_s, d_val, cache_rate) in enumerate(trials_spec, 1)
+        ]
+        passed_cnt = sum(1 for t in trials if t["passed"])
+        cases[cid] = {
+            "case_id": cid,
+            "passed": passed_cnt,
+            "total": len(trials),
+            "pass_rate": passed_cnt / len(trials),
+            "median_wall_s": sorted(t["wall_s"] for t in trials)[len(trials) // 2],
+            "median_calls": 4.0,
+            "median_effective_tokens_d": sorted(t["effective_tokens_d"] for t in trials)[
+                len(trials) // 2
+            ],
+            "median_cache_hit_rate": trials[0]["cache_hit_rate"],
+            "total_folds_succeeded": 0,
+            "total_invalid_actions": 0,
+            "trials": trials,
+        }
+    return {"tag": tag, "cases": cases}
+
+
+def _write_summary(path: Path, summary: dict[str, Any]) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    write_json_report(path / "summary.json", summary)
+    return path
+
+
+def test_compare_runs_known_answer_controls(tmp_path: Path) -> None:
+    base_dir = _write_summary(
+        tmp_path / "base_n3",
+        _eval_summary(
+            "base",
+            [
+                (
+                    "c1",
+                    [
+                        (True, 10.0, 1000.0, 0.4),
+                        (True, 10.0, 1000.0, 0.4),
+                        (True, 10.0, 1000.0, 0.4),
+                    ],
+                )
+            ],
+        ),
+    )
+
+    # 1. Identity (A vs A) -> delta == 0, INCONCLUSIVE
+    ident = compare_runs(base_dir, base_dir)
+    assert ident["mode"] == "eval"
+    assert ident["median_delta_d_pct"] == 0.0
+    assert ident["verdict"] == "INCONCLUSIVE (within noise)"
+
+    # 2. Quality regression -> WORSE (quality regression)
+    reg_dir = _write_summary(
+        tmp_path / "qual_reg",
+        _eval_summary(
+            "reg",
+            [
+                (
+                    "c1",
+                    [
+                        (True, 8.0, 700.0, 0.5),
+                        (False, 8.0, 700.0, 0.5),
+                        (True, 8.0, 700.0, 0.5),
+                    ],
+                )
+            ],
+        ),
+    )
+    assert compare_runs(base_dir, reg_dir)["verdict"] == "WORSE (quality regression)"
+
+    # 3. Quality gain -> BETTER (quality gain)
+    assert compare_runs(reg_dir, base_dir)["verdict"] == "BETTER (quality gain)"
+
+    # 4. Efficiency gain across n=3 repeats (-30% D) -> BETTER (efficiency), ci_upper < 0
+    eff_gain_dir = _write_summary(
+        tmp_path / "eff_gain",
+        _eval_summary(
+            "eff_gain",
+            [
+                (
+                    "c1",
+                    [
+                        (True, 8.0, 700.0, 0.6),
+                        (True, 7.5, 690.0, 0.6),
+                        (True, 8.5, 710.0, 0.6),
+                    ],
+                )
+            ],
+        ),
+    )
+    eff_gain = compare_runs(base_dir, eff_gain_dir)
+    assert eff_gain["verdict"] == "BETTER (efficiency)"
+    assert eff_gain["ci_upper"] is not None and eff_gain["ci_upper"] < 0
+    assert math.isclose(eff_gain["median_delta_d_pct"], -30.0)
+
+    # 5. Efficiency regression across n=3 repeats (+35% D) -> WORSE, ci_lower > 0
+    eff_reg_dir = _write_summary(
+        tmp_path / "eff_reg",
+        _eval_summary(
+            "eff_reg",
+            [
+                (
+                    "c1",
+                    [
+                        (True, 12.0, 1350.0, 0.2),
+                        (True, 12.5, 1340.0, 0.2),
+                        (True, 13.0, 1360.0, 0.2),
+                    ],
+                )
+            ],
+        ),
+    )
+    eff_reg = compare_runs(base_dir, eff_reg_dir)
+    assert eff_reg["verdict"] == "WORSE (efficiency regression)"
+    assert eff_reg["ci_lower"] is not None and eff_reg["ci_lower"] > 0
+
+    # 6. Single-run noisy +-15% change (n=1) -> INCONCLUSIVE (low n)
+    n1_base = _write_summary(
+        tmp_path / "n1_base",
+        _eval_summary("n1_base", [("c1", [(True, 10.0, 1000.0, 0.4)])]),
+    )
+    n1_cand = _write_summary(
+        tmp_path / "n1_cand",
+        _eval_summary("n1_cand", [("c1", [(True, 8.5, 850.0, 0.5)])]),
+    )
+    n1_cmp = compare_runs(n1_base, n1_cand)
+    assert n1_cmp["paired_observations"] == 1
+    assert n1_cmp["verdict"] == LOW_N_VERDICT
+    rendered = format_comparison(eff_gain)
+    assert "BETTER (efficiency)" in rendered
+
+
+def test_compare_runs_session_vs_session(tmp_path: Path) -> None:
+    s1 = tmp_path / "s1"
+    s2 = tmp_path / "s2"
+    _write_events(
+        s1 / ".cambium" / "events.db",
+        [
+            {"kind": "task_assigned", "task_id": "t", "monotonic_ms": 1000, "payload": {}},
+            {
+                "kind": "usage_event",
+                "task_id": "t",
+                "monotonic_ms": 2000,
+                "payload": {
+                    "usage": {"input_tokens": 100, "output_tokens": 50, "cached_tokens": 0}
+                },
+            },
+            {
+                "kind": "result",
+                "task_id": "t",
+                "monotonic_ms": 3000,
+                "payload": {"status": "succeeded"},
+            },
+        ],
+    )
+    _write_events(
+        s2 / ".cambium" / "events.db",
+        [
+            {"kind": "task_assigned", "task_id": "t", "monotonic_ms": 1000, "payload": {}},
+            {
+                "kind": "usage_event",
+                "task_id": "t",
+                "monotonic_ms": 2000,
+                "payload": {
+                    "usage": {"input_tokens": 80, "output_tokens": 40, "cached_tokens": 40}
+                },
+            },
+            {
+                "kind": "result",
+                "task_id": "t",
+                "monotonic_ms": 2500,
+                "payload": {"status": "succeeded"},
+            },
+        ],
+    )
+    report = compare_runs(s1, s2)
+    assert report["mode"] == "session"
+    assert report["warning"] == SINGLE_RUN_WARNING
+    assert report["verdict"] == "INCONCLUSIVE (single-run noise)"
+    assert SINGLE_RUN_WARNING in format_comparison(report)
+
+    s_fail = tmp_path / "s_fail"
+    _write_events(
+        s_fail / ".cambium" / "events.db",
+        [
+            {"kind": "task_assigned", "task_id": "t", "monotonic_ms": 1000, "payload": {}},
+            {
+                "kind": "result",
+                "task_id": "t",
+                "monotonic_ms": 2000,
+                "payload": {"status": "failed"},
+            },
+        ],
+    )
+    assert compare_runs(s1, s_fail)["verdict"] == "WORSE (quality regression)"
+    assert compare_runs(s_fail, s1)["verdict"] == "BETTER (quality gain)"
+
+
+def test_eval_suite_loads_and_has_valid_eight_cases() -> None:
+    cases = load_cases(DEFAULT_EVAL_SUITE)
+    assert len(cases) == 8
+    ids = [c["id"] for c in cases]
+    assert len(set(ids)) == 8
+    assert set(ids) == {
+        "bugfix-pricing",
+        "refactor-invoice",
+        "algo-intervals",
+        "investigate-deadlock",
+        "delegate-two-parsers",
+        "cast-spec-fold",
+        "interactive-spec-flip",
+        "debug-three-bugs",
+    }
+    for case in cases:
+        assert case["split"] in {"train", "val", "test"}
+        assert case["category"]
+        assert case["difficulty"] in {"easy", "medium", "hard"}
+        assert isinstance(case["files"], dict) and case["files"]
+        for rel in case["files"]:
+            assert not Path(rel).is_absolute() and ".." not in Path(rel).parts
+    by_id = {c["id"]: c for c in cases}
+    assert by_id["investigate-deadlock"]["read_only"] is True
+    assert by_id["investigate-deadlock"]["expected_summary_substrings"] == [
+        "ledger.py",
+        "scheduler.py",
+    ]
+    assert by_id["delegate-two-parsers"]["required_children"] == 2
+    assert by_id["cast-spec-fold"]["rolling_compact_threshold_high"] == 6000
+    assert by_id["cast-spec-fold"]["required_summary_calls"] == 1
+    assert by_id["interactive-spec-flip"]["compact_after_turns"] == [1]
+
+
+def test_cli_inspect_run_eval_dry_run_and_compare(tmp_path: Path, capsys: Any) -> None:
+    session_dir = tmp_path / "sess"
+    _write_events(
+        session_dir / ".cambium" / "events.db",
+        [
+            {"kind": "task_assigned", "task_id": "root", "monotonic_ms": 1000, "payload": {}},
+            {
+                "kind": "usage_event",
+                "task_id": "root",
+                "monotonic_ms": 2000,
+                "payload": {
+                    "turn": 1,
+                    "provider": "zai",
+                    "model": "glm-4.7",
+                    "usage": {"input_tokens": 100, "output_tokens": 50, "cached_tokens": 50},
+                },
+            },
+            {
+                "kind": "result",
+                "task_id": "root",
+                "monotonic_ms": 3000,
+                "payload": {"status": "succeeded"},
+            },
+        ],
+    )
+    assert cli.main(["inspect-run", str(session_dir), "--json"]) == 0
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["status"] == "succeeded"
+    assert parsed["effective_tokens_d10"] == 1050
+
+    assert cli.main(
+        ["eval", "--dry-run", "--case", "bugfix-pricing", "--repeats", "3", "--tag", "smoke"]
+    ) == 0
+    dry = json.loads(capsys.readouterr().out)
+    assert dry["repeats"] == 3
+    assert dry["tag"] == "smoke"
+    assert [c["id"] for c in dry["cases"]] == ["bugfix-pricing"]
+
+    assert cli.main(["compare", str(session_dir), str(session_dir), "--json"]) == 0
+    cmp_out = json.loads(capsys.readouterr().out)
+    assert cmp_out["mode"] == "session"
+    assert cmp_out["verdict"] == "INCONCLUSIVE (single-run noise)"

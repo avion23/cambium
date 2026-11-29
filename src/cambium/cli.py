@@ -260,7 +260,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     commands = parser.add_subparsers(
         dest="command",
-        metavar="{auth,supervisor,doctor,version,run,repl,tui,monitor,quota,optimize,session,inspect-state}",
+        metavar=(
+            "{auth,supervisor,doctor,version,run,repl,tui,monitor,"
+            "quota,optimize,session,inspect-state,inspect-run,eval,compare}"
+        ),
         required=True,
         parser_class=_SafeArgumentParser,
     )
@@ -561,6 +564,113 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     inspect_state.add_argument("session_dir", type=Path, metavar="DIR")
     inspect_state.add_argument("task_id", nargs="?", metavar="TASK")
+
+    inspect_run = commands.add_parser(
+        "inspect-run",
+        help="inspect one session's outcome, efficiency, CAST, delegation, and friction metrics",
+        description="Scan one session's durable event stores and summarize execution metrics.",
+    )
+    inspect_run.add_argument("session_dir", type=Path, metavar="DIR")
+    inspect_run.add_argument("--turns", action="store_true", help="show per-call turn table")
+    inspect_run.add_argument("--json", action="store_true", help="emit JSON metrics")
+
+    eval_cmd = commands.add_parser(
+        "eval",
+        help="run the benchmark eval suite over real Cambium rollouts",
+        description="Run selected benchmark cases and write a structured summary.json.",
+    )
+    eval_cmd.add_argument("--suite", type=Path, metavar="PATH", help="JSONL eval suite path")
+    eval_cmd.add_argument(
+        "--case",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="case id (repeatable)",
+    )
+    eval_cmd.add_argument(
+        "--category",
+        action="append",
+        default=[],
+        metavar="CAT",
+        help="category filter (repeatable)",
+    )
+    eval_cmd.add_argument(
+        "--provider",
+        type=_agent_provider_argument,
+        metavar="PROVIDER[:MODEL]",
+        help="provider id",
+    )
+    eval_cmd.add_argument(
+        "--repeats",
+        type=_positive_int,
+        default=1,
+        metavar="N",
+        help="trials per case (default: 1)",
+    )
+    eval_cmd.add_argument("--tag", metavar="NAME", help="run tag name")
+    eval_cmd.add_argument(
+        "--output",
+        type=Path,
+        default=Path(".cambium/evals"),
+        metavar="DIR",
+        help="output directory",
+    )
+    eval_cmd.add_argument(
+        "--max-turns",
+        type=_positive_int,
+        default=20,
+        metavar="N",
+        help="maximum turns per rollout",
+    )
+    eval_cmd.add_argument(
+        "--max-wall-s",
+        type=_positive_float,
+        default=300.0,
+        metavar="S",
+        help="wall budget per rollout (seconds)",
+    )
+    eval_cmd.add_argument(
+        "--max-workers",
+        type=_positive_int,
+        default=3,
+        metavar="N",
+        help="maximum concurrent workers",
+    )
+    eval_cmd.add_argument(
+        "--max-calls",
+        type=_positive_int,
+        default=200,
+        metavar="N",
+        help="total experiment provider calls",
+    )
+    eval_cmd.add_argument(
+        "--max-tokens",
+        type=_positive_int,
+        default=1_000_000,
+        metavar="N",
+        help="total experiment tokens",
+    )
+    eval_cmd.add_argument(
+        "--budget-usd",
+        type=_positive_float,
+        default=5.0,
+        metavar="F",
+        help="total experiment USD budget",
+    )
+    eval_cmd.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print selected cases and configuration as JSON without running",
+    )
+
+    compare_cmd = commands.add_parser(
+        "compare",
+        help="compare two eval summaries or two session directories",
+        description="Compare baseline vs candidate eval runs or raw session directories.",
+    )
+    compare_cmd.add_argument("baseline", type=Path, metavar="BASELINE")
+    compare_cmd.add_argument("candidate", type=Path, metavar="CANDIDATE")
+    compare_cmd.add_argument("--json", action="store_true", help="emit JSON comparison")
 
     commands.add_parser("version", help="print the Cambium version")
     return parser
@@ -1126,6 +1236,54 @@ def _run_inspect_state(args: argparse.Namespace) -> int:
     return ExitCode.SUCCESS
 
 
+def _run_inspect_run(args: argparse.Namespace) -> int:
+    import json
+
+    from . import eval_harness
+    from .benchmark import json_finite
+    from .store import StoreError
+
+    try:
+        metrics = eval_harness.inspect_session(args.session_dir)
+    except (OSError, StoreError, ValueError, sqlite3.Error) as exc:
+        print(f"cambium inspect-run: {exc}", file=sys.stderr)
+        return ExitCode.FAILURE
+    if args.json:
+        print(json.dumps(json_finite(metrics), indent=2, allow_nan=False))
+    else:
+        print(eval_harness.format_session_report(metrics, show_turns=args.turns))
+    return ExitCode.SUCCESS
+
+
+def _run_eval(args: argparse.Namespace) -> int:
+    from . import eval_harness
+
+    try:
+        return eval_harness.run_eval(args)
+    except (OSError, ValueError) as exc:
+        print(f"cambium eval: {exc}", file=sys.stderr)
+        return ExitCode.USAGE
+
+
+def _run_compare(args: argparse.Namespace) -> int:
+    import json
+
+    from . import eval_harness
+    from .benchmark import json_finite
+    from .store import StoreError
+
+    try:
+        report = eval_harness.compare_runs(args.baseline, args.candidate)
+    except (OSError, StoreError, ValueError, json.JSONDecodeError, sqlite3.Error) as exc:
+        print(f"cambium compare: {exc}", file=sys.stderr)
+        return ExitCode.FAILURE
+    if args.json:
+        print(json.dumps(json_finite(report), indent=2, allow_nan=False))
+    else:
+        print(eval_harness.format_comparison(report))
+    return ExitCode.SUCCESS
+
+
 async def async_main(argv: list[str] | None = None) -> int:
     """Dispatch one unified Cambium CLI invocation and return its exit code."""
     command_line = sys.argv[1:] if argv is None else argv
@@ -1154,6 +1312,12 @@ async def async_main(argv: list[str] | None = None) -> int:
             return await asyncio.to_thread(_run_session, args)
         case "inspect-state":
             return await asyncio.to_thread(_run_inspect_state, args)
+        case "inspect-run":
+            return await asyncio.to_thread(_run_inspect_run, args)
+        case "eval":
+            return await asyncio.to_thread(_run_eval, args)
+        case "compare":
+            return await asyncio.to_thread(_run_compare, args)
         case "version":
             print(__version__)
             return ExitCode.SUCCESS

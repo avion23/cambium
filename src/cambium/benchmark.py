@@ -248,6 +248,8 @@ def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact che
     max_turns: int = 12,
     max_wall_s: float = 300,
     max_workers: int = 3,
+    rolling_compact_threshold_high: int | None = None,
+    cast_policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run, check and retain one real trajectory; never change the source repo."""
     budget.check()
@@ -261,6 +263,12 @@ def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact che
     user_summaries: list[str] = []
     started = time.monotonic()
     before = (budget.calls, budget.tokens, budget.cost_usd)
+    effective_threshold_high = (
+        rolling_compact_threshold_high
+        if rolling_compact_threshold_high is not None
+        else case.get("rolling_compact_threshold_high")
+    )
+    effective_cast_policy = cast_policy if cast_policy is not None else case.get("cast_policy")
     config = OneShotConfig(
         prompt=case["task"],
         repo=repo,
@@ -271,6 +279,8 @@ def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact che
         max_restarts=0,
         max_tokens=max(1, budget.max_tokens - budget.tokens),
         prompt_policy=policy,
+        rolling_compact_threshold_high=effective_threshold_high,
+        cast_policy=effective_cast_policy,
     )
 
     async def execute() -> tuple[int, str]:
@@ -430,6 +440,13 @@ def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact che
         for e in events
     )
     trace_ok = trace_ok and rollovers >= case.get("required_rollovers", 0)
+    expected_summary_substrings = case.get("expected_summary_substrings") or []
+    if expected_summary_substrings:
+        joined_summary = "\n".join(user_summaries).casefold()
+        trace_ok = trace_ok and all(
+            isinstance(sub, str) and sub.casefold() in joined_summary
+            for sub in expected_summary_substrings
+        )
     passed = exit_code == 0 and checked and scope_ok and trace_ok
     calls, tokens = budget.calls - before[0], budget.tokens - before[1]
     user_summary_chars = sum(len(text.strip()) for text in user_summaries)
@@ -482,6 +499,7 @@ def run_case(  # noqa: C901 - one rollout owns setup, execution and artifact che
         "peak_pending_children": peak_pending_children,
         "peak_executing_children": peak_children,
         "directory": str(root),
+        "session_dir": str(root / "session"),
         "turn_heads": turn_heads,
         "source": case.get("source"),
         "family": case.get("family"),
