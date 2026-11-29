@@ -19,15 +19,15 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import TextIO
 
-from .doctor import CacheProviderStats, cache_provider_status, record_cache_event
-from .observability import (
+from ..doctor import CacheProviderStats, cache_provider_status, record_cache_event
+from ..observability import (
     AgentSnapshot,
     ObservabilityState,
     SessionSnapshot,
 )
-from .store import StoreError
-from .supervisor import EventCursor, read_events_with_cursor, snapshot_event_positions
-from .terminal import (
+from ..store import StoreError
+from ..supervisor import EventCursor, read_events_with_cursor, snapshot_event_positions
+from ..textutil import (
     clip_terminal_text,
     format_cache_percentage,
     format_human_count,
@@ -120,38 +120,6 @@ def _cache_rows(
         f"{cache_provider_status(stats).value.upper():<5} {_cache_dashboard_detail(stats)}"
         for provider, stats in sorted(cache_stats.items())
     ]
-
-
-def render_agent_lines(snapshot: SessionSnapshot) -> list[str]:
-    """Stable non-boxed agent report used by CLI status and tests."""
-
-    lines: list[str] = []
-    for agent in snapshot.agents:
-        parent = agent.parent_task_id or "-"
-        state = {
-            "active": "running",
-            "succeeded": "done",
-        }.get(agent.state, agent.state)
-        lines.append(
-            sanitize_terminal_text(
-                f"{pad_terminal_text(agent.task_id, 24)} "
-                f"{pad_terminal_text(state, 9)} role={agent.role} "
-                f"parent={parent} gen={agent.generation} turn={agent.turn} "
-                f"epoch={agent.epoch} model={_model(agent)} calls={agent.calls} "
-                f"tokens={agent.total_tokens} in={agent.input_tokens} "
-                f"out={agent.output_tokens} cached={agent.cached_tokens} "
-                f"out/s={_rate(agent)} cost=${agent.estimated_cost_usd:.6f}",
-                single_line=True,
-            )
-        )
-    lines.append(
-        f"totals: tokens={snapshot.total_tokens} in={snapshot.input_tokens} "
-        f"out={snapshot.output_tokens} cached={snapshot.cached_tokens} "
-        f"calls={snapshot.calls} summaries={snapshot.summary_calls} "
-        f"out/s={snapshot.output_tokens_per_s:.1f} "
-        f"cost=${snapshot.estimated_cost_usd:.6f}"
-    )
-    return lines
 
 
 def render_dashboard(
@@ -525,7 +493,6 @@ __all__ = [
     "main",
     "monitor_session",
     "monitor_session_async",
-    "render_agent_lines",
     "render_dashboard",
     "resolve_session",
     "snapshot_json",

@@ -30,7 +30,7 @@ from .child_policy import ChildPolicyError
 from .lint_diag import LintDiag
 from .schemas import TOOL_SCHEMAS, validate_tool_call
 from .tasktree import TaskKind
-from .terminal import sanitize_terminal_text
+from .textutil import sanitize_terminal_text
 
 MAX_EDIT_BYTES = 2 * 1024 * 1024
 MAX_READ_LINES = 2_000

@@ -1064,7 +1064,7 @@ async def _run_oneshot(args: argparse.Namespace) -> int:
         else:
             print(render.render_text_result(result))
             if summaries:
-                from .render_markdown import render_markdown_if_tty
+                from .ui.render_markdown import render_markdown_if_tty
 
                 print(render_markdown_if_tty("\n\n".join(summaries), sys.stdout))
         return resolved_exit
@@ -1074,7 +1074,7 @@ async def _run_oneshot(args: argparse.Namespace) -> int:
 
 
 async def _run_tui(args: argparse.Namespace) -> int:
-    tui = _import_or_fail("cambium.tui", "tui")
+    tui = _import_or_fail("cambium.ui.tui", "tui")
     if tui is None:
         return 1
     from . import oneshot
@@ -1111,7 +1111,7 @@ async def _run_tui(args: argparse.Namespace) -> int:
 
 
 async def _run_monitor(args: argparse.Namespace) -> int:
-    from . import monitor
+    from .ui import monitor
 
     if not (math.isfinite(args.interval) and args.interval > 0):
         print(

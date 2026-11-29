@@ -30,16 +30,15 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, TextIO
 
-from .render_markdown import render_markdown_lines as _shared_markdown_lines
-from .terminal import (
+from ..textutil import (
     clip_terminal_text,
     format_human_count,
     sanitize_terminal_text,
-    supports_cursor_controls,
-    terminal_color_depth,
     terminal_display_width,
     terminal_grapheme_spans,
 )
+from .render_markdown import render_markdown_lines as _shared_markdown_lines
+from .terminal import supports_cursor_controls, terminal_color_depth
 
 try:
     import readline as _readline

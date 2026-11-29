@@ -49,7 +49,8 @@ The supervisor owns these transitions and their ordering.
 | `branch_state.py`, `situation.py`, `state_view.py` | Shared replay-derived state and bounded `SituationFrame` for model, CLI and TUI inspection |
 | `branch_history.py` | Read-only historical tool/transcript retrieval |
 | `code_index.py`, `lsp_query.py` | Bounded source scans and optional configured LSP queries |
-| `observability.py`, `tui.py`, `tui_screen.py`, `terminal_input.py` | Incremental display, event-loop-owned POSIX input and rendering |
+| `textutil.py`, `render.py` | Pure text sanitization/formatting and headless CLI result/event rendering |
+| `observability.py`, `ui/tui.py`, `ui/tui_screen.py`, `ui/terminal.py`, `ui/terminal_input.py`, `ui/monitor.py`, `ui/render_markdown.py` | Incremental display, event-loop-owned POSIX input, live monitor, and terminal rendering (isolated under `ui/`; headless core never imports `cambium.ui`) |
 | `prompts.py` | Versioned coding and summary instructions |
 | `eval_harness.py` | Session inspection, paired benchmark evaluation, and baseline/candidate comparison |
 | `prompt_optimize.py`, `benchmark.py` | Offline DSPy prompt experiments, real rollouts and automatic policy replacement |

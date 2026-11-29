@@ -7,8 +7,8 @@ continuation are documented in [interactive lifecycle](interactive-tui.md).
 
 The frontend displays evidence and accepts operator input. It does not own worker
 state, provider scheduling, quota reservations, or artifact publication.
-`observability.py` reduces events; `tui.py` controls the interactive session;
-`tui_screen.py` renders the linear timeline and transient rows. Keep terminal
+`observability.py` reduces events; `ui/tui.py` controls the interactive session;
+`ui/tui_screen.py` renders the linear timeline and transient rows. Keep terminal
 escape handling at that boundary rather than embedding it in the worker
 protocol.
 
@@ -126,7 +126,7 @@ Ctrl-C cancels a running turn and exits when idle. `/cancel` also works while a
 turn is active. Operator commands must not be deferred behind a queued model
 prompt when they are intended to interrupt or inspect running work.
 
-On POSIX, `terminal_input.py` owns input on the same asyncio loop as the timeline.
+On POSIX, `ui/terminal_input.py` owns input on the same asyncio loop as the timeline.
 It keeps the draft and cursor in Python data, reads terminal keys with
 `add_reader`, and restores the saved terminal mode on exit. No libedit buffer or
 resize signal is shared with a background input thread. A resize can redraw
@@ -225,8 +225,8 @@ provider selection and credential handling, not a copied single-provider store.
 
 ## Source
 
-[Controller](../../src/cambium/tui.py),
-[renderer](../../src/cambium/tui_screen.py),
-[terminal capabilities](../../src/cambium/terminal.py),
+[Controller](../../src/cambium/ui/tui.py),
+[renderer](../../src/cambium/ui/tui_screen.py),
+[terminal capabilities](../../src/cambium/ui/terminal.py),
 [event projection](../../src/cambium/observability.py),
 [quota reader](../../src/cambium/provider_scheduler.py).

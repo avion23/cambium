@@ -69,7 +69,7 @@ this frontend retains a checkpoint.
 ## Source and checks
 
 - [Interactive lifecycle](../../src/cambium/interactive.py),
-  [TUI controller](../../src/cambium/tui.py)
+  [TUI controller](../../src/cambium/ui/tui.py)
 - [Real coding, read-only continuation and history inspection](../../tests/acceptance/test_live_frontends.py),
   [PTY helpers used by acceptance](../../tests/scenarios/test_tui_live_pty.py)
 

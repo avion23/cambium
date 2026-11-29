@@ -14,7 +14,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .terminal import supports_cursor_controls, terminal_grapheme_spans_raw
+from ..textutil import terminal_grapheme_spans_raw
+from .terminal import supports_cursor_controls
 
 
 def _grapheme_boundaries(text: str) -> list[int]:

@@ -18,7 +18,8 @@ from rich.style import Style
 from rich.syntax import Syntax
 from rich.theme import Theme
 
-from .terminal import sanitize_terminal_text, terminal_capabilities
+from ..textutil import sanitize_terminal_text
+from .terminal import terminal_capabilities
 
 
 class _CambiumHeading(Heading):

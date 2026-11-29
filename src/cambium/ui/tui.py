@@ -18,19 +18,20 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, TextIO, cast
 
-from cambium.render_markdown import render_markdown_if_tty
-
-from .interactive import (
+from ..interactive import (
     InteractiveSession,
     InteractiveSessionBusyError,
     InteractiveSessionError,
 )
-from .monitor import render_agent_lines
-from .observability import ObservabilityState, SessionSnapshot
-from .provider_scheduler import QuotaLedgerError, read_quota_snapshots
-from .store import StoreError, iter_event_pages
-from .supervisor import reconstruct_response
-from .terminal import SynchronizedOutput, sanitize_terminal_text, terminal_capabilities
+from ..observability import ObservabilityState, SessionSnapshot
+from ..provider_scheduler import QuotaLedgerError, read_quota_snapshots
+from ..render import render_agent_lines
+from ..store import StoreError, iter_event_pages
+from ..supervisor import reconstruct_response
+from ..textutil import sanitize_terminal_text
+from ..worker import MAX_RESPONSE_DURABLE_CHUNKS
+from .render_markdown import render_markdown_if_tty
+from .terminal import SynchronizedOutput, terminal_capabilities
 from .tui_screen import (
     ASSISTANT_STREAM_KINDS,
     CHILD_RESULT_KINDS,
@@ -44,7 +45,6 @@ from .tui_screen import (
     Transcript,
     render_quota_rows,
 )
-from .worker import MAX_RESPONSE_DURABLE_CHUNKS
 
 _readline: Any
 try:
@@ -180,10 +180,10 @@ def _provider_billing_labels(config: Any, repo: Path) -> dict[str, str]:
     when configured that way; missing tariffs are not evidence of free usage.
     """
     try:
-        from . import oneshot
-        from .provider_config import AuthMode, BillingMode, load_providers
+        from .. import oneshot
+        from ..provider_config import AuthMode, BillingMode, load_providers
 
-        provider_path = oneshot._provider_config_path(config, repo)
+        provider_path = oneshot.provider_config_path(config, repo)
         providers = load_providers(provider_path)
     except (ImportError, OSError, ValueError):
         return {}
@@ -1224,8 +1224,8 @@ def _command_output(
         timeline.selected_task_id = argument
         return f"focused: {argument}; /inspect shows its recorded state"
     if name == "/inspect":
-        from .state_view import state_text
-        from .store import StoreError
+        from ..state_view import state_text
+        from ..store import StoreError
 
         try:
             return state_text(session.root, argument or getattr(timeline, "selected_task_id", None))

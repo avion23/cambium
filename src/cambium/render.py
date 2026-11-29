@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import shutil
 import sys
 from collections.abc import Callable, Mapping
@@ -34,10 +35,11 @@ from .results import (
     validate_recovery_fields,
 )
 from .stats import usage_stats_from_events
-from .terminal import (
+from .textutil import (
+    ansi_color_depth,
     format_human_count,
+    pad_terminal_text,
     sanitize_terminal_text,
-    terminal_color_depth,
     terminal_display_width,
 )
 
@@ -94,12 +96,24 @@ _DIM = "\x1b[2m"
 def should_color(stream: Any = None) -> bool:
     """Return whether ``stream`` (default ``sys.stdout``) may receive ANSI color.
 
-    Use the shared terminal capability probe so every renderer applies the
-    same normalized ``TERM`` and ``NO_COLOR`` policy.  A zero color depth also
-    covers non-TTY streams and terminals whose capabilities are unknown.
+    Applies the shared normalized ``TERM`` and ``NO_COLOR`` policy without
+    importing ``cambium.ui``.  A zero color depth also covers non-TTY streams
+    and terminals whose capabilities are unknown.
     """
     target = sys.stdout if stream is None else stream
-    return terminal_color_depth(target) > 0
+    try:
+        tty = bool(getattr(target, "isatty", lambda: False)())
+    except (AttributeError, OSError, ValueError):
+        return False
+    return (
+        ansi_color_depth(
+            tty=tty,
+            term=os.environ.get("TERM", "").strip().casefold(),
+            colorterm=os.environ.get("COLORTERM", "").strip().casefold(),
+            no_color="NO_COLOR" in os.environ,
+        )
+        > 0
+    )
 
 
 def _accent(text: str, code: str, stream: Any = None) -> str:
@@ -794,13 +808,57 @@ _WORKER_ACTIVE_INC = frozenset({"spawned"})
 _WORKER_ACTIVE_DEC = frozenset({"exit", "reuse_ready", "worker_failed", "worker_terminated"})
 
 
+def _agent_model(agent: Any) -> str:
+    provider = sanitize_terminal_text(agent.provider, single_line=True) if agent.provider else ""
+    model = sanitize_terminal_text(agent.model, single_line=True) if agent.model else ""
+    if provider and model:
+        return f"{provider}/{model}"
+    return model or provider or "?"
+
+
+def _agent_rate(agent: Any) -> str:
+    value = agent.output_tokens_per_s
+    return "?" if value is None else f"{value:.1f}"
+
+
+def render_agent_lines(snapshot: Any) -> list[str]:
+    """Stable non-boxed agent report used by CLI status, TUI commands, and tests."""
+
+    lines: list[str] = []
+    for agent in snapshot.agents:
+        parent = agent.parent_task_id or "-"
+        state = {
+            "active": "running",
+            "succeeded": "done",
+        }.get(agent.state, agent.state)
+        lines.append(
+            sanitize_terminal_text(
+                f"{pad_terminal_text(agent.task_id, 24)} "
+                f"{pad_terminal_text(state, 9)} role={agent.role} "
+                f"parent={parent} gen={agent.generation} turn={agent.turn} "
+                f"epoch={agent.epoch} model={_agent_model(agent)} calls={agent.calls} "
+                f"tokens={agent.total_tokens} in={agent.input_tokens} "
+                f"out={agent.output_tokens} cached={agent.cached_tokens} "
+                f"out/s={_agent_rate(agent)} cost=${agent.estimated_cost_usd:.6f}",
+                single_line=True,
+            )
+        )
+    lines.append(
+        f"totals: tokens={snapshot.total_tokens} in={snapshot.input_tokens} "
+        f"out={snapshot.output_tokens} cached={snapshot.cached_tokens} "
+        f"calls={snapshot.calls} summaries={snapshot.summary_calls} "
+        f"out/s={snapshot.output_tokens_per_s:.1f} "
+        f"cost=${snapshot.estimated_cost_usd:.6f}"
+    )
+    return lines
+
+
 def render_subagent_status(events: Any) -> str:
     """Render one deterministic per-agent status report from durable events."""
 
     if events is None:
         return ""
     records = [event for event in events if isinstance(event, Mapping)]
-    from .monitor import render_agent_lines
     from .observability import snapshot_from_events
 
     snapshot = snapshot_from_events(records)
@@ -957,6 +1015,7 @@ def render_status_bar(events: Any, *, session_label: str) -> str:
 
 __all__ = [
     "render_active_workers",
+    "render_agent_lines",
     "render_event_line",
     "render_elapsed",
     "render_json_result",

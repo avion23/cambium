@@ -31,8 +31,8 @@ context forks, child joins, Git publication, cancellation, and recovery.
   child-agent activity. The TUI writes one chronological timeline to the
   terminal's primary buffer and keeps only one status row plus one input row
   transient. Heartbeats, private reasoning, and raw action JSON stay out of
-  scrollback (`interactive.py`, `tui.py`, `tui_screen.py`,
-  `terminal_input.py`).
+  scrollback (`interactive.py`, `ui/tui.py`, `ui/tui_screen.py`,
+  `ui/terminal_input.py`).
 - **Branch state inspection:** model `inspect_state`, TUI `/inspect`, and CLI
   `inspect-state` share the recorded `BranchState` reader (`state_view.py`).
   A bounded local SituationFrame supplies current worker context without an

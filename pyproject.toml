@@ -12,7 +12,7 @@ dependencies = ["rich>=14.3,<16"]
 
 [project.scripts]
 cambium = "cambium.cli:main"
-cambium-monitor = "cambium.monitor:main"
+cambium-monitor = "cambium.ui.monitor:main"
 
 [tool.setuptools.package-data]
 cambium = ["benchmarks/*.jsonl"]
@@ -89,6 +89,6 @@ max-complexity = 15
 "src/cambium/supervisor.py" = ["C901"]
 "src/cambium/system_health.py" = ["C901"]
 "src/cambium/tasktree.py" = ["C901"]
-"src/cambium/tui.py" = ["C901"]
-"src/cambium/tui_screen.py" = ["C901"]
+"src/cambium/ui/tui.py" = ["C901"]
+"src/cambium/ui/tui_screen.py" = ["C901"]
 "src/cambium/worker.py" = ["C901"]

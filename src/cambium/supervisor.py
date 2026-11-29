@@ -155,7 +155,7 @@ from .tasktree import (
     ready_tasks,
     topological_order,
 )
-from .terminal import sanitize_terminal_text
+from .textutil import sanitize_terminal_text
 from .worker import (
     MAX_ENVELOPE_FIELD_CHARS,
     MAX_ENVELOPE_ITEMS,

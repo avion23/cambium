@@ -31,8 +31,8 @@ from cambium import oneshot as oneshot_module
 from cambium import supervisor as supervisor_module
 from cambium import worker as worker_module
 from cambium.supervisor import DuplicateTaskIDError, _Runtime, read_events, run_plan
-from cambium.terminal import sanitize_terminal_text
-from cambium.tui_screen import LinearTimeline, Transcript
+from cambium.textutil import sanitize_terminal_text
+from cambium.ui.tui_screen import LinearTimeline, Transcript
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKER = "cambium.worker"

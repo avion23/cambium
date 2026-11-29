@@ -63,7 +63,7 @@ from .provider_config import (
 )
 from .routing import DebtStore, provider_is_quarantined
 from .system_health import format_health, health
-from .terminal import format_cache_percentage
+from .textutil import format_cache_percentage
 
 
 def _minimum_python() -> tuple[int, int]:

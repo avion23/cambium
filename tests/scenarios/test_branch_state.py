@@ -221,12 +221,14 @@ def test_public_api_exports_and_lazy_imports() -> None:
         f"{src_root}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else src_root
     )
     script = (
-        "import sys, cambium; "
-        "assert 'cambium.tui' not in sys.modules; "
+        "import sys, cambium, cambium.oneshot, cambium.supervisor, cambium.worker, "
+        "cambium.eval_harness, cambium.render, cambium.doctor, cambium.tools; "
+        "assert not any(m.startswith('cambium.ui') for m in sys.modules); "
         "assert 'dspy' not in sys.modules; "
         "from cambium import OneShotConfig, run_oneshot, run_plan, InteractiveSession, "
         "inspect_state, inspect_session, compare_runs, __version__; "
         "assert all([OneShotConfig, run_oneshot, run_plan, InteractiveSession, "
-        "inspect_state, inspect_session, compare_runs, __version__])"
+        "inspect_state, inspect_session, compare_runs, __version__]); "
+        "assert not any(m.startswith('cambium.ui') for m in sys.modules)"
     )
     subprocess.run([sys.executable, "-c", script], env=env, check=True)
