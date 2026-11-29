@@ -5,7 +5,7 @@ from __future__ import annotations
 import shutil
 from functools import lru_cache
 from io import StringIO
-from typing import Any, TextIO
+from typing import Any, Literal, TextIO
 
 from rich.box import ROUNDED
 from rich.color import ColorSystem
@@ -100,7 +100,9 @@ def markdown_document(text: str) -> CambiumMarkdown:
     return CambiumMarkdown(sanitize_terminal_text(text), hyperlinks=False, code_theme="ansi_dark")
 
 
-def _rich_color_system(depth: int) -> tuple[str | None, ColorSystem | None]:
+def _rich_color_system(
+    depth: int,
+) -> tuple[Literal["truecolor", "256", "standard"] | None, ColorSystem | None]:
     if depth == 24:
         return "truecolor", ColorSystem.TRUECOLOR
     if depth >= 256:

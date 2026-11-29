@@ -269,34 +269,11 @@ class TerminalInput:
         self.history_index = len(self.history)
         self.draft = ""
         mode = termios.tcgetattr(fd)
-        for flag_name in (
-            "IXON",
-            "IXOFF",
-            "IXANY",
-            "IGNBRK",
-            "IGNPAR",
-            "ICRNL",
-            "INLCR",
-            "IGNCR",
-            "BRKINT",
-            "PARMRK",
-            "INPCK",
-            "ISTRIP",
-        ):
-            mode[0] &= ~getattr(termios, flag_name, 0)
-        for flag_name in (
-            "ECHO",
-            "ECHONL",
-            "ECHOE",
-            "ECHOK",
-            "ECHOKE",
-            "ECHOCTL",
-            "ECHOPRT",
-            "ICANON",
-            "ISIG",
-            "IEXTEN",
-        ):
-            mode[3] &= ~getattr(termios, flag_name, 0)
+        input_flags = "IXON IXOFF IXANY IGNBRK IGNPAR ICRNL INLCR IGNCR BRKINT PARMRK INPCK ISTRIP"
+        local_flags = "ECHO ECHONL ECHOE ECHOK ECHOKE ECHOCTL ECHOPRT ICANON ISIG IEXTEN"
+        for index, flags in ((0, input_flags), (3, local_flags)):
+            for flag_name in flags.split():
+                mode[index] &= ~getattr(termios, flag_name, 0)
         mode[6][termios.VMIN], mode[6][termios.VTIME] = 1, 0
         termios.tcsetattr(fd, termios.TCSANOW, mode)
         try:
@@ -438,7 +415,7 @@ class TerminalInput:
             start = _previous_boundary(self.text, self.cursor)
             self.text = self.text[:start] + self.text[self.cursor :]
             self.cursor = start
-        elif key == "\x1b[3~":
+        elif key == "\x1b[3~" or (key == "\x04" and self.text):
             end = _next_boundary(self.text, self.cursor)
             self.text = self.text[: self.cursor] + self.text[end:]
         elif key == "\x15":
@@ -487,11 +464,7 @@ class TerminalInput:
             self.block, self.continued = None, []
             self._submit(self.interrupt())
         elif key == "\x04":
-            if not self.text:
-                self._submit(None)
-            else:
-                end = _next_boundary(self.text, self.cursor)
-                self.text = self.text[: self.cursor] + self.text[end:]
+            self._submit(None)
         elif key in {"\r", "\n"}:
             self._enter()
         elif key in {"\x1b\r", "\x1b\n"}:
@@ -528,7 +501,7 @@ class TerminalInput:
                     if len(self.pending) == 1:
                         break
                     if self.pending[1] in "[O":
-                        end = next(
+                        sequence_end = next(
                             (
                                 i
                                 for i in range(2, len(self.pending))
@@ -536,9 +509,10 @@ class TerminalInput:
                             ),
                             None,
                         )
-                        if end is None:
+                        if sequence_end is None:
                             break
-                        key, self.pending = self.pending[: end + 1], self.pending[end + 1 :]
+                        key = self.pending[: sequence_end + 1]
+                        self.pending = self.pending[sequence_end + 1 :]
                     else:
                         key, self.pending = self.pending[:2], self.pending[2:]
                 else:

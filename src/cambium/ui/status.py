@@ -15,7 +15,14 @@ from ..textutil import (
     terminal_display_width,
 )
 from .event_kinds import CACHE_STATUS_RE, CACHE_STATUS_STYLES, STATUS_PHASE_RE, STATUS_PHASE_STYLES
-from .formatting import clip, format_duration, safe_rendered, single_line, status_paint, usage_float
+from .formatting import (
+    clip,
+    phase_duration_parts,
+    safe_rendered,
+    single_line,
+    status_paint,
+    usage_float,
+)
 from .transcript import Transcript, is_private_runtime_text, safe_bounded_text
 
 
@@ -262,23 +269,9 @@ def _append_status_detail_parts(
     if getattr(signal, "value", signal) == "likely":
         parts.append(status_paint("parallel=likely", "yellow", color))
     timings = getattr(snapshot, "phase_timings", None)
-    if timings is not None:
-        detail_timings: list[tuple[str, Any]] = []
-        if _usage_int(getattr(timings, "provider_time_samples", 0)):
-            detail_timings.append(("llm", getattr(timings, "provider_time_s", None)))
-        if _usage_int(getattr(timings, "summary_time_samples", 0)):
-            detail_timings.append(("sum", getattr(timings, "summary_time_s", None)))
-        detail_timings.extend(
-            (
-                ("startup", getattr(timings, "child_admission_to_ready_s", None)),
-                ("child", getattr(timings, "child_runtime_s", None)),
-                ("join", getattr(timings, "join_resume_s", None)),
-            )
-        )
-        for label, value in detail_timings:
-            rendered = format_duration(value, precision=1)
-            if rendered is not None:
-                parts.append(f"{label}={rendered}")
+    parts.extend(phase_duration_parts(
+        timings, ("llm", "sum", "startup", "child", "", "join"), precision=1,
+    ))
     agent_count = len(getattr(snapshot, "agents", ()))
     active_count = _usage_int(getattr(snapshot, "active_agents", 0))
     if agent_count:

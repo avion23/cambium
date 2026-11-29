@@ -26,8 +26,9 @@ from .event_kinds import (
     PARENT_WAIT_KINDS,
     TOOL_STREAM_KINDS,
 )
-from .formatting import format_duration
+from .formatting import phase_duration_parts
 from .transcript import Transcript
+from .transcript import response_identity as _response_identity
 
 
 def _event_payload(event: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -43,23 +44,6 @@ def _event_text(payload: Mapping[str, Any], *keys: str) -> str | None:
     return None
 
 
-def _response_identity(event: Mapping[str, Any]) -> tuple[str, int, str] | None:
-    """Return a complete trusted response identity from an event envelope."""
-    task_id = event.get("task_id")
-    generation = event.get("generation")
-    request_id = event.get("request_id")
-    if (
-        not isinstance(task_id, str)
-        or not task_id
-        or type(generation) is not int
-        or generation <= 0
-        or not isinstance(request_id, str)
-        or not request_id
-    ):
-        return None
-    return task_id, generation, request_id
-
-
 def _without_result_text(event: Mapping[str, Any]) -> Mapping[str, Any]:
     """Remove compact result prose when durable response chunks are present."""
     payload = event.get("payload")
@@ -67,12 +51,10 @@ def _without_result_text(event: Mapping[str, Any]) -> Mapping[str, Any]:
         key in payload for key in ("summary", "assistant_text", "output_text")
     ):
         return event
-    stripped = dict(payload)
-    for key in ("summary", "assistant_text", "output_text"):
-        stripped.pop(key, None)
-    sanitized = dict(event)
-    sanitized["payload"] = stripped
-    return sanitized
+    stripped = {k: v for k, v in payload.items() if k not in {
+        "summary", "assistant_text", "output_text",
+    }}
+    return {**event, "payload": stripped}
 
 
 def _restore_result_summary(turn_dir: Path) -> str | None:
@@ -175,19 +157,17 @@ def _collect_response_event(
     response_events: dict[tuple[str, int, str], list[dict[str, Any]]],
 ) -> None:
     kind = event.get("kind")
-    if kind == "response_chunk":
-        identity = _response_identity(event)
-        if identity in response_events:
-            response_events[identity].append(event)
-            return
-        if not all(event.get(key) is not None for key in _RESPONSE_IDENTITY_FIELDS):
-            payload = event.get("payload")
-            fields = payload if isinstance(payload, Mapping) else event
-            payload_identity = _response_identity(fields)
-            if payload_identity in response_events:
-                response_events[payload_identity].append(event)
-    elif kind == "result":
-        identity = _response_identity(event)
+    if kind not in {"response_chunk", "result"}:
+        return
+    identity = _response_identity(event)
+    if identity in response_events:
+        response_events[identity].append(event)
+    elif kind == "response_chunk" and not all(
+        event.get(key) is not None for key in _RESPONSE_IDENTITY_FIELDS
+    ):
+        payload = event.get("payload")
+        fields = payload if isinstance(payload, Mapping) else event
+        identity = _response_identity(fields)
         if identity in response_events:
             response_events[identity].append(event)
 
@@ -502,6 +482,12 @@ def restore_history(
     return cumulative, latest
 
 
+_USAGE_FIELDS = (
+    "calls", "summary_calls", "input_tokens", "output_tokens",
+    "cached_tokens", "total_tokens", "estimated_cost_usd",
+)
+
+
 @dataclass(slots=True)
 class Cumulative:
     calls: int = 0
@@ -521,13 +507,8 @@ class Cumulative:
 
     def add(self, snapshot: SessionSnapshot) -> None:
         self.providers_seen.update(self._providers(snapshot))
-        self.calls += snapshot.calls
-        self.summary_calls += snapshot.summary_calls
-        self.input_tokens += snapshot.input_tokens
-        self.output_tokens += snapshot.output_tokens
-        self.cached_tokens += snapshot.cached_tokens
-        self.total_tokens += snapshot.total_tokens
-        self.estimated_cost_usd += snapshot.estimated_cost_usd
+        for key in _USAGE_FIELDS:
+            setattr(self, key, getattr(self, key) + getattr(snapshot, key))
         self.latest_output_tokens_per_s = sum(
             agent.output_tokens_per_s or 0.0 for agent in snapshot.agents
         )
@@ -535,15 +516,7 @@ class Cumulative:
     def line(self, *, snapshot: SessionSnapshot | None = None, active: bool = False) -> str:
         totals = {
             key: getattr(self, key) + (getattr(snapshot, key, 0) if active else 0)
-            for key in (
-                "calls",
-                "summary_calls",
-                "input_tokens",
-                "output_tokens",
-                "cached_tokens",
-                "total_tokens",
-                "estimated_cost_usd",
-            )
+            for key in _USAGE_FIELDS
         }
         cache_rate = (
             min(1.0, totals["cached_tokens"] / totals["input_tokens"])
@@ -666,21 +639,10 @@ def timing_line(snapshot: Any) -> str | None:
     timings = getattr(snapshot, "phase_timings", None)
     if timings is None:
         return None
-    parts: list[str] = []
-    if getattr(timings, "provider_time_samples", 0):
-        if rendered := format_duration(getattr(timings, "provider_time_s", None)):
-            parts.append(f"model-work={rendered}")
-    if getattr(timings, "summary_time_samples", 0):
-        if rendered := format_duration(getattr(timings, "summary_time_s", None)):
-            parts.append(f"summary={rendered}")
-    for name, label in (
-        ("child_admission_to_ready_s", "startup-work"),
-        ("child_runtime_s", "child-work"),
-        ("child_integration_s", "integration-work"),
-        ("join_resume_s", "join"),
-    ):
-        if rendered := format_duration(getattr(timings, name, None)):
-            parts.append(f"{label}={rendered}")
+    parts = phase_duration_parts(
+        timings,
+        ("model-work", "summary", "startup-work", "child-work", "integration-work", "join"),
+    )
     signal = getattr(snapshot, "missed_parallelism", None)
     signal_value = getattr(signal, "value", signal)
     if isinstance(signal_value, str) and signal_value != "unknown":
@@ -688,12 +650,15 @@ def timing_line(snapshot: Any) -> str | None:
     return "timing: " + " ".join(parts) if parts else None
 
 
-def response_markdown(render: Any, response: Any) -> str:
-    summaries = [
+def response_summaries(response: Any) -> str:
+    return "\n\n".join(
         entry.summary
         for entry in getattr(response, "results", ())
         if getattr(entry, "summary", None)
-    ]
-    if summaries:
-        return "\n\n".join(summaries)
-    return sanitize_terminal_text(render.render_text_result(response), single_line=True)
+    )
+
+
+def response_markdown(render: Any, response: Any) -> str:
+    return response_summaries(response) or sanitize_terminal_text(
+        render.render_text_result(response), single_line=True,
+    )

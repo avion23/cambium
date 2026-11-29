@@ -247,6 +247,10 @@ def _finite_non_negative(value: Any) -> float | None:
     return number
 
 
+def _round_optional(value: float | None) -> float | None:
+    return round(value, 6) if value is not None else None
+
+
 def _count(value: Any) -> int:
     number = _finite_non_negative(value)
     return 0 if number is None else int(number)
@@ -325,34 +329,30 @@ def _string(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def _assignment_values(kind: str, payload: Mapping[str, Any]) -> tuple[str | None, str | None]:
-    """Return coding-assignment evidence, never call-time serving evidence."""
+def _update_agent_position(
+    agent: _Agent, kind: str, payload: Mapping[str, Any], seq: int, generation: Any
+) -> None:
+    agent.last_seq, agent.last_kind = seq, kind
+    if type(generation) is int and generation >= 0:
+        agent.generation = max(agent.generation, generation)
+    turn = payload.get("turn")
+    if type(turn) is int and turn >= 0:
+        agent.turn = max(agent.turn, turn)
+
+
+def _apply_assignment(agent: _Agent, kind: str, payload: Mapping[str, Any]) -> None:
     if kind not in _ASSIGNMENT_EVENT_KINDS:
-        return None, None
-    provider = _string(payload.get("assigned_provider")) or _string(payload.get("provider"))
-    return provider, _string(payload.get("model"))
-
-
-def _serving_values(kind: str, payload: Mapping[str, Any]) -> tuple[str | None, str | None]:
-    """Return the provider/model that served a durable usage observation."""
-    if kind != "usage_event":
-        return None, None
-    return _string(payload.get("provider")), _string(payload.get("model"))
+        return
+    if provider := _string(payload.get("assigned_provider")) or _string(payload.get("provider")):
+        agent.assigned_provider = agent.provider = provider
+    if model := _string(payload.get("model")):
+        agent.assigned_model = agent.model = model
 
 
 def _event_detail(kind: str, payload: Mapping[str, Any]) -> str:
-    for key in (
-        "message",
-        "reason",
-        "failure_reason",
-        "status",
-        "tool",
-        "provider",
-        "model",
-        "assigned_provider",
-    ):
-        value = payload.get(key)
-        if isinstance(value, str) and value:
+    for key in ("message", "reason", "failure_reason", "status", "tool", "provider",
+                "model", "assigned_provider"):
+        if value := _string(payload.get(key)):
             return value.replace("\n", " ")[:160]
     if kind == "usage_event":
         _, output_tokens, _, total_tokens = _usage_counts(payload)
@@ -366,9 +366,7 @@ def _terminal_state(status: Any) -> str | None:
     value = _string(status)
     if value in {"timeout", "unresolvable"}:
         return "failed"
-    if value == "suspended":
-        return value
-    return value if value in _TERMINAL_STATES else None
+    return value if value == "suspended" or value in _TERMINAL_STATES else None
 
 
 def _set_state(agent: _Agent, state: str, *, reset_failure: bool = False) -> None:
@@ -532,6 +530,8 @@ def _read_checkpoint_context(
     if not isinstance(document, Mapping):
         return None
     transcript = document.get("transcript")
+    provider_messages: Any
+    continuation: Any
     if isinstance(transcript, list):
         provider_messages = transcript
         continuation = []
@@ -583,14 +583,10 @@ class ObservabilityState:
         self._child_run_at: dict[str, tuple[str, float]] = {}
         self._integration_started_at: dict[str, tuple[str, float]] = {}
         self._pending_join_terminal: dict[str, list[tuple[str, float]]] = {}
-        self._child_admission_to_ready_s = 0.0
-        self._child_admission_to_ready_count = 0
-        self._child_runtime_s = 0.0
-        self._child_runtime_count = 0
-        self._child_integration_s = 0.0
-        self._child_integration_count = 0
-        self._join_resume_s = 0.0
-        self._join_resume_count = 0
+        self._child_admission_to_ready_s: float | None = None
+        self._child_runtime_s: float | None = None
+        self._child_integration_s: float | None = None
+        self._join_resume_s: float | None = None
         self._alternative_lane_available: dict[str, bool] = {}
         self._long_root_calls: dict[str, int] = {}
         self._root_children: dict[str, set[str]] = {}
@@ -645,8 +641,7 @@ class ObservabilityState:
             start = ready
         elapsed = _interval_seconds(start, timestamp)
         if elapsed is not None:
-            self._child_runtime_s += elapsed
-            self._child_runtime_count += 1
+            self._child_runtime_s = (self._child_runtime_s or 0.0) + elapsed
             agent = self._ensure_agent(child_id)
             agent.runtime_s = (agent.runtime_s or 0.0) + elapsed
         parent_id = _string(payload.get("parent_task_id")) or self._child_parents.get(child_id)
@@ -664,8 +659,9 @@ class ObservabilityState:
         if kind == "ready" and task_id in self._child_ids:
             elapsed = _interval_seconds(self._child_admitted_at.pop(task_id, None), timestamp)
             if elapsed is not None:
-                self._child_admission_to_ready_s += elapsed
-                self._child_admission_to_ready_count += 1
+                self._child_admission_to_ready_s = (
+                    self._child_admission_to_ready_s or 0.0
+                ) + elapsed
                 agent = self._ensure_agent(task_id)
                 agent.admission_to_ready_s = (agent.admission_to_ready_s or 0.0) + elapsed
             self._child_ready_at[task_id] = timestamp
@@ -692,8 +688,7 @@ class ObservabilityState:
                     self._integration_started_at.pop(child_id, None), timestamp
                 )
                 if elapsed is not None:
-                    self._child_integration_s += elapsed
-                    self._child_integration_count += 1
+                    self._child_integration_s = (self._child_integration_s or 0.0) + elapsed
                     agent = self._ensure_agent(child_id)
                     agent.integration_s = (agent.integration_s or 0.0) + elapsed
             return
@@ -703,8 +698,8 @@ class ObservabilityState:
                 mark[1] for mark in terminals if mark[0] == timestamp[0] and mark[1] <= timestamp[1]
             ]
             if compatible:
-                self._join_resume_s += timestamp[1] - max(compatible)
-                self._join_resume_count += 1
+                elapsed = timestamp[1] - max(compatible)
+                self._join_resume_s = (self._join_resume_s or 0.0) + elapsed
 
     def _record_phase_event(
         self,
@@ -754,18 +749,10 @@ class ObservabilityState:
             provider_time_samples=self._provider_time_samples,
             summary_time_s=round(self._summary_time_s, 6),
             summary_time_samples=self._summary_time_samples,
-            child_admission_to_ready_s=(
-                round(self._child_admission_to_ready_s, 6)
-                if self._child_admission_to_ready_count
-                else None
-            ),
-            child_runtime_s=(
-                round(self._child_runtime_s, 6) if self._child_runtime_count else None
-            ),
-            child_integration_s=(
-                round(self._child_integration_s, 6) if self._child_integration_count else None
-            ),
-            join_resume_s=(round(self._join_resume_s, 6) if self._join_resume_count else None),
+            child_admission_to_ready_s=_round_optional(self._child_admission_to_ready_s),
+            child_runtime_s=_round_optional(self._child_runtime_s),
+            child_integration_s=_round_optional(self._child_integration_s),
+            join_resume_s=_round_optional(self._join_resume_s),
         )
 
     def _parallelism_signal(self, root_task_id: str | None) -> ParallelismSignal:
@@ -809,13 +796,9 @@ class ObservabilityState:
         child_id: str,
         seq: int,
         generation: Any,
-        assignment_provider: str | None,
-        assignment_model: str | None,
     ) -> None:
         child = self._ensure_agent(child_id)
-        relation_parent_id = parent_id
-        if relation_parent_id is None and task_id is not None and task_id != child_id:
-            relation_parent_id = task_id
+        relation_parent_id = parent_id or (task_id if task_id != child_id else None)
         if relation_parent_id is not None:
             child.parent_task_id = relation_parent_id
         child_epoch = payload.get("epoch")
@@ -826,13 +809,7 @@ class ObservabilityState:
         ):
             child.epoch = max(child.epoch, child_epoch)
         if kind in _CHILD_TERMINAL_EVENT_KINDS:
-            child.last_seq = seq
-            child.last_kind = kind
-            if type(generation) is int and generation >= 0:
-                child.generation = max(child.generation, generation)
-            turn = payload.get("turn")
-            if type(turn) is int and turn >= 0:
-                child.turn = max(child.turn, turn)
+            _update_agent_position(child, kind, payload, seq, generation)
             if kind == "child_failed":
                 _set_state(child, "failed")
             elif kind == "child_rejected":
@@ -841,12 +818,7 @@ class ObservabilityState:
                 status = _terminal_state(payload.get("status"))
                 if status is not None:
                     _set_state(child, status)
-        if assignment_provider is not None:
-            child.assigned_provider = assignment_provider
-            child.provider = assignment_provider
-        if assignment_model is not None:
-            child.assigned_model = assignment_model
-            child.model = assignment_model
+        _apply_assignment(child, kind, payload)
 
     @classmethod
     def _apply_agent_lifecycle(
@@ -940,26 +912,19 @@ class ObservabilityState:
         payload: Mapping[str, Any],
         task_id: str,
         child_id: str | None,
-        assignment_provider: str | None,
-        assignment_model: str | None,
-        serving_provider: str | None,
-        serving_model: str | None,
         historical_usage: bool,
     ) -> None:
-        assignment_targets_task = child_id is None or child_id == task_id
-        if assignment_provider is not None and assignment_targets_task:
-            agent.assigned_provider = assignment_provider
-            agent.provider = assignment_provider
-        if assignment_model is not None and assignment_targets_task:
-            agent.assigned_model = assignment_model
-            agent.model = assignment_model
-        if historical_usage:
+        if child_id is None or child_id == task_id:
+            _apply_assignment(agent, kind, payload)
+        if historical_usage or kind != "usage_event":
             return
+        serving_provider = _string(payload.get("provider"))
+        serving_model = _string(payload.get("model"))
         if serving_provider is not None:
             agent.serving_provider = serving_provider
         if serving_model is not None:
             agent.serving_model = serving_model
-        if kind != "usage_event" or payload.get("call_kind") == "summary":
+        if payload.get("call_kind") == "summary":
             return
         incumbent = agent.assigned_provider or agent.provider
         genuine_fallback = bool(
@@ -972,11 +937,9 @@ class ObservabilityState:
         )
         if incumbent is None or serving_provider == incumbent or genuine_fallback:
             if serving_provider is not None:
-                agent.assigned_provider = serving_provider
-                agent.provider = serving_provider
+                agent.assigned_provider = agent.provider = serving_provider
             if serving_model is not None:
-                agent.assigned_model = serving_model
-                agent.model = serving_model
+                agent.assigned_model = agent.model = serving_model
 
     @staticmethod
     def _apply_agent_usage(
@@ -1047,21 +1010,14 @@ class ObservabilityState:
         child_id: str | None,
         seq: int,
         generation: Any,
-        assignment_provider: str | None,
-        assignment_model: str | None,
-        serving_provider: str | None,
-        serving_model: str | None,
         historical_usage: bool,
     ) -> None:
         agent = self._ensure_agent(task_id)
         previous_generation = agent.generation
         if parent_id is not None and task_id != parent_id:
             agent.parent_task_id = parent_id
-        if not historical_usage and type(generation) is int and generation >= 0:
-            agent.generation = max(agent.generation, generation)
         if not historical_usage:
-            agent.last_seq = seq
-            agent.last_kind = kind
+            _update_agent_position(agent, kind, payload, seq, generation)
         self._apply_agent_lifecycle(
             agent,
             kind=kind,
@@ -1073,9 +1029,6 @@ class ObservabilityState:
             historical_usage=historical_usage,
         )
         if not historical_usage:
-            turn = payload.get("turn")
-            if type(turn) is int and turn >= 0:
-                agent.turn = max(agent.turn, turn)
             epoch = payload.get("epoch")
             if type(epoch) is int and epoch >= 0:
                 agent.epoch = max(agent.epoch, epoch)
@@ -1085,10 +1038,6 @@ class ObservabilityState:
             payload=payload,
             task_id=task_id,
             child_id=child_id,
-            assignment_provider=assignment_provider,
-            assignment_model=assignment_model,
-            serving_provider=serving_provider,
-            serving_model=serving_model,
             historical_usage=historical_usage,
         )
         if not historical_usage:
@@ -1154,8 +1103,6 @@ class ObservabilityState:
             self._apply_quota_windows(payload)
         parent_id = _string(payload.get("parent_task_id"))
         child_id = _string(payload.get("child_task_id"))
-        assignment_provider, assignment_model = _assignment_values(kind, payload)
-        serving_provider, serving_model = _serving_values(kind, payload)
         if child_id is not None:
             self._apply_child_event(
                 kind=kind,
@@ -1165,8 +1112,6 @@ class ObservabilityState:
                 child_id=child_id,
                 seq=seq,
                 generation=generation,
-                assignment_provider=assignment_provider,
-                assignment_model=assignment_model,
             )
         lineage = _context_lineage(kind, payload)
         if lineage is not None and (lineage_task_id := child_id or task_id) is not None:
@@ -1180,10 +1125,6 @@ class ObservabilityState:
                 child_id=child_id,
                 seq=seq,
                 generation=generation,
-                assignment_provider=assignment_provider,
-                assignment_model=assignment_model,
-                serving_provider=serving_provider,
-                serving_model=serving_model,
                 historical_usage=historical_usage,
             )
         self._record_phase_event(
@@ -1219,10 +1160,10 @@ class ObservabilityState:
         agent.raw_tail_bytes = context.raw_tail_bytes
 
     def _root_task_id(self) -> str | None:
-        for task_id in self._agents:
-            if self._agents[task_id].parent_task_id is None:
-                return task_id
-        return next(iter(self._agents), None)
+        return next(
+            (agent.task_id for agent in self._agents.values() if agent.parent_task_id is None),
+            next(iter(self._agents), None),
+        )
 
     def snapshot(self, *, session_dir: str | Path | None = None) -> SessionSnapshot:
         root_task_id = self._root_task_id()
@@ -1230,9 +1171,8 @@ class ObservabilityState:
         calls = summary_calls = input_tokens = output_tokens = cached_tokens = total_tokens = 0
         active_agents = queued_agents = succeeded_agents = failed_agents = 0
         cost = rate = 0.0
-        for task_id in self._agents:
-            agent = self._agents[task_id]
-            role = "main" if task_id == root_task_id else "sub"
+        for agent in self._agents.values():
+            role = "main" if agent.task_id == root_task_id else "sub"
             calls += agent.calls
             summary_calls += agent.summary_calls
             input_tokens += agent.input_tokens
@@ -1277,26 +1217,18 @@ class ObservabilityState:
                     serving_model=agent.serving_model,
                     provider_time_s=round(agent.provider_time_s, 6),
                     provider_time_samples=agent.provider_time_samples,
-                    admission_to_ready_s=(
-                        round(agent.admission_to_ready_s, 6)
-                        if agent.admission_to_ready_s is not None
-                        else None
-                    ),
-                    runtime_s=(round(agent.runtime_s, 6) if agent.runtime_s is not None else None),
-                    integration_s=(
-                        round(agent.integration_s, 6) if agent.integration_s is not None else None
-                    ),
+                    admission_to_ready_s=_round_optional(agent.admission_to_ready_s),
+                    runtime_s=_round_optional(agent.runtime_s),
+                    integration_s=_round_optional(agent.integration_s),
                 )
             )
 
-        root = self._agents.get(root_task_id) if root_task_id is not None else None
-        context_agent = root
+        context_agent = self._agents.get(root_task_id) if root_task_id is not None else None
         if context_agent is None or context_agent.checkpoint_ref is None:
             context_agent = next(
                 (
-                    self._agents[task_id]
-                    for task_id in reversed(self._agents)
-                    if self._agents[task_id].checkpoint_ref is not None
+                    agent for agent in reversed(self._agents.values())
+                    if agent.checkpoint_ref is not None
                 ),
                 context_agent,
             )
@@ -1347,7 +1279,6 @@ class ObservabilityState:
             if self._first_time is not None and self._last_time is not None
             else None
         )
-        phase_timings = self._phase_snapshot()
         return SessionSnapshot(
             session_status=self._session_status,
             agents=tuple(snapshots),
@@ -1368,7 +1299,7 @@ class ObservabilityState:
             recent_events=tuple(self._recent),
             last_seq=self._last_seq,
             quota_windows=tuple(self._quota_windows[key] for key in sorted(self._quota_windows)),
-            phase_timings=phase_timings,
+            phase_timings=self._phase_snapshot(),
             missed_parallelism=self._parallelism_signal(root_task_id),
         )
 
