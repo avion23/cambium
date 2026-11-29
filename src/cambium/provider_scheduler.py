@@ -1,18 +1,12 @@
 """Shared provider leases and durable quota accounting.
 
-Provider admission policy lives exclusively in :mod:`cambium.routing`.  This
-module intentionally contains no second scheduler, ranking function, mailbox,
-or lane state.  It owns only the provider-domain values shared by configuration,
-Diffundo, and the operator quota CLI:
-
-* immutable provider/model leases for one semantic trunk;
-* validated quota-window specifications;
-* transactional, cross-process quota reservations and reconciliation;
-* stable quota snapshots for observability.
-
-The historical ``ProviderScheduler`` actor was never wired into the supervisor
-and duplicated ``cambium.routing``.  Keeping the state primitives here preserves
-the existing import boundary without retaining a competing scheduling policy.
+Provider admission policy lives exclusively in :mod:`cambium.routing`. This
+module owns only the provider-domain values shared by configuration, Diffundo,
+and the operator quota CLI:
+- immutable provider/model leases for one semantic trunk;
+- validated quota-window and cache-capability specifications;
+- transactional, cross-process quota reservations, observations, and cooldowns;
+- stable quota snapshots for observability.
 """
 
 from __future__ import annotations
@@ -29,37 +23,116 @@ from contextlib import closing
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
 _RESERVATION_RETENTION_S = 24 * 60 * 60
 _QUOTA_SNAPSHOT_SQL = (
     "SELECT provider,name,reset_at,allowance_tokens,used_tokens,"
     "allowance_requests,used_requests,reserve_fraction FROM quota_windows"
 )
+_UPSERT_QUOTA_WINDOW_SQL = (
+    "INSERT INTO quota_windows(provider,name,reset_at,allowance_tokens,used_tokens,"
+    "allowance_requests,used_requests,reserve_fraction,updated_at) "
+    "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(provider,name) DO UPDATE SET "
+    "reset_at=excluded.reset_at, allowance_tokens=excluded.allowance_tokens, "
+    "used_tokens=excluded.used_tokens, allowance_requests=excluded.allowance_requests, "
+    "used_requests=excluded.used_requests, reserve_fraction=excluded.reserve_fraction, "
+    "updated_at=excluded.updated_at"
+)
+_COOLDOWN_SELECT_SQL = (
+    "SELECT provider,cooldown_until,reason,reset_at,updated_at FROM provider_cooldowns"
+)
+_SCHEMA_DDL = (
+    """CREATE TABLE IF NOT EXISTS quota_windows (
+        provider TEXT NOT NULL,
+        name TEXT NOT NULL,
+        reset_at REAL NOT NULL,
+        allowance_tokens INTEGER NOT NULL,
+        used_tokens INTEGER NOT NULL,
+        allowance_requests INTEGER NOT NULL,
+        used_requests INTEGER NOT NULL,
+        reserve_fraction REAL NOT NULL,
+        updated_at REAL NOT NULL,
+        PRIMARY KEY(provider, name)
+    )""",
+    """CREATE TABLE IF NOT EXISTS quota_reservations (
+        reservation_id TEXT PRIMARY KEY,
+        provider TEXT NOT NULL,
+        estimated_tokens INTEGER NOT NULL,
+        requests INTEGER NOT NULL,
+        reconciled INTEGER NOT NULL DEFAULT 0,
+        created_at REAL NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS quota_reservation_windows (
+        reservation_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        name TEXT NOT NULL,
+        reset_at REAL NOT NULL,
+        PRIMARY KEY(reservation_id, provider, name)
+    )""",
+    """CREATE TABLE IF NOT EXISTS provider_cooldowns (
+        provider TEXT PRIMARY KEY,
+        cooldown_until REAL NOT NULL,
+        reason TEXT NOT NULL,
+        reset_at REAL,
+        updated_at REAL NOT NULL
+    )""",
+)
 
-# SQLite's built-in busy timeout is deliberately kept short.  The ledger
-# retries the *whole transaction* instead of allowing one connection to sleep
-# inside SQLite for an unbounded amount of the caller's time budget.  Retrying
-# the transaction (rather than an individual statement) is important: a
-# writer may have already changed one quota window before a later statement
-# reports SQLITE_BUSY.
+# SQLite's built-in busy timeout is kept short so ``QuotaLedger`` retries the
+# entire ``BEGIN IMMEDIATE`` transaction rather than sleeping inside one
+# statement after earlier window reads have already gone stale.
 _SQLITE_CONNECT_TIMEOUT_S = 0.1
 _BUSY_RETRY_S = 2.0
 _BUSY_RETRY_INITIAL_SLEEP_S = 0.01
 _BUSY_RETRY_MAX_SLEEP_S = 0.25
 
-_ResultT = TypeVar("_ResultT")
+_CACHE_CAPABILITY_FIELDS = frozenset(
+    {
+        "minimum_cacheable_tokens",
+        "min_cacheable_tokens",
+        "min_cacheable_block_tokens",
+        "cache_ttl_s",
+        "ttl_s",
+        "ttl_seconds",
+        "cache_ttl_seconds",
+        "cache_granularity_tokens",
+        "granularity",
+        "granularity_tokens",
+        "cache_block_granularity_tokens",
+        "cache_read_price",
+        "cache_read_price_per_1m",
+        "cache_write_price",
+        "cache_write_price_per_1m",
+    }
+)
+
+
+def _coalesce_alias(
+    field_name: str,
+    canonical: int | float,
+    default: int | float,
+    aliases: Sequence[int | float | None],
+) -> int | float:
+    selected = canonical
+    for alias in aliases:
+        if alias is None:
+            continue
+        if (selected != default and selected != alias) or any(
+            other is not None and other != alias for other in aliases
+        ):
+            raise ValueError(f"{field_name} aliases disagree")
+        selected = alias
+    return selected
 
 
 @dataclass(frozen=True, slots=True, init=False)
 class CacheCapability:
     """Normalized provider prefix-cache capability and tariff metadata.
 
-    Prices are USD per million cache tokens.  The constructor accepts the
-    vocabulary used by the architecture documents (for example
-    ``minimum_cacheable_tokens``/``cache_ttl_s``) as well as the shorter names
-    used in provider files.  The stored fields stay canonical so routing and
-    rollover code do not need provider-specific aliases.
+    Prices are USD per million cache tokens. Accepts both architecture names
+    (``minimum_cacheable_tokens``/``cache_ttl_s``) and shorter provider-file
+    aliases while storing canonical fields and rejecting conflicting aliases.
     """
 
     minimum_cacheable_tokens: int
@@ -94,10 +167,7 @@ class CacheCapability:
             (min_cacheable_tokens, min_cacheable_block_tokens),
         )
         ttl = _coalesce_alias(
-            "cache_ttl_s",
-            cache_ttl_s,
-            0.0,
-            (ttl_s, ttl_seconds, cache_ttl_seconds),
+            "cache_ttl_s", cache_ttl_s, 0.0, (ttl_s, ttl_seconds, cache_ttl_seconds)
         )
         block = _coalesce_alias(
             "cache_granularity_tokens",
@@ -132,31 +202,12 @@ class CacheCapability:
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> CacheCapability:
-        """Parse one strict provider cache-capability mapping."""
-        allowed = {
-            "minimum_cacheable_tokens",
-            "min_cacheable_tokens",
-            "min_cacheable_block_tokens",
-            "cache_ttl_s",
-            "ttl_s",
-            "ttl_seconds",
-            "cache_ttl_seconds",
-            "cache_granularity_tokens",
-            "granularity",
-            "granularity_tokens",
-            "cache_block_granularity_tokens",
-            "cache_read_price",
-            "cache_read_price_per_1m",
-            "cache_write_price",
-            "cache_write_price_per_1m",
-        }
-        unknown = sorted(set(value) - allowed)
+        unknown = sorted(set(value) - _CACHE_CAPABILITY_FIELDS)
         if unknown:
             raise ValueError(f"unknown cache-capability field(s): {unknown}")
         return cls(**dict(value))
 
     def cacheable_tokens(self, tokens: int) -> int:
-        """Round a prefix up to the provider's cache block granularity."""
         if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 0:
             raise ValueError("cache token count must be a non-negative integer")
         if tokens == 0:
@@ -164,29 +215,8 @@ class CacheCapability:
         return math.ceil(tokens / self.cache_granularity_tokens) * self.cache_granularity_tokens
 
     def cost(self, tokens: int, *, write: bool = False) -> float:
-        """Return the tariff for *tokens* cache tokens."""
-        rounded = self.cacheable_tokens(tokens)
         price = self.cache_write_price if write else self.cache_read_price
-        return rounded / 1_000_000 * price
-
-
-def _coalesce_alias(
-    field_name: str,
-    canonical: int | float,
-    default: int | float,
-    aliases: Sequence[int | float | None],
-) -> int | float:
-    """Choose one alias while rejecting contradictory declarations."""
-    selected = canonical
-    for alias in aliases:
-        if alias is None:
-            continue
-        if selected != default and selected != alias:
-            raise ValueError(f"{field_name} aliases disagree")
-        if any(other is not None and other != alias for other in aliases):
-            raise ValueError(f"{field_name} aliases disagree")
-        selected = alias
-    return selected
+        return self.cacheable_tokens(tokens) / 1_000_000 * price
 
 
 class BillingMode(StrEnum):
@@ -196,6 +226,11 @@ class BillingMode(StrEnum):
     METERED = "metered"
     FREE = "free"
     LOCAL = "local"
+
+
+_QUOTA_WINDOW_FIELDS = frozenset(
+    {"name", "duration_s", "token_allowance", "request_allowance", "reserve_fraction"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,14 +257,7 @@ class QuotaWindowSpec:
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> QuotaWindowSpec:
-        allowed = {
-            "name",
-            "duration_s",
-            "token_allowance",
-            "request_allowance",
-            "reserve_fraction",
-        }
-        unknown = sorted(set(value) - allowed)
+        unknown = sorted(set(value) - _QUOTA_WINDOW_FIELDS)
         if unknown:
             raise ValueError(f"unknown quota-window field(s): {unknown}")
         name = value.get("name")
@@ -283,9 +311,11 @@ class QuotaWindowSnapshot:
 
     @property
     def remaining_requests(self) -> int | None:
-        if self.allowance_requests <= 0:
-            return None
-        return max(0, self.allowance_requests - self.used_requests)
+        return (
+            None
+            if self.allowance_requests <= 0
+            else max(0, self.allowance_requests - self.used_requests)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -328,8 +358,36 @@ def _state_path() -> Path:
     return root / "cambium" / "provider-quota.db"
 
 
+def _snapshot_query(provider: str | None) -> tuple[str, tuple[Any, ...]]:
+    if provider is None:
+        return f"{_QUOTA_SNAPSHOT_SQL} ORDER BY provider,name", ()
+    return f"{_QUOTA_SNAPSHOT_SQL} WHERE provider=? ORDER BY provider,name", (provider,)
+
+
+def _row_to_cooldown(row: tuple[Any, ...]) -> ProviderCooldown:
+    return ProviderCooldown(
+        provider=str(row[0]),
+        cooldown_until=float(row[1]),
+        reason=str(row[2]),
+        reset_at=None if row[3] is None else float(row[3]),
+        updated_at=float(row[4]),
+    )
+
+
+def _finite_timestamp(now: float | None, label: str) -> float:
+    timestamp = time.time() if now is None else float(now)
+    if not math.isfinite(timestamp):
+        raise ValueError(f"{label} must be finite")
+    return timestamp
+
+
 class QuotaLedger:
-    """Cross-process quota reservations with transactional reconciliation."""
+    """Cross-process quota reservations with transactional reconciliation.
+
+    All mutations execute inside ``BEGIN IMMEDIATE`` transactions with WAL +
+    ``synchronous=FULL`` so multi-window reservations, reconciliations, and
+    external quota observations remain linearizable across worker processes.
+    """
 
     def __init__(self, path: str | Path | None = None) -> None:
         self.path = _state_path() if path is None else Path(path)
@@ -367,10 +425,9 @@ class QuotaLedger:
         if isinstance(code, int) and code & 0xFF == getattr(sqlite3, "SQLITE_FULL", 13):
             return True
         message = str(exc).lower()
-        return (
-            "database or disk is full" in message
-            or "database is full" in message
-            or "no space left on device" in message
+        return any(
+            token in message
+            for token in ("database or disk is full", "database is full", "no space left on device")
         )
 
     @classmethod
@@ -381,21 +438,19 @@ class QuotaLedger:
             )
         return QuotaLedgerError(f"quota ledger {operation} failed: {exc}")
 
-    def _run_with_retry(
+    def _run_with_retry[ResultT](
         self,
         operation: str,
-        action: Callable[[sqlite3.Connection], _ResultT],
+        action: Callable[[sqlite3.Connection], ResultT],
         *,
         deadline: float | None = None,
         cancel_event: threading.Event | None = None,
-    ) -> _ResultT:
+    ) -> ResultT:
         """Run one SQLite action with bounded, whole-operation busy retries.
 
-        ``deadline`` is a monotonic caller deadline. It can shorten the
-        ledger's own busy-retry window but never extend it. ``cancel_event``
-        wakes a busy retry promptly; an already-running SQLite transaction is
-        still allowed to finish so reservation accounting cannot be torn in
-        half.
+        ``deadline`` is a monotonic caller deadline that can shorten (never
+        extend) the busy-retry window. ``cancel_event`` wakes backoff waits
+        between attempts without tearing an in-flight transaction.
         """
         retry_deadline = time.monotonic() + _BUSY_RETRY_S
         if deadline is not None:
@@ -419,37 +474,33 @@ class QuotaLedger:
                 connection = self._connect()
                 return action(connection)
             except (sqlite3.Error, OSError) as exc:
-                if self._is_busy(exc):
-                    remaining = retry_deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise QuotaLedgerBusyError(
-                            f"quota ledger {operation} remained busy until its deadline"
-                        ) from exc
-                    jittered = random.uniform(delay * 0.25, delay)
-                    sleep_for = min(jittered, remaining)
-                    if cancel_event is not None:
-                        if cancel_event.wait(sleep_for):
-                            raise InterruptedError(f"quota ledger {operation} cancelled") from exc
-                    else:
-                        time.sleep(sleep_for)
-                    delay = min(delay * 2, _BUSY_RETRY_MAX_SLEEP_S)
-                    continue
-                raise self._storage_failure(operation, exc) from exc
+                if not self._is_busy(exc):
+                    raise self._storage_failure(operation, exc) from exc
+                remaining = retry_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise QuotaLedgerBusyError(
+                        f"quota ledger {operation} remained busy until its deadline"
+                    ) from exc
+                sleep_for = min(random.uniform(delay * 0.25, delay), remaining)
+                if cancel_event is not None:
+                    if cancel_event.wait(sleep_for):
+                        raise InterruptedError(f"quota ledger {operation} cancelled") from exc
+                else:
+                    time.sleep(sleep_for)
+                delay = min(delay * 2, _BUSY_RETRY_MAX_SLEEP_S)
             finally:
                 if connection is not None:
                     connection.close()
 
-    def _run_transaction(
+    def _run_transaction[ResultT](
         self,
         operation: str,
-        action: Callable[[sqlite3.Connection], _ResultT],
+        action: Callable[[sqlite3.Connection], ResultT],
         *,
         deadline: float | None = None,
         cancel_event: threading.Event | None = None,
-    ) -> _ResultT:
-        """Run ``action`` in a retryable ``BEGIN IMMEDIATE`` transaction."""
-
-        def transactional(connection: sqlite3.Connection) -> _ResultT:
+    ) -> ResultT:
+        def transactional(connection: sqlite3.Connection) -> ResultT:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 result = action(connection)
@@ -461,56 +512,13 @@ class QuotaLedger:
                 raise
 
         return self._run_with_retry(
-            operation,
-            transactional,
-            deadline=deadline,
-            cancel_event=cancel_event,
+            operation, transactional, deadline=deadline, cancel_event=cancel_event
         )
 
     def _initialize(self) -> None:
         def initialize(connection: sqlite3.Connection) -> None:
-            connection.execute(
-                """CREATE TABLE IF NOT EXISTS quota_windows (
-                    provider TEXT NOT NULL,
-                    name TEXT NOT NULL,
-                    reset_at REAL NOT NULL,
-                    allowance_tokens INTEGER NOT NULL,
-                    used_tokens INTEGER NOT NULL,
-                    allowance_requests INTEGER NOT NULL,
-                    used_requests INTEGER NOT NULL,
-                    reserve_fraction REAL NOT NULL,
-                    updated_at REAL NOT NULL,
-                    PRIMARY KEY(provider, name)
-                )"""
-            )
-            connection.execute(
-                """CREATE TABLE IF NOT EXISTS quota_reservations (
-                    reservation_id TEXT PRIMARY KEY,
-                    provider TEXT NOT NULL,
-                    estimated_tokens INTEGER NOT NULL,
-                    requests INTEGER NOT NULL,
-                    reconciled INTEGER NOT NULL DEFAULT 0,
-                    created_at REAL NOT NULL
-                )"""
-            )
-            connection.execute(
-                """CREATE TABLE IF NOT EXISTS quota_reservation_windows (
-                    reservation_id TEXT NOT NULL,
-                    provider TEXT NOT NULL,
-                    name TEXT NOT NULL,
-                    reset_at REAL NOT NULL,
-                    PRIMARY KEY(reservation_id, provider, name)
-                )"""
-            )
-            connection.execute(
-                """CREATE TABLE IF NOT EXISTS provider_cooldowns (
-                    provider TEXT PRIMARY KEY,
-                    cooldown_until REAL NOT NULL,
-                    reason TEXT NOT NULL,
-                    reset_at REAL,
-                    updated_at REAL NOT NULL
-                )"""
-            )
+            for statement in _SCHEMA_DDL:
+                connection.execute(statement)
             self._prune_reconciled(connection, time.time() - _RESERVATION_RETENTION_S)
 
         self._run_transaction("initialization", initialize)
@@ -527,28 +535,13 @@ class QuotaLedger:
     def _prune_reconciled(connection: sqlite3.Connection, before: float) -> None:
         connection.execute(
             "DELETE FROM quota_reservation_windows WHERE reservation_id IN ("
-            "SELECT reservation_id FROM quota_reservations "
-            "WHERE reconciled=1 AND created_at < ?)",
+            "SELECT reservation_id FROM quota_reservations WHERE reconciled=1 AND created_at < ?)",
             (before,),
         )
         connection.execute(
             "DELETE FROM quota_reservations WHERE reconciled=1 AND created_at < ?",
             (before,),
         )
-
-    @staticmethod
-    def _reservation_window_reset(
-        connection: sqlite3.Connection,
-        reservation_id: str,
-        provider: str,
-        name: str,
-    ) -> float | None:
-        row = connection.execute(
-            "SELECT reset_at FROM quota_reservation_windows "
-            "WHERE reservation_id=? AND provider=? AND name=?",
-            (reservation_id, provider, name),
-        ).fetchone()
-        return None if row is None else float(row[0])
 
     def reserve(
         self,
@@ -562,16 +555,13 @@ class QuotaLedger:
         cancel_event: threading.Event | None = None,
     ) -> QuotaReservation | None:
         """Atomically reserve every configured window or reserve none of them."""
-
         if not provider:
             raise ValueError("provider must be non-empty")
         if not windows:
             return None
         if estimated_tokens < 0 or requests < 0:
             raise ValueError("quota reservation values must be non-negative")
-        timestamp = time.time() if now is None else float(now)
-        if not math.isfinite(timestamp):
-            raise ValueError("quota reservation time must be finite")
+        timestamp = _finite_timestamp(now, "quota reservation time")
         reservation_id = uuid.uuid4().hex
 
         def reserve_transaction(connection: sqlite3.Connection) -> QuotaReservation | None:
@@ -585,33 +575,21 @@ class QuotaLedger:
                 ).fetchone()
                 if row is None or float(row[0]) <= timestamp:
                     reset_at = self._window_reset(timestamp, spec.duration_s)
-                    used_tokens = 0
-                    used_requests = 0
+                    used_tokens, used_requests = 0, 0
                 else:
-                    reset_at = float(row[0])
-                    used_tokens = int(row[1])
-                    used_requests = int(row[2])
+                    reset_at, used_tokens, used_requests = float(row[0]), int(row[1]), int(row[2])
                 token_cap = math.floor(spec.token_allowance * (1.0 - spec.reserve_fraction))
                 request_cap = math.floor(spec.request_allowance * (1.0 - spec.reserve_fraction))
-                if spec.token_allowance and used_tokens + estimated_tokens > token_cap:
-                    connection.rollback()
-                    return None
-                if spec.request_allowance and used_requests + requests > request_cap:
+                if (spec.token_allowance and used_tokens + estimated_tokens > token_cap) or (
+                    spec.request_allowance and used_requests + requests > request_cap
+                ):
                     connection.rollback()
                     return None
                 normalized.append((spec, reset_at, used_tokens, used_requests))
 
             for spec, reset_at, used_tokens, used_requests in normalized:
                 connection.execute(
-                    "INSERT INTO quota_windows(provider,name,reset_at,allowance_tokens,"
-                    "used_tokens,allowance_requests,used_requests,reserve_fraction,updated_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(provider,name) DO UPDATE SET "
-                    "reset_at=excluded.reset_at, allowance_tokens=excluded.allowance_tokens, "
-                    "used_tokens=excluded.used_tokens, "
-                    "allowance_requests=excluded.allowance_requests, "
-                    "used_requests=excluded.used_requests, "
-                    "reserve_fraction=excluded.reserve_fraction, "
-                    "updated_at=excluded.updated_at",
+                    _UPSERT_QUOTA_WINDOW_SQL,
                     (
                         provider,
                         spec.name,
@@ -640,10 +618,7 @@ class QuotaLedger:
             return QuotaReservation(reservation_id, provider, estimated_tokens, requests)
 
         return self._run_transaction(
-            "reserve",
-            reserve_transaction,
-            deadline=deadline,
-            cancel_event=cancel_event,
+            "reserve", reserve_transaction, deadline=deadline, cancel_event=cancel_event
         )
 
     def reconcile(
@@ -656,16 +631,13 @@ class QuotaLedger:
         now: float | None = None,
     ) -> None:
         """Replace reserved usage exactly once; retain requests unless specified."""
-
         if actual_tokens < 0:
             raise ValueError("actual_tokens must be non-negative")
         if actual_requests is not None and (
             type(actual_requests) is not int or actual_requests < 0
         ):
             raise ValueError("actual_requests must be a non-negative integer")
-        timestamp = time.time() if now is None else float(now)
-        if not math.isfinite(timestamp):
-            raise ValueError("quota reconciliation time must be finite")
+        timestamp = _finite_timestamp(now, "quota reconciliation time")
 
         def reconcile_transaction(connection: sqlite3.Connection) -> None:
             row = connection.execute(
@@ -679,11 +651,14 @@ class QuotaLedger:
             request_delta = 0 if actual_requests is None else actual_requests - int(row[2])
             if delta or request_delta:
                 for spec in windows:
-                    reset_at = self._reservation_window_reset(
-                        connection, reservation.reservation_id, reservation.provider, spec.name
-                    )
-                    if reset_at is None:
+                    win_row = connection.execute(
+                        "SELECT reset_at FROM quota_reservation_windows "
+                        "WHERE reservation_id=? AND provider=? AND name=?",
+                        (reservation.reservation_id, reservation.provider, spec.name),
+                    ).fetchone()
+                    if win_row is None:
                         continue
+                    reset_at = float(win_row[0])
                     connection.execute(
                         "UPDATE quota_windows SET used_tokens=MAX(0,used_tokens+?),"
                         "used_requests=MAX(0,used_requests+?),updated_at=? "
@@ -720,7 +695,6 @@ class QuotaLedger:
         now: float | None = None,
     ) -> None:
         """Replace a window with trusted provider/header/dashboard evidence."""
-
         timestamp = time.time() if now is None else float(now)
         if not provider or not name:
             raise ValueError("provider and quota window name must be non-empty")
@@ -756,24 +730,16 @@ class QuotaLedger:
                 "AND reservation_window.reset_at=? AND reservation.reconciled=0",
                 (provider, name, reset_at),
             ).fetchone()
-            used_tokens = observed_tokens + int(pending[0])
-            used_requests = observed_requests + int(pending[1])
             connection.execute(
-                "INSERT INTO quota_windows(provider,name,reset_at,allowance_tokens,used_tokens,"
-                "allowance_requests,used_requests,reserve_fraction,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(provider,name) DO UPDATE SET "
-                "reset_at=excluded.reset_at, allowance_tokens=excluded.allowance_tokens, "
-                "used_tokens=excluded.used_tokens, allowance_requests=excluded.allowance_requests, "
-                "used_requests=excluded.used_requests, reserve_fraction=excluded.reserve_fraction, "
-                "updated_at=excluded.updated_at",
+                _UPSERT_QUOTA_WINDOW_SQL,
                 (
                     provider,
                     name,
                     reset_at,
                     allowance_tokens,
-                    used_tokens,
+                    observed_tokens + int(pending[0]),
                     allowance_requests,
-                    used_requests,
+                    observed_requests + int(pending[1]),
                     reserve_fraction,
                     timestamp,
                 ),
@@ -784,12 +750,7 @@ class QuotaLedger:
     def snapshots(
         self, provider: str | None = None, *, deadline: float | None = None
     ) -> tuple[QuotaWindowSnapshot, ...]:
-        sql = _QUOTA_SNAPSHOT_SQL
-        params: tuple[Any, ...] = ()
-        if provider is not None:
-            sql += " WHERE provider=?"
-            params = (provider,)
-        sql += " ORDER BY provider,name"
+        sql, params = _snapshot_query(provider)
         rows = self._run_with_retry(
             "snapshot",
             lambda connection: connection.execute(sql, params).fetchall(),
@@ -875,27 +836,16 @@ class QuotaLedger:
         """Return the active cross-process cooldown for *provider*, if unexpired."""
         if not provider:
             raise ValueError("provider must be non-empty")
-        timestamp = time.time() if now is None else float(now)
-        if not math.isfinite(timestamp):
-            raise ValueError("active_cooldown time must be finite")
+        timestamp = _finite_timestamp(now, "active_cooldown time")
         row = self._run_with_retry(
             "active_cooldown",
-            lambda connection: connection.execute(
-                "SELECT provider,cooldown_until,reason,reset_at,updated_at "
-                "FROM provider_cooldowns WHERE provider=? AND cooldown_until>?",
+            lambda conn: conn.execute(
+                f"{_COOLDOWN_SELECT_SQL} WHERE provider=? AND cooldown_until>?",
                 (provider, timestamp),
             ).fetchone(),
             deadline=deadline,
         )
-        if row is None:
-            return None
-        return ProviderCooldown(
-            provider=str(row[0]),
-            cooldown_until=float(row[1]),
-            reason=str(row[2]),
-            reset_at=None if row[3] is None else float(row[3]),
-            updated_at=float(row[4]),
-        )
+        return None if row is None else _row_to_cooldown(row)
 
     def active_cooldowns(
         self,
@@ -904,47 +854,30 @@ class QuotaLedger:
         deadline: float | None = None,
     ) -> dict[str, ProviderCooldown]:
         """Return all unexpired cross-process provider cooldowns."""
-        timestamp = time.time() if now is None else float(now)
-        if not math.isfinite(timestamp):
-            raise ValueError("active_cooldowns time must be finite")
+        timestamp = _finite_timestamp(now, "active_cooldowns time")
         rows = self._run_with_retry(
             "active_cooldowns",
-            lambda connection: connection.execute(
-                "SELECT provider,cooldown_until,reason,reset_at,updated_at "
-                "FROM provider_cooldowns WHERE cooldown_until>?",
-                (timestamp,),
+            lambda conn: conn.execute(
+                f"{_COOLDOWN_SELECT_SQL} WHERE cooldown_until>?", (timestamp,)
             ).fetchall(),
             deadline=deadline,
         )
-        return {
-            str(row[0]): ProviderCooldown(
-                provider=str(row[0]),
-                cooldown_until=float(row[1]),
-                reason=str(row[2]),
-                reset_at=None if row[3] is None else float(row[3]),
-                updated_at=float(row[4]),
-            )
-            for row in rows
-        }
+        return {str(row[0]): _row_to_cooldown(row) for row in rows}
 
 
 def read_quota_snapshots(
     path: str | Path | None = None, provider: str | None = None
 ) -> tuple[QuotaWindowSnapshot, ...]:
     """Read operator quota state without creating a ledger or changing its mode."""
-    path = _state_path() if path is None else Path(path).expanduser().resolve()
-    if not path.is_file():
+    target = _state_path() if path is None else Path(path).expanduser().resolve()
+    if not target.is_file():
         return ()
-    sql = _QUOTA_SNAPSHOT_SQL
-    params: tuple[str, ...] = ()
-    if provider is not None:
-        sql += " WHERE provider=?"
-        params = (provider,)
+    sql, params = _snapshot_query(provider)
     try:
         with closing(
-            sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0.1)
+            sqlite3.connect(f"{target.as_uri()}?mode=ro", uri=True, timeout=0.1)
         ) as connection:
-            rows = connection.execute(sql + " ORDER BY provider,name", params).fetchall()
+            rows = connection.execute(sql, params).fetchall()
     except sqlite3.Error as exc:
         raise QuotaLedgerError(f"quota ledger read failed: {exc}") from exc
     return tuple(QuotaWindowSnapshot(*row) for row in rows)
@@ -952,7 +885,6 @@ def read_quota_snapshots(
 
 def quota_snapshot_json(snapshot: QuotaWindowSnapshot) -> dict[str, Any]:
     """Stable JSON projection for CLI and durable observability records."""
-
     value = asdict(snapshot)
     value["remaining_tokens"] = snapshot.remaining_tokens
     value["remaining_requests"] = snapshot.remaining_requests
@@ -961,6 +893,7 @@ def quota_snapshot_json(snapshot: QuotaWindowSnapshot) -> dict[str, Any]:
 
 __all__ = [
     "BillingMode",
+    "CacheCapability",
     "ProviderCooldown",
     "ProviderLease",
     "QuotaLedger",

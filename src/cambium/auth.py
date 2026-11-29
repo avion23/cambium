@@ -1,11 +1,11 @@
 """Secure provider API-key storage and fixed-profile launch support.
 
-The production store has one path and one schema.  The optional ``path``
+The production store has one path and one schema. The optional ``path``
 arguments below exist only to make the module testable; the CLI never exposes
 them and always uses :func:`auth_store_path`.
 
 Keys are kept in memory only long enough to validate, serialize, or construct
-the environment for a fixed launch profile.  They are never included in
+the environment for a fixed launch profile. They are never included in
 exceptions, representations, command arguments, or diagnostic output.
 """
 
@@ -20,7 +20,7 @@ import re
 import secrets
 import stat
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -78,7 +78,7 @@ class JSONObject(dict[str, Any]):
 
 @dataclass(frozen=True, slots=True, repr=False)
 class ProviderCredential:
-    """One provider credential.  Its representation deliberately hides all fields."""
+    """One provider credential. Its representation deliberately hides all fields."""
 
     provider: str
     api_key: str
@@ -138,23 +138,22 @@ class StoreMetadata:
     """Non-secret metadata observed for the fixed auth path."""
 
     path: Path
-    directory_exists: bool
-    directory_secure: bool
-    directory_uid: int | None
-    directory_mode: int | None
-    file_exists: bool
-    file_secure: bool
-    file_uid: int | None
-    file_mode: int | None
-    file_nlink: int | None
+    directory_exists: bool = False
+    directory_secure: bool = False
+    directory_uid: int | None = None
+    directory_mode: int | None = None
+    file_exists: bool = False
+    file_secure: bool = False
+    file_uid: int | None = None
+    file_mode: int | None = None
+    file_nlink: int | None = None
     issue: str | None = None
 
 
 def effective_home() -> Path:
     """Return the passwd home for the effective UID, never the ``HOME`` value."""
-    uid = os.geteuid()
     try:
-        record = pwd.getpwuid(uid)
+        record = pwd.getpwuid(os.geteuid())
     except KeyError as exc:
         raise AuthStoreError("could not resolve the effective user home") from exc
     if not record.pw_dir:
@@ -174,17 +173,14 @@ def validate_provider_id(value: object) -> str:
     return value
 
 
-def derived_env_name(provider: str) -> str:
-    """Derive the sole authorized environment name for ``provider``."""
-    provider = validate_provider_id(provider)
-    normalized = re.sub(r"[._-]+", "_", provider.upper())
-    return f"CAMBIUM_PROVIDER_{normalized}_API_KEY"
-
-
 def oauth_env_suffix(provider: str) -> str:
     """Normalize a provider id for CAMBIUM_OAUTH_* environment names."""
-    validate_provider_id(provider)
-    return re.sub(r"[._-]+", "_", provider.upper())
+    return re.sub(r"[._-]+", "_", validate_provider_id(provider).upper())
+
+
+def derived_env_name(provider: str) -> str:
+    """Derive the sole authorized environment name for ``provider``."""
+    return f"CAMBIUM_PROVIDER_{oauth_env_suffix(provider)}_API_KEY"
 
 
 def is_credential_like_name(name: str) -> bool:
@@ -194,7 +190,6 @@ def is_credential_like_name(name: str) -> bool:
 
 def validate_derived_env_name(provider: str, env_name: object) -> str:
     """Require a provider mapping to use its canonical Cambium name."""
-    provider = validate_provider_id(provider)
     expected = derived_env_name(provider)
     if not isinstance(env_name, str) or env_name != expected:
         raise AuthSchemaError(f"provider {provider!r} has an invalid environment mapping")
@@ -286,28 +281,21 @@ def parse_document(data: bytes) -> AuthDocument:
 
 def serialize_document(document: AuthDocument) -> bytes:
     """Serialize a validated document without changing its schema."""
-    raw = {
-        "version": AUTH_VERSION,
-        "providers": document.as_mapping(),
-    }
+    raw = {"version": AUTH_VERSION, "providers": document.as_mapping()}
     return (
         json.dumps(raw, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
         + b"\n"
     )
 
 
-def _directory_flags() -> int:
-    required = ("O_DIRECTORY", "O_CLOEXEC", "O_NOFOLLOW")
-    if any(not hasattr(os, name) for name in required):
-        raise AuthStoreError("secure directory flags are unavailable")
-    return os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
-
-
-def _file_read_flags() -> int:
-    required = ("O_CLOEXEC", "O_NOFOLLOW")
-    if any(not hasattr(os, name) for name in required):
-        raise AuthStoreError("secure file flags are unavailable")
-    return os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+def _open_flags(*names: str, error_msg: str) -> int:
+    flags = os.O_RDONLY
+    for name in names:
+        value = getattr(os, name, None)
+        if value is None:
+            raise AuthStoreError(error_msg)
+        flags |= value
+    return flags
 
 
 def _validate_directory_stat(value: os.stat_result) -> None:
@@ -376,7 +364,9 @@ def open_directory(path: Path, *, create: bool) -> int | None:
     if any(name in {".", ".."} for name in names):
         raise AuthStoreError("auth store directory path contains traversal")
 
-    flags = _directory_flags()
+    flags = _open_flags(
+        "O_DIRECTORY", "O_CLOEXEC", "O_NOFOLLOW", error_msg="secure directory flags are unavailable"
+    )
     opened: list[int] = []
     links: list[tuple[int, str, int]] = []
     try:
@@ -418,8 +408,9 @@ def verify_directory_path(path: Path, expected_fd: int) -> None:
 
 
 def open_secure_file(dir_fd: int, name: str) -> int:
+    flags = _open_flags("O_CLOEXEC", "O_NOFOLLOW", error_msg="secure file flags are unavailable")
     try:
-        fd = os.open(name, _file_read_flags(), dir_fd=dir_fd)
+        fd = os.open(name, flags, dir_fd=dir_fd)
     except FileNotFoundError:
         raise
     except OSError as exc:
@@ -437,7 +428,7 @@ def open_secure_file(dir_fd: int, name: str) -> int:
 
 
 @contextmanager
-def _exclusive_lock(directory_fd: int):
+def _exclusive_lock(directory_fd: int) -> Iterator[None]:
     try:
         fcntl.flock(directory_fd, fcntl.LOCK_EX)
     except OSError as exc:
@@ -449,11 +440,10 @@ def _exclusive_lock(directory_fd: int):
         try:
             fcntl.flock(directory_fd, fcntl.LOCK_UN)
         except OSError as exc:
-            release_error = AuthStoreError("could not unlock the auth store")
             if primary is not None:
                 primary.add_note(f"auth store lock release failed: {exc}")
             else:
-                raise release_error from exc
+                raise AuthStoreError("could not unlock the auth store") from exc
 
 
 def _read_fd(fd: int) -> bytes:
@@ -468,22 +458,15 @@ def _read_fd(fd: int) -> bytes:
         chunks.append(chunk)
 
 
-def _read_document_from_directory(dir_fd: int, name: str) -> AuthDocument:
+def _read_document_if_present(dir_fd: int, name: str) -> AuthDocument:
     try:
         fd = open_secure_file(dir_fd, name)
-    except FileNotFoundError as exc:
-        raise AuthStoreMissing("auth store file is not present") from exc
+    except FileNotFoundError:
+        return AuthDocument.empty()
     try:
         return parse_document(_read_fd(fd))
     finally:
         os.close(fd)
-
-
-def _read_document_if_present(dir_fd: int, name: str) -> AuthDocument:
-    try:
-        return _read_document_from_directory(dir_fd, name)
-    except AuthStoreMissing:
-        return AuthDocument.empty()
 
 
 def write_all(fd: int, data: bytes) -> None:
@@ -501,14 +484,13 @@ def write_all(fd: int, data: bytes) -> None:
 def _new_temp_file(dir_fd: int) -> tuple[int, str]:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
     for _ in range(10):
-        name = f".auth.json.tmp-{secrets.token_hex(16)}"
+        name = f"{_TEMP_NAME_PREFIX}{secrets.token_hex(16)}"
         try:
-            fd = os.open(name, flags, AUTH_FILE_MODE, dir_fd=dir_fd)
+            return os.open(name, flags, AUTH_FILE_MODE, dir_fd=dir_fd), name
         except FileExistsError:
             continue
         except OSError as exc:
             raise AuthStoreError("could not create the auth store temporary file") from exc
-        return fd, name
     raise AuthStoreError("could not create the auth store temporary file")
 
 
@@ -529,8 +511,7 @@ def _atomic_write(dir_fd: int, name: str, document: AuthDocument) -> None:
 
         os.replace(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         temp_name = None
-        check_fd = open_secure_file(dir_fd, name)
-        os.close(check_fd)
+        os.close(open_secure_file(dir_fd, name))
         os.fsync(dir_fd)
     except AuthError:
         raise
@@ -542,8 +523,6 @@ def _atomic_write(dir_fd: int, name: str, document: AuthDocument) -> None:
         if temp_name is not None:
             try:
                 os.unlink(temp_name, dir_fd=dir_fd)
-            except FileNotFoundError:
-                pass
             except OSError:
                 pass
 
@@ -551,101 +530,48 @@ def _atomic_write(dir_fd: int, name: str, document: AuthDocument) -> None:
 def inspect_metadata(path: Path | None = None) -> StoreMetadata:
     """Inspect fixed-path metadata without reading a credential value."""
     target = auth_store_path() if path is None else Path(path)
-    directory = target.parent
-    directory_uid: int | None = None
-    directory_mode: int | None = None
-    file_uid: int | None = None
-    file_mode: int | None = None
-    file_nlink: int | None = None
-
     try:
-        directory_fd = open_directory(directory, create=False)
+        directory_fd = open_directory(target.parent, create=False)
     except AuthError as exc:
-        return StoreMetadata(
-            path=target,
-            directory_exists=True,
-            directory_secure=False,
-            directory_uid=directory_uid,
-            directory_mode=directory_mode,
-            file_exists=False,
-            file_secure=False,
-            file_uid=None,
-            file_mode=None,
-            file_nlink=None,
-            issue=str(exc),
-        )
+        return StoreMetadata(path=target, directory_exists=True, issue=str(exc))
     if directory_fd is None:
-        return StoreMetadata(
-            path=target,
-            directory_exists=False,
-            directory_secure=False,
-            directory_uid=None,
-            directory_mode=None,
-            file_exists=False,
-            file_secure=False,
-            file_uid=None,
-            file_mode=None,
-            file_nlink=None,
-        )
+        return StoreMetadata(path=target)
 
     directory_stat = os.fstat(directory_fd)
-    directory_uid = directory_stat.st_uid
-    directory_mode = stat.S_IMODE(directory_stat.st_mode)
-
+    base = {
+        "path": target,
+        "directory_exists": True,
+        "directory_secure": True,
+        "directory_uid": directory_stat.st_uid,
+        "directory_mode": stat.S_IMODE(directory_stat.st_mode),
+    }
     try:
         try:
             file_fd = open_secure_file(directory_fd, target.name)
         except FileNotFoundError:
-            return StoreMetadata(
-                path=target,
-                directory_exists=True,
-                directory_secure=True,
-                directory_uid=directory_uid,
-                directory_mode=directory_mode,
-                file_exists=False,
-                file_secure=False,
-                file_uid=None,
-                file_mode=None,
-                file_nlink=None,
-            )
+            return StoreMetadata(**base)
         except AuthError as exc:
             try:
-                file_stat = os.stat(target.name, dir_fd=directory_fd, follow_symlinks=False)
+                st = os.stat(target.name, dir_fd=directory_fd, follow_symlinks=False)
             except OSError:
-                file_stat = None
-            if file_stat is not None:
-                file_uid = file_stat.st_uid
-                file_mode = stat.S_IMODE(file_stat.st_mode)
-                file_nlink = file_stat.st_nlink
+                return StoreMetadata(**base, issue=str(exc))
             return StoreMetadata(
-                path=target,
-                directory_exists=True,
-                directory_secure=True,
-                directory_uid=directory_uid,
-                directory_mode=directory_mode,
-                file_exists=file_stat is not None,
-                file_secure=False,
-                file_uid=file_uid,
-                file_mode=file_mode,
-                file_nlink=file_nlink,
+                **base,
+                file_exists=True,
+                file_uid=st.st_uid,
+                file_mode=stat.S_IMODE(st.st_mode),
+                file_nlink=st.st_nlink,
                 issue=str(exc),
             )
         try:
-            file_stat = os.fstat(file_fd)
-            file_uid = file_stat.st_uid
-            file_mode = stat.S_IMODE(file_stat.st_mode)
-            file_nlink = file_stat.st_nlink
+            st = os.fstat(file_fd)
             return StoreMetadata(
-                path=target,
-                directory_exists=True,
-                directory_secure=True,
-                directory_uid=directory_uid,
-                directory_mode=directory_mode,
+                **base,
                 file_exists=True,
                 file_secure=True,
-                file_uid=file_uid,
-                file_mode=file_mode,
-                file_nlink=file_nlink,
+                file_uid=st.st_uid,
+                file_mode=stat.S_IMODE(st.st_mode),
+                file_nlink=st.st_nlink,
             )
         finally:
             os.close(file_fd)
@@ -663,6 +589,20 @@ class AuthStore:
     def path(self) -> Path:
         return self._path
 
+    @contextmanager
+    def _locked_directory(self, *, create: bool) -> Iterator[int | None]:
+        directory_fd = open_directory(self._path.parent, create=create)
+        if directory_fd is None:
+            if create:
+                raise AuthStoreError("auth store directory is unavailable")
+            yield None
+            return
+        try:
+            with _exclusive_lock(directory_fd):
+                yield directory_fd
+        finally:
+            os.close(directory_fd)
+
     def read(self) -> AuthDocument:
         directory_fd = open_directory(self._path.parent, create=False)
         if directory_fd is None:
@@ -675,54 +615,37 @@ class AuthStore:
     def save(self, document: AuthDocument) -> None:
         if not isinstance(document, AuthDocument):
             raise AuthSchemaError("auth store document is invalid")
-        directory_fd = open_directory(self._path.parent, create=True)
-        if directory_fd is None:
-            raise AuthStoreError("auth store directory is unavailable")
-        try:
-            with _exclusive_lock(directory_fd):
-                verify_directory_path(self._path.parent, directory_fd)
-                _atomic_write(directory_fd, self._path.name, document)
-        finally:
-            os.close(directory_fd)
+        with self._locked_directory(create=True) as directory_fd:
+            assert directory_fd is not None
+            verify_directory_path(self._path.parent, directory_fd)
+            _atomic_write(directory_fd, self._path.name, document)
 
     def set_provider(self, provider: str, api_key: str) -> None:
         provider = validate_provider_id(provider)
         _validate_api_key(provider, api_key)
-        directory_fd = open_directory(self._path.parent, create=True)
-        if directory_fd is None:
-            raise AuthStoreError("auth store directory is unavailable")
-        try:
-            with _exclusive_lock(directory_fd):
-                current = _read_document_if_present(directory_fd, self._path.name)
-                values = current.as_mapping()
-                values[provider] = {"api_key": api_key}
-                self.save_document_in_locked_directory(directory_fd, values)
-        finally:
-            os.close(directory_fd)
+        with self._locked_directory(create=True) as directory_fd:
+            assert directory_fd is not None
+            values = _read_document_if_present(directory_fd, self._path.name).as_mapping()
+            values[provider] = {"api_key": api_key}
+            self.save_document_in_locked_directory(directory_fd, values)
 
     def remove_provider(self, provider: str) -> bool:
         provider = validate_provider_id(provider)
-        directory_fd = open_directory(self._path.parent, create=False)
-        if directory_fd is None:
-            return False
-        try:
-            with _exclusive_lock(directory_fd):
-                current = _read_document_if_present(directory_fd, self._path.name)
-                values = current.as_mapping()
-                if provider not in values:
-                    return False
-                del values[provider]
-                self.save_document_in_locked_directory(directory_fd, values)
-                return True
-        finally:
-            os.close(directory_fd)
+        with self._locked_directory(create=False) as directory_fd:
+            if directory_fd is None:
+                return False
+            values = _read_document_if_present(directory_fd, self._path.name).as_mapping()
+            if provider not in values:
+                return False
+            del values[provider]
+            self.save_document_in_locked_directory(directory_fd, values)
+            return True
 
     def save_document_in_locked_directory(
         self, directory_fd: int, values: Mapping[str, Mapping[str, str]]
     ) -> None:
         """Serialize ``values`` while the caller owns the directory lock."""
-        raw = {"version": AUTH_VERSION, "providers": dict(values)}
-        document = _validate_raw_document(raw)
+        document = _validate_raw_document({"version": AUTH_VERSION, "providers": dict(values)})
         verify_directory_path(self._path.parent, directory_fd)
         _atomic_write(directory_fd, self._path.name, document)
 
@@ -732,19 +655,14 @@ class AuthStore:
 
     def listed_entries(self) -> tuple[tuple[str, str], ...]:
         """Return provider names and derived names, never credential values."""
-        document = self.read()
-        return tuple(
-            (credential.provider, derived_env_name(credential.provider))
-            for credential in document.providers
-        )
+        return tuple((c.provider, derived_env_name(c.provider)) for c in self.read().providers)
 
     def has_provider(self, provider: str) -> bool:
         """Return whether ``provider`` is configured in the auth store.
 
         Reuses the validated store read and never returns or logs a key value.
         """
-        provider = validate_provider_id(provider)
-        return provider in self.read().provider_names()
+        return validate_provider_id(provider) in self.read().provider_names()
 
 
 def build_launch_environment(
@@ -752,14 +670,12 @@ def build_launch_environment(
     base: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Return a credential-scrubbed environment for an authorized profile."""
-    if isinstance(document, AuthDocument):
-        credentials = document.providers
-    elif isinstance(document, Mapping):
+    if isinstance(document, Mapping):
         credentials = tuple(
             ProviderCredential(provider, api_key) for provider, api_key in sorted(document.items())
         )
         document = AuthDocument(AUTH_VERSION, credentials)
-    else:
+    elif not isinstance(document, AuthDocument):
         raise AuthSchemaError("auth store document is invalid")
 
     environment = scrub_environment(base)
@@ -771,10 +687,8 @@ def build_launch_environment(
 def scrub_environment(base: Mapping[str, str] | None = None) -> dict[str, str]:
     """Remove credential-like variables from a subprocess environment.
 
-    ``GIT_CONFIG_*`` variables are always preserved: they carry no secrets
-    and the credential-name regex would otherwise strip ``GIT_CONFIG_KEY_0``
-    while leaving its paired ``GIT_CONFIG_COUNT`` set, which git rejects
-    with "unable to parse command-line config".
+    ``GIT_CONFIG_*`` variables are always preserved so paired
+    ``GIT_CONFIG_KEY_0`` / ``GIT_CONFIG_COUNT`` entries stay intact.
     """
     source = os.environ if base is None else base
     return {
@@ -790,9 +704,8 @@ def scrub_environment(base: Mapping[str, str] | None = None) -> dict[str, str]:
 
 def read_stdin_key(stream: TextIO | None = None) -> str:
     """Read one key from stdin, removing only the conventional line ending."""
-    source: Any = stream if stream is not None else __import__("sys").stdin
-    binary = getattr(source, "buffer", source)
-    raw = binary.read(MAX_API_KEY_BYTES + 2)
+    source: Any = sys.stdin if stream is None else stream
+    raw = getattr(source, "buffer", source).read(MAX_API_KEY_BYTES + 2)
     if isinstance(raw, str):
         try:
             raw = raw.encode("utf-8")
@@ -802,10 +715,10 @@ def read_stdin_key(stream: TextIO | None = None) -> str:
         raise AuthSchemaError("stdin key could not be read")
     if len(raw) > MAX_API_KEY_BYTES + 2:
         raise AuthSchemaError("stdin key is too long")
-    if raw.endswith(b"\n"):
+    if raw.endswith(b"\r\n"):
+        raw = raw[:-2]
+    elif raw.endswith(b"\n"):
         raw = raw[:-1]
-        if raw.endswith(b"\r"):
-            raw = raw[:-1]
     try:
         value = raw.decode("utf-8")
     except UnicodeDecodeError as exc:

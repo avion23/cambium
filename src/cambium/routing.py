@@ -1,52 +1,17 @@
-"""Supervisor-level task admission balancing (solution C) — model-selector engine.
+"""Supervisor-level task admission balancing, debt accounting, and provider lanes.
 
-Balances (model, provider) selection *before* the model filter partitions the
-provider pool. Tasks that declare ``model_candidates`` (instead of a pinned
-``fanout_config.model``) are resolved at admission from a usage-debt ledger:
-``select_lane`` picks the provider serving a candidate model with the
-lowest normalized utilization (tokens consumed / window allowance), so
-provider subscriptions deplete at similar rates while every task stays bound
-to its assigned provider (prompt-prefix caching preserved).
-
-The ledger is a :class:`DebtStore`: durable counts/tokens only (never
-credentials) at ``~/.config/cambium/routing-state.json``, written atomically
-(temp file + ``os.replace``), plus an in-memory session accumulator the
-supervisor feeds live as redacted ``usage_event`` rows arrive, so later
-admissions in the same session see updated debt. A missing or corrupt ledger
-file loads as empty only when absent. Unreadable, malformed, and unsupported
-ledgers raise an error.
-
-The ledger also carries an optional per-provider quarantine record: the
-``failure_reason`` of the last ``config_error``/``auth_error`` call plus its
-timestamp, cleared by a later success, so ``cambium doctor`` can surface a
-durable disable reason.
-
-The window allowance defaults to :data:`DEFAULT_TOKEN_WINDOW_ALLOWANCE`
-(20M tokens, a placeholder until real quota contracts are measured,
-implementation-plan step 3); a provider config may override it per provider
-with the optional ``token_window_allowance`` field.
-
-Provider lanes (H1) add concurrency-aware admission on top of the ledger:
-each provider owns one :class:`LaneState` with independent request-rate tokens
-and in-flight capacity, and :func:`select_lane` picks the provider with the
-lowest normalized utilization among lanes with both slots available, so a wave
-of concurrent admissions spreads across providers instead of all picking the
-same max-min winner. 429 pressure reduces request-token availability for
-new-style lanes (legacy direct lanes retain their rpm-derived compatibility
-cap), which is the admission-side backpressure that prevents retry storms.
-
-Capability/quality-constrained selection (H2): when a task declares
-``requirements``, :func:`score_providers` filters candidates strictly by
-capability (``quality == "high"`` keeps only ``ProviderTier.STRONG``
-providers; ``min_context_window`` keeps only providers whose
-``context_window`` capacity is declared and at least that large — a provider
-without a declared capacity never satisfies it, so a task is never bound to a
-provider that cannot fit its context; unknown requirement keys raise
-``ValueError`` so a task never silently downgrades) and then ranks the
-eligible providers with the pure lexicographic quality objective in
-``cambium.selection``. Without ``requirements``,
-``select_lane`` keeps its exact pre-H2 behavior and uses
-normalized utilization for admission balancing, not provider quality.
+Balances ``(model, provider)`` selection before model filtering partitions the
+provider pool:
+- :class:`DebtStore` persists redacted token/request/latency/quarantine state at
+  ``~/.config/cambium/routing-state.json`` with atomic lock+merge saves and 24h
+  exponential load decay. A missing ledger loads as empty; unreadable,
+  malformed, or unsupported ledgers raise ``ValueError`` (fail-closed).
+- :class:`LaneState` models per-provider request-rate tokens independently from
+  hard in-flight concurrency caps so concurrent admissions spread across lanes
+  and 429 pressure throttles request rate without shrinking concurrency caps.
+- :func:`select_lane` performs max-min utilization admission; :func:`score_providers`
+  enforces strict capability boundaries before lexicographic quality ranking via
+  ``cambium.selection.order_candidates``.
 """
 
 from __future__ import annotations
@@ -70,15 +35,13 @@ except ImportError:  # pragma: no cover - exercised on Windows
 from .diffundo import ProviderTier
 from .selection import DEFAULT_WEIGHTS, QualityWeights, order_candidates
 
-# Placeholder weekly-equivalent token window per provider. No measured quota
-# contract exists yet (implementation-plan step 3); a provider config may
-# override this per provider with ``token_window_allowance``.
+# Placeholder weekly-equivalent token window per provider when no measured
+# quota window is active; overridable per provider via ``token_window_allowance``.
 DEFAULT_TOKEN_WINDOW_ALLOWANCE = 20_000_000
 DEFAULT_ROUTING_STATE_PATH = Path.home() / ".config" / "cambium" / "routing-state.json"
 _ROUTING_STATE_VERSION = 1
-# A quarantined provider is excluded from every selector, so no success can
-# ever clear its record. After this interval it becomes eligible again: the
-# next call either succeeds and clears the record or fails and renews it.
+# A quarantined provider is excluded from every selector until this interval
+# elapses, allowing a single probe call to either clear or renew the quarantine.
 QUARANTINE_RETRY_S = 900.0
 
 _REQUIREMENT_KEYS = frozenset(
@@ -91,23 +54,44 @@ _REQUIREMENT_KEYS = frozenset(
         "allow_free",
     }
 )
+_BOOL_REQUIREMENT_KEYS = (
+    "needs_native_tools",
+    "needs_python_tool",
+    "allow_paid",
+    "allow_free",
+)
+_DEBT_INT_FIELDS = (
+    "tokens",
+    "requests",
+    "failed_requests",
+    "retry_after_count",
+    "cache_hit_count",
+    "cache_report_count",
+    "latency_count",
+    "tokens_per_s_count",
+)
+_DEBT_CUM_FLOAT_FIELDS = ("cost", "latency_total_s", "tokens_per_s_total")
+_DEBT_SERIALIZED_FIELDS = (
+    *_DEBT_INT_FIELDS,
+    "cost",
+    "latency_total_s",
+    "tokens_per_s",
+    "tokens_per_s_total",
+    "last_seen",
+)
 
 
 @dataclass(frozen=True, slots=True)
 class RoutingRequest:
     """Immutable hard-admission facts for one provider request.
 
-    This is deliberately only a request value object.  Mutable provider health,
-    buckets, and task-to-provider binding remain owned by :mod:`diffundo`;
-    keeping the request here lets both supervisor admission and live routing
-    apply the same capability predicates without reinstating the old scheduler
-    actor.
+    Mutable provider health, token buckets, and task-to-provider bindings stay
+    in :mod:`diffundo`; keeping static capability facts here lets supervisor
+    admission and call-time routing share identical capability predicates.
     """
 
     model: str
     required_context_tokens: int = 0
-    # Kept for task/config compatibility. Native tools are an optional
-    # per-provider transport mode, not an admission requirement.
     needs_native_tools: bool = False
     needs_python_tool: bool = False
     allow_model_substitution: bool = False
@@ -117,32 +101,36 @@ class RoutingRequest:
     lease: Any | None = None
 
 
+def _finite_float(value: Any, *, non_negative: bool = False) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    try:
+        parsed = float(value)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(parsed) or (non_negative and parsed < 0):
+        return None
+    return parsed
+
+
 def _finite_non_negative(value: Any) -> float | None:
-    if isinstance(value, int | float) and not isinstance(value, bool):
-        try:
-            parsed = float(value)
-        except (OverflowError, ValueError):
-            return None
-        if math.isfinite(parsed) and parsed >= 0:
-            return parsed
-    return None
+    return _finite_float(value, non_negative=True)
+
+
+def _debt_field(entry: Any, key: str) -> Any:
+    return entry.get(key) if isinstance(entry, Mapping) else getattr(entry, key, None)
 
 
 @dataclass
 class ProviderDebt:
     """Per-provider rolling usage state, folded from redacted usage events.
 
-    ``tokens`` accumulates prompt+completion (or ``total_tokens`` when the
-    provider reports it); ``tokens_per_s`` records output-generation evidence
-    from completion/output tokens divided by call latency; and
-    ``retry_after_count`` counts 429-style events (``request_rate_status ==
-    "cooldown"`` or a ``failure_reason`` containing ``429``). Only
-    counts/tokens/evidence — never credentials — ever enter the ledger.
-
-    ``disable_reason``/``disable_at`` carry the durable quarantine record: a
-    ``config_error:``/``auth_error:`` failure reason sets both, a success
-    (no ``failure_reason``) clears both, and any other failure classification
-    leaves them unchanged.
+    ``tokens`` accumulates prompt+completion (or ``total_tokens``);
+    ``tokens_per_s`` records output-generation throughput alongside its
+    ``(tokens_per_s_total, tokens_per_s_count)`` sufficient statistics so
+    concurrent session merges never treat a running average as cumulative.
+    ``disable_reason``/``disable_at`` carry the durable quarantine record for
+    ``config_error:``/``auth_error:`` failures, cleared on a subsequent success.
     """
 
     tokens: int = 0
@@ -150,24 +138,14 @@ class ProviderDebt:
     failed_requests: int = 0
     cost: float = 0.0
     retry_after_count: int = 0
-    # Provider-reported cache hits and call latency, folded for later routing
-    # evidence (H2 uses them; H1 only records them). ``cache_report_count``
-    # is the denominator for reported hit/miss values; omitted evidence is
-    # not counted as a miss.
     cache_hit_count: int = 0
     cache_report_count: int = 0
     latency_total_s: float = 0.0
     latency_count: int = 0
-    # Generation throughput evidence.  ``tokens_per_s`` is the public
-    # measured value used by quality ordering; the total/count pair lets the
-    # ledger merge concurrent sessions without treating a running average as
-    # a cumulative counter.
     tokens_per_s: float = 0.0
     tokens_per_s_total: float = 0.0
     tokens_per_s_count: int = 0
     last_seen: float | None = None
-    # Durable quarantine record: reason + timestamp of the last
-    # config_error/auth_error call, cleared by a later success.
     disable_reason: str | None = None
     disable_at: float | None = None
     retry_at: float | None = None
@@ -204,29 +182,22 @@ class ProviderDebt:
         else:
             self.disable_reason = None
             self.disable_at = None
-        retry_after = event.get("retry_after_s")
-        retry_after_valid = (
-            type(retry_after) in (int, float)
-            and math.isfinite(cast(int | float, retry_after))
-            and cast(int | float, retry_after) >= 0
-        )
+
+        retry_after = _finite_non_negative(event.get("retry_after_s"))
         if failure_present and (
             event.get("request_rate_status") == "cooldown"
             or "429" in failure_reason
-            or retry_after_valid
+            or retry_after is not None
         ):
             self.retry_after_count += 1
-            if retry_after_valid:
-                self.retry_at = max(
-                    self.retry_at or 0.0,
-                    timestamp + cast(int | float, retry_after),
-                )
+            if retry_after is not None:
+                self.retry_at = max(self.retry_at or 0.0, timestamp + retry_after)
         elif not failure_present:
             self.retry_at = None
 
     def _record_latency(self, latency: Any, output_tokens: float | None) -> None:
-        parsed_latency = _parse_finite_float(latency)
-        if parsed_latency is None or parsed_latency < 0:
+        parsed_latency = _finite_non_negative(latency)
+        if parsed_latency is None:
             return
         self.latency_total_s += parsed_latency
         self.latency_count += 1
@@ -252,42 +223,21 @@ class ProviderDebt:
         provider_cache_hit = event.get("provider_cache_hit")
         if type(provider_cache_hit) is bool:
             self.cache_report_count += 1
-        if provider_cache_hit is True:
-            self.cache_hit_count += 1
+            if provider_cache_hit:
+                self.cache_hit_count += 1
         self._record_latency(event.get("latency_s"), output_tokens)
         self.last_seen = timestamp
 
 
-def _parse_finite_float(value: Any, *, non_negative: bool = False) -> float | None:
-    if not isinstance(value, int | float) or isinstance(value, bool):
-        return None
-    if non_negative and value < 0:
-        return None
-    try:
-        parsed = float(value)
-    except (OverflowError, ValueError):
-        return None
-    return parsed if math.isfinite(parsed) else None
-
-
 def _debt_from_mapping(entry: Mapping[str, Any]) -> ProviderDebt:
-    """Parse one ledger entry, ignoring malformed fields (tolerate corruption)."""
+    """Parse one ledger entry, ignoring malformed fields."""
     debt = ProviderDebt()
-    for field_name in (
-        "tokens",
-        "requests",
-        "failed_requests",
-        "retry_after_count",
-        "cache_hit_count",
-        "cache_report_count",
-        "latency_count",
-        "tokens_per_s_count",
-    ):
-        value = entry.get(field_name)
-        if isinstance(value, int | float) and not isinstance(value, bool) and value >= 0:
-            setattr(debt, field_name, int(value))
-    for field_name in ("cost", "latency_total_s", "tokens_per_s", "tokens_per_s_total"):
-        parsed = _parse_finite_float(entry.get(field_name), non_negative=True)
+    for field_name in _DEBT_INT_FIELDS:
+        parsed_int = _finite_non_negative(entry.get(field_name))
+        if parsed_int is not None:
+            setattr(debt, field_name, int(parsed_int))
+    for field_name in (*_DEBT_CUM_FLOAT_FIELDS, "tokens_per_s"):
+        parsed = _finite_non_negative(entry.get(field_name))
         if parsed is not None:
             setattr(debt, field_name, parsed)
     if debt.tokens_per_s_count > 0 and debt.tokens_per_s_total >= 0:
@@ -295,18 +245,12 @@ def _debt_from_mapping(entry: Mapping[str, Any]) -> ProviderDebt:
     elif debt.tokens_per_s > 0:
         debt.tokens_per_s_total = debt.tokens_per_s
         debt.tokens_per_s_count = 1
-    retry_at = _parse_finite_float(entry.get("retry_at"), non_negative=True)
-    if retry_at is not None:
-        debt.retry_at = retry_at
-    last_seen = _parse_finite_float(entry.get("last_seen"))
-    if last_seen is not None:
-        debt.last_seen = last_seen
+    debt.retry_at = _finite_non_negative(entry.get("retry_at"))
+    debt.last_seen = _finite_float(entry.get("last_seen"))
     disable_reason = entry.get("disable_reason")
     if isinstance(disable_reason, str) and disable_reason:
         debt.disable_reason = disable_reason
-    disable_at = _parse_finite_float(entry.get("disable_at"), non_negative=True)
-    if disable_at is not None:
-        debt.disable_at = disable_at
+    debt.disable_at = _finite_non_negative(entry.get("disable_at"))
     return debt
 
 
@@ -320,15 +264,11 @@ def _merge_retry_at(
     baseline: ProviderDebt | None,
     local_successes: int,
 ) -> float | None:
-    """Merge retry_at without overwriting a longer on-disk retry window with None."""
     if local.retry_at is not None:
-        if base.retry_at is None:
-            return local.retry_at
-        return max(base.retry_at, local.retry_at)
+        return local.retry_at if base.retry_at is None else max(base.retry_at, local.retry_at)
     if base.retry_at is None:
         return None
-    baseline_retry_at = baseline.retry_at if baseline is not None else None
-    same_as_baseline = baseline_retry_at == base.retry_at
+    same_as_baseline = (baseline.retry_at if baseline is not None else None) == base.retry_at
     if local_successes > 0 and local.last_seen is not None:
         if same_as_baseline and (base.last_seen is None or local.last_seen > base.last_seen):
             return None
@@ -337,30 +277,66 @@ def _merge_retry_at(
     return base.retry_at
 
 
+def _merge_quarantine_fields(
+    base: ProviderDebt,
+    local: ProviderDebt,
+    baseline: ProviderDebt | None,
+    local_successes: int,
+) -> dict[str, Any]:
+    baseline_reason = baseline.disable_reason if baseline is not None else None
+    baseline_at = baseline.disable_at if baseline is not None else None
+    local_recorded_quarantine = local.disable_reason is not None and (
+        baseline is None
+        or local.disable_reason != baseline_reason
+        or (
+            local.disable_at is not None and (baseline_at is None or local.disable_at > baseline_at)
+        )
+    )
+    if local_recorded_quarantine:
+        base_superseded = (
+            base.disable_at is not None
+            and local.disable_at is not None
+            and local.disable_at < base.disable_at
+        )
+        base_cleared_newer = (
+            base.disable_reason is None
+            and base.last_seen is not None
+            and local.disable_at is not None
+            and local.disable_at < base.last_seen
+            and (baseline_reason is not None or base.failed_requests < base.requests)
+        )
+        if not base_superseded and not base_cleared_newer:
+            return {"disable_reason": local.disable_reason, "disable_at": local.disable_at}
+    elif local.disable_reason is None and local_successes > 0:
+        base_quarantine_newer = (
+            base.disable_reason is not None
+            and base.disable_at is not None
+            and local.last_seen is not None
+            and local.last_seen < base.disable_at
+        )
+        if not base_quarantine_newer:
+            return {"disable_reason": None, "disable_at": None}
+    return {}
+
+
 class DebtStore:
     """Usage-debt ledger: durable file plus in-memory session accumulator.
 
-    ``load`` replaces memory with the persisted ledger (a missing or corrupt
-    file is an empty ledger); ``record`` folds live usage events into the
-    in-memory accumulator; ``save`` atomically rewrites the ledger file
-    (``mkstemp`` in the same directory + fsync + ``os.replace``). Saves take a
-    per-ledger lock and merge session deltas with the current on-disk ledger so
-    concurrent sessions do not overwrite one another's usage.
+    ``load`` replaces memory with exponentially decayed persisted debt while
+    recording both the decayed baseline (``_baseline_debts``) and raw snapshot
+    (``_source_debts``) so ``save`` can merge session deltas under a file lock
+    without overwriting concurrent sessions.
     """
+
+    _DECAY_HALF_LIFE_HOURS = 24.0
 
     def __init__(self, path: str | Path | None = None) -> None:
         if path is not None:
             self._path = Path(path)
         else:
-            # CAMBIUM_ROUTING_STATE lets a parent process (e.g. the test
-            # conftest) redirect every descendant supervisor's ledger without
-            # touching each call site.
             configured = os.environ.get("CAMBIUM_ROUTING_STATE", "")
             self._path = Path(configured) if configured else DEFAULT_ROUTING_STATE_PATH
         self._debts: dict[str, ProviderDebt] = {}
-        # ``_baseline_debts`` is the in-memory view loaded at session start;
-        # ``_source_debts`` is the un-decayed on-disk snapshot used to tell an
-        # unchanged ledger from one another session has already updated.
         self._baseline_debts: dict[str, ProviderDebt] = {}
         self._source_debts: dict[str, ProviderDebt] = {}
         self._dirty = False
@@ -371,14 +347,7 @@ class DebtStore:
 
     @property
     def dirty(self) -> bool:
-        """True when live usage events have been folded since load/save."""
         return self._dirty
-
-    #: Age half-life for the persisted ledger (hours): a provider's recorded
-    #: debt halves every 24h of wall time since ``last_seen`` so historical
-    #: burn cannot saturate utilization forever (placeholder until real quota
-    #: windows are measured; see module docstring).
-    _DECAY_HALF_LIFE_HOURS = 24.0
 
     def _read_persisted_debts(self) -> dict[str, ProviderDebt]:
         try:
@@ -407,69 +376,18 @@ class DebtStore:
         local: ProviderDebt,
         baseline: ProviderDebt | None,
     ) -> ProviderDebt:
-        """Add this session's cumulative-field delta to ``base``."""
-        int_fields = (
-            "tokens",
-            "requests",
-            "failed_requests",
-            "retry_after_count",
-            "cache_hit_count",
-            "cache_report_count",
-            "latency_count",
-            "tokens_per_s_count",
-        )
-        float_fields = ("cost", "latency_total_s", "tokens_per_s_total")
-        updates: dict[str, Any] = {}
-        for field_name in (*int_fields, *float_fields):
-            before = getattr(baseline, field_name, 0) if baseline is not None else 0
-            updates[field_name] = getattr(base, field_name) + getattr(local, field_name) - before
-
-        # Quarantine record: a newer quarantine set by this session wins unless
-        # another session already superseded or cleared it more recently; a
-        # success observed in this session clears an older quarantine, while a
-        # stale loaded quarantine or transient failure leaves disk intact.
-        baseline_reason = baseline.disable_reason if baseline is not None else None
-        baseline_at = baseline.disable_at if baseline is not None else None
-        local_recorded_quarantine = local.disable_reason is not None and (
-            baseline is None
-            or local.disable_reason != baseline_reason
-            or (
-                local.disable_at is not None
-                and (baseline_at is None or local.disable_at > baseline_at)
-            )
-        )
+        updates: dict[str, Any] = {
+            field_name: getattr(base, field_name)
+            + getattr(local, field_name)
+            - (getattr(baseline, field_name, 0) if baseline is not None else 0)
+            for field_name in (*_DEBT_INT_FIELDS, *_DEBT_CUM_FLOAT_FIELDS)
+        }
         baseline_requests = baseline.requests if baseline is not None else 0
         baseline_failed = baseline.failed_requests if baseline is not None else 0
         local_successes = (local.requests - baseline_requests) - (
             local.failed_requests - baseline_failed
         )
-        if local_recorded_quarantine:
-            base_superseded = (
-                base.disable_at is not None
-                and local.disable_at is not None
-                and local.disable_at < base.disable_at
-            )
-            base_cleared_newer = (
-                base.disable_reason is None
-                and base.last_seen is not None
-                and local.disable_at is not None
-                and local.disable_at < base.last_seen
-                and (baseline_reason is not None or base.failed_requests < base.requests)
-            )
-            if not base_superseded and not base_cleared_newer:
-                updates["disable_reason"] = local.disable_reason
-                updates["disable_at"] = local.disable_at
-        elif local.disable_reason is None and local_successes > 0:
-            base_quarantine_newer = (
-                base.disable_reason is not None
-                and base.disable_at is not None
-                and local.last_seen is not None
-                and local.last_seen < base.disable_at
-            )
-            if not base_quarantine_newer:
-                updates["disable_reason"] = None
-                updates["disable_at"] = None
-
+        updates.update(_merge_quarantine_fields(base, local, baseline, local_successes))
         last_seen = base.last_seen
         if local.last_seen is not None and (last_seen is None or local.last_seen > last_seen):
             last_seen = local.last_seen
@@ -489,49 +407,31 @@ class DebtStore:
                 if on_disk is not None:
                     merged[name] = replace(on_disk)
                 continue
-
             baseline = self._baseline_debts.get(name)
             source = self._source_debts.get(name)
-            if on_disk is None:
-                base = baseline if baseline is not None else ProviderDebt()
-            elif source is not None and on_disk == source:
-                # No other session changed this provider. Preserve the local
-                # load-time decay, then add this session's usage delta.
-                base = baseline if baseline is not None else ProviderDebt()
-            else:
-                # Another session has already merged its usage. Add only this
-                # session's delta to that newer snapshot.
-                base = on_disk
-            merged[name] = self._merge_provider_debt(base, local, baseline)
+            unchanged = on_disk is None or (source is not None and on_disk == source)
+            base = (baseline if baseline is not None else ProviderDebt()) if unchanged else on_disk
+            merged[name] = self._merge_provider_debt(cast(ProviderDebt, base), local, baseline)
         return merged
 
     def load(self) -> None:
-        """Replace memory with the persisted ledger.
+        """Replace memory with the persisted ledger, applying 24h exponential decay.
 
-        Applies exponential time-decay to recorded debt so cross-session
-        accumulation cannot permanently skew max-min selection: each counter
-        is scaled by ``0.5 ** (age_hours / 24)`` where age is measured from
-        the entry's ``last_seen`` timestamp.
+        Decay reduces evidence weight (sample counts) rather than distorting
+        measured latency or throughput means when counts are rounded.
         """
         persisted = self._read_persisted_debts()
         debts: dict[str, ProviderDebt] = {}
         now = time.time()
         for name, debt in persisted.items():
             if debt.last_seen is None or not math.isfinite(debt.last_seen):
-                # Missing or malformed timestamps cannot provide an age. Keep
-                # the valid usage fields and skip decay for this entry.
                 debts[name] = debt
                 continue
             age_hours = max(0.0, (now - debt.last_seen) / 3600.0)
             factor = 0.5 ** (age_hours / self._DECAY_HALF_LIFE_HOURS)
-            # Only decay meaningfully-aged entries: fresh data (same
-            # session) must round-trip untouched, and a <1% decay is
-            # below any selection-relevant resolution anyway.
             if factor <= 0.99:
                 latency_count = round(debt.latency_count * factor)
                 rate_count = round(debt.tokens_per_s_count * factor)
-                # Age reduces evidence weight, not measured speed. Rounding
-                # count and independently scaling its total changes the mean.
                 latency_total = (
                     debt.latency_total_s * latency_count / debt.latency_count
                     if debt.latency_count
@@ -563,15 +463,11 @@ class DebtStore:
         provider = event.get("provider")
         if not isinstance(provider, str) or not provider:
             return
-        debt = self._debts.get(provider)
-        if debt is None:
-            debt = ProviderDebt()
-            self._debts[provider] = debt
+        debt = self._debts.setdefault(provider, ProviderDebt())
         debt.record(event)
         self._dirty = True
 
     def as_mapping(self) -> dict[str, ProviderDebt]:
-        """Snapshot of per-provider debt for a pure selection call."""
         return dict(self._debts)
 
     def save(self) -> None:
@@ -585,21 +481,7 @@ class DebtStore:
                 debts = self._merge_with_current(self._read_persisted_debts())
                 providers: dict[str, dict[str, Any]] = {}
                 for name, debt in sorted(debts.items()):
-                    entry: dict[str, Any] = {
-                        "tokens": debt.tokens,
-                        "requests": debt.requests,
-                        "failed_requests": debt.failed_requests,
-                        "cost": debt.cost,
-                        "retry_after_count": debt.retry_after_count,
-                        "cache_hit_count": debt.cache_hit_count,
-                        "cache_report_count": debt.cache_report_count,
-                        "latency_total_s": debt.latency_total_s,
-                        "latency_count": debt.latency_count,
-                        "tokens_per_s": debt.tokens_per_s,
-                        "tokens_per_s_total": debt.tokens_per_s_total,
-                        "tokens_per_s_count": debt.tokens_per_s_count,
-                        "last_seen": debt.last_seen,
-                    }
+                    entry = {key: getattr(debt, key) for key in _DEBT_SERIALIZED_FIELDS}
                     if debt.retry_at is not None:
                         entry["retry_at"] = debt.retry_at
                     if debt.disable_reason is not None:
@@ -607,11 +489,14 @@ class DebtStore:
                         if debt.disable_at is not None:
                             entry["disable_at"] = debt.disable_at
                     providers[name] = entry
-                payload = {
-                    "version": _ROUTING_STATE_VERSION,
-                    "providers": providers,
-                }
-                content = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+                content = (
+                    json.dumps(
+                        {"version": _ROUTING_STATE_VERSION, "providers": providers},
+                        indent=2,
+                        sort_keys=True,
+                    )
+                    + "\n"
+                )
                 descriptor, temporary_name = tempfile.mkstemp(
                     prefix=f".{self._path.name}.", suffix=".tmp", dir=self._path.parent
                 )
@@ -621,14 +506,11 @@ class DebtStore:
                         handle.write(content)
                         handle.flush()
                         os.fsync(handle.fileno())
-                    os.replace(cast(Path, temporary_path), self._path)
+                    os.replace(temporary_path, self._path)
                     temporary_path = None
                 finally:
                     if temporary_path is not None:
-                        try:
-                            temporary_path.unlink()
-                        except FileNotFoundError:
-                            pass
+                        temporary_path.unlink(missing_ok=True)
             finally:
                 if fcntl is not None:
                     fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
@@ -639,12 +521,10 @@ class DebtStore:
 
 
 def _window_allowance(provider: Any) -> float:
-    allowance = getattr(provider, "token_window_allowance", 0.0) or 0.0
-    if isinstance(allowance, bool) or not isinstance(allowance, int | float):
+    allowance = _finite_float(getattr(provider, "token_window_allowance", 0.0) or 0.0)
+    if allowance is None or allowance <= 0:
         return float(DEFAULT_TOKEN_WINDOW_ALLOWANCE)
-    if allowance <= 0:
-        return float(DEFAULT_TOKEN_WINDOW_ALLOWANCE)
-    return float(allowance)
+    return allowance
 
 
 def _normalized_utilization(provider: Any, debt: Mapping[str, ProviderDebt] | None) -> float:
@@ -655,65 +535,45 @@ def _normalized_utilization(provider: Any, debt: Mapping[str, ProviderDebt] | No
 
 def retry_at(entry: Any) -> float | None:
     """Read a persisted cooldown deadline from either debt representation."""
-    value = (
-        entry.get("retry_at") if isinstance(entry, Mapping) else getattr(entry, "retry_at", None)
-    )
-    if type(value) not in (int, float) or not math.isfinite(value):
+    return _finite_float(_debt_field(entry, "retry_at"))
+
+
+def _active_quarantine_class(entry: Any, *, now: float | None = None) -> str | None:
+    reason = _debt_field(entry, "disable_reason")
+    if not isinstance(reason, str):
         return None
-    return float(value)
+    classification = reason.partition(":")[0]
+    if classification not in {"auth_error", "config_error"}:
+        return None
+    disabled_at = _finite_float(_debt_field(entry, "disable_at"))
+    if disabled_at is None:
+        return None
+    current = time.time() if now is None else now
+    return classification if current - disabled_at < QUARANTINE_RETRY_S else None
 
 
 def provider_is_quarantined(
     provider_name: str, debt: Mapping[str, Any] | None, *, now: float | None = None
 ) -> bool:
-    """Return whether routing debt carries a recent auth/config quarantine.
-
-    A record older than ``QUARANTINE_RETRY_S``, or one without a usable
-    timestamp, no longer excludes the provider; see that constant.
-    """
+    """Return whether routing debt carries a recent auth/config quarantine."""
     if debt is None:
         return False
-    entry = debt.get(provider_name)
-    if isinstance(entry, Mapping):
-        reason, disabled_at = entry.get("disable_reason"), entry.get("disable_at")
-    else:
-        reason = getattr(entry, "disable_reason", None)
-        disabled_at = getattr(entry, "disable_at", None)
-    if not isinstance(reason, str) or reason.partition(":")[0] not in {
-        "auth_error",
-        "config_error",
-    }:
-        return False
-    if type(disabled_at) not in (int, float) or not math.isfinite(disabled_at):
-        return False
-    current = time.time() if now is None else now
-    return current - disabled_at < QUARANTINE_RETRY_S
+    return _active_quarantine_class(debt.get(provider_name), now=now) is not None
 
 
 def provider_exclusion_reason(provider: Any, debt: Mapping[str, Any] | None) -> str | None:
     """Explain the durable admission exclusions shared by every selector."""
     if not getattr(provider, "enabled", True):
         return "provider config has enabled=false"
-    if not provider_is_quarantined(provider.name, debt):
+    if debt is None:
         return None
-    entry = debt.get(provider.name) if debt is not None else None
-    reason = (
-        entry.get("disable_reason")
-        if isinstance(entry, Mapping)
-        else getattr(entry, "disable_reason", None)
-    )
-    classification = reason.partition(":")[0] if isinstance(reason, str) else "provider"
-    return f"active {classification} quarantine"
+    classification = _active_quarantine_class(debt.get(provider.name))
+    return f"active {classification} quarantine" if classification is not None else None
 
 
 @dataclass(frozen=True)
 class ProviderAssignment:
-    """The resolved (provider, model, tier) for one task (AUDIT-063).
-
-    A pure value: ``resolve_assignment`` computes it from the candidate set
-    and ledger without reading state or mutating the task; the supervisor
-    applies it to the task at the runtime edge only.
-    """
+    """The resolved (provider, model, tier) for one task."""
 
     provider: str
     model: str
@@ -736,8 +596,8 @@ def quota_status(
 ) -> tuple[float | None, float | None, float]:
     """Return observed utilization, blocked-until time and next reset.
 
-    No observation means unknown, not an invented weekly allowance. Expired
-    snapshots cannot block work or bias a new quota window.
+    No observation means unknown, never a fabricated allowance; expired
+    snapshots neither block admission nor bias a new quota window.
     """
     timestamp = time.time() if now is None else now
     fractions: list[float] = []
@@ -765,6 +625,27 @@ def quota_status(
     )
 
 
+def _is_temporarily_blocked(
+    provider_name: str,
+    debt: Mapping[str, ProviderDebt] | None,
+    quota_windows: Sequence[Any],
+    timestamp: float,
+) -> bool:
+    entry = debt.get(provider_name) if debt is not None else None
+    return (retry_at(entry) or 0.0) > timestamp or (
+        quota_status(provider_name, quota_windows, now=timestamp)[1] is not None
+    )
+
+
+def _assignment_tier(providers: Sequence[Any], provider_name: str, pinned_tier: str | None) -> str:
+    if isinstance(pinned_tier, str) and pinned_tier:
+        return pinned_tier
+    for provider in providers:
+        if provider.name == provider_name:
+            return provider.tier.value
+    raise ValueError(f"assigned provider {provider_name!r} not found among candidates")
+
+
 def resolve_assignment(
     providers: Sequence[Any],
     candidates: Sequence[str],
@@ -776,16 +657,13 @@ def resolve_assignment(
     pinned_tier: str | None = None,
     quota_windows: Sequence[Any] = (),
 ) -> ProviderAssignment | None:
-    """Pure (provider, model, tier) selection for one un-pinned task.
+    """Pure ``(provider, model, tier)`` selection for one un-pinned task.
 
-    Filters the loaded ``providers`` to the authorized identity set (carried
-    by name so OAuth providers are never dropped), the candidate models, an
-    optional pinned tier, and lane capacity, then picks via
-    :func:`select_lane` (max-min admission) or :func:`score_providers` (when
-    the task declares requirements). Returns ``None`` when filtering removes
-    every provider or all matching lanes are full; the caller decides whether
-    that is a hard failure. Raises ``ValueError`` for invalid candidates or
-    when no enabled provider serves a candidate model.
+    Filters ``providers`` to the authorized set, candidate models, optional
+    pinned tier, durable exclusions, cooldowns/quota resets, and lane capacity,
+    then picks via :func:`score_providers` (when ``requirements`` are given) or
+    :func:`select_lane`. Returns ``None`` when only temporary blocks/lane caps
+    exclude matching providers; raises ``ValueError`` on permanent mismatches.
     """
     pool = list(providers)
     if authorized is not None:
@@ -802,31 +680,22 @@ def resolve_assignment(
             f"model_candidates {list(candidates)!r} match no authorized configured provider"
         )
     exclusions = [
-        f"{provider.name}: {reason}"
-        for provider in matching
-        if (reason := provider_exclusion_reason(provider, debt)) is not None
+        f"{p.name}: {reason}"
+        for p in matching
+        if (reason := provider_exclusion_reason(p, debt)) is not None
     ]
-    pool = [
-        provider
-        for provider in matching
-        if provider_exclusion_reason(provider, debt) is None
-    ]
+    pool = [p for p in matching if provider_exclusion_reason(p, debt) is None]
     if not pool and exclusions:
         raise ValueError("no eligible provider; excluded " + ", ".join(exclusions))
     timestamp = time.time()
     pool = [
-        p
-        for p in pool
-        if (
-            quota_status(p.name, quota_windows, now=timestamp)[1] is None
-            and not (retry_at((debt or {}).get(p.name)) or 0) > timestamp
-        )
+        p for p in pool if not _is_temporarily_blocked(p.name, debt, quota_windows, timestamp)
     ]
     if not pool:
         return None
     try:
         if requirements:
-            provider_name, model, _score = score_providers(
+            provider_name, model, _ = score_providers(
                 pool,
                 candidates,
                 debt,
@@ -844,37 +713,27 @@ def resolve_assignment(
             )
     except LaneCapacityExhausted:
         return None
-    tier = _assignment_tier(pool, provider_name, pinned_tier)
-    return ProviderAssignment(provider=provider_name, model=model, tier=tier)
+    return ProviderAssignment(
+        provider=provider_name,
+        model=model,
+        tier=_assignment_tier(pool, provider_name, pinned_tier),
+    )
 
 
-def _assignment_tier(providers: Sequence[Any], provider_name: str, pinned_tier: str | None) -> str:
-    """The call tier for an assigned provider (mirrors worker routing)."""
-    if isinstance(pinned_tier, str) and pinned_tier:
-        return pinned_tier
-    for provider in providers:
-        if provider.name == provider_name:
-            return provider.tier.value
-    raise ValueError(f"assigned provider {provider_name!r} not found among candidates")
+def _valid_positive_int_cap(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return max(1, value)
 
 
 @dataclass
 class LaneState:
-    """Per-provider admission state with separate rate and concurrency.
+    """Per-provider admission state with separate request rate and concurrency.
 
-    ``requests_per_minute`` is a replenishing request-token bucket;
-    ``max_in_flight`` is a hard simultaneous-request cap.  They are separate
-    dimensions: a provider can be request-rate limited while still supporting
-    many concurrent requests, or have a generous request rate while allowing
-    only one slow request at a time.
-
-    ``rpm_allowance``/``max_concurrency`` retain the direct-construction API
-    used by older callers.  A legacy lane keeps its historical rpm-derived
-    cap; provider-configured new-style lanes use only ``max_in_flight`` for
-    their in-flight cap and consume request tokens independently.  The
-    supervisor's existing ``lane.in_flight += 1`` reservation also consumes a
-    request token for a new-style lane, so the admission flow needs no second
-    scheduler or alternate counter owner.
+    ``requests_per_minute`` replenishes a request-token bucket; ``max_in_flight``
+    is a simultaneous-request cap. ``rpm_allowance``/``max_concurrency`` retain
+    direct-construction compatibility for legacy lanes, while external
+    ``lane.in_flight += 1`` reservations spend request tokens on new-style lanes.
     """
 
     in_flight: int = 0
@@ -893,83 +752,59 @@ class LaneState:
             raise ValueError("in_flight must not be negative")
         canonical = self.requests_per_minute
         if canonical is not None:
-            if isinstance(canonical, bool) or not isinstance(canonical, int | float):
+            parsed = _finite_float(canonical)
+            if parsed is None or parsed <= 0:
                 raise ValueError("requests_per_minute must be a positive number")
-            canonical = float(canonical)
-            if not math.isfinite(canonical) or canonical <= 0:
-                raise ValueError("requests_per_minute must be a positive number")
+            canonical = parsed
             object.__setattr__(self, "requests_per_minute", canonical)
         if self.max_in_flight is not None:
-            if isinstance(self.max_in_flight, bool) or not isinstance(self.max_in_flight, int):
-                raise ValueError("max_in_flight must be a positive integer")
-            if self.max_in_flight <= 0:
+            if (
+                isinstance(self.max_in_flight, bool)
+                or not isinstance(self.max_in_flight, int)
+                or self.max_in_flight <= 0
+            ):
                 raise ValueError("max_in_flight must be a positive integer")
         if canonical is not None or self.request_slots is not None:
             if self.request_slots is None:
                 slots = canonical if canonical is not None else max(self.rpm_allowance, 1.0)
-                object.__setattr__(self, "request_slots", float(slots))
-            elif (
-                isinstance(self.request_slots, bool)
-                or not isinstance(self.request_slots, int | float)
-                or not math.isfinite(float(self.request_slots))
-                or self.request_slots < 0
-            ):
-                raise ValueError("request_slots must be a non-negative number")
-            object.__setattr__(
-                self,
-                "_request_slots_updated_at",
-                time.monotonic(),
-            )
-            object.__setattr__(self, "_tracks_request_slots", True)
-            if self.in_flight:
-                self._consume_request_slots(self.in_flight)
+            else:
+                parsed_slots = _finite_non_negative(self.request_slots)
+                if parsed_slots is None:
+                    raise ValueError("request_slots must be a non-negative number")
+                slots = parsed_slots
+            self._enable_request_slots(float(slots))
+
+    def _enable_request_slots(self, slots: float) -> None:
+        object.__setattr__(self, "request_slots", slots)
+        object.__setattr__(self, "_request_slots_updated_at", time.monotonic())
+        object.__setattr__(self, "_tracks_request_slots", True)
+        if self.in_flight:
+            self._consume_request_slots(self.in_flight)
 
     @classmethod
     def from_provider(cls, provider: Any, *, in_flight: int = 0) -> LaneState:
-        """Build an independently modeled lane from a provider config.
-
-        ``ProviderConfig`` normalizes legacy rpm-only providers to a
-        conservative one in-flight slot.  The factory intentionally uses that
-        effective value, while retaining the configured request rate as a
-        separate token bucket dimension.
-        """
         rate = getattr(provider, "requests_per_minute", getattr(provider, "rpm", 60))
         max_in_flight = getattr(provider, "max_in_flight", None)
-        if max_in_flight is None:
-            max_in_flight = 1
         return cls(
             in_flight=in_flight,
             requests_per_minute=rate,
-            max_in_flight=max_in_flight,
+            max_in_flight=1 if max_in_flight is None else max_in_flight,
         )
 
     def configure_from_provider(self, provider: Any) -> None:
-        """Apply a provider's explicit dimensions to an existing lane.
-
-        This is used when a legacy supervisor-created lane is first observed
-        by routing.  rpm-only providers intentionally remain on the old lane
-        path; a provider declaring either new capacity field opts in through
-        ``ProviderConfig._independent_capacity_model``.
-        """
         marker = getattr(provider, "_independent_capacity_model", None)
-        if marker is False:
+        if marker is False or self._tracks_request_slots:
             return
         if marker is None and not (
             getattr(provider, "requests_per_minute", None) is not None
             or getattr(provider, "max_in_flight", None) is not None
         ):
             return
-        rate = getattr(provider, "requests_per_minute", getattr(provider, "rpm", 60))
-        max_in_flight = getattr(provider, "max_in_flight", None) or 1
-        if self._tracks_request_slots:
-            return
-        object.__setattr__(self, "requests_per_minute", float(rate))
-        object.__setattr__(self, "max_in_flight", int(max_in_flight))
-        object.__setattr__(self, "request_slots", float(rate))
-        object.__setattr__(self, "_request_slots_updated_at", time.monotonic())
-        object.__setattr__(self, "_tracks_request_slots", True)
-        if self.in_flight:
-            self._consume_request_slots(self.in_flight)
+        rate = float(getattr(provider, "requests_per_minute", getattr(provider, "rpm", 60)))
+        max_in_flight = int(getattr(provider, "max_in_flight", None) or 1)
+        object.__setattr__(self, "requests_per_minute", rate)
+        object.__setattr__(self, "max_in_flight", max_in_flight)
+        self._enable_request_slots(rate)
 
     def _consume_request_slots(self, count: int = 1) -> None:
         if self.request_slots is None or count <= 0:
@@ -989,15 +824,10 @@ class LaneState:
         if elapsed <= 0:
             return
         replenished = self.request_slots + elapsed * self.requests_per_minute / 60.0
-        object.__setattr__(
-            self,
-            "request_slots",
-            min(self.requests_per_minute, replenished),
-        )
+        object.__setattr__(self, "request_slots", min(self.requests_per_minute, replenished))
         object.__setattr__(self, "_request_slots_updated_at", timestamp)
 
     def __setattr__(self, name: str, value: Any) -> None:
-        """Treat external in-flight reservations as request-slot spends."""
         if name == "in_flight" and getattr(self, "_tracks_request_slots", False):
             previous = getattr(self, "in_flight", 0)
             object.__setattr__(self, name, value)
@@ -1007,19 +837,13 @@ class LaneState:
         object.__setattr__(self, name, value)
 
     def effective_request_rate(self, retry_after_count: int = 0) -> float:
-        """Return the adaptive request-rate allowance, independent of in-flight."""
-        base = self.requests_per_minute
-        if base is None:
-            base = self.rpm_allowance
-        decay = max(0.5, 1.0 - retry_after_count / 50.0)
-        return max(1.0, float(base) * decay)
+        base = self.rpm_allowance if self.requests_per_minute is None else self.requests_per_minute
+        return max(1.0, float(base) * max(0.5, 1.0 - retry_after_count / 50.0))
 
     def effective_request_slot_cap(self, retry_after_count: int = 0) -> int:
-        """Return the integer request-token capacity after 429 pressure."""
         return max(1, int(self.effective_request_rate(retry_after_count)))
 
     def has_request_slot(self, retry_after_count: int = 0, *, now: float | None = None) -> bool:
-        """Whether one request token is available without consuming it."""
         if self.request_slots is None:
             return True
         self._refill_request_slots(now)
@@ -1029,42 +853,28 @@ class LaneState:
         return self.request_slots >= 1.0
 
     def effective_in_flight_cap(self, retry_after_count: int) -> int:
-        """Return only concurrent capacity for independently modeled lanes.
+        """Return concurrent capacity for independently modeled vs legacy lanes.
 
-        Legacy direct lanes retain the old rpm-derived cap for compatibility.
-        New-style lanes apply 429 pressure to request tokens instead; a high
-        concurrency provider therefore does not lose its in-flight capacity
-        merely because its request rate is low.
+        New-style lanes apply 429 pressure only to request tokens so a
+        high-concurrency provider never loses in-flight slots merely because
+        its request rate is low; legacy direct lanes retain their rpm-derived cap.
         """
         if self.requests_per_minute is not None or self.max_in_flight is not None:
-            configured = self.max_in_flight
-            if configured is None:
-                configured = self.max_concurrency
-            if isinstance(configured, bool) or not isinstance(configured, int):
-                return 1
-            return max(1, configured)
+            configured = self.max_concurrency if self.max_in_flight is None else self.max_in_flight
+            return _valid_positive_int_cap(configured) or 1
         decay = max(0.5, 1.0 - retry_after_count / 50.0)
         cap = max(1, int(self.rpm_allowance * decay))
-        configured = self.max_concurrency
-        if configured is not None:
-            if isinstance(configured, bool) or not isinstance(configured, int):
-                # A malformed lane state must fail closed rather than turn
-                # into an unlimited admission lane.
-                return 1
-            cap = min(cap, max(1, configured))
+        if self.max_concurrency is not None:
+            parsed = _valid_positive_int_cap(self.max_concurrency)
+            return 1 if parsed is None else min(cap, parsed)
         return cap
 
     def can_admit(self, retry_after_count: int = 0, *, now: float | None = None) -> bool:
-        """Return whether admission has both a request and in-flight slot."""
         return self.in_flight < self.effective_in_flight_cap(
             retry_after_count
-        ) and self.has_request_slot(
-            retry_after_count,
-            now=now,
-        )
+        ) and self.has_request_slot(retry_after_count, now=now)
 
     def reserve(self, retry_after_count: int = 0, *, now: float | None = None) -> bool:
-        """Atomically consume one request slot and one in-flight slot."""
         if not self.can_admit(retry_after_count, now=now):
             return False
         self._consume_request_slots()
@@ -1072,15 +882,42 @@ class LaneState:
         return True
 
     def release(self) -> None:
-        """Release one in-flight slot; request tokens refill by elapsed time."""
         if self.in_flight > 0:
             object.__setattr__(self, "in_flight", self.in_flight - 1)
 
 
-def _lane_has_capacity(provider: Any, lane: LaneState, retry_after_count: int) -> bool:
-    """Apply provider dimensions before checking both lane slot types."""
+def _lane_allows(
+    provider: Any,
+    debt: Mapping[str, ProviderDebt] | None,
+    lanes: Mapping[str, LaneState] | None,
+) -> bool:
+    # An empty/None lane map means legacy callers did not request lane tracking;
+    # once populated, a missing provider is an incomplete view and fails closed.
+    if not lanes:
+        return True
+    lane = lanes.get(provider.name)
+    if lane is None:
+        return False
+    current = debt.get(provider.name) if debt is not None else None
     lane.configure_from_provider(provider)
-    return lane.can_admit(retry_after_count)
+    return lane.can_admit(current.retry_after_count if current is not None else 0)
+
+
+def _resource_rank(
+    provider: Any,
+    debt: Mapping[str, ProviderDebt] | None,
+    lanes: Mapping[str, LaneState],
+    quota_windows: Sequence[Any],
+) -> tuple[float, int, float, int]:
+    lane = lanes.get(provider.name)
+    current = debt.get(provider.name) if debt is not None else None
+    measured, _blocked, reset = quota_status(provider.name, quota_windows)
+    return (
+        measured if measured is not None else _normalized_utilization(provider, debt),
+        lane.in_flight if lane is not None else 0,
+        reset,
+        current.requests if current is not None else 0,
+    )
 
 
 def select_lane(
@@ -1091,16 +928,12 @@ def select_lane(
     *,
     quota_windows: Sequence[Any] = (),
 ) -> tuple[str, str]:
-    """Max-min admission pick over per-provider lanes (H1).
+    """Max-min admission pick over per-provider lanes.
 
-    Pick the least-utilized provider serving a candidate model; a provider is
-    skipped unless its lane has both a request token and an in-flight slot. New-style lanes use
-    ``requests_per_minute`` only for the request-token bucket and
-    ``max_in_flight`` only for concurrent capacity. Legacy lanes retain the
-    old rpm-derived cap. Remaining providers rank by (normalized utilization,
-    lane in_flight, requests, config index): max-min utilization semantics
-    with idle lanes winning ties. Raises ``ValueError`` when no enabled
-    provider with a spare lane serves a candidate model.
+    Selects the least-utilized eligible provider with both a request token and
+    an in-flight slot, ranking by ``(utilization, in_flight, reset_at, requests,
+    config_index)``. Raises ``ValueError`` when no eligible provider matches
+    ``candidates`` and ``LaneCapacityExhausted`` when all matching lanes are full.
     """
     candidates = tuple(candidates)
     if not candidates:
@@ -1116,29 +949,16 @@ def select_lane(
         if provider_exclusion_reason(provider, debt) is not None:
             continue
         matching = True
-        current = debt.get(provider.name) if debt is not None else None
-        if (
-            (retry_at(current) or 0) > time.time()
-            or quota_status(provider.name, quota_windows)[1] is not None
-        ):
+        if _is_temporarily_blocked(provider.name, debt, quota_windows, time.time()):
             continue
-        lane = lanes.get(provider.name)
-        if lanes and lane is None:
-            # An empty lane map is the legacy "capacity not tracked" value;
-            # once a map has entries, a missing provider is an unknown lane and
-            # must not be treated as unlimited capacity.
+        if not _lane_allows(provider, debt, lanes):
             continue
-        if lane is not None:
-            current = debt.get(provider.name) if debt is not None else None
-            retry_after_count = current.retry_after_count if current is not None else 0
-            if not _lane_has_capacity(provider, lane, retry_after_count):
-                continue
         serving.append((index, provider))
     if not matching:
         exclusions = [
-            f"{provider.name}: {reason}"
-            for provider in model_matches
-            if (reason := provider_exclusion_reason(provider, debt)) is not None
+            f"{p.name}: {reason}"
+            for p in model_matches
+            if (reason := provider_exclusion_reason(p, debt)) is not None
         ]
         details = "; excluded " + ", ".join(exclusions) if exclusions else ""
         raise ValueError(
@@ -1149,39 +969,18 @@ def select_lane(
             f"model_candidates {list(candidates)!r} match no enabled configured "
             "provider with a spare lane"
         )
-
-    def rank(item: tuple[int, Any]) -> tuple[float, int, float, int, int]:
-        index, provider = item
-        return (*_resource_rank(provider, debt, lanes, quota_windows), index)
-
-    _, winner = min(serving, key=rank)
-    return winner.name, winner.model
-
-
-def _resource_rank(
-    provider: Any,
-    debt: Mapping[str, ProviderDebt] | None,
-    lanes: Mapping[str, LaneState],
-    quota_windows: Sequence[Any],
-) -> tuple[float, int, float, int]:
-    """Shared resource ordering after each caller's capability filtering."""
-    lane = lanes.get(provider.name)
-    current = debt.get(provider.name) if debt is not None else None
-    measured, _blocked, reset = quota_status(provider.name, quota_windows)
-    return (
-        measured if measured is not None else _normalized_utilization(provider, debt),
-        lane.in_flight if lane is not None else 0,
-        reset,
-        current.requests if current is not None else 0,
+    _, winner = min(
+        serving,
+        key=lambda item: (*_resource_rank(item[1], debt, lanes, quota_windows), item[0]),
     )
+    return winner.name, winner.model
 
 
 def context_window_satisfies(provider: Any, required_context_tokens: int) -> bool:
     """Return whether ``provider`` declares enough context capacity.
 
-    Context is a hard capability boundary.  A missing/zero capacity is not
-    treated as unlimited when a request declares a requirement; this is the
-    same predicate used by H2 scoring and by Diffundo's live admission path.
+    Context is a hard capability boundary: an omitted/zero capacity never
+    satisfies a positive ``required_context_tokens`` demand.
     """
     if required_context_tokens <= 0:
         return True
@@ -1196,10 +995,9 @@ def context_window_satisfies(provider: Any, required_context_tokens: int) -> boo
 def provider_satisfies_request(provider: Any, request: RoutingRequest) -> bool:
     """Apply the request's static hard constraints to one provider.
 
-    Health, token buckets, and tier membership are intentionally outside this
-    pure predicate.  They are live state and remain in Diffundo's candidate
-    loop.  A lease is never permission to bypass context, Python tools, or
-    billing; native tools are an optional per-provider wire mode.
+    Live health, token buckets, and tier cascades remain in Diffundo's call
+    loop. A ``ProviderLease`` pins ``(provider, model)`` but never bypasses
+    context-window, Python-tool, or billing constraints.
     """
     if not getattr(provider, "enabled", True):
         return False
@@ -1224,50 +1022,34 @@ def provider_satisfies_request(provider: Any, request: RoutingRequest) -> bool:
     billing = getattr(provider, "billing_mode", "metered")
     billing_value = getattr(billing, "value", billing)
     if billing_value in {"metered", "subscription"}:
-        if not request.allow_paid:
-            return False
-    elif not request.allow_free:
-        return False
-    return True
+        return request.allow_paid
+    return request.allow_free
 
 
 def validate_requirements(requirements: Mapping[str, Any] | None) -> dict[str, Any]:
     """Validate a task's capability/quality requirements, fail-closed.
 
-    ``quality`` must be ``"high"`` or ``"normal"``; ``min_context_window``
-    must be a positive int.  Python-tool and billing flags, when declared, must
-    be booleans. ``needs_native_tools`` remains accepted for compatibility but
-    does not make native wire support a hard requirement. Unknown keys raise
-    ``ValueError`` — a task that declares a requirement the selector does not
-    understand fails closed instead of silently downgrading the task. Returns
-    a plain dict copy (``{}`` for ``None``/absent).
+    ``quality`` must be ``"high"`` or ``"normal"``; ``min_context_window`` must
+    be a positive int; tool and billing flags must be booleans; unknown keys
+    raise ``ValueError`` so unrecognized constraints never silently downgrade.
     """
     if requirements is None:
         return {}
     if not isinstance(requirements, Mapping):
         raise ValueError("requirements must be a mapping")
-    unknown = [key for key in requirements if key not in _REQUIREMENT_KEYS]
+    unknown = sorted((key for key in requirements if key not in _REQUIREMENT_KEYS), key=repr)
     if unknown:
-        unknown.sort(key=repr)
         raise ValueError("unknown requirement key(s): " + ", ".join(map(repr, unknown)))
-    if "quality" in requirements:
-        quality = requirements["quality"]
-        if not isinstance(quality, str) or quality not in ("high", "normal"):
-            raise ValueError("requirements.quality must be 'high' or 'normal'")
-    if "min_context_window" in requirements:
-        min_context_window = requirements["min_context_window"]
-        if (
-            isinstance(min_context_window, bool)
-            or not isinstance(min_context_window, int)
-            or min_context_window <= 0
-        ):
-            raise ValueError("requirements.min_context_window must be a positive int")
-    for key in (
-        "needs_native_tools",
-        "needs_python_tool",
-        "allow_paid",
-        "allow_free",
+    if "quality" in requirements and (
+        not isinstance(requirements["quality"], str)
+        or requirements["quality"] not in ("high", "normal")
     ):
+        raise ValueError("requirements.quality must be 'high' or 'normal'")
+    if "min_context_window" in requirements:
+        min_ctx = requirements["min_context_window"]
+        if isinstance(min_ctx, bool) or not isinstance(min_ctx, int) or min_ctx <= 0:
+            raise ValueError("requirements.min_context_window must be a positive int")
+    for key in _BOOL_REQUIREMENT_KEYS:
         if key in requirements and type(requirements[key]) is not bool:
             raise ValueError(f"requirements.{key} must be a boolean")
     return dict(requirements)
@@ -1282,49 +1064,27 @@ def score_providers(
     requirements: Mapping[str, Any] | None = None,
     quota_windows: Sequence[Any] = (),
 ) -> list[tuple[str, str, float]]:
-    """Capability-constrained scoring of providers serving a candidate model (H2).
+    """Capability-constrained scoring of providers serving a candidate model.
 
-    The capability filter is STRICT and never violated: ``quality == "high"``
-    restricts candidates to providers whose tier is
-    :attr:`ProviderTier.STRONG`; ``"normal"`` or absent applies no tier
-    restriction. ``min_context_window`` restricts candidates to providers
-    whose ``context_window`` capacity is declared (a positive
-    :attr:`~cambium.diffundo.ProviderConfig.context_window`) and at least as
-    large as the requirement — a provider that declares no capacity can never
-    satisfy the boundary, so the task is never bound to a provider that
-    cannot fit its context. Python-tool and billing flags are hard filters;
-    native tools remain an optional per-provider wire mode. Unknown requirement
-    keys raise ``ValueError``, so a cheaper/underused provider that fails the
-    task's constraints is never substituted (and no eligible provider raises,
-    fail-closed).
-
-    Eligible providers use :func:`cambium.selection.order_candidates`, whose
-    lexicographic quality key is success confidence, latency-SLO compliance,
-    expected cost per successful turn, then a normalized latency/cache
-    tie-break. Missing evidence preserves config position. H1 lane filtering
-    applies when ``lanes`` is passed. With observed quota windows, shared
-    resource ordering takes precedence and quality breaks resource ties.
-    Returns eligible
-    ``(provider_name, model, score)`` triples, where the float score is the
-    zero-based rank retained for API compatibility.
+    Enforces strict hard capability filters (``quality == "high"`` requires
+    ``ProviderTier.STRONG``; ``min_context_window`` requires an explicit
+    ``context_window >= min_context_window``; Python-tool and billing flags
+    filter strictly; unknown keys raise ``ValueError``), then orders eligible
+    providers via ``cambium.selection.order_candidates`` (with live observed
+    quota resource ordering taking precedence and quality breaking ties).
     """
     requirements = validate_requirements(requirements)
     candidates = tuple(candidates)
     if not candidates:
         raise ValueError("model_candidates must be a non-empty list of model ids")
-    min_context_window = requirements.get("min_context_window")
-    needs_native_tools = requirements.get("needs_native_tools", False)
-    needs_python_tool = requirements.get("needs_python_tool", False)
-    allow_paid = requirements.get("allow_paid", True)
-    allow_free = requirements.get("allow_free", True)
     capability_request = RoutingRequest(
         model="",
-        required_context_tokens=min_context_window or 0,
-        needs_native_tools=needs_native_tools,
-        needs_python_tool=needs_python_tool,
+        required_context_tokens=requirements.get("min_context_window") or 0,
+        needs_native_tools=requirements.get("needs_native_tools", False),
+        needs_python_tool=requirements.get("needs_python_tool", False),
         allow_model_substitution=True,
-        allow_paid=allow_paid,
-        allow_free=allow_free,
+        allow_paid=requirements.get("allow_paid", True),
+        allow_free=requirements.get("allow_free", True),
         quality=requirements.get("quality"),
     )
     eligible: list[Any] = []
@@ -1342,24 +1102,10 @@ def score_providers(
         if not provider_satisfies_request(provider, capability_request):
             continue
         capability_matches += 1
-        current = (debt or {}).get(provider.name)
-        if (
-            (retry_at(current) or 0) > timestamp
-            or quota_status(provider.name, quota_windows, now=timestamp)[1] is not None
-        ):
+        if _is_temporarily_blocked(provider.name, debt, quota_windows, timestamp):
             continue
-        if lanes is not None:
-            lane = lanes.get(provider.name)
-            if lanes and lane is None:
-                # As in select_lane, only an entirely empty map means that
-                # legacy callers did not request lane tracking. A partial map
-                # is an incomplete admission view and fails closed.
-                continue
-            if lane is not None:
-                current = debt.get(provider.name) if debt is not None else None
-                retry_after_count = current.retry_after_count if current is not None else 0
-                if not _lane_has_capacity(provider, lane, retry_after_count):
-                    continue
+        if not _lane_allows(provider, debt, lanes):
+            continue
         eligible.append(provider)
     if not eligible:
         if capability_matches:
@@ -1388,7 +1134,6 @@ def score_providers(
         quota_status(provider.name, quota_windows, now=timestamp)[0] is not None
         for provider in ordered
     ):
-        # Ignore expired/unrelated observations; quality breaks live resource ties.
         ordered.sort(
             key=lambda provider: _resource_rank(provider, debt, lanes or {}, quota_windows)
         )
