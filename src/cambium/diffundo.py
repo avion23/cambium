@@ -1,87 +1,27 @@
 """Diffundo — stateless, tiered, multi-provider LLM router.
 
-Implements the provider-cascade contract of docs/architecture/architecture.md §9.
-Current cascade behavior is defined by this module and
-tests/scenarios/test_diffundo.py; research drafts provide historical context
-only:
+Architecture and retry contract: docs/architecture/architecture.md and
+tests/scenarios/test_diffundo.py. There is no local response store: the
+router owns per-provider admission/health, measured-quality ordering within
+config priority, and sticky provider/model association for a semantic branch.
+The runtime owns token buckets, cooldowns, probes, and quota coordination.
+Each call and wire attempt has a monotonic deadline; retry sleeps consume
+the call budget. Request-level content flags and sandbox restrictions do not
+alter provider health.
 
-- **D1 — no local cache.** ``Diffundo`` is a stateless router; the only state is
-  per-provider cooldown timers, circuit-breaker health, and token buckets
-  (architecture §8.1, §9.2). There is no response store anywhere in the module.
-- **D8c — prompt prefix layout.** ``validate_prompt_structure`` lints the
-  immutable message header for volatile timestamps, epoch stamps, request or
-  trace IDs, and UUIDs that would churn a provider's exact-prefix cache key.
-- **D8f — token bucket + pause-on-exhaustion.** Each provider carries a token
-  bucket refilled at ``rpm`` tokens/minute; an empty bucket marks the provider
-  ``RATE_LIMITED`` and the cascade skips it. When every provider in a tier is
-  unavailable, ``call`` pauses the dispatch on a per-tier ``asyncio.Event``
-  until a matching provider's bucket/cooldown/breaker recovers (its earliest
-  recovery hint elapses or a success/probe release wakes the tier).
-- **D11 — durable usage events (implementation plan step 3).** Every router
-  call surfaces per-call usage evidence on the ``CallResult`` (success) or the
-  terminal ``ProviderError`` (failure): provider, model, token fields,
-  estimated cost, latency, the honored ``Retry-After``, the provider's
-  request-rate status after the call, the provider-reported account-quota
-  owner, the stable prompt-prefix byte length, the provider-reported
-  cache-hit flag, and the failure reason. The worker persists these as
-  redacted ``usage_event`` records through the EventStore. When a provider
-  does not report a value the field is omitted from the event — a missing
-  field never breaks the event or the session. These are metrics, not
-  evidence of a local response cache (D1): the router always requests
-  ``cache=False`` and ``provider_cache_hit`` records only what the provider
-  reports.
-- **Measured-quality ordering.** A ``Diffundo`` may be given a
-  usage-debt snapshot (``ProviderDebt`` counters as folded by
-  ``routing.DebtStore``). Config priority stays the primary cascade ordering
-  key; ``selection.order_candidates`` uses success confidence, latency-SLO
-  compliance, expected cost per successful turn, then a normalized tie-break
-  to refine order only WITHIN an equal-priority run,
-  so the measured evidence (e.g. codex's 12.5% cache-hit / p50 7.21s latency)
-  moves it below better providers. A provider with no fresh debt scores a
-  neutral weight and keeps its config-priority position instead of being
-  pinned to the bottom permanently. Health states are untouched: the weight
-  affects only ORDER among healthy available providers.
+The wire layer uses urllib off the event loop, with environment API keys
+for chat completions or an injected bearer credential and pinned endpoint
+for Codex Responses SSE. Usage and cache hits are provider-reported; prefix
+byte/token estimates are evidence, not proof of cache residency.
 
-Provider health transitions are implemented by ``diffundo_runtime.ProviderRuntime``
-and documented there. A content flag is separately surfaced so the caller can
-transform context once before allowing normal cascade failover.
+Codex cache continuity requires immutable previously sent conversation
+items, not just a stable developer head. Live replay established that
+retaining loop-state frames until a fold restores growing-prefix hits.
+Transport session identity is stable per lane; do not infer cache neutrality
+from older probes rejecting prompt_cache_options or prompt_cache_breakpoint.
 
-Every ``call`` is bounded by a wall-clock deadline (``call_budget_s``), and
-each provider wire request/stream is wall-bounded by its reasoning-adjusted
-``timeout_s``. Retry backoff still uses the whole call budget, and the cascade
-aborts only once that budget is spent — the deadline is not just a
-candidate-waiting bound.
-
-Stdlib only. HTTP calls use urllib against an OpenAI-compatible
-``/chat/completions`` endpoint; the API key is read from the environment (name
-from ``ProviderConfig.api_key_env``) at call time. A provider tagged protocol
-``codex_responses`` (codex_chatgpt auth) instead targets the pinned
-``CODEX_CHATGPT_PROFILE`` endpoint with the OpenAI Responses-API shape over
-SSE; its bearer token and optional ChatGPT account id come only from an
-injected ``CredentialSource`` (a codex provider without one fails closed).
-All blocking I/O runs off the event loop via ``asyncio.to_thread``.
-
-**Codex cache continuity includes the complete conversation.** A stable
-developer message alone is insufficient: replacing the previous request's
-loop-state suffix capped observed hits at 1,920 tokens in no-summary turns.
-Keeping those sent frames in the bounded raw history restored growing-prefix
-hits in a controlled live replay. The worker retains them until the range is
-folded, and renders a fresh current frame on every action. Cache availability
-still belongs to the provider; only reported usage proves a hit.
-
-The transport already owns a stable ``session-id`` header. Exact replays can
-cache essentially the complete input without a body ``prompt_cache_key``;
-adding that field is not an established fix for conversation rewrites. The
-consumer endpoint also differs from the standard Responses API: earlier probes
-rejected ``prompt_cache_options`` and ``prompt_cache_breakpoint``. Do not infer
-that all request-shape changes are cache-neutral from those older probes.
-
-The router orchestration lives here. Its lower layers are separate modules
-imported in one direction only — ``diffundo_types`` (value types, prompt lint),
-``diffundo_errors`` (failure classification), ``diffundo_runtime`` (per-provider
-health state, token buckets, pause/cooldown/quota coordination, candidate lane
-filters) and ``diffundo_wire`` (transports) — and the public names of the
-types, errors and wire layers are re-exported from this module.
+Types, errors, runtime and wire are lower layers with one-way imports;
+this module orchestrates them and re-exports their public interfaces.
 """
 
 from __future__ import annotations
@@ -341,17 +281,7 @@ def _summary_provider(provider: ProviderConfig) -> ProviderConfig:
 
 
 class Diffundo:
-    """Tiered provider router with a per-subagent primary association (D1).
-
-    Per-instance state is limited to per-provider cooldown timers, circuit
-    breaker health, token buckets, terminal-death routing memory, per-tier
-    pause events (architecture §8.1/§9, D8f), and the task's primary provider
-    association: one worker process runs one task, so the router binds to one
-    provider and keeps sending the task's growing context to it, preserving
-    per-provider prompt-prefix caching. The association moves only when that
-    provider fails and a fallback serves. No attribute is a mutable mapping;
-    there is no response store anywhere.
-    """
+    """Tiered provider router with a sticky primary association and no response store."""
 
     def __init__(
         self,
@@ -379,18 +309,9 @@ class Diffundo:
         quota_ledger: QuotaLedger | None = None,
     ) -> None:
         self._providers = tuple(providers)
-        # OpenCode Go requires a stable per-conversation x-opencode-session;
-        # a missing header may fail. Never share one id across conversations.
-        # Exact resumes replace this value from their persisted lease; every
-        # fresh router gets a new identity even when its task id is reused.
         self._task_id = task_id if task_id else f"task-{uuid.uuid4().hex[:12]}"
-        # Per-router transport table (defaults to the shared registry) so
-        # callers can observe or substitute one protocol's transport without
-        # touching global state.
+        # Per-router transport seam; requirements validate at the routing boundary.
         self._transports: Mapping[Protocol, ProviderTransport] = PROVIDER_TRANSPORTS
-        # Keep task requirements immutable on the router. Validation happens
-        # at the routing boundary so malformed requirements fail before any
-        # provider transport is attempted.
         self._requirements: tuple[tuple[str, Any], ...] = (
             tuple(requirements.items()) if requirements else ()
         )
@@ -400,31 +321,19 @@ class Diffundo:
             ProviderRuntime(provider, breaker_window_size) for provider in self._providers
         )
         self._pauses = TierPauses()
-        # Per-subagent primary association: the provider this task is bound
-        # to. The first pick comes from the lowest-priority eligible run,
-        # rotated by ``rotation_seed`` (the worker seeds it from the task id)
-        # so concurrent subagents spread across providers at task granularity.
-        # The binding leads every subsequent candidate list while eligible and
-        # moves to whichever provider actually serves, so a task's context
-        # stays on one provider (prompt-prefix caching) and never bounces
-        # back to a recovered provider.
+        # Rotate equal-priority initial picks across tasks; explicit pins fail closed.
         self._rotation = rotation_seed
-        self._primary_provider: str | None = None
-        if primary_provider is not None:
-            # An explicit task provider is a pin, not a preference.  Fail
-            # closed if the name is stale instead of silently seeding another
-            # provider and spending against the wrong account.
-            if not any(provider.name == primary_provider for provider in self._providers):
-                raise ValueError(f"primary provider {primary_provider!r} is not configured")
-            self._primary_provider = primary_provider
+        if primary_provider is not None and not any(
+            provider.name == primary_provider for provider in self._providers
+        ):
+            raise ValueError(f"primary provider {primary_provider!r} is not configured")
+        self._primary_provider = primary_provider
         self._pinned_provider = self._primary_provider
         self._strict_pin = bool(strict_pin)
         self._pinned_model_override: str | None = None
         self._fallback_origin: str | None = None
         self._active_tier: ProviderTier | None = None
-        # Endpoint-death evidence is stronger than ordinary cooldown state for
-        # routing order. Keep it local to this router/process: a fresh Diffundo
-        # instance is the explicit recovery/probe boundary.
+        # Only a fresh router reconsiders terminal-death evidence.
         self._terminal_death_providers: frozenset[str] = frozenset()
         self._call_budget_s = call_budget_s
         self._summary_call_budget_s = summary_call_budget(call_budget_s, summary_call_budget_s)
@@ -433,29 +342,17 @@ class Diffundo:
         self._breaker_threshold = breaker_failure_threshold
         self._open_backoff_base = open_backoff_base
         self._retry_base_delay_s = retry_base_delay_s
-        # Codex-ChatGPT responses adapter: the bearer credential is injected
-        # (never read from the environment or config) and the endpoint profile
-        # is pinned by default — the constructor override is a test/DI seam
-        # only, providers.json can never set it.
+        # Injected credentials and test-only endpoint override, never providers.json.
         self._credential_source = credential_source
         self._credential_refresh = credential_refresh
         self._codex_profile = (
             dict(CODEX_CHATGPT_PROFILE) if codex_profile is None else dict(codex_profile)
         )
-        # Stable per-instance session identity for the codex ``session-id``
-        # header: one worker process runs one task, so a per-instance UUID is
-        # a per-session id and must not rotate per request. Exact context
-        # resumes replace this value from the persisted provider lease before
-        # the first request; semantic/fresh contexts keep this new value.
+        # Fresh conversation identities; exact resumes restore the persisted lease.
         self._opencode_session_id = f"cambium-{uuid.uuid4().hex}"
         self._codex_session_id = str(uuid.uuid4())
         self._cache_identity_owner: tuple[str, str] | None = None
-        # Measured-usage debt snapshot (weighted routing): provider name ->
-        # ProviderDebt-like counters (requests, cache_hit_count/cache_report_count,
-        # latency_total_s/latency_count, last_seen) used to order the cascade
-        # within an equal-priority run by measured quality. None/empty keeps
-        # the pure config-priority order. Stored as an immutable item tuple so
-        # no attribute is a mutable mapping (D1).
+        # Immutable measured-quality snapshot; empty preserves config-priority order.
         self._debt: tuple[tuple[str, Any], ...] | None = tuple(debt.items()) if debt else None
         # Set only on the isolated clone that serves ``summary_call``.
         self._summary_parent: Diffundo | None = None
@@ -665,7 +562,7 @@ class Diffundo:
             self._extend_pinned_fallback(cascade, provider, pending)
         if (
             exc.budget_exhausted
-            and seconds_left(cascade.deadline) <= 0
+            and time.monotonic() >= cascade.deadline
             and not cascade.fallback_triggered
         ):
             raise self._cascade_failed(cascade) from exc
@@ -764,19 +661,10 @@ class Diffundo:
         on_status: Callable[[Mapping[str, Any]], None] | None = None,
         on_provider_error: Callable[[ProviderError], None] | None = None,
     ) -> CallResult:
-        """Run a semantic summary with extra provider response headroom.
+        """Summarize with extra (caller-capped) response headroom and an isolated lease.
 
-        Summary prompts contain the complete execution tail and the model must
-        produce a structured entry, so they can take materially longer than
-        the short action calls that precede them. A provider-neutral summary
-        may fall back to a sibling, but it must not acquire or release the
-        coding branch's provider/model lease. The summary uses a shallow copy
-        with isolated routing health/circuit state; provider rate admission,
-        quota accounting and transport seams remain shared. A caller-supplied
-        maximum acts as an upper bound so a worker task wall deadline can cap
-        the extra summary headroom without removing it when the wall budget is
-        ample. Provider-error observation remains accounting-only and cannot
-        rebind the coding branch.
+        The clone shares rate admission, quota accounting and transport seams,
+        but cannot rebind the coding branch, even on provider failure.
         """
         summary_router = self._summary_router()
         return await summary_router.call(

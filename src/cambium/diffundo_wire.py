@@ -521,7 +521,7 @@ def _paired_tool_observations(
         if not isinstance(obs_content, str):
             return None
         expected_prefix = f"tool {call['name']} ok="
-        if not (obs_content.startswith(expected_prefix) or obs_content.startswith("not executed:")):
+        if not obs_content.startswith((expected_prefix, "not executed:")):
             return None
         observations.append(obs_content)
     return observations
@@ -547,61 +547,55 @@ def _unwrap_canonical_finish_content(message: Mapping[str, Any]) -> str | None:
     return None
 
 
-def chat_wire_messages(messages: list[Any], *, replay_native_tools: bool) -> list[Any]:
-    result: list[Any] = []
+def _replay_messages(
+    messages: list[Any], replay_native_tools: bool,
+) -> Iterator[tuple[Any, list[tuple[str, str, str, str]]]]:
+    """Consume only complete call/observation pairs, preserving canonical call IDs."""
     index = 0
-    total = len(messages)
-    while index < total:
+    while index < len(messages):
         message = messages[index]
-        if not isinstance(message, Mapping):
-            result.append(message)
-            index += 1
-            continue
-        if replay_native_tools:
+        if replay_native_tools and isinstance(message, Mapping):
             calls = _parse_canonical_tool_call_message(message)
-            if calls is not None:
-                observations = _paired_tool_observations(messages, index + 1, calls)
-                if observations is not None:
-                    wire_calls = []
-                    tool_messages = []
-                    for call_idx, (call, obs_text) in enumerate(
+            observations = _paired_tool_observations(messages, index + 1, calls) if calls else None
+            if calls and observations is not None:
+                yield message, [
+                    (
+                        f"call_{index}_{call_idx}", call["name"],
+                        json.dumps(call["arguments"], separators=(",", ":"), sort_keys=True),
+                        observation,
+                    )
+                    for call_idx, (call, observation) in enumerate(
                         zip(calls, observations, strict=True)
-                    ):
-                        call_id = f"call_{index}_{call_idx}"
-                        wire_calls.append(
-                            {
-                                "id": call_id,
-                                "type": "function",
-                                "function": {
-                                    "name": call["name"],
-                                    "arguments": json.dumps(
-                                        call["arguments"],
-                                        separators=(",", ":"),
-                                        sort_keys=True,
-                                    ),
-                                },
-                            }
-                        )
-                        tool_messages.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": call_id,
-                                "content": obs_text,
-                            }
-                        )
-                    result.append({"role": "assistant", "content": "", "tool_calls": wire_calls})
-                    result.extend(tool_messages)
-                    index += 1 + len(calls)
-                    continue
+                    )
+                ]
+                index += 1 + len(calls)
+                continue
             finish_text = _unwrap_canonical_finish_content(message)
             if finish_text is not None:
-                cleaned = {key: value for key, value in message.items() if key != "phase"}
-                cleaned["content"] = finish_text
-                result.append(cleaned)
-                index += 1
-                continue
-        result.append({key: value for key, value in message.items() if key != "phase"})
+                message = {**message, "content": finish_text}
+        yield message, []
         index += 1
+
+
+def chat_wire_messages(messages: list[Any], *, replay_native_tools: bool) -> list[Any]:
+    result: list[Any] = []
+    for message, calls in _replay_messages(messages, replay_native_tools):
+        if calls:
+            result.append({
+                "role": "assistant", "content": "", "tool_calls": [
+                    {"id": call_id, "type": "function",
+                     "function": {"name": name, "arguments": arguments}}
+                    for call_id, name, arguments, _ in calls
+                ],
+            })
+            result.extend(
+                {"role": "tool", "tool_call_id": call_id, "content": observation}
+                for call_id, _, _, observation in calls
+            )
+        elif isinstance(message, Mapping):
+            result.append({key: value for key, value in message.items() if key != "phase"})
+        else:
+            result.append(message)
     return result
 
 
@@ -609,48 +603,18 @@ def _codex_wire_input_items(
     messages: list[Any], *, replay_native_tools: bool
 ) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
-    index = 0
-    total = len(messages)
-    while index < total:
-        message = messages[index]
-        if not isinstance(message, Mapping):
-            index += 1
-            continue
-        if replay_native_tools:
-            calls = _parse_canonical_tool_call_message(message)
-            if calls is not None:
-                observations = _paired_tool_observations(messages, index + 1, calls)
-                if observations is not None:
-                    for call_idx, call in enumerate(calls):
-                        items.append(
-                            {
-                                "type": "function_call",
-                                "call_id": f"call_{index}_{call_idx}",
-                                "name": call["name"],
-                                "arguments": json.dumps(
-                                    call["arguments"],
-                                    separators=(",", ":"),
-                                    sort_keys=True,
-                                ),
-                            }
-                        )
-                    for call_idx, obs_text in enumerate(observations):
-                        items.append(
-                            {
-                                "type": "function_call_output",
-                                "call_id": f"call_{index}_{call_idx}",
-                                "output": obs_text,
-                            }
-                        )
-                    index += 1 + len(calls)
-                    continue
-            finish_text = _unwrap_canonical_finish_content(message)
-            if finish_text is not None:
-                items.append(_codex_input_item({**message, "content": finish_text}))
-                index += 1
-                continue
-        items.append(_codex_input_item(message))
-        index += 1
+    for message, calls in _replay_messages(messages, replay_native_tools):
+        if calls:
+            items.extend(
+                {"type": "function_call", "call_id": call_id, "name": name, "arguments": arguments}
+                for call_id, name, arguments, _ in calls
+            )
+            items.extend(
+                {"type": "function_call_output", "call_id": call_id, "output": observation}
+                for call_id, _, _, observation in calls
+            )
+        elif isinstance(message, Mapping):
+            items.append(_codex_input_item(message))
     return items
 
 

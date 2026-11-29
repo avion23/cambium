@@ -225,13 +225,8 @@ class ProviderConfig:
         object.__setattr__(self, "rpm", rate)
 
         explicit_in_flight = self.max_in_flight is not None
-        in_flight = self.max_in_flight
-        if in_flight is None:
-            legacy = self.max_concurrency
-            if isinstance(legacy, bool) or not isinstance(legacy, int) or legacy <= 0:
-                raise ValueError("max_in_flight must be a positive integer")
-            in_flight = max(1, legacy)
-        elif isinstance(in_flight, bool) or not isinstance(in_flight, int) or in_flight <= 0:
+        in_flight = self.max_concurrency if self.max_in_flight is None else self.max_in_flight
+        if isinstance(in_flight, bool) or not isinstance(in_flight, int) or in_flight <= 0:
             raise ValueError("max_in_flight must be a positive integer")
         object.__setattr__(self, "max_in_flight", in_flight)
         # Keep the old attribute useful to integrations that still inspect it.
@@ -441,12 +436,8 @@ def provider_cache_hit(usage: dict[str, Any] | None) -> bool | None:
     records what the provider reports, the router always requests
     ``cache=False`` and never serves from a local response cache (D1).
     """
-    if not isinstance(usage, dict):
-        return None
     cached = cached_tokens(usage)
-    if cached is None:
-        return None
-    return cached > 0
+    return None if cached is None else cached > 0
 
 
 def _token_count(value: Any) -> int | None:
@@ -482,19 +473,18 @@ def _usage_token_count(value: Any, key: str) -> float:
     return float(value)
 
 
+def _first_usage_count(usage: Mapping[str, Any], *keys: str) -> float:
+    for key in keys:
+        if usage.get(key) is not None:
+            return _usage_token_count(usage[key], key)
+    return 0.0
+
+
 def estimate_cost(provider: ProviderConfig, usage: dict[str, Any] | None) -> float:
     if not usage:
         return 0.0
-    prompt = 0.0
-    for key in ("prompt_tokens", "input_tokens"):
-        if key in usage and usage[key] is not None:
-            prompt = _usage_token_count(usage[key], key)
-            break
-    completion = 0.0
-    for key in ("completion_tokens", "output_tokens"):
-        if key in usage and usage[key] is not None:
-            completion = _usage_token_count(usage[key], key)
-            break
+    prompt = _first_usage_count(usage, "prompt_tokens", "input_tokens")
+    completion = _first_usage_count(usage, "completion_tokens", "output_tokens")
     cached = 0.0
     raw_cached: tuple[str, Any] | None = None
     for key in ("cached_tokens", "cached_input_tokens"):
