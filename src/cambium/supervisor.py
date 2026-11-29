@@ -769,8 +769,7 @@ class _Runtime:
     async def start(self) -> None:
         return
 
-    async def shutdown(self, session_status: str = "ended") -> None:
-        """Steps 2-8 of the custos shutdown sequence (design §4)."""
+    async def _terminate_live_workers(self) -> None:
         alive = [
             h.proc
             for h in self._handles.values()
@@ -786,31 +785,28 @@ class _Runtime:
                 os.killpg(proc.pid, signal.SIGTERM)
             except (ProcessLookupError, PermissionError, OSError):
                 pass
-        if unique_alive:
-            try:
-                await asyncio.wait_for(
-                    asyncio.gather(
-                        *(proc.wait() for proc in unique_alive),
-                        return_exceptions=True,
-                    ),
-                    TERM_GRACE_S,
-                )
-            except TimeoutError:
-                for proc in unique_alive:
-                    if proc.returncode is not None:
-                        continue
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError, OSError):
-                        pass
-                    try:
-                        proc.kill()
-                    except ProcessLookupError:
-                        pass
-                await asyncio.gather(
-                    *(proc.wait() for proc in unique_alive), return_exceptions=True
-                )
+        if not unique_alive:
+            return
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*(proc.wait() for proc in unique_alive), return_exceptions=True),
+                TERM_GRACE_S,
+            )
+        except TimeoutError:
+            for proc in unique_alive:
+                if proc.returncode is not None:
+                    continue
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            await asyncio.gather(*(proc.wait() for proc in unique_alive), return_exceptions=True)
 
+    async def _finalize_shutdown_tasks(self, session_status: str) -> None:
         # A task can be cancelled before its coroutine gets a chance to enter
         # supervise_task (especially a dynamically admitted child). Account for
         # every admitted spec before publishing the session terminal event.
@@ -839,18 +835,21 @@ class _Runtime:
         for spec in task_specs.values():
             task_id = spec["task_id"]
             result = self._results.get(task_id)
-            if not (
-                task_id in self._cancelled_tasks
-                or (result is not None and result.status == "cancelled")
-            ):
-                continue
-            if task_id in self._cleanup_attempted:
+            is_cancelled = task_id in self._cancelled_tasks or (
+                result is not None and result.status == "cancelled"
+            )
+            if not is_cancelled or task_id in self._cleanup_attempted:
                 continue
             try:
                 await self._prune_worktree(spec, force=True)
                 self._cleanup_attempted.add(task_id)
             except (OSError, RuntimeError, TypeError, ValueError):
                 pass
+
+    async def shutdown(self, session_status: str = "ended") -> None:
+        """Steps 2-8 of the custos shutdown sequence (design §4)."""
+        await self._terminate_live_workers()
+        await self._finalize_shutdown_tasks(session_status)
         try:
             await self.emit(
                 "session_ended",
@@ -1375,6 +1374,84 @@ class _Runtime:
         )
         return {key: values[key] for key in ENVELOPE_KEYS}
 
+    async def _reject_child_proposal(
+        self,
+        *,
+        parent_task_id: str,
+        child_task_id: str,
+        kind: str,
+        request_id: str,
+        reason: str,
+        message: str,
+        proposal: dict[str, Any],
+        rejections: list[tuple[str, str]] | None,
+    ) -> list[str]:
+        if rejections is not None:
+            rejections.append((reason, message))
+        await self.emit(
+            "child_rejected",
+            task_id=parent_task_id,
+            request_id=request_id,
+            parent_task_id=parent_task_id,
+            child_task_id=child_task_id,
+            child_kind=kind,
+            reason=reason,
+            message=message[:512],
+        )
+        await self._record_revision_conversation(
+            outcome="rejected",
+            parent_task_id=parent_task_id,
+            child_task_id=child_task_id,
+            child_kind=kind,
+            request_id=request_id,
+            reason=reason,
+            proposal=proposal,
+        )
+        return []
+
+    def _validate_child_admission(
+        self,
+        parent_spec: dict[str, Any],
+        proposal: dict[str, Any],
+        parent_envelope: dict[str, Any],
+        *,
+        private_integration_base: str | None,
+    ) -> tuple[
+        tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None] | None,
+        tuple[str, str, dict[str, Any]] | None,
+    ]:
+        parent_task_id = parent_spec["task_id"]
+        child_task_id = proposal["child_task_id"]
+        kind = proposal["kind"]
+        original_proposal = proposal
+        try:
+            proposal, budget_decision = _prepare_child_budget(parent_spec, proposal)
+            parse_child_policy(proposal.get("spec", {}))
+        except (ValueError, ChildPolicyError) as exc:
+            return None, (exc.__class__.__name__, str(exc), original_proposal)
+        candidate = {
+            "task_id": child_task_id,
+            "kind": kind,
+            "depends_on": [parent_task_id],
+            "spec": proposal.get("spec", {}),
+        }
+        try:
+            build_tree({"tasks": [*self._session_tasks, candidate]})
+            child_spec = build_child_spec(self._session_dir, parent_spec, proposal, parent_envelope)
+            if private_integration_base is not None:
+                if Path(child_spec["repo"]).resolve() != Path(parent_spec["repo"]).resolve():
+                    raise ValueError("a suspended parent and its child must share one repository")
+                child_spec["base_commit"] = private_integration_base
+                child_spec["_private_parent_integration"] = True
+            reject_duplicate_task_ownership(
+                [*(task["spec"] for task in self._session_tasks), child_spec]
+            )
+        except (TaskTreeError, KeyError, TypeError, ValueError) as exc:
+            return None, (exc.__class__.__name__, str(exc), proposal)
+        if self._task_group is None:
+            return None, ("NoActiveTaskGroup", "no active task group", proposal)
+        return (child_spec, proposal, budget_decision), None
+
     async def _admit_child(
         self,
         parent_spec: dict[str, Any],
@@ -1415,168 +1492,26 @@ class _Runtime:
         child_task_id = proposal["child_task_id"]
         kind = proposal["kind"]
         original_proposal = proposal
-        try:
-            proposal, budget_decision = _prepare_child_budget(parent_spec, proposal)
-        except ValueError as exc:
-            if rejections is not None:
-                rejections.append((exc.__class__.__name__, str(exc)))
-            await self.emit(
-                "child_rejected",
-                task_id=parent_task_id,
-                request_id=request_id,
+        validated, rejection = self._validate_child_admission(
+            parent_spec,
+            proposal,
+            parent_envelope,
+            private_integration_base=private_integration_base,
+        )
+        if rejection is not None:
+            reason, message, rejected_proposal = rejection
+            return await self._reject_child_proposal(
                 parent_task_id=parent_task_id,
                 child_task_id=child_task_id,
-                child_kind=kind,
-                reason=exc.__class__.__name__,
-                message=str(exc)[:512],
-            )
-            await self._record_revision_conversation(
-                outcome="rejected",
-                parent_task_id=parent_task_id,
-                child_task_id=child_task_id,
-                child_kind=kind,
+                kind=kind,
                 request_id=request_id,
-                reason=exc.__class__.__name__,
-                proposal=original_proposal,
+                reason=reason,
+                message=message,
+                proposal=rejected_proposal,
+                rejections=rejections,
             )
-            return []
-        try:
-            parse_child_policy(proposal.get("spec", {}))
-        except ChildPolicyError as exc:
-            if rejections is not None:
-                rejections.append((exc.__class__.__name__, str(exc)))
-            await self.emit(
-                "child_rejected",
-                task_id=parent_task_id,
-                request_id=request_id,
-                parent_task_id=parent_task_id,
-                child_task_id=child_task_id,
-                child_kind=kind,
-                reason=exc.__class__.__name__,
-                message=str(exc)[:512],
-            )
-            await self._record_revision_conversation(
-                outcome="rejected",
-                parent_task_id=parent_task_id,
-                child_task_id=child_task_id,
-                child_kind=kind,
-                request_id=request_id,
-                reason=exc.__class__.__name__,
-                proposal=original_proposal,
-            )
-            return []
-        candidate = {
-            "task_id": child_task_id,
-            "kind": kind,
-            "depends_on": [parent_task_id],
-            "spec": proposal.get("spec", {}),
-        }
-        try:
-            build_tree({"tasks": [*self._session_tasks, candidate]})
-        except TaskTreeError as exc:
-            if rejections is not None:
-                rejections.append((exc.__class__.__name__, str(exc)))
-            await self.emit(
-                "child_rejected",
-                task_id=parent_task_id,
-                request_id=request_id,
-                parent_task_id=parent_task_id,
-                child_task_id=child_task_id,
-                child_kind=kind,
-                reason=exc.__class__.__name__,
-                message=str(exc)[:512],
-            )
-            await self._record_revision_conversation(
-                outcome="rejected",
-                parent_task_id=parent_task_id,
-                child_task_id=child_task_id,
-                child_kind=kind,
-                request_id=request_id,
-                reason=exc.__class__.__name__,
-                proposal=proposal,
-            )
-            return []
-        try:
-            child_spec = build_child_spec(self._session_dir, parent_spec, proposal, parent_envelope)
-            if private_integration_base is not None:
-                if Path(child_spec["repo"]).resolve() != Path(parent_spec["repo"]).resolve():
-                    raise ValueError("a suspended parent and its child must share one repository")
-                child_spec["base_commit"] = private_integration_base
-                child_spec["_private_parent_integration"] = True
-        except ValueError as exc:
-            if rejections is not None:
-                rejections.append((exc.__class__.__name__, str(exc)))
-            await self.emit(
-                "child_rejected",
-                task_id=parent_task_id,
-                request_id=request_id,
-                parent_task_id=parent_task_id,
-                child_task_id=child_task_id,
-                child_kind=kind,
-                reason=exc.__class__.__name__,
-                message=str(exc)[:512],
-            )
-            await self._record_revision_conversation(
-                outcome="rejected",
-                parent_task_id=parent_task_id,
-                child_task_id=child_task_id,
-                child_kind=kind,
-                request_id=request_id,
-                reason=exc.__class__.__name__,
-                proposal=proposal,
-            )
-            return []
-        try:
-            reject_duplicate_task_ownership(
-                [*(task["spec"] for task in self._session_tasks), child_spec]
-            )
-        except (KeyError, TypeError, ValueError) as exc:
-            if rejections is not None:
-                rejections.append((exc.__class__.__name__, str(exc)))
-            await self.emit(
-                "child_rejected",
-                task_id=parent_task_id,
-                request_id=request_id,
-                parent_task_id=parent_task_id,
-                child_task_id=child_task_id,
-                child_kind=kind,
-                reason=exc.__class__.__name__,
-                message=str(exc)[:512],
-            )
-            await self._record_revision_conversation(
-                outcome="rejected",
-                parent_task_id=parent_task_id,
-                child_task_id=child_task_id,
-                child_kind=kind,
-                request_id=request_id,
-                reason=exc.__class__.__name__,
-                proposal=proposal,
-            )
-            return []
-        if self._task_group is None:
-            no_task_group_error = RuntimeError("no active task group")
-            if rejections is not None:
-                rejections.append(("NoActiveTaskGroup", str(no_task_group_error)))
-            await self.emit(
-                "child_rejected",
-                task_id=parent_task_id,
-                request_id=request_id,
-                parent_task_id=parent_task_id,
-                child_task_id=child_task_id,
-                child_kind=kind,
-                reason="NoActiveTaskGroup",
-                message=str(no_task_group_error)[:512],
-            )
-            await self._record_revision_conversation(
-                outcome="rejected",
-                parent_task_id=parent_task_id,
-                child_task_id=child_task_id,
-                child_kind=kind,
-                request_id=request_id,
-                reason="NoActiveTaskGroup",
-                proposal=proposal,
-            )
-            return []
+        assert validated is not None
+        child_spec, proposal, budget_decision = validated
 
         # Append synchronously before the first await so concurrent proposals
         # observe this child and duplicate detection stays exact.  Everything
@@ -1615,51 +1550,30 @@ class _Runtime:
             await self.emit("child_admitted", **admitted_payload)
         except ChildPolicyError as admission_error:
             self._rollback_child_admission(parent_task_id, child_task_id, child_spec)
-            if rejections is not None:
-                rejections.append((admission_error.__class__.__name__, str(admission_error)))
-            await self.emit(
-                "child_rejected",
-                task_id=parent_task_id,
-                request_id=request_id,
+            return await self._reject_child_proposal(
                 parent_task_id=parent_task_id,
                 child_task_id=child_task_id,
-                child_kind=kind,
-                reason=admission_error.__class__.__name__,
-                message=str(admission_error)[:512],
-            )
-            await self._record_revision_conversation(
-                outcome="rejected",
-                parent_task_id=parent_task_id,
-                child_task_id=child_task_id,
-                child_kind=kind,
+                kind=kind,
                 request_id=request_id,
                 reason=admission_error.__class__.__name__,
+                message=str(admission_error),
                 proposal=proposal,
+                rejections=rejections,
             )
-            return []
         except BaseException as admission_error:
             self._rollback_child_admission(parent_task_id, child_task_id, child_spec)
             if rejections is not None:
                 rejections.append(("AdmissionPersistenceFailed", str(admission_error)))
             try:
-                await self.emit(
-                    "child_rejected",
-                    task_id=parent_task_id,
-                    request_id=request_id,
+                await self._reject_child_proposal(
                     parent_task_id=parent_task_id,
                     child_task_id=child_task_id,
-                    child_kind=kind,
-                    reason="AdmissionPersistenceFailed",
-                    message=str(admission_error)[:512],
-                )
-                await self._record_revision_conversation(
-                    outcome="rejected",
-                    parent_task_id=parent_task_id,
-                    child_task_id=child_task_id,
-                    child_kind=kind,
+                    kind=kind,
                     request_id=request_id,
                     reason="AdmissionPersistenceFailed",
+                    message=str(admission_error),
                     proposal=proposal,
+                    rejections=None,
                 )
             except BaseException:
                 pass
@@ -1847,6 +1761,96 @@ class _Runtime:
         if children:
             await asyncio.gather(*children, return_exceptions=True)
 
+    def _validate_semantic_checkpoint(self, parent_task_id: str, checkpoint_ref: Any) -> str:
+        if not isinstance(checkpoint_ref, str) or not checkpoint_ref:
+            raise ChildPolicyError(
+                "child context_mode=semantic requires a persisted summary-only "
+                "parent checkpoint: parent checkpoint reference is missing"
+            )
+        try:
+            checkpoint_data = load_epoch_checkpoint_data(
+                self._session_dir, parent_task_id, checkpoint_ref
+            )
+            checkpoint = validate_epoch_checkpoint_data(
+                checkpoint_data,
+                checkpoint_ref,
+                expected_task_id=parent_task_id,
+            )
+            semantic_summary_messages(checkpoint.full_messages)
+        except (OSError, TypeError, ValueError) as exc:
+            detail = str(exc) or exc.__class__.__name__
+            raise ChildPolicyError(
+                "child context_mode=semantic requires a persisted summary-only "
+                f"parent checkpoint: {detail}"
+            ) from exc
+        return checkpoint_ref
+
+    def _apply_child_placement(
+        self,
+        child_spec: dict[str, Any],
+        placement: str,
+        parent_provider: Any,
+        cache_key: Any,
+        *,
+        inherit_provider: bool,
+    ) -> None:
+        if placement == "spread":
+            self._apply_spread(child_spec, parent_provider)
+        elif inherit_provider:
+            self._pin_parent_provider(child_spec, parent_provider, cache_key)
+
+    async def _pin_declared_child(
+        self,
+        child_spec: dict[str, Any],
+        parent_task_id: str,
+        child_task_id: str,
+        kind: str | None,
+        declared: tuple[str, str],
+        epoch: dict[str, Any] | None,
+        cache_key: Any,
+    ) -> None:
+        context_mode, placement = declared
+        parent_provider = cache_key.get("provider") if isinstance(cache_key, dict) else None
+        if context_mode == "trunk":
+            if not self._pin_exact_fork(child_spec, epoch, parent_task_id, child_task_id, kind):
+                raise ChildPolicyError(
+                    "child context_mode=trunk requires an exact compatible "
+                    "parent checkpoint (unredacted required); use semantic or fresh instead "
+                    "(semantic needs a persisted summary-only checkpoint; fresh needs none)"
+                )
+            compatible, semantic_reuse, inherit_provider = True, False, False
+        elif context_mode == "semantic":
+            checkpoint_ref = epoch.get("checkpoint_ref") if isinstance(epoch, dict) else None
+            child_spec["summary_trunk_ref"] = self._validate_semantic_checkpoint(
+                parent_task_id, checkpoint_ref
+            )
+            compatible, semantic_reuse, inherit_provider = False, True, True
+        else:
+            # context_mode == "fresh": remove all parent context.
+            child_spec.pop("summary_trunk_ref", None)
+            child_spec.pop("context_fork", None)
+            child_spec.pop("parent_envelope", None)
+            compatible, semantic_reuse, inherit_provider = False, False, True
+        child_spec["_required_context_mode"] = context_mode
+        self._apply_child_placement(
+            child_spec,
+            placement,
+            parent_provider,
+            cache_key,
+            inherit_provider=inherit_provider,
+        )
+        await self._emit_child_fork_event(
+            parent_task_id,
+            child_task_id,
+            kind,
+            epoch,
+            compatible=compatible,
+            semantic_reuse=semantic_reuse,
+            context_mode=context_mode,
+            placement=placement,
+            spread_from_provider=(parent_provider if placement == "spread" else None),
+        )
+
     async def _pin_fork_child(
         self,
         child_spec: dict[str, Any],
@@ -1881,90 +1885,8 @@ class _Runtime:
         epoch = self._task_epochs.get(parent_task_id)
         cache_key = epoch.get("cache_key") if isinstance(epoch, dict) else None
         if declared is not None:
-            context_mode, placement = declared
-            parent_provider = cache_key.get("provider") if isinstance(cache_key, dict) else None
-            if context_mode == "trunk":
-                if not self._pin_exact_fork(child_spec, epoch, parent_task_id, child_task_id, kind):
-                    raise ChildPolicyError(
-                        "child context_mode=trunk requires an exact compatible "
-                        "parent checkpoint (unredacted required); use semantic or fresh instead "
-                        "(semantic needs a persisted summary-only checkpoint; fresh needs none)"
-                    )
-                child_spec["_required_context_mode"] = context_mode
-                if placement == "spread":
-                    self._apply_spread(child_spec, parent_provider)
-                await self._emit_child_fork_event(
-                    parent_task_id,
-                    child_task_id,
-                    kind,
-                    epoch,
-                    compatible=True,
-                    semantic_reuse=False,
-                    context_mode=context_mode,
-                    placement=placement,
-                    spread_from_provider=(parent_provider if placement == "spread" else None),
-                )
-                return
-            checkpoint_ref = epoch.get("checkpoint_ref") if isinstance(epoch, dict) else None
-            if context_mode == "semantic":
-                semantic_error: str | None = None
-                if not isinstance(checkpoint_ref, str) or not checkpoint_ref:
-                    semantic_error = "parent checkpoint reference is missing"
-                else:
-                    try:
-                        checkpoint_data = load_epoch_checkpoint_data(
-                            self._session_dir, parent_task_id, checkpoint_ref
-                        )
-                        checkpoint = validate_epoch_checkpoint_data(
-                            checkpoint_data,
-                            checkpoint_ref,
-                            expected_task_id=parent_task_id,
-                        )
-                        semantic_summary_messages(checkpoint.full_messages)
-                    except (OSError, TypeError, ValueError) as exc:
-                        semantic_error = str(exc) or exc.__class__.__name__
-                if semantic_error is not None:
-                    raise ChildPolicyError(
-                        "child context_mode=semantic requires a persisted summary-only "
-                        f"parent checkpoint: {semantic_error}"
-                    )
-                child_spec["summary_trunk_ref"] = checkpoint_ref
-                child_spec["_required_context_mode"] = context_mode
-                if placement == "spread":
-                    self._apply_spread(child_spec, parent_provider)
-                else:
-                    self._pin_parent_provider(child_spec, parent_provider, cache_key)
-                await self._emit_child_fork_event(
-                    parent_task_id,
-                    child_task_id,
-                    kind,
-                    epoch,
-                    compatible=False,
-                    semantic_reuse=True,
-                    context_mode=context_mode,
-                    placement=placement,
-                    spread_from_provider=(parent_provider if placement == "spread" else None),
-                )
-                return
-            # context_mode == "fresh": remove all parent context.
-            child_spec.pop("summary_trunk_ref", None)
-            child_spec.pop("context_fork", None)
-            child_spec.pop("parent_envelope", None)
-            child_spec["_required_context_mode"] = context_mode
-            if placement == "spread":
-                self._apply_spread(child_spec, parent_provider)
-            else:
-                self._pin_parent_provider(child_spec, parent_provider, cache_key)
-            await self._emit_child_fork_event(
-                parent_task_id,
-                child_task_id,
-                kind,
-                epoch,
-                compatible=False,
-                semantic_reuse=False,
-                context_mode=context_mode,
-                placement=placement,
-                spread_from_provider=(parent_provider if placement == "spread" else None),
+            await self._pin_declared_child(
+                child_spec, parent_task_id, child_task_id, kind, declared, epoch, cache_key
             )
             return
 
@@ -2693,6 +2615,1067 @@ class _Runtime:
                 # synthesized failure/cancellation envelope) is published.
                 await self._complete_child(spec, cancelled=cancelled)
 
+    async def _resolve_task_base_commit(self, spec: dict[str, Any], repo: Path) -> None:
+        task_id = spec["task_id"]
+        if spec.get("base_commit") is None:
+            base = await self._git_stdout(repo, "rev-parse", "refs/heads/main", check=False)
+            if not base:
+                raise ValueError(
+                    f"task {task_id}: no 'base_commit' in plan and {repo} has no refs/heads/main"
+                )
+            spec["base_commit"] = base
+        requested_base = str(spec["base_commit"])
+        resolved_base = await self._git_stdout(
+            repo,
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            f"{requested_base}^{{commit}}",
+            check=False,
+        )
+        if not resolved_base:
+            raise InvalidBaseCommitError(
+                f"task {task_id}: base_commit {requested_base!r} does not resolve "
+                f"to a commit in {repo}"
+            )
+        spec["base_commit"] = resolved_base
+
+    def _find_durable_pause_record(
+        self,
+        events: list[dict[str, Any]],
+        spec: dict[str, Any],
+        task_id: str,
+    ) -> tuple[tuple[str, Mapping[str, Any]] | None, Any]:
+        pause_record: tuple[str, Mapping[str, Any]] | None = None
+        pause_generation: Any = None
+        completed_session = False
+        pause_reasons = {"compaction", "turn_limit", "token_budget", "wall_clock"}
+        for event in events:
+            kind = event.get("kind")
+            if event.get("task_id") == task_id and kind in {"compaction_paused", "task_suspended"}:
+                payload = event.get("payload")
+                pause_record = (kind, payload if isinstance(payload, Mapping) else {})
+                pause_generation = event.get("generation")
+                completed_session = False
+            elif event.get("task_id") == task_id and kind == "result":
+                payload = event.get("payload")
+                if (
+                    isinstance(payload, Mapping)
+                    and payload.get("status") == "suspended"
+                    and payload.get("response_valid") is not False
+                    and payload.get("suspension_reason") in pause_reasons
+                    and isinstance(payload.get("checkpoint_ref"), str)
+                ):
+                    pause_record = ("result", payload)
+                    pause_generation = event.get("generation")
+                    completed_session = False
+            elif (
+                kind == "session_ended"
+                and event.get("payload", {}).get("results", {}).get(task_id) == "succeeded"
+            ):
+                pause_record = None
+                pause_generation = None
+                completed_session = True
+        if pause_record is None and not completed_session:
+            checkpoint = self._latest_turn_checkpoint(spec)
+            if checkpoint is not None and checkpoint[1].get("suspension_reason") in pause_reasons:
+                pause = dict(checkpoint[1])
+                pause["checkpoint_ref"] = checkpoint[0]
+                pause_record = ("checkpoint_pause", pause)
+                pause_generation = pause.get("generation")
+        return pause_record, pause_generation
+
+    def _validate_pause_coordinates(
+        self,
+        spec: dict[str, Any],
+        worktree: Path,
+        kind: str,
+        pause: Mapping[str, Any],
+        pause_generation: Any,
+    ) -> tuple[str, str, int, int | None]:
+        reason = (
+            "compaction"
+            if kind == "compaction_paused"
+            else pause.get("suspension_reason")
+            if kind in {"result", "checkpoint_pause"}
+            else pause.get("reason")
+        )
+        allowed_reasons = {"compaction", "turn_limit", "token_budget", "wall_clock"}
+        checkpoint_ref = pause.get("checkpoint_ref")
+        generation_at_pause = pause.get("generation", pause_generation)
+        paused_turn = pause.get("turn")
+        worktree_at_pause = pause.get("worktree")
+        invalid_task_suspended = kind == "task_suspended" and (
+            pause.get("resumable") is not True
+            or pause.get("branch") != spec.get("branch")
+            or pause.get("base") != spec.get("base_commit")
+            or not isinstance(worktree_at_pause, str)
+            or Path(worktree_at_pause).resolve() != worktree.resolve()
+        )
+        if (
+            not isinstance(reason, str)
+            or reason not in allowed_reasons
+            or not isinstance(checkpoint_ref, str)
+            or not checkpoint_ref
+            or type(generation_at_pause) is not int
+            or generation_at_pause <= 0
+            or type(pause_generation) is not int
+            or pause_generation != generation_at_pause
+            or (paused_turn is not None and (type(paused_turn) is not int or paused_turn < 0))
+            or invalid_task_suspended
+        ):
+            raise WorktreeRecoveryError(
+                f"durable pause coordinates are invalid; worktree retained at {worktree}"
+            )
+        return reason, checkpoint_ref, generation_at_pause, paused_turn
+
+    async def _resume_from_durable_pause(
+        self,
+        spec: dict[str, Any],
+        worktree: Path,
+        pause_record: tuple[str, Mapping[str, Any]],
+        pause_generation: Any,
+        events: list[dict[str, Any]],
+        configured_turns: int,
+    ) -> int:
+        kind, pause = pause_record
+        spec["_retain_worktree"] = True
+        if not self._context_reuse or not worktree.is_dir():
+            raise WorktreeRecoveryError(
+                f"durable pause requires its retained workspace and context reuse: {worktree}"
+            )
+        reason, checkpoint_ref, generation_at_pause, paused_turn = self._validate_pause_coordinates(
+            spec, worktree, kind, pause, pause_generation
+        )
+        checkpoint = self._latest_turn_checkpoint(spec)
+        stale_exhausted = (
+            checkpoint is not None
+            and type(checkpoint[1].get("generation")) is int
+            and checkpoint[1]["generation"] < generation_at_pause
+            and self._checkpoint_is_exhausted_window(checkpoint[1])
+        )
+        if (
+            checkpoint is None
+            or checkpoint[0] != checkpoint_ref
+            or checkpoint[1].get("task") != spec.get("task")
+            or (
+                checkpoint[1].get("suspension_reason") != reason
+                and not (stale_exhausted and reason == "turn_limit")
+            )
+            or (checkpoint[1].get("generation") != generation_at_pause and not stale_exhausted)
+            or (paused_turn is not None and checkpoint[1].get("turn") != paused_turn)
+        ):
+            raise WorktreeRecoveryError(
+                f"durable pause checkpoint mismatch; worktree retained at {worktree}"
+            )
+        validated_checkpoint = self._validated_suspended_checkpoint(
+            spec, checkpoint_ref, generation_at_pause, reason
+        )
+        if validated_checkpoint is None:
+            raise WorktreeRecoveryError(
+                f"durable pause checkpoint failed validation; worktree retained at {worktree}"
+            )
+        await self._verify_worktree_identity(spec)
+        if await asyncio.to_thread(read_generation, worktree) != generation_at_pause:
+            raise WorktreeRecoveryError(
+                f"durable pause generation mismatch; worktree retained at {worktree}"
+            )
+        resume_payload = await self._checkpoint_resume_payload(
+            spec,
+            expected_checkpoint_ref=checkpoint_ref,
+            expected_generation=None if stale_exhausted else generation_at_pause,
+            suspension_reason=None if stale_exhausted else reason,
+        )
+        if resume_payload is None:
+            raise WorktreeRecoveryError(
+                f"durable pause checkpoint/workspace mismatch; retained at {worktree}"
+            )
+        lifecycle_reason = tool_lifecycle_recovery_reason(events, spec["task_id"])
+        if lifecycle_reason is not None:
+            raise WorktreeRecoveryError(
+                f"durable pause has {lifecycle_reason}; worktree retained at {worktree}"
+            )
+        spec["resume"] = resume_payload
+        spec["_fresh_budget_window"] = True
+        spec["_budget_window"] = {
+            "id": uuid.uuid4().hex,
+            "turn_limit": (
+                configured_turns + validated_checkpoint["turn"] if configured_turns > 0 else 0
+            ),
+        }
+        generation = await self._reuse_worktree(spec, generation_at_pause + 1)
+        spec.pop("_retain_worktree", None)
+        return generation
+
+    async def _emit_task_assigned(
+        self, spec: dict[str, Any], repo: Path, worktree: Path
+    ) -> None:
+        assigned_payload: dict[str, Any] = {
+            "task_id": spec["task_id"],
+            "parent_task_id": spec.get("parent_task_id"),
+            "repo": str(repo),
+            "worktree_path": str(worktree),
+            "branch": spec["branch"],
+            "base_commit": spec["base_commit"],
+            "task": spec.get("task", ""),
+        }
+        fanout_config = spec.get("fanout_config")
+        if isinstance(fanout_config, dict) and isinstance(fanout_config.get("model"), str):
+            assigned_payload["model"] = fanout_config["model"]
+        if isinstance(spec.get("assigned_provider"), str):
+            assigned_payload["assigned_provider"] = spec["assigned_provider"]
+        alternative_lane_available = spec.get("_alternative_lane_available")
+        if type(alternative_lane_available) is bool:
+            assigned_payload["alternative_lane_available"] = alternative_lane_available
+        if isinstance(spec.get("requirements"), dict) and spec["requirements"]:
+            assigned_payload["requirements"] = spec["requirements"]
+        await self.emit("task_assigned", **assigned_payload)
+
+    async def _finish_wall_timeout(
+        self,
+        spec: dict[str, Any],
+        worktree: Path,
+        *,
+        generation: int,
+        restarts: int,
+        worker_summary: str | None,
+        detail: str,
+        timeout_event_emitted: bool = False,
+    ) -> None:
+        task_id = spec["task_id"]
+        if not timeout_event_emitted:
+            await self.emit(
+                "timeout",
+                task_id=task_id,
+                generation=generation,
+                phase="wall",
+                detail=detail,
+            )
+        spec["_retain_worktree"] = True
+        salvage_ref = await self._salvage_worktree(spec, generation=generation)
+        self._results[task_id] = TaskResult(
+            task_id=task_id,
+            status="failed",
+            exit_code=EXIT_CODES["timeout"],
+            reason=f"wall ({detail})",
+            restarts=restarts,
+            summary=worker_summary,
+            salvage_ref=salvage_ref,
+            resumable=False,
+            worktree_path=str(worktree.resolve()),
+            timeout_phase="wall",
+        )
+
+    async def _validate_pause_outcome(
+        self,
+        spec: dict[str, Any],
+        envelope: dict[str, Any],
+        *,
+        generation: int,
+        suspension_reason: str,
+    ) -> tuple[dict[str, Any] | None, str | None, int | None, str | None]:
+        task_id = spec["task_id"]
+        checkpoint_ref = envelope.get("checkpoint_ref")
+        checkpoint = self._latest_turn_checkpoint(spec)
+        stale_exhausted = (
+            checkpoint is not None
+            and type(checkpoint[1].get("generation")) is int
+            and checkpoint[1]["generation"] < generation
+            and self._checkpoint_is_exhausted_window(checkpoint[1], spec.get("_budget_window"))
+        )
+        envelope_turn = envelope.get("turn", envelope.get("epoch"))
+        identity_ok = (
+            isinstance(checkpoint_ref, str)
+            and type(envelope_turn) is int
+            and envelope_turn >= 0
+            and checkpoint is not None
+            and checkpoint[0] == checkpoint_ref
+            and checkpoint[1].get("task_id") == task_id
+            and checkpoint[1].get("turn") == envelope_turn
+            and ("epoch" not in envelope or envelope.get("epoch") == checkpoint[1].get("turn"))
+            and (checkpoint[1].get("generation") == generation or stale_exhausted)
+            and (
+                checkpoint[1].get("suspension_reason") == suspension_reason
+                or (stale_exhausted and suspension_reason == "turn_limit")
+            )
+            and checkpoint[1].get("task") == spec.get("task")
+        )
+        checkpoint_payload = (
+            self._validated_suspended_checkpoint(
+                spec, cast(str, checkpoint_ref), generation, suspension_reason
+            )
+            if identity_ok
+            else None
+        )
+        resume_payload = (
+            await self._checkpoint_resume_payload(
+                spec,
+                expected_checkpoint_ref=checkpoint_ref,
+                expected_generation=None if stale_exhausted else generation,
+                suspension_reason=None if stale_exhausted else suspension_reason,
+            )
+            if checkpoint_payload is not None
+            else None
+        )
+        lifecycle_events = await asyncio.to_thread(self._store.events_after, 0)
+        lifecycle_reason = tool_lifecycle_recovery_reason(lifecycle_events, task_id)
+        if checkpoint_payload is None or resume_payload is None or lifecycle_reason is not None:
+            return None, None, None, lifecycle_reason or "checkpoint/workspace mismatch"
+        return checkpoint_payload, cast(str, checkpoint_ref), cast(int, envelope_turn), None
+
+    async def _handle_durable_pause_outcome(
+        self,
+        spec: dict[str, Any],
+        worktree: Path,
+        outcome: _GenOutcome,
+        sanitized_envelope: dict[str, Any] | None,
+        *,
+        generation: int,
+        restarts: int,
+        worker_summary: str | None,
+        decision_failure_reason: str | None,
+    ) -> None:
+        # A pause is publishable only after its full checkpoint, workspace, and
+        # acknowledged tool lifecycle agree.
+        task_id = spec["task_id"]
+        spec["_retain_worktree"] = True
+        envelope = cast(dict[str, Any], outcome.envelope)
+        suspension_reason = cast(str, envelope["suspension_reason"])
+        (
+            checkpoint_payload,
+            checkpoint_ref,
+            envelope_turn,
+            validation_error,
+        ) = await self._validate_pause_outcome(
+            spec, envelope, generation=generation, suspension_reason=suspension_reason
+        )
+        if validation_error is not None or checkpoint_payload is None or checkpoint_ref is None:
+            await self._salvage_worktree(spec, generation=generation)
+            self._results[task_id] = TaskResult(
+                task_id=task_id,
+                status="failed",
+                exit_code=1,
+                reason=f"unsafe {suspension_reason} pause ({validation_error}); "
+                f"worktree retained at {worktree}",
+                restarts=restarts,
+                summary=worker_summary,
+            )
+            return
+
+        checkpoint_usage = checkpoint_payload.get("usage")
+        tokens_used = (
+            checkpoint_usage.get("total_tokens") if isinstance(checkpoint_usage, dict) else None
+        )
+        if type(tokens_used) is not int or tokens_used < 0:
+            tokens_used = None
+        raw_commits = checkpoint_payload.get("commits_so_far")
+        if not isinstance(raw_commits, list) or not all(
+            isinstance(commit, str) and commit for commit in raw_commits
+        ):
+            await self._salvage_worktree(spec, generation=generation)
+            self._results[task_id] = TaskResult(
+                task_id=task_id,
+                status="failed",
+                exit_code=1,
+                reason=f"invalid {suspension_reason} checkpoint commits; "
+                f"worktree retained at {worktree}",
+                restarts=restarts,
+                summary=worker_summary,
+            )
+            return
+        commits_so_far = [cap_utf8(commit, 80) for commit in raw_commits[-MAX_ENVELOPE_ITEMS:]]
+        salvage_ref = await self._salvage_worktree(spec, generation=generation, include_empty=True)
+        if not isinstance(salvage_ref, str):
+            self._results[task_id] = TaskResult(
+                task_id=task_id,
+                status="failed",
+                exit_code=1,
+                reason=f"{suspension_reason} salvage could not be retained; "
+                f"worktree retained at {worktree}",
+                restarts=restarts,
+                summary=worker_summary,
+            )
+            return
+        await self._reject_child_proposals(
+            task_id,
+            outcome.proposals,
+            reason=f"{suspension_reason.title()}Suspended",
+            message="parent suspended before publication",
+        )
+        if sanitized_envelope is not None:
+            sanitized_envelope["suspension_reason"] = suspension_reason
+            sanitized_envelope["checkpoint_ref"] = checkpoint_ref
+            sanitized_envelope["commits_so_far"] = commits_so_far
+            sanitized_envelope["tokens_used"] = tokens_used
+            sanitized_envelope["salvage_ref"] = salvage_ref
+
+        resume_command = shlex.join(
+            ["cambium", "session", "resume", str(self._session_dir.resolve())]
+        )
+        if suspension_reason == "compaction":
+            await self.emit(
+                "compaction_paused",
+                task_id=task_id,
+                generation=generation,
+                checkpoint_ref=checkpoint_ref,
+                reason=decision_failure_reason,
+            )
+        await self.emit(
+            "task_suspended",
+            task_id=task_id,
+            generation=generation,
+            reason=suspension_reason,
+            checkpoint_ref=checkpoint_ref,
+            turn=envelope_turn,
+            tokens_used=tokens_used,
+            commits_so_far=commits_so_far,
+            branch=spec["branch"],
+            base=spec["base_commit"],
+            worktree=str(worktree.resolve()),
+            salvage_ref=salvage_ref,
+            resumable=True,
+            next_action=resume_command,
+        )
+        # The durable event is the pause's commit point.
+        if sanitized_envelope is not None:
+            sanitized_envelope["resumable"] = True
+        self._results[task_id] = TaskResult(
+            task_id=task_id,
+            status="suspended",
+            exit_code=EXIT_CODES["suspended"],
+            reason=(
+                f"{suspension_reason} reached: "
+                f"{decision_failure_reason or suspension_reason}; "
+                f"checkpoint={checkpoint_ref}; worktree={worktree}; "
+                f"resume with: {resume_command}"
+            ),
+            restarts=restarts,
+            summary=worker_summary,
+            salvage_ref=salvage_ref,
+            suspension_reason=suspension_reason,
+            resumable=True,
+            checkpoint_ref=checkpoint_ref,
+            worktree_path=str(worktree.resolve()),
+            progress={
+                "turns_used": envelope_turn,
+                "tokens_used": tokens_used,
+                "commits_so_far": commits_so_far,
+                "next_action": "resume_from_checkpoint",
+            },
+            resume_command=resume_command,
+        )
+
+    async def _handle_delegate_suspension(
+        self,
+        spec: dict[str, Any],
+        worktree: Path,
+        outcome: _GenOutcome,
+        parent_envelope: dict[str, Any],
+        *,
+        generation: int,
+        restarts: int,
+        worker_summary: str | None,
+        wall_budget: float,
+        admission_deadline: float,
+        deadline: float,
+    ) -> bool:
+        # Snapshot isolation: the worker owns the suspension commit; children
+        # integrate privately; only the resumed and verified parent may publish
+        # to main.
+        task_id = spec["task_id"]
+        snapshot_head, snapshot_error = await self._accept_parent_suspension_snapshot(
+            spec, worktree, generation
+        )
+        if snapshot_error is not None or snapshot_head is None:
+            reason = snapshot_error or "parent_snapshot_failed"
+            await self.emit("worker_failed", task_id=task_id, generation=generation, reason=reason)
+            await self._reject_child_proposals(
+                task_id,
+                outcome.proposals,
+                reason="ParentSnapshotFailed",
+                message="parent suspension snapshot failed integrity checks",
+            )
+            self._results[task_id] = TaskResult(
+                task_id=task_id,
+                status="failed",
+                exit_code=1,
+                reason=reason,
+                restarts=restarts,
+                summary=worker_summary,
+            )
+            return False
+        leased_lane = (
+            self._lanes.get(spec.get("assigned_provider")) if spec.get("_lane_reserved") else None
+        )
+        release_lane(self._lanes, spec)
+        self._lane_changed.set()
+        child_ids, batch_rejections = await self._admit_generation_children(
+            spec,
+            parent_envelope,
+            outcome.proposals,
+            private_integration_base=snapshot_head,
+        )
+        # Per-batch reflection: when every proposal of this delegate batch was
+        # rejected, the resumed parent gets one bounded correction naming the
+        # reasons and the applicable remedy. Feedback only — the verdicts and
+        # the emitted events above are unchanged.
+        rejection_feedback = batch_rejection_feedback(
+            len(outcome.proposals), len(child_ids), batch_rejections
+        )
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            await self._await_suspend_children(task_id, remaining)
+            remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            detail = _wall_timeout_detail(wall_budget, admission_deadline, restarts)
+            await self.emit(
+                "context_resume_failed",
+                task_id=task_id,
+                generation=generation,
+                reason=f"wall ({detail})",
+            )
+            await self._finish_wall_timeout(
+                spec,
+                worktree,
+                generation=generation,
+                restarts=restarts,
+                worker_summary=worker_summary,
+                detail=detail,
+            )
+            return False
+        if not await self._assert_parent_join_invariant(spec, child_ids, generation):
+            await self._reject_child_proposals(
+                task_id,
+                outcome.proposals,
+                reason="ParentJoinInvariantFailed",
+                message="parent worktree was not at the accepted child integration head",
+            )
+            self._results[task_id] = TaskResult(
+                task_id=task_id,
+                status="failed",
+                exit_code=1,
+                reason="join_invariant_failed",
+                restarts=restarts,
+                summary=worker_summary,
+            )
+            return False
+        envelope = cast(dict[str, Any], outcome.envelope)
+        resume_payload = self._child_results_for_resume(
+            task_id,
+            child_ids,
+            checkpoint_ref=envelope.get("checkpoint_ref"),
+            epoch=envelope.get("epoch"),
+            rejection_feedback=rejection_feedback,
+        )
+        # This critical lifecycle event is the last durable barrier before the
+        # next worker spawn.  A store failure raises and the resume is not
+        # attempted.
+        await self.emit(
+            "context_resume",
+            task_id=task_id,
+            generation=generation,
+            epoch=envelope.get("epoch"),
+            checkpoint_ref=envelope.get("checkpoint_ref"),
+            child_count=len(child_ids),
+            workspace_changed=resume_payload["workspace_changed"],
+        )
+        if leased_lane is not None:
+            await self._await_reacquire_lane(spec, deadline)
+        spec["resume"] = resume_payload
+        spec.pop("context_fork", None)
+        return True
+
+    async def _publish_clean_success(
+        self,
+        spec: dict[str, Any],
+        worktree: Path,
+        handle: WorkerHandle,
+        outcome: _GenOutcome,
+        parent_envelope: dict[str, Any],
+        sanitized_envelope: dict[str, Any] | None,
+        *,
+        generation: int,
+        restarts: int,
+        worker_summary: str | None,
+    ) -> None:
+        task_id = spec["task_id"]
+        head: str | None = None
+        integrity = await self._worker_success_integrity(spec, worktree)
+        if integrity is None or integrity == "worker_tree_dirty":
+            head = await self._git_stdout(
+                worktree, "rev-parse", "--verify", "HEAD^{commit}", check=False
+            )
+            if head is None:
+                integrity = "worker_head_failed"
+        envelope = cast(dict[str, Any], outcome.envelope)
+        if (
+            integrity in {None, "worker_tree_dirty"}
+            and head is not None
+            and success_invariant_violation(spec, envelope, head)
+        ):
+            integrity = "success invariant violated"
+            spec["_defer_cleanup"] = True
+        if integrity is not None:
+            await self.emit(
+                "worker_failed", task_id=task_id, generation=generation, reason=integrity
+            )
+            await self._reject_child_proposals(
+                task_id,
+                outcome.proposals,
+                reason="ParentIntegrityFailed",
+                message="parent success was rejected by supervisor integrity checks",
+            )
+            self._results[task_id] = TaskResult(
+                task_id=task_id,
+                status="failed",
+                exit_code=1,
+                reason=integrity,
+                restarts=restarts,
+                summary=worker_summary,
+            )
+            return
+        if spec.get("_resolver_child"):
+            # The parent task owns publication ordering for a resolver. Keep
+            # this clean, committed branch alive until _resolve_merge_conflict
+            # has checked the join invariant immediately before publishing it.
+            spec["_retain_worktree"] = True
+            await self._reject_child_proposals(
+                task_id,
+                outcome.proposals,
+                reason="ResolverResultRejected",
+                message="resolver children cannot admit nested children",
+            )
+            self._results[task_id] = TaskResult(
+                task_id=task_id,
+                status="succeeded",
+                exit_code=0,
+                reason=None,
+                merge_sha=None,
+                restarts=restarts,
+                summary=worker_summary,
+            )
+            return
+        if head == spec["base_commit"] and bool(spec.get("_base_is_published", True)):
+            await self._record_published_success(
+                spec,
+                outcome,
+                parent_envelope,
+                merge_sha=None,
+                generation=generation,
+                restarts=restarts,
+                worker_summary=worker_summary,
+            )
+            return
+        merged = await self._merge_task(spec, handle)
+        if merged is None:
+            conflict = self._merge_conflicts.get(task_id)
+            if conflict is not None:
+                merged = await self._resolve_merge_conflict(
+                    spec, handle, conflict, sanitized_envelope, sanitized_envelope
+                )
+        if merged is not None:
+            spec["base_commit"] = merged
+            spec["_base_is_published"] = True
+            await self._record_published_success(
+                spec,
+                outcome,
+                parent_envelope,
+                merge_sha=merged,
+                generation=generation,
+                restarts=restarts,
+                worker_summary=worker_summary,
+            )
+            return
+        await self._reject_child_proposals(
+            task_id,
+            outcome.proposals,
+            reason="ParentMergeFailed",
+            message="parent success was not accepted by the merge sequencer",
+        )
+        failure_reason = self._resolver_failures.get(task_id, "merge_failed")
+        self._results[task_id] = TaskResult(
+            task_id=task_id,
+            status="failed",
+            exit_code=1,
+            reason=failure_reason,
+            restarts=restarts,
+            summary=worker_summary,
+        )
+
+    async def _record_published_success(
+        self,
+        spec: dict[str, Any],
+        outcome: _GenOutcome,
+        parent_envelope: dict[str, Any],
+        *,
+        merge_sha: str | None,
+        generation: int,
+        restarts: int,
+        worker_summary: str | None,
+    ) -> None:
+        task_id = spec["task_id"]
+        await self._admit_generation_children(spec, parent_envelope, outcome.proposals)
+        if spec.get("parent_task_id") is not None:
+            self._capture_child_result(
+                spec,
+                outcome.envelope or {},
+                request_id=(outcome.envelope or {}).get("request_id"),
+                generation=generation,
+            )
+        self._results[task_id] = TaskResult(
+            task_id=task_id,
+            status="succeeded",
+            exit_code=0,
+            reason=None,
+            merge_sha=merge_sha,
+            restarts=restarts,
+            summary=worker_summary,
+        )
+
+    async def _handle_clean_generation(
+        self,
+        spec: dict[str, Any],
+        worktree: Path,
+        handle: WorkerHandle,
+        outcome: _GenOutcome,
+        sanitized_envelope: dict[str, Any] | None,
+        *,
+        generation: int,
+        restarts: int,
+        worker_summary: str | None,
+        wall_budget: float,
+        admission_deadline: float,
+        deadline: float,
+    ) -> bool:
+        task_id = spec["task_id"]
+        envelope_status = outcome.envelope.get("status") if outcome.envelope is not None else None
+        parent_envelope = (
+            dict(self._strict_envelope(spec, cast(dict[str, Any], outcome.envelope)))
+            if outcome.envelope is not None
+            else {}
+        )
+        decision_failure_reason = envelope_text(sanitized_envelope, "failure_reason")
+        if (
+            envelope_status == "suspended"
+            and self._context_reuse
+            and outcome.envelope is not None
+            and outcome.envelope.get("suspension_reason")
+            in {"compaction", "turn_limit", "token_budget", "wall_clock"}
+        ):
+            await self._handle_durable_pause_outcome(
+                spec,
+                worktree,
+                outcome,
+                sanitized_envelope,
+                generation=generation,
+                restarts=restarts,
+                worker_summary=worker_summary,
+                decision_failure_reason=decision_failure_reason,
+            )
+            return False
+        if envelope_status == "suspended" and not self._context_reuse:
+            # Fail closed: without the flag a suspended verdict is an
+            # unsupported status, never a resume loop.
+            await self._reject_child_proposals(
+                task_id,
+                outcome.proposals,
+                reason="UnsupportedSuspension",
+                message="context reuse is disabled for this parent",
+            )
+            envelope_status = None
+        if envelope_status == "suspended":
+            return await self._handle_delegate_suspension(
+                spec,
+                worktree,
+                outcome,
+                parent_envelope,
+                generation=generation,
+                restarts=restarts,
+                worker_summary=worker_summary,
+                wall_budget=wall_budget,
+                admission_deadline=admission_deadline,
+                deadline=deadline,
+            )
+        if envelope_status != "succeeded":
+            failure_reason = (
+                outcome.reason
+                or envelope_text(sanitized_envelope, "failure_reason")
+                or "worker_verdict_failed"
+            )
+            await self._reject_child_proposals(
+                task_id,
+                outcome.proposals,
+                reason="ParentResultRejected",
+                message="parent result did not report succeeded",
+            )
+            if spec.get("resume") is not None:
+                await self.emit(
+                    "context_resume_failed",
+                    task_id=task_id,
+                    generation=generation,
+                    reason=failure_reason,
+                )
+            self._results[task_id] = TaskResult(
+                task_id=task_id,
+                status="failed",
+                exit_code=1,
+                reason=failure_reason,
+                restarts=restarts,
+                summary=worker_summary,
+            )
+            return False
+        await self._publish_clean_success(
+            spec,
+            worktree,
+            handle,
+            outcome,
+            parent_envelope,
+            sanitized_envelope,
+            generation=generation,
+            restarts=restarts,
+            worker_summary=worker_summary,
+        )
+        return False
+
+    async def _handle_unclean_generation(
+        self,
+        spec: dict[str, Any],
+        worktree: Path,
+        outcome: _GenOutcome,
+        *,
+        generation: int,
+        restarts: int,
+        max_restarts: int,
+        worker_summary: str | None,
+        wall_budget: float,
+        admission_deadline: float | None,
+        wall_detail: str | None,
+        generation_reason: str | None,
+    ) -> tuple[bool, int, int]:
+        task_id = spec["task_id"]
+        if outcome.fatal:
+            await self._reject_child_proposals(
+                task_id,
+                outcome.proposals,
+                reason="ParentResultRejected",
+                message="parent generation failed before a usable terminal result",
+            )
+            if outcome.timeout_phase == "wall":
+                await self._finish_wall_timeout(
+                    spec,
+                    worktree,
+                    generation=generation,
+                    restarts=restarts,
+                    worker_summary=worker_summary,
+                    detail=wall_detail or "admission deadline expired before spawn",
+                )
+                return False, generation, restarts
+            if outcome.timeout_phase is not None:
+                await self.emit(
+                    "timeout",
+                    task_id=task_id,
+                    generation=generation,
+                    phase=outcome.timeout_phase,
+                )
+            self._results[task_id] = TaskResult(
+                task_id=task_id,
+                status="failed",
+                exit_code=(
+                    EXIT_CODES["timeout"]
+                    if outcome.timeout_phase is not None
+                    else EXIT_CODES["failed"]
+                ),
+                reason=generation_reason,
+                restarts=restarts,
+                summary=worker_summary,
+                timeout_phase=outcome.timeout_phase,
+            )
+            return False, generation, restarts
+        reason = generation_reason or "crash"
+        if outcome.timeout_phase:
+            timeout_payload: dict[str, Any] = (
+                {"detail": wall_detail} if wall_detail is not None else {}
+            )
+            await self.emit(
+                "timeout",
+                task_id=task_id,
+                generation=generation,
+                phase=outcome.timeout_phase,
+                **timeout_payload,
+            )
+        if outcome.timeout_phase == "wall":
+            # H is the hard stop: retain and expose whatever survived, but
+            # never turn an incomplete action into a replay claim.
+            await self._finish_wall_timeout(
+                spec,
+                worktree,
+                generation=generation,
+                restarts=restarts,
+                worker_summary=worker_summary,
+                detail=wall_detail or "hard deadline expired",
+                timeout_event_emitted=True,
+            )
+            return False, generation, restarts
+        if restarts >= max_restarts:
+            await self.emit(
+                "worker_failed",
+                task_id=task_id,
+                generation=generation,
+                restarts=restarts,
+                max_restarts=max_restarts,
+                reason=reason,
+            )
+            await self._reject_child_proposals(
+                task_id,
+                outcome.proposals,
+                reason="ParentResultRejected",
+                message="parent generation exhausted its restart budget",
+            )
+            self._results[task_id] = TaskResult(
+                task_id=task_id,
+                status="failed",
+                exit_code=(
+                    EXIT_CODES["timeout"]
+                    if outcome.timeout_phase is not None
+                    else EXIT_CODES["failed"]
+                ),
+                reason=f"max_restarts ({max_restarts}): {reason}",
+                restarts=restarts,
+                summary=worker_summary,
+                timeout_phase=outcome.timeout_phase,
+            )
+            return False, generation, restarts
+        return await self._schedule_generation_restart(
+            spec,
+            worktree,
+            outcome,
+            generation=generation,
+            restarts=restarts,
+            max_restarts=max_restarts,
+            worker_summary=worker_summary,
+            wall_budget=wall_budget,
+            admission_deadline=admission_deadline,
+            reason=reason,
+        )
+
+    async def _schedule_generation_restart(
+        self,
+        spec: dict[str, Any],
+        worktree: Path,
+        outcome: _GenOutcome,
+        *,
+        generation: int,
+        restarts: int,
+        max_restarts: int,
+        worker_summary: str | None,
+        wall_budget: float,
+        admission_deadline: float | None,
+        reason: str,
+    ) -> tuple[bool, int, int]:
+        task_id = spec["task_id"]
+        lifecycle_events = await asyncio.to_thread(self._store.events_after, 0)
+        lifecycle_reason = tool_lifecycle_recovery_reason(lifecycle_events, task_id)
+        if lifecycle_reason is not None:
+            await self.emit(
+                "worker_failed", task_id=task_id, generation=generation, reason=lifecycle_reason
+            )
+            await self._reject_child_proposals(
+                task_id,
+                outcome.proposals,
+                reason="EffectfulToolRecoveryBlocked",
+                message="automatic recovery refused after an uncheckpointed tool lifecycle",
+            )
+            self._results[task_id] = TaskResult(
+                task_id=task_id,
+                status="failed",
+                exit_code=1,
+                reason=lifecycle_reason,
+                restarts=restarts,
+                summary=worker_summary,
+            )
+            return False, generation, restarts
+        restarts += 1
+        delay = random.uniform(
+            0.0, min(RESTART_MAX_DELAY_S, RESTART_BASE_DELAY_S * 2**restarts)
+        )
+        await self.emit(
+            "restart_scheduled",
+            task_id=task_id,
+            generation=generation,
+            restart_count=restarts,
+            max_restarts=max_restarts,
+            delay_s=round(delay, 3),
+            reason=reason,
+        )
+        # Backoff consumes the original admission window. Never let an automatic
+        # restart turn it into a fresh provider budget.
+        await asyncio.sleep(delay)
+        if admission_deadline is None:
+            raise RuntimeError("automatic restart lost the task admission deadline")
+        if admission_deadline <= time.monotonic():
+            detail = _wall_timeout_detail(wall_budget, admission_deadline, restarts)
+            await self._finish_wall_timeout(
+                spec,
+                worktree,
+                generation=generation,
+                restarts=restarts,
+                worker_summary=worker_summary,
+                detail=detail,
+            )
+            return False, generation, restarts
+        resume_payload = await self._checkpoint_resume_payload(spec)
+        if resume_payload is not None:
+            spec["resume"] = resume_payload
+            spec["_turn_resume_ref"] = resume_payload["checkpoint_ref"]
+            generation = await self._reuse_worktree(spec, generation + 1)
+        else:
+            turn_resume_ref = spec.pop("_turn_resume_ref", None)
+            current_resume = spec.get("resume")
+            if (
+                isinstance(turn_resume_ref, str)
+                and isinstance(current_resume, dict)
+                and current_resume.get("checkpoint_ref") == turn_resume_ref
+            ):
+                spec.pop("resume", None)
+            generation = await self._recover_worktree(spec, generation + 1)
+        if spec.get("_resolver_child"):
+            await self._prepare_resolver_worktree(spec)
+        return True, generation, restarts
+
+    async def _drive_with_admission_slot(
+        self,
+        spec: dict[str, Any],
+        handle: WorkerHandle,
+        *,
+        ready_timeout: float,
+        heartbeat_interval: float,
+        heartbeat_timeout: float,
+        wall_budget: float,
+        wall_deadline: float,
+        wall_admission_deadline: float,
+        allow_pool: bool,
+    ) -> _GenOutcome:
+        semaphore = self._admission_semaphore
+        acquired = False
+        if semaphore is not None:
+            await semaphore.acquire()
+            acquired = True
+        try:
+            return await self._drive_generation(
+                spec,
+                handle,
+                ready_timeout=ready_timeout,
+                heartbeat_interval=heartbeat_interval,
+                heartbeat_timeout=heartbeat_timeout,
+                wall_budget=wall_budget,
+                wall_deadline=wall_deadline,
+                wall_admission_deadline=wall_admission_deadline,
+                allow_pool=allow_pool,
+            )
+        finally:
+            if acquired and semaphore is not None:
+                semaphore.release()
+
     async def _supervise(self, spec: dict[str, Any]) -> None:
         task_id = spec["task_id"]
         repo = Path(spec["repo"])
@@ -2722,1010 +3705,122 @@ class _Runtime:
         # another budget window.
         admission_deadline: float | None = None
         deadline: float | None = None  # hard completion deadline H
-        if spec.get("base_commit") is None:
-            base = await self._git_stdout(repo, "rev-parse", "refs/heads/main", check=False)
-            if not base:
-                raise ValueError(
-                    f"task {task_id}: no 'base_commit' in plan and {repo} has no refs/heads/main"
-                )
-            spec["base_commit"] = base
-        requested_base = str(spec["base_commit"])
-        resolved_base = await self._git_stdout(
-            repo,
-            "rev-parse",
-            "--verify",
-            "--end-of-options",
-            f"{requested_base}^{{commit}}",
-            check=False,
-        )
-        if not resolved_base:
-            raise InvalidBaseCommitError(
-                f"task {task_id}: base_commit {requested_base!r} does not resolve "
-                f"to a commit in {repo}"
-            )
-        spec["base_commit"] = resolved_base
+        await self._resolve_task_base_commit(spec, repo)
         configured_turns = int(spec.get("max_turns", DEFAULT_MAX_TURNS))
 
         # Only a durable typed pause record authorizes explicit replay. The
         # event, checkpoint, current task plan, exact branch, generation and
         # workspace hash must all agree before advancing the generation fence.
-        pause_record: tuple[str, Mapping[str, Any]] | None = None
-        pause_generation: Any = None
-        completed_session = False
         events = await asyncio.to_thread(self._store.events_after, 0)
-        for event in events:
-            if event.get("task_id") == task_id and event.get("kind") in {
-                "compaction_paused",
-                "task_suspended",
-            }:
-                payload = event.get("payload")
-                pause_record = (event["kind"], payload if isinstance(payload, Mapping) else {})
-                pause_generation = event.get("generation")
-                completed_session = False
-            elif event.get("task_id") == task_id and event.get("kind") == "result":
-                payload = event.get("payload")
-                if (
-                    isinstance(payload, Mapping)
-                    and payload.get("status") == "suspended"
-                    and payload.get("response_valid") is not False
-                    and payload.get("suspension_reason")
-                    in {"compaction", "turn_limit", "token_budget", "wall_clock"}
-                    and isinstance(payload.get("checkpoint_ref"), str)
-                ):
-                    pause_record = ("result", payload)
-                    pause_generation = event.get("generation")
-                    completed_session = False
-            elif (
-                event.get("kind") == "session_ended"
-                and event.get("payload", {}).get("results", {}).get(task_id) == "succeeded"
-            ):
-                pause_record = None
-                pause_generation = None
-                completed_session = True
-        if pause_record is None and not completed_session:
-            checkpoint = self._latest_turn_checkpoint(spec)
-            if (
-                checkpoint is not None
-                and checkpoint[1].get("suspension_reason")
-                in {"compaction", "turn_limit", "token_budget", "wall_clock"}
-            ):
-                pause = dict(checkpoint[1])
-                pause["checkpoint_ref"] = checkpoint[0]
-                pause_record = ("checkpoint_pause", pause)
-                pause_generation = pause.get("generation")
+        pause_record, pause_generation = self._find_durable_pause_record(events, spec, task_id)
         if pause_record is not None:
-            kind, pause = pause_record
-            spec["_retain_worktree"] = True
-            if not self._context_reuse or not worktree.is_dir():
-                raise WorktreeRecoveryError(
-                    "durable pause requires its retained workspace and context reuse: "
-                    f"{worktree}"
-                )
-            reason = (
-                "compaction"
-                if kind == "compaction_paused"
-                else pause.get("suspension_reason")
-                if kind in {"result", "checkpoint_pause"}
-                else pause.get("reason")
+            generation = await self._resume_from_durable_pause(
+                spec, worktree, pause_record, pause_generation, events, configured_turns
             )
-            allowed_reasons = {"compaction", "turn_limit", "token_budget", "wall_clock"}
-            checkpoint_ref = pause.get("checkpoint_ref")
-            generation_at_pause = pause.get("generation", pause_generation)
-            paused_turn = pause.get("turn")
-            branch_at_pause = pause.get("branch")
-            base_at_pause = pause.get("base")
-            worktree_at_pause = pause.get("worktree")
-            if (
-                not isinstance(reason, str)
-                or reason not in allowed_reasons
-                or (kind == "task_suspended" and pause.get("resumable") is not True)
-                or not isinstance(checkpoint_ref, str)
-                or not checkpoint_ref
-                or type(generation_at_pause) is not int
-                or generation_at_pause <= 0
-                or type(pause_generation) is not int
-                or pause_generation != generation_at_pause
-                or (
-                    paused_turn is not None
-                    and (type(paused_turn) is not int or paused_turn < 0)
-                )
-                or (
-                    kind == "task_suspended"
-                    and (
-                        branch_at_pause != spec.get("branch")
-                        or base_at_pause != spec.get("base_commit")
-                        or not isinstance(worktree_at_pause, str)
-                        or Path(worktree_at_pause).resolve() != worktree.resolve()
-                    )
-                )
-            ):
-                raise WorktreeRecoveryError(
-                    f"durable pause coordinates are invalid; worktree retained at {worktree}"
-                )
-            checkpoint = self._latest_turn_checkpoint(spec)
-            stale_exhausted = (
-                checkpoint is not None
-                and type(checkpoint[1].get("generation")) is int
-                and checkpoint[1]["generation"] < generation_at_pause
-                and self._checkpoint_is_exhausted_window(checkpoint[1])
-            )
-            if (
-                checkpoint is None
-                or checkpoint[0] != checkpoint_ref
-                or checkpoint[1].get("task") != spec.get("task")
-                or (
-                    checkpoint[1].get("suspension_reason") != reason
-                    and not (stale_exhausted and reason == "turn_limit")
-                )
-                or (
-                    checkpoint[1].get("generation") != generation_at_pause
-                    and not stale_exhausted
-                )
-                or (paused_turn is not None and checkpoint[1].get("turn") != paused_turn)
-            ):
-                raise WorktreeRecoveryError(
-                    f"durable pause checkpoint mismatch; worktree retained at {worktree}"
-                )
-            validated_checkpoint = self._validated_suspended_checkpoint(
-                spec,
-                cast(str, checkpoint_ref),
-                generation_at_pause,
-                cast(str, reason),
-            )
-            if validated_checkpoint is None:
-                raise WorktreeRecoveryError(
-                    f"durable pause checkpoint failed validation; worktree retained at {worktree}"
-                )
-            await self._verify_worktree_identity(spec)
-            if await asyncio.to_thread(read_generation, worktree) != generation_at_pause:
-                raise WorktreeRecoveryError(
-                    f"durable pause generation mismatch; worktree retained at {worktree}"
-                )
-            resume_payload = await self._checkpoint_resume_payload(
-                spec,
-                expected_checkpoint_ref=checkpoint_ref,
-                expected_generation=None if stale_exhausted else generation_at_pause,
-                suspension_reason=None if stale_exhausted else cast(str, reason),
-            )
-            if resume_payload is None:
-                raise WorktreeRecoveryError(
-                    f"durable pause checkpoint/workspace mismatch; retained at {worktree}"
-                )
-            lifecycle_reason = tool_lifecycle_recovery_reason(events, task_id)
-            if lifecycle_reason is not None:
-                raise WorktreeRecoveryError(
-                    f"durable pause has {lifecycle_reason}; worktree retained at {worktree}"
-                )
-            spec["resume"] = resume_payload
-            spec["_fresh_budget_window"] = True
-            spec["_budget_window"] = {
-                "id": uuid.uuid4().hex,
-                "turn_limit": (
-                    configured_turns + validated_checkpoint["turn"]
-                    if configured_turns > 0
-                    else 0
-                ),
-            }
-            generation = await self._reuse_worktree(spec, generation_at_pause + 1)
-            spec.pop("_retain_worktree", None)
         else:
-            spec["_budget_window"] = {
-                "id": uuid.uuid4().hex,
-                "turn_limit": configured_turns,
-            }
+            spec["_budget_window"] = {"id": uuid.uuid4().hex, "turn_limit": configured_turns}
             generation = await self._ensure_worktree(spec)
         if spec.get("_resolver_child"):
             await self._prepare_resolver_worktree(spec)
 
-        # The admission semaphore bounds concurrent worker processes only.  A
-        # suspended parent releases it as soon as its generation exits, waits
-        # for children without a worker slot, then reacquires it for resume.
-        semaphore = self._admission_semaphore
-        semaphore_held = False
-
-        async def drive_with_admission_slot(
-            handle: WorkerHandle, *, allow_pool: bool
-        ) -> _GenOutcome:
-            acquired = False
-            if semaphore is not None:
-                await semaphore.acquire()
-                acquired = True
-            try:
-                return await self._drive_generation(
+        # Provider reservations and worker-process slots are separate. Wait
+        # without holding a process slot, then reuse the assignment across
+        # generations. Admission waiting is bounded too; the execution window
+        # still starts with the first worker generation.
+        await self._await_assignment(spec, time.monotonic() + wall_budget)
+        await self._emit_provider_infeasible(spec)
+        await self._emit_task_assigned(spec, repo, worktree)
+        restarts = 0
+        worker_summary: str | None = None
+        # Eval-3 ADOPT: only the first generation may pop the warm pool.
+        # Restart generations always spawn a fresh process (a restarted worker
+        # must never reuse a pooled process).
+        first_generation = True
+        while True:
+            if deadline is None:
+                admission_deadline = time.monotonic() + wall_budget
+                deadline = admission_deadline + WALL_STOP_GRACE_S
+            assert admission_deadline is not None
+            if deadline - time.monotonic() <= 0:
+                detail = _wall_timeout_detail(wall_budget, admission_deadline, restarts)
+                await self._finish_wall_timeout(
                     spec,
-                    handle,
-                    ready_timeout=ready_timeout,
-                    heartbeat_interval=heartbeat_interval,
-                    heartbeat_timeout=heartbeat_timeout,
-                    wall_budget=wall_budget,
-                    wall_deadline=deadline,
-                    wall_admission_deadline=admission_deadline,
-                    allow_pool=allow_pool,
-                )
-            finally:
-                if acquired and semaphore is not None:
-                    semaphore.release()
-
-        async def finish_wall_timeout(
-            detail: str, *, timeout_event_emitted: bool = False
-        ) -> None:
-            if not timeout_event_emitted:
-                await self.emit(
-                    "timeout",
-                    task_id=task_id,
+                    worktree,
                     generation=generation,
-                    phase="wall",
+                    restarts=restarts,
+                    worker_summary=worker_summary,
                     detail=detail,
                 )
-            spec["_retain_worktree"] = True
-            salvage_ref = await self._salvage_worktree(spec, generation=generation)
-            self._results[task_id] = TaskResult(
-                task_id=task_id,
-                status="failed",
-                exit_code=EXIT_CODES["timeout"],
-                reason=f"wall ({detail})",
-                restarts=restarts,
-                summary=worker_summary,
-                salvage_ref=salvage_ref,
-                resumable=False,
-                worktree_path=str(worktree.resolve()),
-                timeout_phase="wall",
+                return
+            handle = WorkerHandle(task_id=task_id, generation=generation)
+            self._handles[task_id] = handle
+            outcome = await self._drive_with_admission_slot(
+                spec,
+                handle,
+                ready_timeout=ready_timeout,
+                heartbeat_interval=heartbeat_interval,
+                heartbeat_timeout=heartbeat_timeout,
+                wall_budget=wall_budget,
+                wall_deadline=deadline,
+                wall_admission_deadline=admission_deadline,
+                allow_pool=first_generation,
             )
-
-        try:
-            # Provider reservations and worker-process slots are separate.
-            # Wait without holding a process slot, then reuse the assignment
-            # across generations. Admission waiting is bounded too; the
-            # execution window still starts with the first worker generation.
-            await self._await_assignment(spec, time.monotonic() + wall_budget)
-            await self._emit_provider_infeasible(spec)
-            assigned_payload: dict[str, Any] = {
-                "task_id": task_id,
-                "parent_task_id": spec.get("parent_task_id"),
-                "repo": str(repo),
-                "worktree_path": str(worktree),
-                "branch": spec["branch"],
-                "base_commit": spec["base_commit"],
-                "task": spec.get("task", ""),
-            }
-            fanout_config = spec.get("fanout_config")
-            if isinstance(fanout_config, dict) and isinstance(fanout_config.get("model"), str):
-                assigned_payload["model"] = fanout_config["model"]
-            if isinstance(spec.get("assigned_provider"), str):
-                assigned_payload["assigned_provider"] = spec["assigned_provider"]
-            alternative_lane_available = spec.get("_alternative_lane_available")
-            if type(alternative_lane_available) is bool:
-                assigned_payload["alternative_lane_available"] = alternative_lane_available
-            if isinstance(spec.get("requirements"), dict) and spec["requirements"]:
-                assigned_payload["requirements"] = spec["requirements"]
-            await self.emit("task_assigned", **assigned_payload)
-            restarts = 0
-            worker_summary: str | None = None
-            resume_payload: dict[str, Any] | None
-            # Eval-3 ADOPT: only the first generation may pop the warm pool.
-            # Restart generations always spawn a fresh process (a restarted
-            # worker must never reuse a pooled process).
-            first_generation = True
-            while True:
-                if deadline is None:
-                    admission_deadline = time.monotonic() + wall_budget
-                    deadline = admission_deadline + WALL_STOP_GRACE_S
-                if deadline - time.monotonic() <= 0:
-                    detail = _wall_timeout_detail(
-                        wall_budget, cast(float, admission_deadline), restarts
-                    )
-                    await finish_wall_timeout(detail)
-                    return
-                handle = WorkerHandle(task_id=task_id, generation=generation)
-                self._handles[task_id] = handle
-                outcome = await drive_with_admission_slot(handle, allow_pool=first_generation)
-                first_generation = False
-                if spec.get("_fresh_budget_window") is True:
-                    spec["_fresh_budget_window"] = False
-                sanitized_envelope: dict[str, Any] | None = None
-                if outcome.envelope is not None and outcome.correlated:
-                    sanitized_envelope = dict(outcome.envelope)
-                    worker_summary = envelope_text(sanitized_envelope, "summary")
-                    # A correlated envelope from a crashed generation is only
-                    # provisional. Retain it for the result only after that
-                    # generation supplied its required terminal exit message.
-                    if outcome.clean:
-                        self._last_envelope = sanitized_envelope
-                        salvage_ref = self._salvage_refs.get(task_id)
-                        if salvage_ref is not None:
-                            sanitized_envelope["salvage_ref"] = salvage_ref
-                        self._task_envelopes[task_id] = sanitized_envelope
-                wall_detail = (
-                    _wall_timeout_detail(
-                        wall_budget, cast(float, admission_deadline), restarts
-                    )
-                    if outcome.timeout_phase == "wall"
-                    else None
-                )
-                generation_reason = (
-                    f"wall ({wall_detail})" if wall_detail is not None else outcome.reason
-                )
+            first_generation = False
+            if spec.get("_fresh_budget_window") is True:
+                spec["_fresh_budget_window"] = False
+            sanitized_envelope: dict[str, Any] | None = None
+            if outcome.envelope is not None and outcome.correlated:
+                sanitized_envelope = dict(outcome.envelope)
+                worker_summary = envelope_text(sanitized_envelope, "summary")
+                # A correlated envelope from a crashed generation is only
+                # provisional. Retain it for the result only after that
+                # generation supplied its required terminal exit message.
                 if outcome.clean:
-                    envelope_status = (
-                        outcome.envelope.get("status") if outcome.envelope is not None else None
-                    )
-                    parent_envelope = (
-                        dict(self._strict_envelope(spec, cast(dict[str, Any], outcome.envelope)))
-                        if outcome.envelope is not None
-                        else {}
-                    )
-                    decision_failure_reason = envelope_text(sanitized_envelope, "failure_reason")
-                    if (
-                        envelope_status == "suspended"
-                        and self._context_reuse
-                        and outcome.envelope is not None
-                        and outcome.envelope.get("suspension_reason")
-                        in {"compaction", "turn_limit", "token_budget", "wall_clock"}
-                    ):
-                        # A pause is publishable only after its full checkpoint,
-                        # workspace, and acknowledged tool lifecycle agree.
-                        spec["_retain_worktree"] = True
-                        envelope = cast(dict[str, Any], outcome.envelope)
-                        suspension_reason = cast(str, envelope["suspension_reason"])
-                        checkpoint_ref = envelope.get("checkpoint_ref")
-                        checkpoint = self._latest_turn_checkpoint(spec)
-                        stale_exhausted = (
-                            checkpoint is not None
-                            and type(checkpoint[1].get("generation")) is int
-                            and checkpoint[1]["generation"] < generation
-                            and self._checkpoint_is_exhausted_window(
-                                checkpoint[1], spec.get("_budget_window")
-                            )
-                        )
-                        envelope_turn = envelope.get("turn", envelope.get("epoch"))
-                        identity_ok = (
-                            isinstance(checkpoint_ref, str)
-                            and type(envelope_turn) is int
-                            and envelope_turn >= 0
-                            and checkpoint is not None
-                            and checkpoint[0] == checkpoint_ref
-                            and checkpoint[1].get("task_id") == task_id
-                            and checkpoint[1].get("turn") == envelope_turn
-                            and (
-                                "epoch" not in envelope
-                                or envelope.get("epoch") == checkpoint[1].get("turn")
-                            )
-                            and (
-                                checkpoint[1].get("generation") == generation
-                                or stale_exhausted
-                            )
-                            and (
-                                checkpoint[1].get("suspension_reason") == suspension_reason
-                                or (stale_exhausted and suspension_reason == "turn_limit")
-                            )
-                            and checkpoint[1].get("task") == spec.get("task")
-                        )
-                        checkpoint_payload = (
-                            self._validated_suspended_checkpoint(
-                                spec,
-                                checkpoint_ref,
-                                generation,
-                                suspension_reason,
-                            )
-                            if identity_ok
-                            else None
-                        )
-                        resume_payload = (
-                            await self._checkpoint_resume_payload(
-                                spec,
-                                expected_checkpoint_ref=checkpoint_ref,
-                                expected_generation=None if stale_exhausted else generation,
-                                suspension_reason=None if stale_exhausted else suspension_reason,
-                            )
-                            if checkpoint_payload is not None
-                            else None
-                        )
-                        lifecycle_events = await asyncio.to_thread(self._store.events_after, 0)
-                        lifecycle_reason = tool_lifecycle_recovery_reason(
-                            lifecycle_events, task_id
-                        )
-                        if (
-                            checkpoint_payload is None
-                            or resume_payload is None
-                            or lifecycle_reason is not None
-                        ):
-                            detail = lifecycle_reason or "checkpoint/workspace mismatch"
-                            await self._salvage_worktree(spec, generation=generation)
-                            self._results[task_id] = TaskResult(
-                                task_id=task_id,
-                                status="failed",
-                                exit_code=1,
-                                reason=f"unsafe {suspension_reason} pause ({detail}); "
-                                f"worktree retained at {worktree}",
-                                restarts=restarts,
-                                summary=worker_summary,
-                            )
-                            return
-
-                        checkpoint_usage = checkpoint_payload.get("usage")
-                        tokens_used = (
-                            checkpoint_usage.get("total_tokens")
-                            if isinstance(checkpoint_usage, dict)
-                            else None
-                        )
-                        if type(tokens_used) is not int or tokens_used < 0:
-                            tokens_used = None
-                        raw_commits = checkpoint_payload.get("commits_so_far")
-                        if not isinstance(raw_commits, list) or not all(
-                            isinstance(commit, str) and commit for commit in raw_commits
-                        ):
-                            await self._salvage_worktree(spec, generation=generation)
-                            self._results[task_id] = TaskResult(
-                                task_id=task_id,
-                                status="failed",
-                                exit_code=1,
-                                reason=f"invalid {suspension_reason} checkpoint commits; "
-                                f"worktree retained at {worktree}",
-                                restarts=restarts,
-                                summary=worker_summary,
-                            )
-                            return
-                        commits_so_far = [
-                            cap_utf8(commit, 80)
-                            for commit in raw_commits[-MAX_ENVELOPE_ITEMS:]
-                        ]
-                        salvage_ref = await self._salvage_worktree(
-                            spec, generation=generation, include_empty=True
-                        )
-                        if not isinstance(salvage_ref, str):
-                            self._results[task_id] = TaskResult(
-                                task_id=task_id,
-                                status="failed",
-                                exit_code=1,
-                                reason=f"{suspension_reason} salvage could not be retained; "
-                                f"worktree retained at {worktree}",
-                                restarts=restarts,
-                                summary=worker_summary,
-                            )
-                            return
-                        await self._reject_child_proposals(
-                            task_id,
-                            outcome.proposals,
-                            reason=f"{suspension_reason.title()}Suspended",
-                            message="parent suspended before publication",
-                        )
-                        if sanitized_envelope is not None:
-                            sanitized_envelope["suspension_reason"] = suspension_reason
-                            sanitized_envelope["checkpoint_ref"] = checkpoint_ref
-                            sanitized_envelope["commits_so_far"] = commits_so_far
-                            sanitized_envelope["tokens_used"] = tokens_used
-                            if isinstance(salvage_ref, str):
-                                sanitized_envelope["salvage_ref"] = salvage_ref
-
-                        resume_command = shlex.join(
-                            ["cambium", "session", "resume", str(self._session_dir.resolve())]
-                        )
-                        if suspension_reason == "compaction":
-                            await self.emit(
-                                "compaction_paused",
-                                task_id=task_id,
-                                generation=generation,
-                                checkpoint_ref=checkpoint_ref,
-                                reason=decision_failure_reason,
-                            )
-                        await self.emit(
-                            "task_suspended",
-                            task_id=task_id,
-                            generation=generation,
-                            reason=suspension_reason,
-                            checkpoint_ref=checkpoint_ref,
-                            turn=envelope_turn,
-                            tokens_used=tokens_used,
-                            commits_so_far=commits_so_far,
-                            branch=spec["branch"],
-                            base=spec["base_commit"],
-                            worktree=str(worktree.resolve()),
-                            salvage_ref=salvage_ref,
-                            resumable=True,
-                            next_action=resume_command,
-                        )
-                        # The durable event is the pause's commit point.
-                        if sanitized_envelope is not None:
-                            sanitized_envelope["resumable"] = True
-                        self._results[task_id] = TaskResult(
-                            task_id=task_id,
-                            status="suspended",
-                            exit_code=EXIT_CODES["suspended"],
-                            reason=(
-                                f"{suspension_reason} reached: "
-                                f"{decision_failure_reason or suspension_reason}; "
-                                f"checkpoint={checkpoint_ref}; worktree={worktree}; "
-                                f"resume with: {resume_command}"
-                            ),
-                            restarts=restarts,
-                            summary=worker_summary,
-                            salvage_ref=salvage_ref,
-                            suspension_reason=suspension_reason,
-                            resumable=True,
-                            checkpoint_ref=checkpoint_ref,
-                            worktree_path=str(worktree.resolve()),
-                            progress={
-                                "turns_used": envelope_turn,
-                                "tokens_used": tokens_used,
-                                "commits_so_far": commits_so_far,
-                                "next_action": "resume_from_checkpoint",
-                            },
-                            resume_command=resume_command,
-                        )
-                        return
-                    if envelope_status == "suspended" and not self._context_reuse:
-                        # Fail closed: without the flag a suspended verdict is
-                        # an unsupported status, never a resume loop.
-                        await self._reject_child_proposals(
-                            task_id,
-                            outcome.proposals,
-                            reason="UnsupportedSuspension",
-                            message="context reuse is disabled for this parent",
-                        )
-                        envelope_status = None
-                    if envelope_status == "suspended":
-                        # Snapshot isolation: the worker owns the suspension
-                        # commit; children integrate privately; only the
-                        # resumed and verified parent may publish to main.
-                        (
-                            snapshot_head,
-                            snapshot_error,
-                        ) = await self._accept_parent_suspension_snapshot(
-                            spec, worktree, generation
-                        )
-                        if snapshot_error is not None or snapshot_head is None:
-                            reason = snapshot_error or "parent_snapshot_failed"
-                            await self.emit(
-                                "worker_failed",
-                                task_id=task_id,
-                                generation=generation,
-                                reason=reason,
-                            )
-                            await self._reject_child_proposals(
-                                task_id,
-                                outcome.proposals,
-                                reason="ParentSnapshotFailed",
-                                message="parent suspension snapshot failed integrity checks",
-                            )
-                            self._results[task_id] = TaskResult(
-                                task_id=task_id,
-                                status="failed",
-                                exit_code=1,
-                                reason=reason,
-                                restarts=restarts,
-                                summary=worker_summary,
-                            )
-                            return
-                        leased_lane = (
-                            self._lanes.get(spec.get("assigned_provider"))
-                            if spec.get("_lane_reserved")
-                            else None
-                        )
-                        release_lane(self._lanes, spec)
-                        self._lane_changed.set()
-                        child_ids, batch_rejections = await self._admit_generation_children(
-                            spec,
-                            parent_envelope,
-                            outcome.proposals,
-                            private_integration_base=snapshot_head,
-                        )
-                        # Per-batch reflection: when every proposal of this
-                        # delegate batch was rejected, the resumed parent gets
-                        # one bounded correction naming the reasons and the
-                        # applicable remedy. Feedback only — the verdicts and
-                        # the emitted events above are unchanged.
-                        rejection_feedback = batch_rejection_feedback(
-                            len(outcome.proposals), len(child_ids), batch_rejections
-                        )
-                        remaining = deadline - time.monotonic()
-                        if remaining > 0:
-                            await self._await_suspend_children(task_id, remaining)
-                            remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            detail = _wall_timeout_detail(
-                                wall_budget, cast(float, admission_deadline), restarts
-                            )
-                            reason = f"wall ({detail})"
-                            await self.emit(
-                                "context_resume_failed",
-                                task_id=task_id,
-                                generation=generation,
-                                reason=reason,
-                            )
-                            await finish_wall_timeout(detail)
-                            return
-                        if not await self._assert_parent_join_invariant(
-                            spec, child_ids, generation
-                        ):
-                            await self._reject_child_proposals(
-                                task_id,
-                                outcome.proposals,
-                                reason="ParentJoinInvariantFailed",
-                                message=(
-                                    "parent worktree was not at the accepted child integration head"
-                                ),
-                            )
-                            self._results[task_id] = TaskResult(
-                                task_id=task_id,
-                                status="failed",
-                                exit_code=1,
-                                reason="join_invariant_failed",
-                                restarts=restarts,
-                                summary=worker_summary,
-                            )
-                            return
-                        resume_payload = self._child_results_for_resume(
-                            task_id,
-                            child_ids,
-                            checkpoint_ref=cast(dict[str, Any], outcome.envelope).get(
-                                "checkpoint_ref"
-                            ),
-                            epoch=cast(dict[str, Any], outcome.envelope).get("epoch"),
-                            rejection_feedback=rejection_feedback,
-                        )
-                        # This critical lifecycle event is the last durable
-                        # barrier before the next worker spawn.  A store
-                        # failure raises and the resume is not attempted.
-                        await self.emit(
-                            "context_resume",
-                            task_id=task_id,
-                            generation=generation,
-                            epoch=cast(dict[str, Any], outcome.envelope).get("epoch"),
-                            checkpoint_ref=cast(dict[str, Any], outcome.envelope).get(
-                                "checkpoint_ref"
-                            ),
-                            child_count=len(child_ids),
-                            workspace_changed=resume_payload["workspace_changed"],
-                        )
-                        if leased_lane is not None:
-                            await self._await_reacquire_lane(spec, deadline)
-                        spec["resume"] = resume_payload
-                        spec.pop("context_fork", None)
-                        continue
-                    if envelope_status != "succeeded":
-                        failure_reason = (
-                            outcome.reason
-                            or envelope_text(sanitized_envelope, "failure_reason")
-                            or "worker_verdict_failed"
-                        )
-                        await self._reject_child_proposals(
-                            task_id,
-                            outcome.proposals,
-                            reason="ParentResultRejected",
-                            message="parent result did not report succeeded",
-                        )
-                        if spec.get("resume") is not None:
-                            await self.emit(
-                                "context_resume_failed",
-                                task_id=task_id,
-                                generation=generation,
-                                reason=failure_reason,
-                            )
-                        self._results[task_id] = TaskResult(
-                            task_id=task_id,
-                            status="failed",
-                            exit_code=1,
-                            reason=failure_reason,
-                            restarts=restarts,
-                            summary=worker_summary,
-                        )
-                        return
-                    head: str | None = None
-                    integrity = await self._worker_success_integrity(spec, worktree)
-                    if integrity is None or integrity == "worker_tree_dirty":
-                        head = await self._git_stdout(
-                            worktree, "rev-parse", "--verify", "HEAD^{commit}", check=False
-                        )
-                        if head is None:
-                            integrity = "worker_head_failed"
-                    if (
-                        integrity == "worker_tree_dirty"
-                        and head is not None
-                        and success_invariant_violation(
-                            spec,
-                            cast(dict[str, Any], outcome.envelope),
-                            head,
-                        )
-                    ):
-                        integrity = "success invariant violated"
-                        spec["_defer_cleanup"] = True
-                    if integrity is not None:
-                        await self.emit(
-                            "worker_failed",
-                            task_id=task_id,
-                            generation=generation,
-                            reason=integrity,
-                        )
-                        await self._reject_child_proposals(
-                            task_id,
-                            outcome.proposals,
-                            reason="ParentIntegrityFailed",
-                            message="parent success was rejected by supervisor integrity checks",
-                        )
-                        self._results[task_id] = TaskResult(
-                            task_id=task_id,
-                            status="failed",
-                            exit_code=1,
-                            reason=integrity,
-                            restarts=restarts,
-                            summary=worker_summary,
-                        )
-                        return
-                    if success_invariant_violation(
-                        spec,
-                        cast(dict[str, Any], outcome.envelope),
-                        cast(str, head),
-                    ):
-                        spec["_defer_cleanup"] = True
-                        reason = "success invariant violated"
-                        await self.emit(
-                            "worker_failed",
-                            task_id=task_id,
-                            generation=generation,
-                            reason=reason,
-                        )
-                        await self._reject_child_proposals(
-                            task_id,
-                            outcome.proposals,
-                            reason="ParentIntegrityFailed",
-                            message="parent success was rejected by supervisor integrity checks",
-                        )
-                        self._results[task_id] = TaskResult(
-                            task_id=task_id,
-                            status="failed",
-                            exit_code=1,
-                            reason=reason,
-                            restarts=restarts,
-                            summary=worker_summary,
-                        )
-                        return
-                    if spec.get("_resolver_child"):
-                        # The parent task owns publication ordering for a
-                        # resolver.  Keep this clean, committed branch alive
-                        # until _resolve_merge_conflict has checked the join
-                        # invariant immediately before publishing it.
-                        spec["_retain_worktree"] = True
-                        await self._reject_child_proposals(
-                            task_id,
-                            outcome.proposals,
-                            reason="ResolverResultRejected",
-                            message="resolver children cannot admit nested children",
-                        )
-                        self._results[task_id] = TaskResult(
-                            task_id=task_id,
-                            status="succeeded",
-                            exit_code=0,
-                            reason=None,
-                            merge_sha=None,
-                            restarts=restarts,
-                            summary=worker_summary,
-                        )
-                        return
-                    if head == spec["base_commit"] and bool(spec.get("_base_is_published", True)):
-                        await self._admit_generation_children(
-                            spec,
-                            parent_envelope,
-                            outcome.proposals,
-                        )
-                        if spec.get("parent_task_id") is not None:
-                            self._capture_child_result(
-                                spec,
-                                outcome.envelope or {},
-                                request_id=(outcome.envelope or {}).get("request_id"),
-                                generation=generation,
-                            )
-                        self._results[task_id] = TaskResult(
-                            task_id=task_id,
-                            status="succeeded",
-                            exit_code=0,
-                            reason=None,
-                            merge_sha=None,
-                            restarts=restarts,
-                            summary=worker_summary,
-                        )
-                        return
-                    merged = await self._merge_task(spec, handle)
-                    if merged is None:
-                        conflict = self._merge_conflicts.get(task_id)
-                        if conflict is not None:
-                            merged = await self._resolve_merge_conflict(
-                                spec,
-                                handle,
-                                conflict,
-                                sanitized_envelope,
-                                sanitized_envelope,
-                            )
-                    if merged is not None:
-                        spec["base_commit"] = merged
-                        spec["_base_is_published"] = True
-                        await self._admit_generation_children(
-                            spec,
-                            parent_envelope,
-                            outcome.proposals,
-                        )
-                        if spec.get("parent_task_id") is not None:
-                            self._capture_child_result(
-                                spec,
-                                outcome.envelope or {},
-                                request_id=(outcome.envelope or {}).get("request_id"),
-                                generation=generation,
-                            )
-                        self._results[task_id] = TaskResult(
-                            task_id=task_id,
-                            status="succeeded",
-                            exit_code=0,
-                            reason=None,
-                            merge_sha=merged,
-                            restarts=restarts,
-                            summary=worker_summary,
-                        )
-                    else:
-                        await self._reject_child_proposals(
-                            task_id,
-                            outcome.proposals,
-                            reason="ParentMergeFailed",
-                            message="parent success was not accepted by the merge sequencer",
-                        )
-                        failure_reason = self._resolver_failures.get(task_id, "merge_failed")
-                        self._results[task_id] = TaskResult(
-                            task_id=task_id,
-                            status="failed",
-                            exit_code=1,
-                            reason=failure_reason,
-                            restarts=restarts,
-                            summary=worker_summary,
-                        )
-                    return
-                if outcome.fatal:
-                    await self._reject_child_proposals(
-                        task_id,
-                        outcome.proposals,
-                        reason="ParentResultRejected",
-                        message="parent generation failed before a usable terminal result",
-                    )
-                    if outcome.timeout_phase == "wall":
-                        await finish_wall_timeout(
-                            wall_detail or "admission deadline expired before spawn"
-                        )
-                        return
-                    if outcome.timeout_phase is not None:
-                        await self.emit(
-                            "timeout",
-                            task_id=task_id,
-                            generation=generation,
-                            phase=outcome.timeout_phase,
-                        )
-                    self._results[task_id] = TaskResult(
-                        task_id=task_id,
-                        status="failed",
-                        exit_code=(
-                            EXIT_CODES["timeout"]
-                            if outcome.timeout_phase is not None
-                            else EXIT_CODES["failed"]
-                        ),
-                        reason=generation_reason,
-                        restarts=restarts,
-                        summary=worker_summary,
-                        timeout_phase=outcome.timeout_phase,
-                    )
-                    return
-                reason = generation_reason or "crash"
-                if outcome.timeout_phase:
-                    timeout_payload: dict[str, Any] = (
-                        {"detail": wall_detail} if wall_detail is not None else {}
-                    )
-                    await self.emit(
-                        "timeout",
-                        task_id=task_id,
-                        generation=generation,
-                        phase=outcome.timeout_phase,
-                        **timeout_payload,
-                    )
-                if outcome.timeout_phase == "wall":
-                    # H is the hard stop: retain and expose whatever survived,
-                    # but never turn an incomplete action into a replay claim.
-                    await finish_wall_timeout(
-                        wall_detail or "hard deadline expired",
-                        timeout_event_emitted=True,
-                    )
-                    return
-                if restarts >= max_restarts:
-                    await self.emit(
-                        "worker_failed",
-                        task_id=task_id,
-                        generation=generation,
-                        restarts=restarts,
-                        max_restarts=max_restarts,
-                        reason=reason,
-                    )
-                    await self._reject_child_proposals(
-                        task_id,
-                        outcome.proposals,
-                        reason="ParentResultRejected",
-                        message="parent generation exhausted its restart budget",
-                    )
-                    self._results[task_id] = TaskResult(
-                        task_id=task_id,
-                        status="failed",
-                        exit_code=(
-                            EXIT_CODES["timeout"]
-                            if outcome.timeout_phase is not None
-                            else EXIT_CODES["failed"]
-                        ),
-                        reason=f"max_restarts ({max_restarts}): {reason}",
-                        restarts=restarts,
-                        summary=worker_summary,
-                        timeout_phase=outcome.timeout_phase,
-                    )
-                    return
-                lifecycle_events = await asyncio.to_thread(self._store.events_after, 0)
-                lifecycle_reason = tool_lifecycle_recovery_reason(lifecycle_events, task_id)
-                if lifecycle_reason is not None:
-                    await self.emit(
-                        "worker_failed",
-                        task_id=task_id,
-                        generation=generation,
-                        reason=lifecycle_reason,
-                    )
-                    await self._reject_child_proposals(
-                        task_id,
-                        outcome.proposals,
-                        reason="EffectfulToolRecoveryBlocked",
-                        message="automatic recovery refused after an uncheckpointed tool lifecycle",
-                    )
-                    self._results[task_id] = TaskResult(
-                        task_id=task_id,
-                        status="failed",
-                        exit_code=1,
-                        reason=lifecycle_reason,
-                        restarts=restarts,
-                        summary=worker_summary,
-                    )
-                    return
-                restarts += 1
-                delay = random.uniform(
-                    0.0, min(RESTART_MAX_DELAY_S, RESTART_BASE_DELAY_S * 2**restarts)
-                )
-                await self.emit(
-                    "restart_scheduled",
-                    task_id=task_id,
+                    self._last_envelope = sanitized_envelope
+                    salvage_ref = self._salvage_refs.get(task_id)
+                    if salvage_ref is not None:
+                        sanitized_envelope["salvage_ref"] = salvage_ref
+                    self._task_envelopes[task_id] = sanitized_envelope
+            wall_detail = (
+                _wall_timeout_detail(wall_budget, admission_deadline, restarts)
+                if outcome.timeout_phase == "wall"
+                else None
+            )
+            generation_reason = (
+                f"wall ({wall_detail})" if wall_detail is not None else outcome.reason
+            )
+            if outcome.clean:
+                should_continue = await self._handle_clean_generation(
+                    spec,
+                    worktree,
+                    handle,
+                    outcome,
+                    sanitized_envelope,
                     generation=generation,
-                    restart_count=restarts,
-                    max_restarts=max_restarts,
-                    delay_s=round(delay, 3),
-                    reason=reason,
+                    restarts=restarts,
+                    worker_summary=worker_summary,
+                    wall_budget=wall_budget,
+                    admission_deadline=admission_deadline,
+                    deadline=deadline,
                 )
-                # Backoff consumes the original admission window. Never let
-                # an automatic restart turn it into a fresh provider budget.
-                await asyncio.sleep(delay)
-                if admission_deadline is None:
-                    raise RuntimeError("automatic restart lost the task admission deadline")
-                if admission_deadline <= time.monotonic():
-                    detail = _wall_timeout_detail(
-                        wall_budget, admission_deadline, restarts
-                    )
-                    await finish_wall_timeout(detail)
+                if not should_continue:
                     return
-                resume_payload = await self._checkpoint_resume_payload(spec)
-                if resume_payload is not None:
-                    spec["resume"] = resume_payload
-                    spec["_turn_resume_ref"] = resume_payload["checkpoint_ref"]
-                    generation = await self._reuse_worktree(spec, generation + 1)
-                else:
-                    turn_resume_ref = spec.pop("_turn_resume_ref", None)
-                    current_resume = spec.get("resume")
-                    if (
-                        isinstance(turn_resume_ref, str)
-                        and isinstance(current_resume, dict)
-                        and current_resume.get("checkpoint_ref") == turn_resume_ref
-                    ):
-                        spec.pop("resume", None)
-                    generation = await self._recover_worktree(spec, generation + 1)
-                if spec.get("_resolver_child"):
-                    await self._prepare_resolver_worktree(spec)
-        finally:
-            if semaphore is not None and semaphore_held:
-                semaphore.release()
+                continue
+            should_continue, generation, restarts = await self._handle_unclean_generation(
+                spec,
+                worktree,
+                outcome,
+                generation=generation,
+                restarts=restarts,
+                max_restarts=max_restarts,
+                worker_summary=worker_summary,
+                wall_budget=wall_budget,
+                admission_deadline=admission_deadline,
+                wall_detail=wall_detail,
+                generation_reason=generation_reason,
+            )
+            if not should_continue:
+                return
 
     # -- warm worker pool (eval-3 ADOPT) ------------------------------------
 
@@ -3790,20 +3885,13 @@ class _Runtime:
             note="outbound message exceeds MAX_LINE_BYTES",
         )
 
-    def _build_generation_init_message(
-        self,
-        spec: dict[str, Any],
-        worktree: Path,
-        task_id: str,
-        generation: int,
-        heartbeat_interval: float,
-        heartbeat_timeout: float,
-        remaining_wall_budget: float | None = None,
-        wall_admission_deadline: float | None = None,
-        wall_hard_deadline: float | None = None,
-    ) -> tuple[str, dict[str, Any]]:
-        init_rid = self._next_rid()
-        loop_now = time.monotonic()
+    @staticmethod
+    def _resolve_init_wall_deadlines(
+        loop_now: float,
+        remaining_wall_budget: float | None,
+        wall_admission_deadline: float | None,
+        wall_hard_deadline: float | None,
+    ) -> tuple[float, float, float]:
         if wall_admission_deadline is None and wall_hard_deadline is None:
             if (
                 type(remaining_wall_budget) not in (int, float)
@@ -3828,7 +3916,112 @@ class _Runtime:
             or wall_hard_deadline != wall_admission_deadline + WALL_STOP_GRACE_S
         ):
             raise ValueError("worker init wall deadlines are invalid")
-        remaining_wall_budget = wall_admission_deadline - loop_now
+        return (
+            wall_admission_deadline - loop_now,
+            wall_admission_deadline,
+            wall_hard_deadline,
+        )
+
+    def _serialize_worker_debt(self) -> dict[str, dict[str, Any]] | None:
+        if self._debt_store is None:
+            return None
+        debt = self._debt_store.as_mapping()
+        if not debt:
+            return None
+        worker_debt: dict[str, dict[str, Any]] = {}
+        for name, entry in debt.items():
+            values: dict[str, Any] = {
+                "requests": entry.requests,
+                "cache_hit_count": entry.cache_hit_count,
+                "latency_total_s": entry.latency_total_s,
+                "latency_count": entry.latency_count,
+                "last_seen": entry.last_seen,
+            }
+            if entry.retry_at is not None:
+                values["retry_at"] = entry.retry_at
+            if entry.disable_reason is not None:
+                values["disable_reason"] = entry.disable_reason
+                if entry.disable_at is not None:
+                    values["disable_at"] = entry.disable_at
+            worker_debt[name] = values
+        return worker_debt
+
+    def _apply_optional_init_fields(
+        self, init_msg: dict[str, Any], spec: dict[str, Any], worktree: Path
+    ) -> None:
+        budget_window = spec.get("_budget_window")
+        if isinstance(budget_window, dict):
+            init_msg["budget_window"] = dict(budget_window)
+        if spec.get("prompt_policy") is not None:
+            init_msg["prompt_policy"] = spec["prompt_policy"]
+        if isinstance(spec.get("requirements"), dict) and spec["requirements"]:
+            # Keep the validated task contract on the worker init message; the
+            # worker owns the live Diffundo instance and must rebuild the same
+            # hard request fields for every provider call.
+            init_msg["requirements"] = dict(spec["requirements"])
+        worker_debt = self._serialize_worker_debt()
+        if worker_debt is not None:
+            init_msg["debt"] = worker_debt
+        if self._warm_pool_size > 0:
+            # Eval-3 ADOPT opt-in: the worker stays alive after its task and
+            # accepts a rebind init instead of exiting. 0 disables the pool
+            # and keeps the single-init worker behavior unchanged.
+            init_msg["worker_reuse"] = True
+        if spec.get("fanout_config") is not None:
+            init_msg["fanout_config"] = spec["fanout_config"]
+            init_msg["provider_env_keys"] = sorted(provider_env_keys(spec))
+        if (required_context_mode := spec.get("_required_context_mode")) is not None:
+            init_msg["required_context_mode"] = required_context_mode
+        if isinstance(spec.get("assigned_provider"), str):
+            # Admission balancing (solution C): the worker presets Diffundo's
+            # sticky primary from this value instead of the seeded first pick.
+            init_msg["assigned_provider"] = spec["assigned_provider"]
+        if self._context_reuse:
+            init_msg["context_reuse"] = True
+            init_msg["rolling_compact"] = True
+        for name in (
+            "max_transcript_chars",
+            "rolling_compact",
+            "rolling_compact_threshold_high",
+            "cast_policy",
+        ):
+            if name in spec:
+                init_msg[name] = spec[name]
+        for key, expected_type in (
+            ("context_fork", dict),
+            ("summary_trunk_ref", str),
+            ("resume", dict),
+        ):
+            if isinstance(spec.get(key), expected_type):
+                init_msg[key] = spec[key]
+        if spec.get("_resolver_child"):
+            init_msg["resolver_child"] = True
+            init_msg["resolver_write_authority"] = {
+                "worktree": str(worktree),
+                "branch": spec["branch"],
+            }
+
+    def _build_generation_init_message(
+        self,
+        spec: dict[str, Any],
+        worktree: Path,
+        task_id: str,
+        generation: int,
+        heartbeat_interval: float,
+        heartbeat_timeout: float,
+        remaining_wall_budget: float | None = None,
+        wall_admission_deadline: float | None = None,
+        wall_hard_deadline: float | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        init_rid = self._next_rid()
+        loop_now = time.monotonic()
+        (
+            remaining_wall_budget,
+            wall_admission_deadline,
+            wall_hard_deadline,
+        ) = self._resolve_init_wall_deadlines(
+            loop_now, remaining_wall_budget, wall_admission_deadline, wall_hard_deadline
+        )
         epoch_now = time.time()
         init_msg: dict[str, Any] = {
             "type": "init",
@@ -3855,74 +4048,7 @@ class _Runtime:
             "authorized_providers_explicit": bool(spec.get("authorized_providers_explicit")),
             "fresh_budget_window": spec.get("_fresh_budget_window") is True,
         }
-        budget_window = spec.get("_budget_window")
-        if isinstance(budget_window, dict):
-            init_msg["budget_window"] = dict(budget_window)
-        if spec.get("prompt_policy") is not None:
-            init_msg["prompt_policy"] = spec["prompt_policy"]
-        if isinstance(spec.get("requirements"), dict) and spec["requirements"]:
-            # Keep the validated task contract on the worker init message; the
-            # worker owns the live Diffundo instance and must rebuild the same
-            # hard request fields for every provider call.
-            init_msg["requirements"] = dict(spec["requirements"])
-        if self._debt_store is not None:
-            debt = self._debt_store.as_mapping()
-            if debt:
-                worker_debt: dict[str, dict[str, Any]] = {}
-                for name, entry in debt.items():
-                    values: dict[str, Any] = {
-                        "requests": entry.requests,
-                        "cache_hit_count": entry.cache_hit_count,
-                        "latency_total_s": entry.latency_total_s,
-                        "latency_count": entry.latency_count,
-                        "last_seen": entry.last_seen,
-                    }
-                    if entry.retry_at is not None:
-                        values["retry_at"] = entry.retry_at
-                    if entry.disable_reason is not None:
-                        values["disable_reason"] = entry.disable_reason
-                        if entry.disable_at is not None:
-                            values["disable_at"] = entry.disable_at
-                    worker_debt[name] = values
-                init_msg["debt"] = worker_debt
-        if self._warm_pool_size > 0:
-            # Eval-3 ADOPT opt-in: the worker stays alive after its task and
-            # accepts a rebind init instead of exiting. 0 disables the pool
-            # and keeps the single-init worker behavior unchanged.
-            init_msg["worker_reuse"] = True
-        if spec.get("fanout_config") is not None:
-            init_msg["fanout_config"] = spec["fanout_config"]
-            init_msg["provider_env_keys"] = sorted(provider_env_keys(spec))
-        required_context_mode = spec.get("_required_context_mode")
-        if required_context_mode is not None:
-            init_msg["required_context_mode"] = required_context_mode
-        if isinstance(spec.get("assigned_provider"), str):
-            # Admission balancing (solution C): the worker presets Diffundo's
-            # sticky primary from this value instead of the seeded first pick.
-            init_msg["assigned_provider"] = spec["assigned_provider"]
-        if self._context_reuse:
-            init_msg["context_reuse"] = True
-            init_msg["rolling_compact"] = True
-        for name in (
-            "max_transcript_chars",
-            "rolling_compact",
-            "rolling_compact_threshold_high",
-            "cast_policy",
-        ):
-            if name in spec:
-                init_msg[name] = spec[name]
-        if isinstance(spec.get("context_fork"), dict):
-            init_msg["context_fork"] = spec["context_fork"]
-        if isinstance(spec.get("summary_trunk_ref"), str):
-            init_msg["summary_trunk_ref"] = spec["summary_trunk_ref"]
-        if isinstance(spec.get("resume"), dict):
-            init_msg["resume"] = spec["resume"]
-        if spec.get("_resolver_child"):
-            init_msg["resolver_child"] = True
-            init_msg["resolver_write_authority"] = {
-                "worktree": str(worktree),
-                "branch": spec["branch"],
-            }
+        self._apply_optional_init_fields(init_msg, spec, worktree)
         return init_rid, init_msg
 
     async def _admit_generation(
@@ -4643,8 +4769,9 @@ class _Runtime:
             return "response chunks are incomplete"
         return None
 
-    async def _handle_result_message(self, state: _GenerationState, msg: dict[str, Any]) -> None:
-        ensure_response_state(state)
+    def _check_result_identity(
+        self, state: _GenerationState, msg: dict[str, Any]
+    ) -> tuple[str | None, str | None, str | None]:
         identity_note = result_identity_note(msg, state.task_id, state.generation)
         request_id = msg.get("request_id")
         protocol_request_id = bounded_result_string(request_id)
@@ -4665,6 +4792,91 @@ class _Runtime:
         # untrusted worker id must not be copied into the replay marker.
         event_request_id = (
             state.run_rid if type(state.run_rid) is str and bool(state.run_rid) else None
+        )
+        return identity_note, protocol_request_id, event_request_id
+
+    @staticmethod
+    def _build_result_event_payload(
+        state: _GenerationState,
+        msg: dict[str, Any],
+        *,
+        invalid_fields: list[str],
+        response_accepted: bool,
+        completion_error: str | None,
+        identity_note: str | None,
+    ) -> dict[str, Any]:
+        result_payload: dict[str, Any] = {"status": bounded_result_string(msg.get("status"))}
+        if state.response_flushed:
+            result_payload["response_chunk_count"] = state.response_durable_next_index
+            result_payload["response_bytes"] = state.response_durable_bytes
+        else:
+            for field in ("response_chunk_count", "response_bytes"):
+                if field in msg and field not in invalid_fields:
+                    result_payload[field] = msg[field]
+        if (
+            invalid_fields
+            or state.protocol_failure is not None
+            or completion_error is not None
+            or identity_note is not None
+            or not state.correlated
+            or state.envelope is not None
+        ):
+            # Keep replay aware that a terminal-looking worker envelope was
+            # rejected locally.  The marker is bounded metadata; response text
+            # remains exclusively in accepted response_chunk events.
+            result_payload["response_valid"] = False
+        if response_accepted:
+            provider_metadata = redacted_provider_metadata(msg.get("provider_metadata"))
+            if provider_metadata is not None:
+                result_payload["provider_metadata"] = provider_metadata
+            # Forward only the validated suspension resume coordinates.
+            # Response text and any other envelope field never enter the
+            # durable result event.
+            for field in ("suspension_reason", "checkpoint_ref", "epoch"):
+                if field in msg and field not in invalid_fields:
+                    result_payload[field] = msg[field]
+        terminal_action = terminal_action_for_event(msg.get("terminal_action"))
+        if terminal_action is not None:
+            result_payload["terminal_action"] = terminal_action
+        return result_payload
+
+    async def _enforce_result_protocol(
+        self,
+        state: _GenerationState,
+        *,
+        invalid_fields: list[str],
+        identity_note: str | None,
+        completion_error: str | None,
+    ) -> None:
+        proc = getattr(state, "proc", None)
+        if invalid_fields:
+            state.protocol_failure = state.protocol_failure or "INVALID_RESULT_ENVELOPE"
+            await self.emit(
+                "protocol",
+                task_id=state.task_id,
+                generation=state.generation,
+                note="result rejected: invalid field(s)",
+                fields=invalid_fields,
+            )
+            if proc is not None:
+                await _kill_worker(proc)
+        if identity_note is not None and not invalid_fields and proc is not None:
+            await _kill_worker(proc)
+        if completion_error is not None:
+            state.protocol_failure = state.protocol_failure or "INCOMPLETE_RESPONSE"
+            await self.emit(
+                "protocol",
+                task_id=state.task_id,
+                generation=state.generation,
+                note=f"result rejected: {completion_error}",
+            )
+            if proc is not None:
+                await _kill_worker(proc)
+
+    async def _handle_result_message(self, state: _GenerationState, msg: dict[str, Any]) -> None:
+        ensure_response_state(state)
+        identity_note, protocol_request_id, event_request_id = self._check_result_identity(
+            state, msg
         )
         if identity_note is not None:
             await self.emit(
@@ -4694,62 +4906,32 @@ class _Runtime:
             and state.protocol_failure is None
         )
         if response_accepted:
-            for field in ("response_chunk_count", "response_bytes"):
+            for field, attr in (
+                ("response_chunk_count", "response_expected_count"),
+                ("response_bytes", "response_expected_bytes"),
+            ):
                 if field in msg and field not in invalid_fields:
-                    setattr(
-                        state,
-                        (
-                            "response_expected_count"
-                            if field == "response_chunk_count"
-                            else "response_expected_bytes"
-                        ),
-                        msg[field],
-                    )
+                    setattr(state, attr, msg[field])
             # Failed/cancelled results can arrive with only a durable prefix;
-            # flush that prefix through the same publication path.
-            # A succeeded result with a missing final marker is also flushed so
-            # replay can recover a safe prefix before the result is rejected.
+            # flush that prefix through the same publication path. A succeeded
+            # result with a missing final marker is also flushed so replay can
+            # recover a safe prefix before the result is rejected.
             if state.response_next_index > 0 and not state.response_flushed:
                 if await self._flush_response_chunks(state):
                     response_accepted = False
-        result_payload: dict[str, Any] = {"status": bounded_result_string(msg.get("status"))}
-        if state.response_flushed:
-            result_payload["response_chunk_count"] = state.response_durable_next_index
-            result_payload["response_bytes"] = state.response_durable_bytes
-        else:
-            for field in ("response_chunk_count", "response_bytes"):
-                if field in msg and field not in invalid_fields:
-                    result_payload[field] = msg[field]
         completion_error = (
             self._response_completion_error(state, msg.get("status"))
             if response_accepted and not invalid_fields and state.protocol_failure is None
             else None
         )
-        if (
-            invalid_fields
-            or state.protocol_failure is not None
-            or completion_error is not None
-            or identity_note is not None
-            or not state.correlated
-            or state.envelope is not None
-        ):
-            # Keep replay aware that a terminal-looking worker envelope was
-            # rejected locally.  The marker is bounded metadata; response text
-            # remains exclusively in accepted response_chunk events.
-            result_payload["response_valid"] = False
-        if response_accepted:
-            provider_metadata = redacted_provider_metadata(msg.get("provider_metadata"))
-            if provider_metadata is not None:
-                result_payload["provider_metadata"] = provider_metadata
-            # Forward only the validated suspension resume coordinates.
-            # Response text and any other envelope field never enter the
-            # durable result event.
-            for field in ("suspension_reason", "checkpoint_ref", "epoch"):
-                if field in msg and field not in invalid_fields:
-                    result_payload[field] = msg[field]
-        terminal_action = terminal_action_for_event(msg.get("terminal_action"))
-        if terminal_action is not None:
-            result_payload["terminal_action"] = terminal_action
+        result_payload = self._build_result_event_payload(
+            state,
+            msg,
+            invalid_fields=invalid_fields,
+            response_accepted=response_accepted,
+            completion_error=completion_error,
+            identity_note=identity_note,
+        )
         await self.emit(
             "result",
             task_id=state.task_id,
@@ -4757,33 +4939,12 @@ class _Runtime:
             generation=state.generation,
             **result_payload,
         )
-        if invalid_fields:
-            state.protocol_failure = state.protocol_failure or "INVALID_RESULT_ENVELOPE"
-            await self.emit(
-                "protocol",
-                task_id=state.task_id,
-                generation=state.generation,
-                note="result rejected: invalid field(s)",
-                fields=invalid_fields,
-            )
-            proc = getattr(state, "proc", None)
-            if proc is not None:
-                await _kill_worker(proc)
-        if identity_note is not None and not invalid_fields:
-            proc = getattr(state, "proc", None)
-            if proc is not None:
-                await _kill_worker(proc)
-        if completion_error is not None:
-            state.protocol_failure = state.protocol_failure or "INCOMPLETE_RESPONSE"
-            await self.emit(
-                "protocol",
-                task_id=state.task_id,
-                generation=state.generation,
-                note=f"result rejected: {completion_error}",
-            )
-            proc = getattr(state, "proc", None)
-            if proc is not None:
-                await _kill_worker(proc)
+        await self._enforce_result_protocol(
+            state,
+            invalid_fields=invalid_fields,
+            identity_note=identity_note,
+            completion_error=completion_error,
+        )
         accepted = (
             state.correlated
             and identity_note is None
@@ -6275,6 +6436,121 @@ class _Runtime:
         finally:
             self._cleanup_attempted.add(spec["task_id"])
 
+    async def _fail_resolver_join_invariant(
+        self,
+        spec: dict[str, Any],
+        resolver_spec: dict[str, Any],
+        resolver_result: TaskResult,
+        *,
+        parent_task_id: Any,
+        attempt: int,
+        max_attempts: int,
+        extra_payload: dict[str, Any] | None = None,
+    ) -> None:
+        resolver_task_id = resolver_spec["task_id"]
+        reason = "join_invariant_failed"
+        self._results[resolver_task_id] = replace(
+            resolver_result,
+            status="failed",
+            exit_code=1,
+            reason=reason,
+        )
+        await self.emit(
+            "resolver_failed",
+            task_id=spec["task_id"],
+            parent_task_id=parent_task_id,
+            resolver_task_id=resolver_task_id,
+            attempt=attempt,
+            max_attempts=max_attempts,
+            status=reason,
+            reason=reason,
+            **(extra_payload or {}),
+        )
+        await self._cleanup_resolver_worktree(resolver_spec)
+        self._resolver_failures[spec["task_id"]] = reason
+
+    async def _try_publish_resolver_attempt(
+        self,
+        spec: dict[str, Any],
+        resolver_spec: dict[str, Any],
+        resolver_result: TaskResult,
+        handle: WorkerHandle,
+        parent_spec: dict[str, Any] | None,
+        sanitized_envelope: dict[str, Any] | None,
+        *,
+        parent_task_id: Any,
+        attempt: int,
+        max_attempts: int,
+    ) -> tuple[str | None, bool]:
+        resolver_task_id = resolver_spec["task_id"]
+        if parent_spec is not None and not await self._assert_parent_join_invariant(
+            parent_spec,
+            [spec["task_id"], resolver_task_id],
+            handle.generation,
+            consume=False,
+        ):
+            await self._fail_resolver_join_invariant(
+                spec,
+                resolver_spec,
+                resolver_result,
+                parent_task_id=parent_task_id,
+                attempt=attempt,
+                max_attempts=max_attempts,
+                extra_payload={
+                    "conflicted_files": resolver_spec["conflicted_files"],
+                    "diff_evidence": resolver_spec["diff_evidence"],
+                },
+            )
+            return None, True
+        resolver_handle = self._handles.get(resolver_task_id)
+        merged = (
+            await self._merge_task(resolver_spec, resolver_handle)
+            if resolver_handle is not None
+            else None
+        )
+        if merged is not None:
+            if parent_spec is not None and not await self._assert_parent_join_invariant(
+                parent_spec, [spec["task_id"], resolver_task_id], handle.generation
+            ):
+                await self._fail_resolver_join_invariant(
+                    spec,
+                    resolver_spec,
+                    resolver_result,
+                    parent_task_id=parent_task_id,
+                    attempt=attempt,
+                    max_attempts=max_attempts,
+                    extra_payload={"merge_sha": merged},
+                )
+                return None, True
+            self._results[resolver_task_id] = replace(resolver_result, merge_sha=merged)
+            await self.emit(
+                "resolver_succeeded",
+                task_id=spec["task_id"],
+                parent_task_id=parent_task_id,
+                resolver_task_id=resolver_task_id,
+                attempt=attempt,
+                max_attempts=max_attempts,
+                status="succeeded",
+                merge_sha=merged,
+                generation=handle.generation,
+            )
+            if sanitized_envelope is not None:
+                self._last_envelope = sanitized_envelope
+                self._task_envelopes[spec["task_id"]] = sanitized_envelope
+            await self._cleanup_resolver_worktree(resolver_spec)
+            return merged, True
+        if resolver_spec.get("_resolver_join_invariant_failed"):
+            await self._fail_resolver_join_invariant(
+                spec,
+                resolver_spec,
+                resolver_result,
+                parent_task_id=parent_task_id,
+                attempt=attempt,
+                max_attempts=max_attempts,
+            )
+            return None, True
+        return None, False
+
     async def _resolve_merge_conflict(
         self,
         spec: dict[str, Any],
@@ -6319,15 +6595,9 @@ class _Runtime:
             )
             return None
 
-        last_status = "failed"
-        last_reason = "resolver_failed"
         for attempt in range(1, max_attempts + 1):
             resolver_spec = self._build_resolver_spec(
-                spec,
-                conflict,
-                envelope,
-                attempt=attempt,
-                max_attempts=max_attempts,
+                spec, conflict, envelope, attempt=attempt, max_attempts=max_attempts
             )
             resolver_task_id = resolver_spec["task_id"]
             self._session_tasks.append(
@@ -6358,8 +6628,7 @@ class _Runtime:
                 if self._task_group is None:
                     await coroutine
                 else:
-                    child_task = self._task_group.create_task(coroutine)
-                    await child_task
+                    await self._task_group.create_task(coroutine)
             except asyncio.CancelledError:
                 await self._cleanup_resolver_worktree(resolver_spec)
                 raise
@@ -6375,107 +6644,19 @@ class _Runtime:
                 )
             )
             if resolver_result is not None and resolver_result.status == "succeeded":
-                if parent_spec is not None and not await self._assert_parent_join_invariant(
+                merged, done = await self._try_publish_resolver_attempt(
+                    spec,
+                    resolver_spec,
+                    resolver_result,
+                    handle,
                     parent_spec,
-                    [spec["task_id"], resolver_task_id],
-                    handle.generation,
-                    consume=False,
-                ):
-                    last_status = "join_invariant_failed"
-                    last_reason = "join_invariant_failed"
-                    self._results[resolver_task_id] = replace(
-                        resolver_result,
-                        status="failed",
-                        exit_code=1,
-                        reason=last_reason,
-                    )
-                    await self.emit(
-                        "resolver_failed",
-                        task_id=spec["task_id"],
-                        parent_task_id=parent_task_id,
-                        resolver_task_id=resolver_task_id,
-                        attempt=attempt,
-                        max_attempts=max_attempts,
-                        status=last_status,
-                        reason=last_reason,
-                        conflicted_files=resolver_spec["conflicted_files"],
-                        diff_evidence=resolver_spec["diff_evidence"],
-                    )
-                    await self._cleanup_resolver_worktree(resolver_spec)
-                    self._resolver_failures[spec["task_id"]] = last_reason
-                    return None
-                resolver_handle = self._handles.get(resolver_task_id)
-                if resolver_handle is not None:
-                    merged = await self._merge_task(resolver_spec, resolver_handle)
-                else:
-                    merged = None
-                if merged is not None:
-                    if parent_spec is not None and not await self._assert_parent_join_invariant(
-                        parent_spec,
-                        [spec["task_id"], resolver_task_id],
-                        handle.generation,
-                    ):
-                        last_status = "join_invariant_failed"
-                        last_reason = "join_invariant_failed"
-                        self._results[resolver_task_id] = replace(
-                            resolver_result,
-                            status="failed",
-                            exit_code=1,
-                            reason=last_reason,
-                        )
-                        await self.emit(
-                            "resolver_failed",
-                            task_id=spec["task_id"],
-                            parent_task_id=parent_task_id,
-                            resolver_task_id=resolver_task_id,
-                            attempt=attempt,
-                            max_attempts=max_attempts,
-                            status=last_status,
-                            reason=last_reason,
-                            merge_sha=merged,
-                        )
-                        await self._cleanup_resolver_worktree(resolver_spec)
-                        self._resolver_failures[spec["task_id"]] = last_reason
-                        return None
-                    self._results[resolver_task_id] = replace(resolver_result, merge_sha=merged)
-                    await self.emit(
-                        "resolver_succeeded",
-                        task_id=spec["task_id"],
-                        parent_task_id=parent_task_id,
-                        resolver_task_id=resolver_task_id,
-                        attempt=attempt,
-                        max_attempts=max_attempts,
-                        status="succeeded",
-                        merge_sha=merged,
-                        generation=handle.generation,
-                    )
-                    if sanitized_envelope is not None:
-                        self._last_envelope = sanitized_envelope
-                        self._task_envelopes[spec["task_id"]] = sanitized_envelope
-                    await self._cleanup_resolver_worktree(resolver_spec)
+                    sanitized_envelope,
+                    parent_task_id=parent_task_id,
+                    attempt=attempt,
+                    max_attempts=max_attempts,
+                )
+                if done:
                     return merged
-                if resolver_spec.get("_resolver_join_invariant_failed"):
-                    last_status = "join_invariant_failed"
-                    last_reason = "join_invariant_failed"
-                    self._results[resolver_task_id] = replace(
-                        resolver_result,
-                        status="failed",
-                        exit_code=1,
-                        reason=last_reason,
-                    )
-                    await self.emit(
-                        "resolver_failed",
-                        task_id=spec["task_id"],
-                        parent_task_id=parent_task_id,
-                        resolver_task_id=resolver_task_id,
-                        attempt=attempt,
-                        max_attempts=max_attempts,
-                        status=last_status,
-                        reason=last_reason,
-                    )
-                    await self._cleanup_resolver_worktree(resolver_spec)
-                    self._resolver_failures[spec["task_id"]] = last_reason
-                    return None
                 last_reason = "resolver_merge_failed"
             else:
                 last_reason = (
@@ -6515,6 +6696,118 @@ class _Runtime:
                 self._resolver_failures[spec["task_id"]] = "resolver_attempts_exhausted"
         return None
 
+    async def _cleanup_merge_staging(
+        self,
+        seq: Any,
+        repo: Path,
+        *,
+        task_id: str,
+        staging_tip: str | None,
+        retain_staging: bool,
+        committed: bool,
+        deferred: list[tuple[dict[str, Any], bool]],
+    ) -> bool:
+        try:
+            if hasattr(seq, "cleanup_staging") and not retain_staging:
+                await asyncio.to_thread(seq.cleanup_staging, repo)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            emitted = await self._flush_sequencer_events(seq, deferred_observers=deferred)
+            if committed and "merge_staging_cleanup_failed" not in emitted:
+                await self.emit(
+                    "merge_staging_cleanup_failed",
+                    task_id=task_id,
+                    staging_sha=staging_tip,
+                    reason=exc.__class__.__name__,
+                )
+            return True
+        await self._flush_sequencer_events(seq, deferred_observers=deferred)
+        return False
+
+    async def _emit_merge_failure(
+        self,
+        exc: Exception,
+        *,
+        task_id: str,
+        generation: int,
+        fallback_head: str | None,
+        record_conflict: bool = False,
+        handle_non_fast_forward: bool = False,
+    ) -> None:
+        error_type = exc.__class__.__name__
+        if isinstance(exc, ResolverJoinInvariantError):
+            await self.emit(
+                "merge_failed",
+                task_id=task_id,
+                merge_error=error_type,
+                status="join_invariant_failed",
+                reason="parent_worktree_head_mismatch",
+                message=str(exc)[:512],
+                generation=generation,
+            )
+            return
+        if isinstance(exc, MergeConflictError):
+            summary = str(exc)[:512]
+            diff_evidence = exc.diff_evidence
+            conflict_payload: dict[str, Any] = {
+                # Keep the old event kind and fields so renderers and operators
+                # consuming merge_failed remain compatible.
+                "merge_error": error_type,
+                "message": summary,
+                "status": "merge_conflict",
+                "conflicted_files": exc.conflicted_files,
+                "summary": summary,
+                "diff_evidence": diff_evidence,
+                "evidence": diff_evidence,
+                "diff": diff_evidence,
+                "unified_diff": diff_evidence,
+                "diff_truncated": exc.diff_truncated,
+                "integration_head": exc.integration_head or fallback_head,
+                "generation": generation,
+            }
+            if record_conflict:
+                self._merge_conflicts[task_id] = dict(conflict_payload)
+            await self.emit("merge_failed", task_id=task_id, **conflict_payload)
+            return
+        extra: dict[str, Any] = {}
+        if not (handle_non_fast_forward and error_type == "NonFastForwardError"):
+            extra["internal"] = True
+        await self.emit(
+            "merge_failed",
+            task_id=task_id,
+            merge_error=error_type,
+            message=str(exc)[:512],
+            generation=generation,
+            **extra,
+        )
+
+    async def _ff_and_verify_parent_worktree(
+        self,
+        parent_spec: dict[str, Any],
+        parent_worktree: Path,
+        repo: Path,
+        branch_ref: str,
+        source_head: str,
+        staging_tip: str,
+    ) -> None:
+        advanced = await self._git(
+            parent_worktree, "merge", "--ff-only", "--no-edit", staging_tip, check=False
+        )
+        if advanced.returncode != 0:
+            raise RuntimeError("parent private integration fast-forward failed")
+        accepted = await self._git_stdout(
+            parent_worktree, "rev-parse", "--verify", "HEAD^{commit}", check=False
+        )
+        if accepted != staging_tip:
+            raise RuntimeError("parent private integration head mismatch")
+        integrity = await self._worker_success_integrity(parent_spec, parent_worktree)
+        if integrity is not None:
+            raise RuntimeError(f"parent integration postcondition failed: {integrity}")
+        current_source_head = await self._git_stdout(
+            repo, "rev-parse", "--verify", f"{branch_ref}^{{commit}}", check=False
+        )
+        if current_source_head != source_head:
+            raise RuntimeError("child source branch changed before integration was accepted")
+
     async def _integrate_child_into_suspended_parent(
         self, spec: dict[str, Any], handle: WorkerHandle
     ) -> str | None:
@@ -6528,14 +6821,13 @@ class _Runtime:
         """
         task_id = spec["task_id"]
         parent_task_id = spec.get("parent_task_id")
-        if not isinstance(parent_task_id, str):
-            return None
-        parent_spec = self._session_spec(parent_task_id)
-        if parent_spec is None:
-            return None
+        parent_spec = (
+            self._session_spec(parent_task_id) if isinstance(parent_task_id, str) else None
+        )
         repo = Path(spec["repo"])
-        if repo.resolve() != Path(parent_spec["repo"]).resolve():
+        if parent_spec is None or repo.resolve() != Path(parent_spec["repo"]).resolve():
             return None
+        assert isinstance(parent_task_id, str)
         branch = spec["branch"]
         parent_worktree = Path(parent_spec["worktree_path"])
         await self.emit(
@@ -6552,11 +6844,9 @@ class _Runtime:
         seq = self._make_sequencer(task_id, deferred)
         prepared_persisted = False
         integrated_persisted = False
-        cleanup_failed = False
         merge_failed = False
         staging_tip: str | None = None
         parent_head: str | None = None
-        source_head: str | None = None
         branch_ref = branch if branch.startswith("refs/") else f"refs/heads/{branch}"
         try:
             async with self._merge_lock:
@@ -6569,11 +6859,7 @@ class _Runtime:
                 if source_head is None:
                     raise RuntimeError("child source branch has no commit to integrate")
                 parent_head = await self._git_stdout(
-                    parent_worktree,
-                    "rev-parse",
-                    "--verify",
-                    "HEAD^{commit}",
-                    check=False,
+                    parent_worktree, "rev-parse", "--verify", "HEAD^{commit}", check=False
                 )
                 if parent_head is None or parent_head != parent_spec.get("base_commit"):
                     raise RuntimeError("parent private base changed before child integration")
@@ -6605,35 +6891,9 @@ class _Runtime:
                     _deferred_observers=deferred,
                 )
                 prepared_persisted = True
-                advanced = await self._git(
-                    parent_worktree,
-                    "merge",
-                    "--ff-only",
-                    "--no-edit",
-                    staging_tip,
-                    check=False,
+                await self._ff_and_verify_parent_worktree(
+                    parent_spec, parent_worktree, repo, branch_ref, source_head, staging_tip
                 )
-                if advanced.returncode != 0:
-                    raise RuntimeError("parent private integration fast-forward failed")
-                accepted = await self._git_stdout(
-                    parent_worktree,
-                    "rev-parse",
-                    "--verify",
-                    "HEAD^{commit}",
-                    check=False,
-                )
-                if accepted != staging_tip:
-                    raise RuntimeError("parent private integration head mismatch")
-                integrity = await self._worker_success_integrity(parent_spec, parent_worktree)
-                if integrity is not None:
-                    raise RuntimeError(f"parent integration postcondition failed: {integrity}")
-                current_source_head = await self._git_stdout(
-                    repo, "rev-parse", "--verify", f"{branch_ref}^{{commit}}", check=False
-                )
-                if current_source_head != source_head:
-                    raise RuntimeError(
-                        "child source branch changed before integration was accepted"
-                    )
                 await self.emit(
                     "child_integrated",
                     task_id=task_id,
@@ -6654,53 +6914,19 @@ class _Runtime:
                 self._accepted_integration_heads[parent_task_id] = staging_tip
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             merge_failed = True
-            error_type = exc.__class__.__name__
-            if isinstance(exc, MergeConflictError):
-                summary = str(exc)[:512]
-                diff_evidence = exc.diff_evidence
-                await self.emit(
-                    "merge_failed",
-                    task_id=task_id,
-                    merge_error=error_type,
-                    message=summary,
-                    status="merge_conflict",
-                    conflicted_files=exc.conflicted_files,
-                    summary=summary,
-                    diff_evidence=diff_evidence,
-                    evidence=diff_evidence,
-                    diff=diff_evidence,
-                    unified_diff=diff_evidence,
-                    diff_truncated=exc.diff_truncated,
-                    integration_head=exc.integration_head or parent_head,
-                    generation=handle.generation,
-                )
-            else:
-                await self.emit(
-                    "merge_failed",
-                    task_id=task_id,
-                    merge_error=error_type,
-                    message=str(exc)[:512],
-                    generation=handle.generation,
-                    internal=True,
-                )
+            await self._emit_merge_failure(
+                exc, task_id=task_id, generation=handle.generation, fallback_head=parent_head
+            )
         finally:
-            try:
-                if hasattr(seq, "cleanup_staging") and not (
-                    prepared_persisted and not integrated_persisted
-                ):
-                    await asyncio.to_thread(seq.cleanup_staging, repo)
-            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                cleanup_failed = True
-                emitted = await self._flush_sequencer_events(seq, deferred_observers=deferred)
-                if integrated_persisted and "merge_staging_cleanup_failed" not in emitted:
-                    await self.emit(
-                        "merge_staging_cleanup_failed",
-                        task_id=task_id,
-                        staging_sha=staging_tip,
-                        reason=exc.__class__.__name__,
-                    )
-            else:
-                await self._flush_sequencer_events(seq, deferred_observers=deferred)
+            cleanup_failed = await self._cleanup_merge_staging(
+                seq,
+                repo,
+                task_id=task_id,
+                staging_tip=staging_tip,
+                retain_staging=prepared_persisted and not integrated_persisted,
+                committed=integrated_persisted,
+                deferred=deferred,
+            )
         try:
             await self._notify_deferred_observers(deferred)
         except (
@@ -6717,15 +6943,55 @@ class _Runtime:
                 "internal": True,
             }
             if integrated_persisted:
-                # The private integration already advanced the parent's
-                # durable head. A deferred observer failure is diagnostic,
-                # not a rejection of the successful task result.
+                # The private integration already advanced the parent's durable
+                # head. A deferred observer failure is diagnostic, not a
+                # rejection of the successful task result.
                 merge_failure_payload["recoverable"] = True
             await self.emit("merge_failed", task_id=task_id, **merge_failure_payload)
             if not integrated_persisted:
                 return None
         if merge_failed or (cleanup_failed and not integrated_persisted):
             return None
+        return staging_tip
+
+    async def _prepare_publish_staging_tip(
+        self,
+        spec: dict[str, Any],
+        handle: WorkerHandle,
+        seq: Any,
+        repo: Path,
+        throwaway: Path,
+        branch: str,
+        current_main: str,
+    ) -> str:
+        task_id = spec["task_id"]
+        if not spec.get("_resolver_child"):
+            return await asyncio.to_thread(
+                seq.prepare_staging, repo, throwaway, branch, current_main
+            )
+        parent_task_id = spec.get("parent_task_id")
+        parent_spec = (
+            self._session_spec(parent_task_id) if isinstance(parent_task_id, str) else None
+        )
+        if parent_spec is not None and not await self._assert_parent_join_invariant(
+            parent_spec,
+            [str(spec.get("resolver_conflict_task_id", task_id)), task_id],
+            handle.generation,
+            consume=False,
+        ):
+            spec["_resolver_join_invariant_failed"] = True
+            raise ResolverJoinInvariantError(
+                "parent worktree was not at the accepted head before resolver publish"
+            )
+        # A resolver commits the already-resolved two-parent merge in its fresh
+        # staging worktree. Rebasing that merge commit would replay the source
+        # parent and recreate the conflict, so publish its verified tip directly
+        # through the same atomic fast-forward primitive.
+        staging_tip = await self._git_stdout(
+            repo, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}", check=False
+        )
+        if not staging_tip:
+            raise RuntimeError("resolver branch has no commit to publish")
         return staging_tip
 
     async def _merge_task(self, spec: dict[str, Any], handle: WorkerHandle) -> str | None:
@@ -6752,11 +7018,9 @@ class _Runtime:
         seq = self._make_sequencer(task_id, deferred)
         ref_published = False
         committed_persisted = False
-        cleanup_failed = False
         merge_failed = False
         staging_tip: str | None = None
         current_main: str | None = None
-        source_head: str | None = None
         branch_ref = branch if branch.startswith("refs/") else f"refs/heads/{branch}"
         self._merge_conflicts.pop(task_id, None)
         try:
@@ -6771,44 +7035,9 @@ class _Runtime:
                 )
                 if source_head is None:
                     raise RuntimeError("task source branch has no commit to publish")
-                if spec.get("_resolver_child"):
-                    parent_task_id = spec.get("parent_task_id")
-                    parent_spec = (
-                        self._session_spec(parent_task_id)
-                        if isinstance(parent_task_id, str)
-                        else None
-                    )
-                    if parent_spec is not None and not await self._assert_parent_join_invariant(
-                        parent_spec,
-                        [
-                            str(spec.get("resolver_conflict_task_id", task_id)),
-                            task_id,
-                        ],
-                        handle.generation,
-                        consume=False,
-                    ):
-                        spec["_resolver_join_invariant_failed"] = True
-                        raise ResolverJoinInvariantError(
-                            "parent worktree was not at the accepted head before resolver publish"
-                        )
-                    # A resolver commits the already-resolved two-parent
-                    # merge in its fresh staging worktree. Rebasing that merge
-                    # commit would replay the source parent and recreate the
-                    # conflict, so publish its verified tip directly through
-                    # the same atomic fast-forward primitive.
-                    staging_tip = await self._git_stdout(
-                        repo,
-                        "rev-parse",
-                        "--verify",
-                        f"refs/heads/{branch}^{{commit}}",
-                        check=False,
-                    )
-                    if not staging_tip:
-                        raise RuntimeError("resolver branch has no commit to publish")
-                else:
-                    staging_tip = await asyncio.to_thread(
-                        seq.prepare_staging, repo, throwaway, branch, current_main
-                    )
+                staging_tip = await self._prepare_publish_staging_tip(
+                    spec, handle, seq, repo, throwaway, branch, current_main
+                )
                 # publish_merge is ref-only by contract. If this repository's
                 # primary worktree has ``main`` checked out, advancing the ref
                 # leaves its files and index at the old commit; git status can
@@ -6860,77 +7089,24 @@ class _Runtime:
                     await self._advance_parent_worktree(spec, staging_tip, current_main)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             merge_failed = True
-            error_type = exc.__class__.__name__
-            if isinstance(exc, ResolverJoinInvariantError):
-                await self.emit(
-                    "merge_failed",
-                    task_id=task_id,
-                    merge_error=error_type,
-                    status="join_invariant_failed",
-                    reason="parent_worktree_head_mismatch",
-                    message=str(exc)[:512],
-                    generation=handle.generation,
-                )
-            elif isinstance(exc, MergeConflictError):
-                summary = str(exc)[:512]
-                diff_evidence = exc.diff_evidence
-                conflict_payload: dict[str, Any] = {
-                    # Keep the old event kind and fields so renderers and
-                    # operators consuming merge_failed remain compatible.
-                    "merge_error": error_type,
-                    "message": summary,
-                    "status": "merge_conflict",
-                    "conflicted_files": exc.conflicted_files,
-                    "summary": summary,
-                    "diff_evidence": diff_evidence,
-                    "evidence": diff_evidence,
-                    "diff": diff_evidence,
-                    "unified_diff": diff_evidence,
-                    "diff_truncated": exc.diff_truncated,
-                    "integration_head": exc.integration_head or current_main,
-                    "generation": handle.generation,
-                }
-                self._merge_conflicts[task_id] = dict(conflict_payload)
-                await self.emit(
-                    "merge_failed",
-                    task_id=task_id,
-                    **conflict_payload,
-                )
-            elif error_type == "NonFastForwardError":
-                await self.emit(
-                    "merge_failed",
-                    task_id=task_id,
-                    merge_error=error_type,
-                    message=str(exc)[:512],
-                    generation=handle.generation,
-                )
-            else:
-                await self.emit(
-                    "merge_failed",
-                    task_id=task_id,
-                    merge_error=error_type,
-                    message=str(exc)[:512],
-                    generation=handle.generation,
-                    internal=True,
-                )
+            await self._emit_merge_failure(
+                exc,
+                task_id=task_id,
+                generation=handle.generation,
+                fallback_head=current_main,
+                record_conflict=True,
+                handle_non_fast_forward=True,
+            )
         finally:
-            try:
-                if hasattr(seq, "cleanup_staging") and not (
-                    ref_published and not committed_persisted
-                ):
-                    await asyncio.to_thread(seq.cleanup_staging, repo)
-            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                cleanup_failed = True
-                emitted = await self._flush_sequencer_events(seq, deferred_observers=deferred)
-                if committed_persisted and "merge_staging_cleanup_failed" not in emitted:
-                    await self.emit(
-                        "merge_staging_cleanup_failed",
-                        task_id=task_id,
-                        staging_sha=staging_tip,
-                        reason=exc.__class__.__name__,
-                    )
-            else:
-                await self._flush_sequencer_events(seq, deferred_observers=deferred)
+            cleanup_failed = await self._cleanup_merge_staging(
+                seq,
+                repo,
+                task_id=task_id,
+                staging_tip=staging_tip,
+                retain_staging=ref_published and not committed_persisted,
+                committed=committed_persisted,
+                deferred=deferred,
+            )
         try:
             await self._notify_deferred_observers(deferred)
         except (
@@ -7055,6 +7231,134 @@ async def _dispatch_static_waves(
                 cascade_skip(tid)
 
 
+def _resolve_plan_resolver_options(
+    plan: dict[str, Any] | list[dict[str, Any]],
+    resolver_child_enabled: bool,
+    resolver_max_attempts: int,
+) -> tuple[bool, int]:
+    if type(resolver_child_enabled) is not bool:
+        raise ValueError("resolver_child_enabled must be a boolean")
+    if type(resolver_max_attempts) is not int or resolver_max_attempts < 0:
+        raise ValueError("resolver_max_attempts must be a non-negative int")
+    if isinstance(plan, dict):
+        plan_resolver_enabled = plan.get("resolver_child_enabled")
+        if plan_resolver_enabled is not None:
+            if type(plan_resolver_enabled) is not bool:
+                raise ValueError("plan resolver_child_enabled must be a boolean")
+            resolver_child_enabled = resolver_child_enabled or plan_resolver_enabled
+        plan_resolver_attempts = plan.get("resolver_max_attempts")
+        if plan_resolver_attempts is not None:
+            if type(plan_resolver_attempts) is not int or plan_resolver_attempts < 0:
+                raise ValueError("plan resolver_max_attempts must be a non-negative int")
+            resolver_max_attempts = plan_resolver_attempts
+    return resolver_child_enabled, resolver_max_attempts
+
+
+def _prepare_plan_specs(
+    session_dir: Path,
+    plan: dict[str, Any] | list[dict[str, Any]],
+    max_concurrent_tasks: int | None,
+    warm_pool_size: int,
+) -> tuple[list[dict[str, Any]], int]:
+    tasks = plan_tasks(plan)
+    reject_duplicate_task_ids(tasks)
+    specs = [validate_plan_task(session_dir, t) for t in tasks]
+    from .prompts import load_policy, validate_policy
+
+    policy = None
+    for spec in specs:
+        if spec.get("fanout_config") is None:
+            continue
+        selected = spec.get("prompt_policy")
+        if selected is None:
+            if policy is None:
+                policy = load_policy()
+            selected = policy
+        spec["prompt_policy"] = validate_policy(selected)
+    if not specs:
+        raise ValueError("plan contains no tasks")
+    reject_duplicate_task_ownership(specs)
+    if max_concurrent_tasks is not None and (
+        type(max_concurrent_tasks) is not int or max_concurrent_tasks < 0
+    ):
+        raise ValueError("max_concurrent_tasks must be a non-negative int or None")
+    if max_concurrent_tasks is None:
+        max_concurrent_tasks = 0
+    if type(warm_pool_size) is not int or warm_pool_size < 0:
+        raise ValueError("warm_pool_size must be a non-negative int")
+    return specs, max_concurrent_tasks
+
+
+async def _dispatch_plan_runtime(
+    runtime: _Runtime,
+    specs: list[dict[str, Any]],
+    tree: TaskTree | None,
+    width_limit: int | None,
+    debt_store: DebtStore,
+    *,
+    provider_environment: Mapping[str, str] | None,
+    oauth_store: OAuthStore | None,
+) -> None:
+    await runtime.reject_ambiguous_tool_recovery(specs)
+    reclaim_orphaned = getattr(runtime, "reclaim_orphaned_worktrees", None)
+    if reclaim_orphaned is not None:
+        await reclaim_orphaned(specs)
+    await runtime.reconcile(specs)
+    if tree is not None:
+        await _dispatch_static_waves(runtime, tree, width_limit)
+        return
+    # Batch-aware lane pre-assignment (H1): resolve every un-pinned
+    # ``model_candidates`` task in one pass against the persisted debt snapshot
+    # plus the lanes, so concurrent admissions in this wave spread across
+    # providers. Tree-path waves resolve at admission against the live ledger
+    # instead.
+    preassign_lanes(
+        [spec for spec in specs if spec["task_id"] not in runtime._results],
+        debt_store.as_mapping(),
+        runtime._lanes,
+        provider_environment=provider_environment,
+        oauth_store=oauth_store,
+    )
+    try:
+        async with asyncio.TaskGroup() as tg:
+            # Dynamic child admission spawns into the active group; the flat
+            # fan-out path owns this group for the session.
+            runtime._task_group = tg
+            for spec in specs:
+                tg.create_task(runtime.supervise_task(spec))
+    finally:
+        runtime._task_group = None
+
+
+async def _shutdown_plan_runtime(
+    runtime: _Runtime, debt_store: DebtStore, *, cancelled: bool
+) -> None:
+    try:
+        if debt_store.dirty:
+            try:
+                await asyncio.to_thread(debt_store.save)
+            except Exception as exc:  # noqa: BLE001
+                # A ledger save failure (disk full, permissions) must never
+                # discard the session result: report and continue. Emitted
+                # while the event store is still open — after shutdown the
+                # record could not be persisted.
+                await runtime.emit(
+                    "log",
+                    task_id=None,
+                    message=f"routing-state save failed: {exc}",
+                )
+    finally:
+        await runtime.shutdown(
+            session_status=(
+                "cancelled"
+                if cancelled
+                else "suspended"
+                if runtime.plan_result().exit_code == EXIT_CODES["suspended"]
+                else "ended"
+            )
+        )
+
+
 async def run_plan(
     session_dir: str | Path,
     plan: dict[str, Any] | list[dict[str, Any]],
@@ -7124,47 +7428,12 @@ async def run_plan(
       merge, prune, or observer notification.
     """
     session_dir = Path(session_dir)
-    if type(resolver_child_enabled) is not bool:
-        raise ValueError("resolver_child_enabled must be a boolean")
-    if type(resolver_max_attempts) is not int or resolver_max_attempts < 0:
-        raise ValueError("resolver_max_attempts must be a non-negative int")
-    if isinstance(plan, dict):
-        plan_resolver_enabled = plan.get("resolver_child_enabled")
-        if plan_resolver_enabled is not None:
-            if type(plan_resolver_enabled) is not bool:
-                raise ValueError("plan resolver_child_enabled must be a boolean")
-            resolver_child_enabled = resolver_child_enabled or plan_resolver_enabled
-        plan_resolver_attempts = plan.get("resolver_max_attempts")
-        if plan_resolver_attempts is not None:
-            if type(plan_resolver_attempts) is not int or plan_resolver_attempts < 0:
-                raise ValueError("plan resolver_max_attempts must be a non-negative int")
-            resolver_max_attempts = plan_resolver_attempts
-    tasks = plan_tasks(plan)
-    reject_duplicate_task_ids(tasks)
-    specs = [validate_plan_task(session_dir, t) for t in tasks]
-    from .prompts import load_policy, validate_policy
-
-    policy = None
-    for spec in specs:
-        if spec.get("fanout_config") is None:
-            continue
-        selected = spec.get("prompt_policy")
-        if selected is None:
-            if policy is None:
-                policy = load_policy()
-            selected = policy
-        spec["prompt_policy"] = validate_policy(selected)
-    if not specs:
-        raise ValueError("plan contains no tasks")
-    reject_duplicate_task_ownership(specs)
-    if max_concurrent_tasks is not None and (
-        type(max_concurrent_tasks) is not int or max_concurrent_tasks < 0
-    ):
-        raise ValueError("max_concurrent_tasks must be a non-negative int or None")
-    if max_concurrent_tasks is None:
-        max_concurrent_tasks = 0
-    if type(warm_pool_size) is not int or warm_pool_size < 0:
-        raise ValueError("warm_pool_size must be a non-negative int")
+    resolver_child_enabled, resolver_max_attempts = _resolve_plan_resolver_options(
+        plan, resolver_child_enabled, resolver_max_attempts
+    )
+    specs, max_concurrent_tasks = _prepare_plan_specs(
+        session_dir, plan, max_concurrent_tasks, warm_pool_size
+    )
 
     validate_provider_environment(specs, provider_environment, oauth_store=oauth_store)
     validate_task_repositories(specs)
@@ -7224,62 +7493,19 @@ async def run_plan(
         runtime.set_session_tasks(specs)
         cancelled = False
         try:
-            await runtime.reject_ambiguous_tool_recovery(specs)
-            reclaim_orphaned = getattr(runtime, "reclaim_orphaned_worktrees", None)
-            if reclaim_orphaned is not None:
-                await reclaim_orphaned(specs)
-            await runtime.reconcile(specs)
-            if tree is not None:
-                await _dispatch_static_waves(runtime, tree, width_limit)
-            else:
-                # Batch-aware lane pre-assignment (H1): resolve every
-                # un-pinned ``model_candidates`` task in one pass against the
-                # persisted debt snapshot plus the lanes, so concurrent
-                # admissions in this wave spread across providers. Tree-path
-                # waves resolve at admission against the live ledger instead.
-                preassign_lanes(
-                    [spec for spec in specs if spec["task_id"] not in runtime._results],
-                    debt_store.as_mapping(),
-                    runtime._lanes,
-                    provider_environment=provider_environment,
-                    oauth_store=oauth_store,
-                )
-                try:
-                    async with asyncio.TaskGroup() as tg:
-                        # Dynamic child admission spawns into the active group;
-                        # the flat fan-out path owns this group for the session.
-                        runtime._task_group = tg
-                        for spec in specs:
-                            tg.create_task(runtime.supervise_task(spec))
-                finally:
-                    runtime._task_group = None
+            await _dispatch_plan_runtime(
+                runtime,
+                specs,
+                tree,
+                width_limit,
+                debt_store,
+                provider_environment=provider_environment,
+                oauth_store=oauth_store,
+            )
         except asyncio.CancelledError:
             cancelled = True
         finally:
-            try:
-                if debt_store.dirty:
-                    try:
-                        await asyncio.to_thread(debt_store.save)
-                    except Exception as exc:  # noqa: BLE001
-                        # A ledger save failure (disk full, permissions) must
-                        # never discard the session result: report and continue.
-                        # Emitted while the event store is still open — after
-                        # shutdown the record could not be persisted.
-                        await runtime.emit(
-                            "log",
-                            task_id=None,
-                            message=f"routing-state save failed: {exc}",
-                        )
-            finally:
-                await runtime.shutdown(
-                    session_status=(
-                        "cancelled"
-                        if cancelled
-                        else "suspended"
-                        if runtime.plan_result().exit_code == EXIT_CODES["suspended"]
-                        else "ended"
-                    )
-                )
+            await _shutdown_plan_runtime(runtime, debt_store, cancelled=cancelled)
         result = build_session_result(runtime, session_dir, started_at, cancelled=cancelled)
         session_id = str(session_dir.resolve())
         await asyncio.to_thread(write_result, result, session_dir, session_id=session_id)
