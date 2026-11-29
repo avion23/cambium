@@ -24,6 +24,16 @@ def _enum_schema(enum_type: type[Enum]) -> dict[str, Any]:
     return schema
 
 
+_SCALAR_TYPE_SCHEMAS: dict[Any, dict[str, Any]] = {
+    bool: {"type": "boolean"},
+    int: {"type": "integer"},
+    float: {"type": "number"},
+    str: {"type": "string"},
+    None: {"type": "null"},
+    type(None): {"type": "null"},
+}
+
+
 def _type_schema(annotation: Any) -> dict[str, Any]:
     origin = get_origin(annotation)
 
@@ -47,19 +57,11 @@ def _type_schema(annotation: Any) -> dict[str, Any]:
 
     if annotation in (Any, object):
         return {}
-    if annotation in (None, type(None)):
-        return {"type": "null"}
+    if annotation in _SCALAR_TYPE_SCHEMAS:
+        return dict(_SCALAR_TYPE_SCHEMAS[annotation])
     if isinstance(annotation, type) and issubclass(annotation, Enum):
         return _enum_schema(annotation)
     if isinstance(annotation, type) and issubclass(annotation, Path):
-        return {"type": "string"}
-    if annotation is bool:
-        return {"type": "boolean"}
-    if annotation is int:
-        return {"type": "integer"}
-    if annotation is float:
-        return {"type": "number"}
-    if annotation is str:
         return {"type": "string"}
     if annotation is list or origin is list:
         args = get_args(annotation)
@@ -484,9 +486,89 @@ def _expected_type(schema: dict[str, Any]) -> str:
     return "value"
 
 
+def _validate_string_value(schema: dict[str, Any], value: str, label: str) -> list[str]:
+    errors: list[str] = []
+    min_length = schema.get("minLength")
+    if isinstance(min_length, int) and not isinstance(min_length, bool) and len(value) < min_length:
+        unit = "character" if min_length == 1 else "characters"
+        errors.append(f"validation failed: '{label}' must have at least {min_length} {unit}")
+    max_length = schema.get("maxLength")
+    if isinstance(max_length, int) and not isinstance(max_length, bool) and len(value) > max_length:
+        unit = "character" if max_length == 1 else "characters"
+        errors.append(f"validation failed: '{label}' must have at most {max_length} {unit}")
+    pattern = schema.get("pattern")
+    if isinstance(pattern, str):
+        try:
+            matched = re.search(pattern, value) is not None
+        except re.error:
+            matched = False
+        if not matched:
+            errors.append(f"validation failed: '{label}' must match pattern {pattern!r}")
+    return errors
+
+
+def _validate_numeric_value(schema: dict[str, Any], value: int | float, label: str) -> list[str]:
+    if not math.isfinite(value):
+        return [f"validation failed: '{label}' must be finite"]
+    errors: list[str] = []
+    minimum = schema.get("minimum")
+    if isinstance(minimum, int | float) and not isinstance(minimum, bool) and value < minimum:
+        errors.append(f"validation failed: '{label}' must be >= {minimum}")
+    exclusive_minimum = schema.get("exclusiveMinimum")
+    if isinstance(exclusive_minimum, bool):
+        if exclusive_minimum and isinstance(minimum, int | float) and value <= minimum:
+            errors.append(f"validation failed: '{label}' must be > {minimum}")
+    elif (
+        isinstance(exclusive_minimum, int | float)
+        and not isinstance(exclusive_minimum, bool)
+        and value <= exclusive_minimum
+    ):
+        errors.append(f"validation failed: '{label}' must be > {exclusive_minimum}")
+    maximum = schema.get("maximum")
+    if isinstance(maximum, int | float) and not isinstance(maximum, bool) and value > maximum:
+        errors.append(f"validation failed: '{label}' must be <= {maximum}")
+    exclusive_maximum = schema.get("exclusiveMaximum")
+    if isinstance(exclusive_maximum, bool):
+        if exclusive_maximum and isinstance(maximum, int | float) and value >= maximum:
+            errors.append(f"validation failed: '{label}' must be < {maximum}")
+    elif (
+        isinstance(exclusive_maximum, int | float)
+        and not isinstance(exclusive_maximum, bool)
+        and value >= exclusive_maximum
+    ):
+        errors.append(f"validation failed: '{label}' must be < {exclusive_maximum}")
+    return errors
+
+
+def _validate_array_value(schema: dict[str, Any], value: list[Any], label: str) -> list[str]:
+    errors: list[str] = []
+    min_items = schema.get("minItems")
+    if isinstance(min_items, int) and not isinstance(min_items, bool) and len(value) < min_items:
+        errors.append(f"validation failed: '{label}' must have at least {min_items} items")
+    max_items = schema.get("maxItems")
+    if isinstance(max_items, int) and not isinstance(max_items, bool) and len(value) > max_items:
+        errors.append(f"validation failed: '{label}' must have at most {max_items} items")
+    item_schema = schema.get("items", {})
+    if isinstance(item_schema, dict):
+        for index, item in enumerate(value):
+            errors.extend(_validate_value(item_schema, item, f"{label}[{index}]"))
+    return errors
+
+
+def _validate_dict_value(schema: dict[str, Any], value: dict[str, Any], label: str) -> list[str]:
+    errors: list[str] = []
+    min_props = schema.get("minProperties")
+    if isinstance(min_props, int) and not isinstance(min_props, bool) and len(value) < min_props:
+        errors.append(f"validation failed: '{label}' must have at least {min_props} properties")
+    max_props = schema.get("maxProperties")
+    if isinstance(max_props, int) and not isinstance(max_props, bool) and len(value) > max_props:
+        errors.append(f"validation failed: '{label}' must have at most {max_props} properties")
+    errors.extend(_validate_object(schema, value, label))
+    return errors
+
+
 def _validate_value(schema: dict[str, Any], value: Any, label: str) -> list[str]:
     """Validate one value, including the constraints on nested schemas."""
-
     options = schema.get("anyOf")
     if isinstance(options, list):
         option_errors = [
@@ -495,113 +577,22 @@ def _validate_value(schema: dict[str, Any], value: Any, label: str) -> list[str]
         if any(not option_error for option_error in option_errors):
             return []
         return [f"validation failed: '{label}' must be {_expected_type(schema)}"]
-
     if not _type_matches(value, schema):
         return [f"validation failed: '{label}' must be {_expected_type(schema)}"]
-
-    errors: list[str] = []
     allowed = schema.get("enum")
     if allowed is not None and not any(
         type(value) is type(item) and value == item for item in allowed
     ):
-        errors.append(f"validation failed: '{label}' must be one of {allowed!r}")
-        return errors
-
+        return [f"validation failed: '{label}' must be one of {allowed!r}"]
     if type(value) is str:
-        min_length = schema.get("minLength")
-        if (
-            isinstance(min_length, int)
-            and not isinstance(min_length, bool)
-            and len(value) < min_length
-        ):
-            unit = "character" if min_length == 1 else "characters"
-            errors.append(f"validation failed: '{label}' must have at least {min_length} {unit}")
-        max_length = schema.get("maxLength")
-        if (
-            isinstance(max_length, int)
-            and not isinstance(max_length, bool)
-            and len(value) > max_length
-        ):
-            unit = "character" if max_length == 1 else "characters"
-            errors.append(f"validation failed: '{label}' must have at most {max_length} {unit}")
-        pattern = schema.get("pattern")
-        if isinstance(pattern, str):
-            try:
-                matched = re.search(pattern, value) is not None
-            except re.error:
-                matched = False
-            if not matched:
-                errors.append(f"validation failed: '{label}' must match pattern {pattern!r}")
-
+        return _validate_string_value(schema, value, label)
     if type(value) in (int, float):
-        numeric_value = cast(int | float, value)
-        if not math.isfinite(numeric_value):
-            errors.append(f"validation failed: '{label}' must be finite")
-            return errors
-        minimum = schema.get("minimum")
-        if isinstance(minimum, int | float) and not isinstance(minimum, bool):
-            if numeric_value < minimum:
-                errors.append(f"validation failed: '{label}' must be >= {minimum}")
-        exclusive_minimum = schema.get("exclusiveMinimum")
-        if isinstance(exclusive_minimum, bool):
-            if exclusive_minimum and isinstance(minimum, int | float) and numeric_value <= minimum:
-                errors.append(f"validation failed: '{label}' must be > {minimum}")
-        elif isinstance(exclusive_minimum, int | float) and not isinstance(exclusive_minimum, bool):
-            if numeric_value <= exclusive_minimum:
-                errors.append(f"validation failed: '{label}' must be > {exclusive_minimum}")
-        maximum = schema.get("maximum")
-        if isinstance(maximum, int | float) and not isinstance(maximum, bool):
-            if numeric_value > maximum:
-                errors.append(f"validation failed: '{label}' must be <= {maximum}")
-        exclusive_maximum = schema.get("exclusiveMaximum")
-        if isinstance(exclusive_maximum, bool):
-            if exclusive_maximum and isinstance(maximum, int | float) and numeric_value >= maximum:
-                errors.append(f"validation failed: '{label}' must be < {maximum}")
-        elif isinstance(exclusive_maximum, int | float) and not isinstance(exclusive_maximum, bool):
-            if numeric_value >= exclusive_maximum:
-                errors.append(f"validation failed: '{label}' must be < {exclusive_maximum}")
-
+        return _validate_numeric_value(schema, cast(int | float, value), label)
     if isinstance(value, list):
-        min_items = schema.get("minItems")
-        if (
-            isinstance(min_items, int)
-            and not isinstance(min_items, bool)
-            and len(value) < min_items
-        ):
-            errors.append(f"validation failed: '{label}' must have at least {min_items} items")
-        max_items = schema.get("maxItems")
-        if (
-            isinstance(max_items, int)
-            and not isinstance(max_items, bool)
-            and len(value) > max_items
-        ):
-            errors.append(f"validation failed: '{label}' must have at most {max_items} items")
-        item_schema = schema.get("items", {})
-        if isinstance(item_schema, dict):
-            for index, item in enumerate(value):
-                errors.extend(_validate_value(item_schema, item, f"{label}[{index}]"))
-
+        return _validate_array_value(schema, value, label)
     if isinstance(value, dict):
-        min_properties = schema.get("minProperties")
-        if (
-            isinstance(min_properties, int)
-            and not isinstance(min_properties, bool)
-            and len(value) < min_properties
-        ):
-            errors.append(
-                f"validation failed: '{label}' must have at least {min_properties} properties"
-            )
-        max_properties = schema.get("maxProperties")
-        if (
-            isinstance(max_properties, int)
-            and not isinstance(max_properties, bool)
-            and len(value) > max_properties
-        ):
-            errors.append(
-                f"validation failed: '{label}' must have at most {max_properties} properties"
-            )
-        errors.extend(_validate_object(schema, value, label))
-    return errors
+        return _validate_dict_value(schema, value, label)
+    return []
 
 
 def _validate_object(

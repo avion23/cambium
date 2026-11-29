@@ -638,6 +638,103 @@ class ObservabilityState:
     def _child_identity(task_id: str | None, payload: Mapping[str, Any]) -> str | None:
         return _string(payload.get("child_task_id")) or task_id
 
+    def _record_usage_phase(
+        self, task_id: str | None, payload: Mapping[str, Any], historical_usage: bool
+    ) -> None:
+        latency = _finite_non_negative(payload.get("latency_s"))
+        if latency is None:
+            return
+        self._provider_time_s += latency
+        self._provider_time_samples += 1
+        if payload.get("call_kind") == "summary":
+            self._summary_time_s += latency
+            self._summary_time_samples += 1
+        if task_id is not None:
+            agent = self._ensure_agent(task_id)
+            agent.provider_time_s += latency
+            agent.provider_time_samples += 1
+        is_long_root_call = (
+            not historical_usage
+            and task_id is not None
+            and payload.get("call_kind") != "summary"
+            and _string(payload.get("failure_reason")) is None
+            and payload.get("status") not in {"failed", "cancelled", "rejected", "timeout", "error"}
+            and latency >= _LONG_PROVIDER_CALL_S
+        )
+        if is_long_root_call and task_id is not None:
+            self._long_root_calls[task_id] = self._long_root_calls.get(task_id, 0) + 1
+
+    def _record_child_terminal_phase(
+        self, child_id: str, payload: Mapping[str, Any], timestamp: tuple[str, float]
+    ) -> None:
+        start = self._child_run_at.pop(child_id, None)
+        if start is None:
+            start = self._child_ready_at.pop(child_id, None)
+        else:
+            self._child_ready_at.pop(child_id, None)
+        elapsed = _interval_seconds(start, timestamp)
+        if elapsed is not None:
+            self._child_runtime_s += elapsed
+            self._child_runtime_count += 1
+            agent = self._ensure_agent(child_id)
+            agent.runtime_s = (agent.runtime_s or 0.0) + elapsed
+        parent_id = _string(payload.get("parent_task_id")) or self._child_parents.get(child_id)
+        if parent_id is not None:
+            self._pending_join_terminal.setdefault(parent_id, []).append(timestamp)
+
+    def _record_timed_phase_event(
+        self,
+        *,
+        kind: str,
+        task_id: str,
+        payload: Mapping[str, Any],
+        timestamp: tuple[str, float],
+    ) -> None:
+        if kind == "ready" and task_id in self._child_ids:
+            elapsed = _interval_seconds(self._child_admitted_at.pop(task_id, None), timestamp)
+            if elapsed is not None:
+                self._child_admission_to_ready_s += elapsed
+                self._child_admission_to_ready_count += 1
+                agent = self._ensure_agent(task_id)
+                agent.admission_to_ready_s = (agent.admission_to_ready_s or 0.0) + elapsed
+            self._child_ready_at[task_id] = timestamp
+            return
+        if kind == "run_task" and task_id in self._child_ids:
+            self._child_run_at[task_id] = timestamp
+            return
+        child_id = self._child_identity(task_id, payload)
+        terminal_child = kind in _CHILD_TERMINAL_EVENT_KINDS or (
+            kind in {"result", "result_envelope"}
+            and _terminal_state(payload.get("status"))
+            in {"succeeded", "failed", "cancelled", "rejected"}
+        )
+        if terminal_child and child_id is not None and child_id in self._child_ids:
+            self._record_child_terminal_phase(child_id, payload, timestamp)
+            return
+        if kind in {"child_integration_prepared", "merge_started"}:
+            if child_id is not None and child_id in self._child_ids:
+                self._integration_started_at[child_id] = timestamp
+            return
+        if kind in {"child_integrated", "merge_committed"}:
+            if child_id is not None and child_id in self._child_ids:
+                elapsed = _interval_seconds(
+                    self._integration_started_at.pop(child_id, None), timestamp
+                )
+                if elapsed is not None:
+                    self._child_integration_s += elapsed
+                    self._child_integration_count += 1
+                    agent = self._ensure_agent(child_id)
+                    agent.integration_s = (agent.integration_s or 0.0) + elapsed
+            return
+        if kind == "context_resume":
+            terminals = self._pending_join_terminal.pop(task_id, ())
+            compatible = [
+                mark[1] for mark in terminals if mark[0] == timestamp[0] and mark[1] <= timestamp[1]
+            ]
+            if compatible:
+                self._join_resume_s += timestamp[1] - max(compatible)
+                self._join_resume_count += 1
+
     def _record_phase_event(
         self,
         *,
@@ -649,51 +746,20 @@ class ObservabilityState:
     ) -> None:
         """Fold event-derived timing without creating another persisted truth store."""
         timestamp = _event_clock_time(event)
-
         if kind == "task_assigned" and task_id is not None:
             parent_id = _string(payload.get("parent_task_id"))
             if parent_id is not None and parent_id != task_id:
                 self._child_ids.add(task_id)
                 self._child_parents[task_id] = parent_id
             else:
-                # Interactive turns reuse the root task id. Reset only the
-                # current-turn opportunity evidence; cumulative timing stays.
                 self._root_children[task_id] = set()
                 self._long_root_calls[task_id] = 0
                 self._alternative_lane_available.pop(task_id, None)
             lane = payload.get("alternative_lane_available")
             if type(lane) is bool and parent_id is None:
                 self._alternative_lane_available[task_id] = lane
-
         if kind == "usage_event":
-            latency = _finite_non_negative(payload.get("latency_s"))
-            if latency is not None:
-                self._provider_time_s += latency
-                self._provider_time_samples += 1
-                if payload.get("call_kind") == "summary":
-                    self._summary_time_s += latency
-                    self._summary_time_samples += 1
-                if task_id is not None:
-                    agent = self._ensure_agent(task_id)
-                    agent.provider_time_s += latency
-                    agent.provider_time_samples += 1
-                if (
-                    not historical_usage
-                    and task_id is not None
-                    and payload.get("call_kind") != "summary"
-                    and _string(payload.get("failure_reason")) is None
-                    and payload.get("status")
-                    not in {
-                        "failed",
-                        "cancelled",
-                        "rejected",
-                        "timeout",
-                        "error",
-                    }
-                    and latency >= _LONG_PROVIDER_CALL_S
-                ):
-                    self._long_root_calls[task_id] = self._long_root_calls.get(task_id, 0) + 1
-
+            self._record_usage_phase(task_id, payload, historical_usage)
         if kind == "child_admitted":
             child_id = _string(payload.get("child_task_id"))
             if child_id is None:
@@ -706,73 +772,11 @@ class ObservabilityState:
             if timestamp is not None:
                 self._child_admitted_at[child_id] = timestamp
             return
-
         if timestamp is None or task_id is None:
             return
-
-        if kind == "ready" and task_id in self._child_ids:
-            elapsed = _interval_seconds(self._child_admitted_at.pop(task_id, None), timestamp)
-            if elapsed is not None:
-                self._child_admission_to_ready_s += elapsed
-                self._child_admission_to_ready_count += 1
-                agent = self._ensure_agent(task_id)
-                agent.admission_to_ready_s = (agent.admission_to_ready_s or 0.0) + elapsed
-            self._child_ready_at[task_id] = timestamp
-            return
-
-        if kind == "run_task" and task_id in self._child_ids:
-            self._child_run_at[task_id] = timestamp
-            return
-
-        child_id = self._child_identity(task_id, payload)
-        terminal_child = kind in _CHILD_TERMINAL_EVENT_KINDS or (
-            kind in {"result", "result_envelope"}
-            and _terminal_state(payload.get("status"))
-            in {"succeeded", "failed", "cancelled", "rejected"}
+        self._record_timed_phase_event(
+            kind=kind, task_id=task_id, payload=payload, timestamp=timestamp
         )
-        if terminal_child and child_id is not None and child_id in self._child_ids:
-            start = self._child_run_at.pop(child_id, None)
-            if start is None:
-                start = self._child_ready_at.pop(child_id, None)
-            else:
-                self._child_ready_at.pop(child_id, None)
-            elapsed = _interval_seconds(start, timestamp)
-            if elapsed is not None:
-                self._child_runtime_s += elapsed
-                self._child_runtime_count += 1
-                agent = self._ensure_agent(child_id)
-                agent.runtime_s = (agent.runtime_s or 0.0) + elapsed
-            parent_id = _string(payload.get("parent_task_id")) or self._child_parents.get(child_id)
-            if parent_id is not None:
-                self._pending_join_terminal.setdefault(parent_id, []).append(timestamp)
-            return
-
-        if kind in {"child_integration_prepared", "merge_started"}:
-            if child_id is not None and child_id in self._child_ids:
-                self._integration_started_at[child_id] = timestamp
-            return
-
-        if kind in {"child_integrated", "merge_committed"}:
-            if child_id is not None and child_id in self._child_ids:
-                elapsed = _interval_seconds(
-                    self._integration_started_at.pop(child_id, None), timestamp
-                )
-                if elapsed is not None:
-                    self._child_integration_s += elapsed
-                    self._child_integration_count += 1
-                    agent = self._ensure_agent(child_id)
-                    agent.integration_s = (agent.integration_s or 0.0) + elapsed
-            return
-
-        if kind == "context_resume":
-            terminals = self._pending_join_terminal.pop(task_id, ())
-            compatible = [
-                mark[1] for mark in terminals if mark[0] == timestamp[0] and mark[1] <= timestamp[1]
-            ]
-            if compatible:
-                elapsed = timestamp[1] - max(compatible)
-                self._join_resume_s += elapsed
-                self._join_resume_count += 1
 
     def _phase_snapshot(self) -> PhaseTimings:
         return PhaseTimings(
@@ -805,6 +809,350 @@ class ObservabilityState:
             return ParallelismSignal.LIKELY
         return ParallelismSignal.UNKNOWN
 
+    def _apply_quota_windows(self, payload: Mapping[str, Any]) -> None:
+        windows = payload.get("quota_windows", ())
+        for window in windows if isinstance(windows, list | tuple) else ():
+            if not isinstance(window, Mapping):
+                continue
+            provider = _string(window.get("provider"))
+            name = _string(window.get("name"))
+            if provider is None or name is None:
+                continue
+            self._quota_windows[provider, name] = QuotaWindowSnapshot(
+                provider=provider,
+                name=name,
+                reset_at=_finite_non_negative(window.get("reset_at")) or 0.0,
+                allowance_tokens=_count(window.get("allowance_tokens")),
+                used_tokens=_count(window.get("used_tokens")),
+                allowance_requests=_count(window.get("allowance_requests")),
+                used_requests=_count(window.get("used_requests")),
+                reserve_fraction=_finite_non_negative(window.get("reserve_fraction")) or 0.0,
+            )
+
+    def _apply_child_event(
+        self,
+        *,
+        kind: str,
+        payload: Mapping[str, Any],
+        task_id: str | None,
+        parent_id: str | None,
+        child_id: str,
+        seq: int,
+        generation: Any,
+        assignment_provider: str | None,
+        assignment_model: str | None,
+    ) -> None:
+        child = self._ensure_agent(child_id)
+        relation_parent_id = parent_id
+        if relation_parent_id is None and task_id is not None and task_id != child_id:
+            relation_parent_id = task_id
+        if relation_parent_id is not None:
+            child.parent_task_id = relation_parent_id
+        child_epoch = payload.get("epoch")
+        if (
+            (kind in _CONTEXT_EVENT_KINDS or kind == "context_fork_skipped")
+            and type(child_epoch) is int
+            and child_epoch >= 0
+        ):
+            child.epoch = max(child.epoch, child_epoch)
+        if kind in _CHILD_TERMINAL_EVENT_KINDS:
+            child.last_seq = seq
+            child.last_kind = kind
+            if type(generation) is int and generation >= 0:
+                child.generation = max(child.generation, generation)
+            turn = payload.get("turn")
+            if type(turn) is int and turn >= 0:
+                child.turn = max(child.turn, turn)
+            if kind == "child_failed":
+                _set_state(child, "failed")
+            elif kind == "child_rejected":
+                _set_state(child, "rejected")
+            else:
+                status = _terminal_state(payload.get("status"))
+                if status is not None:
+                    _set_state(child, status)
+        if assignment_provider is not None:
+            child.assigned_provider = assignment_provider
+            child.provider = assignment_provider
+        if assignment_model is not None:
+            child.assigned_model = assignment_model
+            child.model = assignment_model
+
+    @staticmethod
+    def _apply_agent_lifecycle(
+        agent: _Agent,
+        *,
+        kind: str,
+        payload: Mapping[str, Any],
+        task_id: str,
+        child_id: str | None,
+        generation: Any,
+        previous_generation: int,
+        historical_usage: bool,
+    ) -> None:
+        if kind in {"task_assigned", "child_admitted", "task_queued"}:
+            _set_state(agent, "queued")
+        elif kind == "spawned":
+            reset_failure = agent.restart_pending or (
+                type(generation) is int and generation > previous_generation
+            )
+            _set_state(agent, "starting", reset_failure=reset_failure)
+            agent.restart_pending = False
+        elif kind in {"restart_scheduled", "recover"}:
+            agent.restart_pending = True
+        elif kind in {
+            "ready",
+            "run_task",
+            "heartbeat",
+            "tool_event",
+            "tool_output_delta",
+            "checkpoint",
+            "usage_event",
+            "context_checkpoint",
+            "context_epoch_advanced",
+            "context_resume",
+            "context_fork",
+        }:
+            if not historical_usage and (kind != "context_fork" or child_id in {None, task_id}):
+                _set_state(agent, "active")
+        elif kind in {"merge_progress", "merge_started"}:
+            _set_state(agent, "merging")
+        elif kind in _FAILURE_EVENT_KINDS:
+            if kind == "merge_failed":
+                _mark_merge_failure(agent, payload, generation)
+            else:
+                _set_state(agent, "failed")
+        else:
+            ObservabilityState._apply_agent_terminal_lifecycle(
+                agent, kind=kind, payload=payload, task_id=task_id, child_id=child_id,
+                generation=generation,
+            )
+
+    @staticmethod
+    def _apply_agent_terminal_lifecycle(
+        agent: _Agent,
+        *,
+        kind: str,
+        payload: Mapping[str, Any],
+        task_id: str,
+        child_id: str | None,
+        generation: Any,
+    ) -> None:
+        if kind in {"child_result", "child_failed"} and (child_id is None or child_id == task_id):
+            if kind == "child_failed":
+                _set_state(agent, "failed")
+            else:
+                status = _terminal_state(payload.get("status"))
+                if status is not None:
+                    _set_state(agent, status)
+        elif kind == "result":
+            status = _terminal_state(payload.get("status")) or _string(payload.get("status"))
+            if status in {"succeeded", "failed", "cancelled", "rejected", "suspended"}:
+                _set_state(agent, status)
+        elif kind in _RECOVERY_EVENT_KINDS:
+            if not _clear_merge_failure(agent, generation) and not agent.merge_failure_pending:
+                _set_state(agent, "succeeded")
+        elif kind == "merge_reconciled" and not agent.merge_failure_pending:
+            _set_state(agent, "succeeded")
+        elif kind == "exit" and agent.state != "suspended":
+            _set_state(agent, "exited")
+        elif kind == "reuse_ready" and agent.state not in _TERMINAL_STATES:
+            _set_state(agent, "succeeded")
+        elif kind in {"cancelled", "task_cancelled"}:
+            _set_state(agent, "cancelled")
+
+    @staticmethod
+    def _apply_agent_routing(
+        agent: _Agent,
+        *,
+        kind: str,
+        payload: Mapping[str, Any],
+        task_id: str,
+        child_id: str | None,
+        assignment_provider: str | None,
+        assignment_model: str | None,
+        serving_provider: str | None,
+        serving_model: str | None,
+        historical_usage: bool,
+    ) -> None:
+        assignment_targets_task = child_id is None or child_id == task_id
+        if assignment_provider is not None and assignment_targets_task:
+            agent.assigned_provider = assignment_provider
+            agent.provider = assignment_provider
+        if assignment_model is not None and assignment_targets_task:
+            agent.assigned_model = assignment_model
+            agent.model = assignment_model
+        if historical_usage:
+            return
+        if serving_provider is not None:
+            agent.serving_provider = serving_provider
+        if serving_model is not None:
+            agent.serving_model = serving_model
+        if kind != "usage_event" or payload.get("call_kind") == "summary":
+            return
+        incumbent = agent.assigned_provider or agent.provider
+        genuine_fallback = bool(
+            serving_provider
+            and incumbent
+            and serving_provider != incumbent
+            and payload.get("call_kind") == "agent"
+            and not _string(payload.get("failure_reason"))
+            and _string(payload.get("fell_back_from")) == incumbent
+        )
+        if incumbent is None or serving_provider == incumbent or genuine_fallback:
+            if serving_provider is not None:
+                agent.assigned_provider = serving_provider
+                agent.provider = serving_provider
+            if serving_model is not None:
+                agent.assigned_model = serving_model
+                agent.model = serving_model
+
+    @staticmethod
+    def _apply_agent_usage(
+        agent: _Agent, payload: Mapping[str, Any], historical_usage: bool
+    ) -> None:
+        input_tokens, output_tokens, cached_tokens, total_tokens = _usage_counts(payload)
+        agent.calls += 1
+        if payload.get("call_kind") == "summary":
+            agent.summary_calls += 1
+        cache_hit = payload.get("provider_cache_hit")
+        agent.last_provider_cache_hit = cache_hit if type(cache_hit) is bool else None
+        agent.input_tokens += input_tokens
+        agent.output_tokens += output_tokens
+        agent.cached_tokens += cached_tokens
+        agent.total_tokens += total_tokens
+        latency = _finite_non_negative(payload.get("latency_s"))
+        usage = payload.get("usage")
+        measured_output = None
+        if isinstance(usage, Mapping):
+            measured_output = _finite_non_negative(usage.get("output_tokens"))
+            if measured_output is None:
+                measured_output = _finite_non_negative(usage.get("completion_tokens"))
+        agent.output_tokens_per_s = (
+            measured_output / latency
+            if measured_output is not None and latency is not None and latency > 0
+            else None
+        )
+        cost = _finite_non_negative(payload.get("estimated_cost_usd"))
+        if cost is not None:
+            agent.estimated_cost_usd += cost
+        if not historical_usage and input_tokens > 0:
+            agent.exact_prompt_tokens = input_tokens
+        if not historical_usage:
+            for field in (
+                "active_context_bytes",
+                "active_context_messages",
+                "summary_trunk_bytes",
+                "summary_segments",
+                "raw_tail_bytes",
+            ):
+                value = payload.get(field)
+                if type(value) is int and value >= 0:
+                    setattr(agent, field, value)
+
+    @staticmethod
+    def _apply_agent_context(agent: _Agent, payload: Mapping[str, Any]) -> None:
+        checkpoint_ref = _string(payload.get("checkpoint_ref")) or _string(payload.get("state_ref"))
+        if checkpoint_ref is not None:
+            agent.checkpoint_ref = checkpoint_ref
+        cache_key = payload.get("cache_key")
+        if not isinstance(cache_key, Mapping):
+            return
+        prefix_bytes = cache_key.get("prefix_bytes")
+        if type(prefix_bytes) is int and prefix_bytes >= 0:
+            agent.active_context_bytes = max(agent.active_context_bytes, prefix_bytes)
+        message_count = cache_key.get("message_count")
+        if type(message_count) is int and message_count >= 0:
+            agent.active_context_messages = max(agent.active_context_messages, message_count)
+
+    def _apply_task_event(
+        self,
+        *,
+        kind: str,
+        payload: Mapping[str, Any],
+        task_id: str,
+        parent_id: str | None,
+        child_id: str | None,
+        seq: int,
+        generation: Any,
+        assignment_provider: str | None,
+        assignment_model: str | None,
+        serving_provider: str | None,
+        serving_model: str | None,
+        historical_usage: bool,
+    ) -> None:
+        agent = self._ensure_agent(task_id)
+        previous_generation = agent.generation
+        if parent_id is not None and task_id != parent_id:
+            agent.parent_task_id = parent_id
+        if not historical_usage and type(generation) is int and generation >= 0:
+            agent.generation = max(agent.generation, generation)
+        if not historical_usage:
+            agent.last_seq = seq
+            agent.last_kind = kind
+        self._apply_agent_lifecycle(
+            agent,
+            kind=kind,
+            payload=payload,
+            task_id=task_id,
+            child_id=child_id,
+            generation=generation,
+            previous_generation=previous_generation,
+            historical_usage=historical_usage,
+        )
+        if not historical_usage:
+            turn = payload.get("turn")
+            if type(turn) is int and turn >= 0:
+                agent.turn = max(agent.turn, turn)
+            epoch = payload.get("epoch")
+            if type(epoch) is int and epoch >= 0:
+                agent.epoch = max(agent.epoch, epoch)
+        self._apply_agent_routing(
+            agent,
+            kind=kind,
+            payload=payload,
+            task_id=task_id,
+            child_id=child_id,
+            assignment_provider=assignment_provider,
+            assignment_model=assignment_model,
+            serving_provider=serving_provider,
+            serving_model=serving_model,
+            historical_usage=historical_usage,
+        )
+        if not historical_usage:
+            if kind == "heartbeat":
+                phase = _string(payload.get("phase"))
+                agent.phase = phase.casefold().replace("_", "-") if phase is not None else None
+            if "tool" in payload and payload.get("tool") is None:
+                agent.tool = None
+            else:
+                tool = _string(payload.get("tool"))
+                if tool is not None:
+                    agent.tool = tool
+        if kind == "usage_event":
+            self._apply_agent_usage(agent, payload, historical_usage)
+        if kind in _CONTEXT_EVENT_KINDS and not historical_usage:
+            self._apply_agent_context(agent, payload)
+
+    def _apply_session_status(
+        self, kind: str, payload: Mapping[str, Any], task_id: str | None, historical_usage: bool
+    ) -> None:
+        if kind in {"session_started", "session_resumed"}:
+            self._session_status = "running"
+        elif kind == "session_ended":
+            self._session_status = _string(payload.get("session_status")) or "ended"
+            statuses = payload.get("results")
+            if isinstance(statuses, Mapping):
+                for raw_task_id, raw_status in statuses.items():
+                    status_task_id = _string(raw_task_id)
+                    status = _terminal_state(raw_status)
+                    if status_task_id is not None and status is not None:
+                        _set_state(self._ensure_agent(status_task_id), status)
+        elif kind in {"session_cancelled", "shutdown"}:
+            self._session_status = "cancelled"
+        elif self._session_status == "idle" and task_id is not None and not historical_usage:
+            self._session_status = "running"
+
     def apply(self, event: Mapping[str, Any]) -> None:
         if not isinstance(event, Mapping):
             return
@@ -823,270 +1171,48 @@ class ObservabilityState:
         kind = _string(event.get("kind")) or "event"
         payload = _payload(event)
         task_id = _string(event.get("task_id"))
-        # ``read_status_events`` marks usage from older interactive turns so
-        # it remains cumulative without reopening the current root lifecycle.
         historical_usage = kind == "usage_event" and event.get(_STATUS_HISTORICAL_MARKER) is True
         generation = event.get("generation")
         timestamp = _event_time(event)
         if timestamp is not None:
             self._first_time = timestamp if self._first_time is None else self._first_time
             self._last_time = timestamp
-
         if kind == "usage_event":
-            windows = payload.get("quota_windows", ())
-            for window in windows if isinstance(windows, list | tuple) else ():
-                if not isinstance(window, Mapping):
-                    continue
-                provider = _string(window.get("provider"))
-                name = _string(window.get("name"))
-                if provider is None or name is None:
-                    continue
-                self._quota_windows[provider, name] = QuotaWindowSnapshot(
-                    provider=provider,
-                    name=name,
-                    reset_at=_finite_non_negative(window.get("reset_at")) or 0.0,
-                    allowance_tokens=_count(window.get("allowance_tokens")),
-                    used_tokens=_count(window.get("used_tokens")),
-                    allowance_requests=_count(window.get("allowance_requests")),
-                    used_requests=_count(window.get("used_requests")),
-                    reserve_fraction=_finite_non_negative(window.get("reserve_fraction")) or 0.0,
-                )
-
+            self._apply_quota_windows(payload)
         parent_id = _string(payload.get("parent_task_id"))
         child_id = _string(payload.get("child_task_id"))
         assignment_provider, assignment_model = _assignment_values(kind, payload)
         serving_provider, serving_model = _serving_values(kind, payload)
         if child_id is not None:
-            child = self._ensure_agent(child_id)
-            relation_parent_id = parent_id
-            if relation_parent_id is None and task_id is not None and task_id != child_id:
-                relation_parent_id = task_id
-            if relation_parent_id is not None:
-                child.parent_task_id = relation_parent_id
-            child_epoch = payload.get("epoch")
-            if (
-                (kind in _CONTEXT_EVENT_KINDS or kind == "context_fork_skipped")
-                and type(child_epoch) is int
-                and child_epoch >= 0
-            ):
-                child.epoch = max(child.epoch, child_epoch)
-            if kind in _CHILD_TERMINAL_EVENT_KINDS:
-                child.last_seq = seq
-                child.last_kind = kind
-                if type(generation) is int and generation >= 0:
-                    child.generation = max(child.generation, generation)
-                turn = payload.get("turn")
-                if type(turn) is int and turn >= 0:
-                    child.turn = max(child.turn, turn)
-                if kind == "child_failed":
-                    _set_state(child, "failed")
-                elif kind == "child_rejected":
-                    _set_state(child, "rejected")
-                else:
-                    status = _terminal_state(payload.get("status"))
-                    if status is not None:
-                        _set_state(child, status)
-            if assignment_provider is not None:
-                child.assigned_provider = assignment_provider
-                child.provider = assignment_provider
-            if assignment_model is not None:
-                child.assigned_model = assignment_model
-                child.model = assignment_model
+            self._apply_child_event(
+                kind=kind,
+                payload=payload,
+                task_id=task_id,
+                parent_id=parent_id,
+                child_id=child_id,
+                seq=seq,
+                generation=generation,
+                assignment_provider=assignment_provider,
+                assignment_model=assignment_model,
+            )
         lineage = _context_lineage(kind, payload)
-        if lineage is not None:
-            lineage_task_id = child_id or task_id
-            if lineage_task_id is not None:
-                self._ensure_agent(lineage_task_id).lineage = lineage
+        if lineage is not None and (lineage_task_id := child_id or task_id) is not None:
+            self._ensure_agent(lineage_task_id).lineage = lineage
         if task_id is not None:
-            agent = self._ensure_agent(task_id)
-            previous_generation = agent.generation
-            if parent_id is not None and task_id != parent_id:
-                agent.parent_task_id = parent_id
-            if not historical_usage and type(generation) is int and generation >= 0:
-                agent.generation = max(agent.generation, generation)
-            if not historical_usage:
-                agent.last_seq = seq
-                agent.last_kind = kind
-
-            if kind in {"task_assigned", "child_admitted", "task_queued"}:
-                _set_state(agent, "queued")
-            elif kind == "spawned":
-                reset_failure = agent.restart_pending or (
-                    type(generation) is int and generation > previous_generation
-                )
-                _set_state(agent, "starting", reset_failure=reset_failure)
-                agent.restart_pending = False
-            elif kind in {"restart_scheduled", "recover"}:
-                agent.restart_pending = True
-            elif kind in {
-                "ready",
-                "run_task",
-                "heartbeat",
-                "tool_event",
-                "tool_output_delta",
-                "checkpoint",
-                "usage_event",
-                "context_checkpoint",
-                "context_epoch_advanced",
-                "context_resume",
-                "context_fork",
-            }:
-                if not historical_usage and (kind != "context_fork" or child_id in {None, task_id}):
-                    _set_state(agent, "active")
-            elif kind in {"merge_progress", "merge_started"}:
-                _set_state(agent, "merging")
-            elif kind in _FAILURE_EVENT_KINDS:
-                if kind == "merge_failed":
-                    _mark_merge_failure(agent, payload, generation)
-                else:
-                    _set_state(agent, "failed")
-            elif kind in {"child_result", "child_failed"} and (
-                child_id is None or child_id == task_id
-            ):
-                if kind == "child_failed":
-                    _set_state(agent, "failed")
-                else:
-                    status = _terminal_state(payload.get("status"))
-                    if status is not None:
-                        _set_state(agent, status)
-            elif kind == "result":
-                status = _terminal_state(payload.get("status")) or _string(payload.get("status"))
-                if status in {"succeeded", "failed", "cancelled", "rejected", "suspended"}:
-                    _set_state(agent, status)
-            elif kind in _RECOVERY_EVENT_KINDS:
-                # A durable publication/resolver success can complete an
-                # active task, but it cannot erase a prior non-recoverable
-                # failure.  It also clears a pending merge failure, whether
-                # that was a conflict or an internal recoverable diagnostic.
-                if not _clear_merge_failure(agent, generation) and not agent.merge_failure_pending:
-                    _set_state(agent, "succeeded")
-            elif kind == "merge_reconciled" and not agent.merge_failure_pending:
-                # Reconciliation is a success observation only when no
-                # unresolved merge episode is still pending.  It is not a
-                # recovery proof for a prior merge diagnostic.
-                _set_state(agent, "succeeded")
-            elif kind == "exit" and agent.state != "suspended":
-                _set_state(agent, "exited")
-            elif kind == "reuse_ready" and agent.state not in _TERMINAL_STATES:
-                _set_state(agent, "succeeded")
-            elif kind in {"cancelled", "task_cancelled"}:
-                _set_state(agent, "cancelled")
-
-            if not historical_usage:
-                turn = payload.get("turn")
-                if type(turn) is int and turn >= 0:
-                    agent.turn = max(agent.turn, turn)
-                epoch = payload.get("epoch")
-                if type(epoch) is int and epoch >= 0:
-                    agent.epoch = max(agent.epoch, epoch)
-
-            assignment_targets_task = child_id is None or child_id == task_id
-            if assignment_provider is not None and assignment_targets_task:
-                agent.assigned_provider = assignment_provider
-                agent.provider = assignment_provider
-            if assignment_model is not None and assignment_targets_task:
-                agent.assigned_model = assignment_model
-                agent.model = assignment_model
-            if not historical_usage and serving_provider is not None:
-                agent.serving_provider = serving_provider
-            if not historical_usage and serving_model is not None:
-                agent.serving_model = serving_model
-            if (
-                kind == "usage_event"
-                and not historical_usage
-                and payload.get("call_kind") != "summary"
-            ):
-                incumbent = agent.assigned_provider or agent.provider
-                genuine_fallback = bool(
-                    serving_provider
-                    and incumbent
-                    and serving_provider != incumbent
-                    and payload.get("call_kind") == "agent"
-                    and not _string(payload.get("failure_reason"))
-                    and _string(payload.get("fell_back_from")) == incumbent
-                )
-                if incumbent is None or serving_provider == incumbent or genuine_fallback:
-                    if serving_provider is not None:
-                        agent.assigned_provider = serving_provider
-                        agent.provider = serving_provider
-                    if serving_model is not None:
-                        agent.assigned_model = serving_model
-                        agent.model = serving_model
-            if kind == "heartbeat" and not historical_usage:
-                phase = _string(payload.get("phase"))
-                agent.phase = phase.casefold().replace("_", "-") if phase is not None else None
-            if not historical_usage and "tool" in payload and payload.get("tool") is None:
-                # A heartbeat with tool=None is an explicit "no tool running"
-                # signal (the worker clears the field after each tool); keep
-                # the transient status row from showing a completed tool forever.
-                agent.tool = None
-            elif not historical_usage:
-                tool = _string(payload.get("tool"))
-                if tool is not None:
-                    agent.tool = tool
-
-            if kind == "usage_event":
-                (
-                    input_tokens,
-                    output_tokens,
-                    cached_tokens,
-                    total_tokens,
-                ) = _usage_counts(payload)
-                agent.calls += 1
-                if payload.get("call_kind") == "summary":
-                    agent.summary_calls += 1
-                cache_hit = payload.get("provider_cache_hit")
-                agent.last_provider_cache_hit = cache_hit if type(cache_hit) is bool else None
-                agent.input_tokens += input_tokens
-                agent.output_tokens += output_tokens
-                agent.cached_tokens += cached_tokens
-                agent.total_tokens += total_tokens
-                latency = _finite_non_negative(payload.get("latency_s"))
-                usage = payload.get("usage")
-                measured_output = None
-                if isinstance(usage, Mapping):
-                    measured_output = _finite_non_negative(usage.get("output_tokens"))
-                    if measured_output is None:
-                        measured_output = _finite_non_negative(usage.get("completion_tokens"))
-                agent.output_tokens_per_s = (
-                    measured_output / latency
-                    if measured_output is not None and latency is not None and latency > 0
-                    else None
-                )
-                cost = _finite_non_negative(payload.get("estimated_cost_usd"))
-                if cost is not None:
-                    agent.estimated_cost_usd += cost
-                if not historical_usage and input_tokens > 0:
-                    agent.exact_prompt_tokens = input_tokens
-                if not historical_usage:
-                    for field in (
-                        "active_context_bytes",
-                        "active_context_messages",
-                        "summary_trunk_bytes",
-                        "summary_segments",
-                        "raw_tail_bytes",
-                    ):
-                        value = payload.get(field)
-                        if type(value) is int and value >= 0:
-                            setattr(agent, field, value)
-
-            if kind in _CONTEXT_EVENT_KINDS and not historical_usage:
-                checkpoint_ref = _string(payload.get("checkpoint_ref"))
-                if checkpoint_ref is None:
-                    checkpoint_ref = _string(payload.get("state_ref"))
-                if checkpoint_ref is not None:
-                    agent.checkpoint_ref = checkpoint_ref
-                cache_key = payload.get("cache_key")
-                if isinstance(cache_key, Mapping):
-                    prefix_bytes = cache_key.get("prefix_bytes")
-                    if type(prefix_bytes) is int and prefix_bytes >= 0:
-                        agent.active_context_bytes = max(agent.active_context_bytes, prefix_bytes)
-                    message_count = cache_key.get("message_count")
-                    if type(message_count) is int and message_count >= 0:
-                        agent.active_context_messages = max(
-                            agent.active_context_messages, message_count
-                        )
-
+            self._apply_task_event(
+                kind=kind,
+                payload=payload,
+                task_id=task_id,
+                parent_id=parent_id,
+                child_id=child_id,
+                seq=seq,
+                generation=generation,
+                assignment_provider=assignment_provider,
+                assignment_model=assignment_model,
+                serving_provider=serving_provider,
+                serving_model=serving_model,
+                historical_usage=historical_usage,
+            )
         self._record_phase_event(
             kind=kind,
             task_id=task_id,
@@ -1094,34 +1220,9 @@ class ObservabilityState:
             event=event,
             historical_usage=historical_usage,
         )
-
-        if kind in {"session_started", "session_resumed"}:
-            self._session_status = "running"
-        elif kind == "session_ended":
-            # A cancelled supervisor may have no root ``result`` row.  Its
-            # terminal status is still durable in the session summary, so use
-            # that evidence for the interactive root lifecycle.
-            self._session_status = _string(payload.get("session_status")) or "ended"
-            statuses = payload.get("results")
-            if isinstance(statuses, Mapping):
-                for raw_task_id, raw_status in statuses.items():
-                    status_task_id = _string(raw_task_id)
-                    status = _terminal_state(raw_status)
-                    if status_task_id is None or status is None:
-                        continue
-                    _set_state(self._ensure_agent(status_task_id), status)
-        elif kind in {"session_cancelled", "shutdown"}:
-            self._session_status = "cancelled"
-        elif self._session_status == "idle" and task_id is not None and not historical_usage:
-            self._session_status = "running"
-
+        self._apply_session_status(kind, payload, task_id, historical_usage)
         self._recent.append(
-            RecentEvent(
-                seq=seq,
-                kind=kind,
-                task_id=task_id,
-                detail=_event_detail(kind, payload),
-            )
+            RecentEvent(seq=seq, kind=kind, task_id=task_id, detail=_event_detail(kind, payload))
         )
 
     def extend(self, events: Sequence[Mapping[str, Any]]) -> None:

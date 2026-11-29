@@ -155,6 +155,46 @@ def _is_finite_number(value: object) -> bool:
         return False
 
 
+def _parse_heavy_work_thresholds(
+    configured: dict, reasons: list[str]
+) -> tuple[float | None, float | None, int | None]:
+    try:
+        minimum_memory: float | None = float(configured.get("mem_available_frac", 0.10))
+    except (TypeError, ValueError, OverflowError):
+        minimum_memory = None
+    if (
+        minimum_memory is None
+        or not _is_finite_number(minimum_memory)
+        or not 0.0 <= minimum_memory <= 1.0
+    ):
+        reasons.append("mem_available_frac threshold invalid")
+
+    try:
+        maximum_load_per_cpu: float | None = float(configured.get("load1_per_cpu", 2.0))
+    except (TypeError, ValueError, OverflowError):
+        maximum_load_per_cpu = None
+    if (
+        maximum_load_per_cpu is None
+        or not _is_finite_number(maximum_load_per_cpu)
+        or maximum_load_per_cpu < 0.0
+    ):
+        reasons.append("load1_per_cpu threshold invalid")
+
+    raw_minimum_disk_free = configured.get("disk_free", 1 << 30)
+    try:
+        minimum_disk_free: int | None = int(raw_minimum_disk_free)
+    except (TypeError, ValueError, OverflowError):
+        minimum_disk_free = None
+    if (
+        minimum_disk_free is None
+        or not _is_finite_number(raw_minimum_disk_free)
+        or minimum_disk_free < 0
+        or minimum_disk_free != raw_minimum_disk_free
+    ):
+        reasons.append("disk_free threshold invalid")
+    return minimum_memory, maximum_load_per_cpu, minimum_disk_free
+
+
 def decide_heavy_work(
     available_frac: float | None,
     load1: float | None,
@@ -176,41 +216,9 @@ def decide_heavy_work(
     """
     configured = {} if thresholds is None else dict(thresholds)
     reasons: list[str] = []
-
-    try:
-        minimum_memory = float(configured.get("mem_available_frac", 0.10))
-    except (TypeError, ValueError, OverflowError):
-        minimum_memory = None
-    if (
-        minimum_memory is None
-        or not _is_finite_number(minimum_memory)
-        or not 0.0 <= minimum_memory <= 1.0
-    ):
-        reasons.append("mem_available_frac threshold invalid")
-
-    try:
-        maximum_load_per_cpu = float(configured.get("load1_per_cpu", 2.0))
-    except (TypeError, ValueError, OverflowError):
-        maximum_load_per_cpu = None
-    if (
-        maximum_load_per_cpu is None
-        or not _is_finite_number(maximum_load_per_cpu)
-        or maximum_load_per_cpu < 0.0
-    ):
-        reasons.append("load1_per_cpu threshold invalid")
-
-    raw_minimum_disk_free = configured.get("disk_free", 1 << 30)
-    try:
-        minimum_disk_free = int(raw_minimum_disk_free)
-    except (TypeError, ValueError, OverflowError):
-        minimum_disk_free = None
-    if (
-        minimum_disk_free is None
-        or not _is_finite_number(raw_minimum_disk_free)
-        or minimum_disk_free < 0
-        or minimum_disk_free != raw_minimum_disk_free
-    ):
-        reasons.append("disk_free threshold invalid")
+    minimum_memory, maximum_load_per_cpu, minimum_disk_free = _parse_heavy_work_thresholds(
+        configured, reasons
+    )
 
     if available_frac is None:
         pass  # unreadable on this host: skipped, not failed closed
@@ -224,10 +232,8 @@ def decide_heavy_work(
         reasons.append("load1 unavailable")
     elif not load_is_valid:
         reasons.append("load1 invalid")
-    if isinstance(cpu_count, int) and not isinstance(cpu_count, bool) and cpu_count > 0:
-        cpu_is_valid = True
-    else:
-        cpu_is_valid = False
+    cpu_is_valid = isinstance(cpu_count, int) and not isinstance(cpu_count, bool) and cpu_count > 0
+    if not cpu_is_valid:
         reasons.append("cpu_count unavailable")
     if (
         load_is_valid

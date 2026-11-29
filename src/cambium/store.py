@@ -579,6 +579,45 @@ def _iter_jsonl_event_pages(
         yield page
 
 
+def _decode_sqlite_page(
+    conn: sqlite3.Connection,
+    path: Path,
+    rows: list[tuple],
+    previous_seq: int,
+    event_ids: _EventIdFilter | None,
+) -> tuple[list[dict[str, Any]], int, _EventIdFilter | None, bool]:
+    page: list[dict[str, Any]] = []
+    trailing_corruption = False
+    for index, row in enumerate(rows):
+        try:
+            event = EventStore._row_to_event(row)
+        except json.JSONDecodeError as exc:
+            if index < len(rows) - 1:
+                raise _event_store_error(path, "invalid JSON payload") from exc
+            later = conn.execute(
+                "SELECT 1 FROM events WHERE seq > ? LIMIT 1", (row[0],)
+            ).fetchone()
+            if later is not None:
+                raise _event_store_error(path, "invalid JSON payload") from exc
+            trailing_corruption = True
+            break
+        except (IndexError, TypeError, ValueError) as exc:
+            raise _event_store_error(path, str(exc)) from exc
+
+        seq = event["seq"]
+        if seq <= previous_seq:
+            raise _event_store_error(path, f"event sequence is not increasing at seq {seq}")
+        previous_seq = seq
+        event_id = event.get("event_id")
+        if event_id is not None:
+            if event_ids is None:
+                event_ids = _EventIdFilter()
+            if event_ids.seen_or_add(event_id):
+                raise _event_store_error(path, f"duplicate event_id {event_id!r}")
+        page.append(event)
+    return page, previous_seq, event_ids, trailing_corruption
+
+
 def _iter_sqlite_event_pages(
     path: Path, busy_timeout_ms: int, after_seq: int, page_size: int
 ) -> Iterator[list[dict[str, Any]]]:
@@ -588,7 +627,6 @@ def _iter_sqlite_event_pages(
     event_ids: _EventIdFilter | None = None
     while True:
         conn = None
-        rows: list[tuple] = []
         page: list[dict[str, Any]] = []
         done = False
         try:
@@ -597,40 +635,9 @@ def _iter_sqlite_event_pages(
             rows = conn.execute(_SELECT_AFTER, (cursor_seq, page_size)).fetchall()
             if not rows:
                 return
-
-            trailing_corruption = False
-            for index, row in enumerate(rows):
-                try:
-                    event = EventStore._row_to_event(row)
-                except json.JSONDecodeError as exc:
-                    # Match _events_from_rows/read_events_file: only an
-                    # undecodable final SQLite payload may be treated as a
-                    # torn tail.  A later durable row makes it mid-file
-                    # corruption and must fail closed.
-                    if index < len(rows) - 1:
-                        raise _event_store_error(path, "invalid JSON payload") from exc
-                    later = conn.execute(
-                        "SELECT 1 FROM events WHERE seq > ? LIMIT 1", (row[0],)
-                    ).fetchone()
-                    if later is not None:
-                        raise _event_store_error(path, "invalid JSON payload") from exc
-                    trailing_corruption = True
-                    break
-                except (IndexError, TypeError, ValueError) as exc:
-                    raise _event_store_error(path, str(exc)) from exc
-
-                seq = event["seq"]
-                if seq <= previous_seq:
-                    raise _event_store_error(path, f"event sequence is not increasing at seq {seq}")
-                previous_seq = seq
-                event_id = event.get("event_id")
-                if event_id is not None:
-                    if event_ids is None:
-                        event_ids = _EventIdFilter()
-                    if event_ids.seen_or_add(event_id):
-                        raise _event_store_error(path, f"duplicate event_id {event_id!r}")
-                page.append(event)
-
+            page, previous_seq, event_ids, trailing_corruption = _decode_sqlite_page(
+                conn, path, rows, previous_seq, event_ids
+            )
             cursor_seq = rows[-1][0]
             done = trailing_corruption or len(rows) < page_size
         except (OSError, sqlite3.Error) as exc:
@@ -798,6 +805,45 @@ class _BoundedEventQueue:
         self._cond = threading.Condition()
         self._pending_evictions: deque[Any] = deque()
 
+    def _complete_eviction_put(
+        self,
+        *,
+        item: Any,
+        evicted: Any,
+        deadline: float,
+        dropped: int,
+        on_admit: Callable[[], Any] | None,
+        on_evict: Callable[[Any, float], None] | None,
+        check_state: Callable[[], None],
+        dropped_holder: list[int] | None,
+    ) -> int:
+        try:
+            if on_evict is not None:
+                on_evict(evicted, deadline)
+        except BaseException:
+            with self._cond:
+                if self._remove_pending_eviction(evicted):
+                    self._restore_evicted(evicted)
+                self._cond.notify_all()
+            raise
+
+        with self._cond:
+            if not self._remove_pending_eviction(evicted):
+                self._cond.notify_all()
+                check_state()
+                raise StoreError("event store eviction was drained")
+            dropped += 1
+            if dropped_holder is not None:
+                dropped_holder[0] = dropped
+            try:
+                check_state()
+                self._items.append(on_admit() if on_admit is not None else item)
+            except BaseException:
+                self._cond.notify_all()
+                raise
+            self._cond.notify()
+            return dropped
+
     def put(
         self,
         item: Any,
@@ -853,32 +899,16 @@ class _BoundedEventQueue:
                     continue
                 self._pending_evictions.append(evicted)
 
-            try:
-                if on_evict is not None:
-                    on_evict(evicted, deadline)
-            except BaseException:
-                with self._cond:
-                    if self._remove_pending_eviction(evicted):
-                        self._restore_evicted(evicted)
-                    self._cond.notify_all()
-                raise
-
-            with self._cond:
-                if not self._remove_pending_eviction(evicted):
-                    self._cond.notify_all()
-                    check_state()
-                    raise StoreError("event store eviction was drained")
-                dropped += 1
-                if dropped_holder is not None:
-                    dropped_holder[0] = dropped
-                try:
-                    check_state()
-                    self._items.append(on_admit() if on_admit is not None else item)
-                except BaseException:
-                    self._cond.notify_all()
-                    raise
-                self._cond.notify()
-                return dropped
+            return self._complete_eviction_put(
+                item=item,
+                evicted=evicted,
+                deadline=deadline,
+                dropped=dropped,
+                on_admit=on_admit,
+                on_evict=on_evict,
+                check_state=check_state,
+                dropped_holder=dropped_holder,
+            )
 
     def get(self, timeout: float, *, stop_event: threading.Event | None = None) -> Any:
         deadline = time.monotonic() + timeout
@@ -993,25 +1023,15 @@ class EventStore:
         with self._lock:
             return self._dropped
 
-    def append(self, event: dict[str, Any]) -> int | None:
-        event = _validate_append_record(event)
-        kind = cast(str, event["kind"])
-        try:
-            payload = json.dumps(event["payload"])
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError("event payload must be JSON serializable") from exc
-        row = (
-            payload,
-            str(event["ts"]) if event.get("ts") is not None else None,
-            event.get("monotonic_ms"),
-            event.get("task_id"),
-            event.get("worker_id"),
-            event.get("generation"),
-            event.get("request_id"),
-        )
-        pending = _Pending()
-        critical = kind in CRITICAL_KINDS
-        deadline = time.monotonic() + self._critical_timeout_s
+    def _enqueue_for_append(
+        self,
+        *,
+        kind: str,
+        row: tuple[Any, ...],
+        pending: _Pending,
+        critical: bool,
+        deadline: float,
+    ) -> tuple[int | None, int]:
         seq_holder: list[int] = []
         dropped_holder = [0]
 
@@ -1068,16 +1088,37 @@ class EventStore:
                 self._active_admissions -= 1
                 if self._active_admissions == 0:
                     self._admission_cond.notify_all()
+        return (seq_holder[0] if seq_holder else None), dropped
 
-        if not seq_holder:
+    def append(self, event: dict[str, Any]) -> int | None:
+        event = _validate_append_record(event)
+        kind = cast(str, event["kind"])
+        try:
+            payload = json.dumps(event["payload"])
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("event payload must be JSON serializable") from exc
+        row = (
+            payload,
+            str(event["ts"]) if event.get("ts") is not None else None,
+            event.get("monotonic_ms"),
+            event.get("task_id"),
+            event.get("worker_id"),
+            event.get("generation"),
+            event.get("request_id"),
+        )
+        pending = _Pending()
+        critical = kind in CRITICAL_KINDS
+        deadline = time.monotonic() + self._critical_timeout_s
+        seq, dropped = self._enqueue_for_append(
+            kind=kind, row=row, pending=pending, critical=critical, deadline=deadline
+        )
+        if seq is None:
             self._record_dropped(1)
             logger.warning(
                 "event store overflow: dropped incoming non-critical event kind=%r",
                 kind,
             )
             return None
-
-        seq = seq_holder[0]
         if dropped:
             self._record_dropped(dropped)
             logger.warning(
@@ -1337,7 +1378,9 @@ class EventStore:
             raise exc
         raise StoreError("event store writer died") from exc
 
-    def _writer_loop(self) -> None:
+    def _open_writer_resources(
+        self,
+    ) -> tuple[sqlite3.Connection, int, int, int] | None:
         conn = None
         db_fd = None
         wal_fd = None
@@ -1370,19 +1413,61 @@ class EventStore:
                     if self._next_seq != row[0]:
                         conn.execute(_UPDATE_NEXT_SEQ, (self._next_seq,))
                 self._started.set()
+            return conn, db_fd, wal_fd, lock_fd
         except BaseException as exc:
             with self._lock:
                 self._dead = exc
                 self._started.set()
-            if wal_fd is not None:
-                os.close(wal_fd)
-            if db_fd is not None:
-                os.close(db_fd)
-            if conn is not None:
-                conn.close()
-            if lock_fd >= 0:
-                _release_writer_lock(lock_fd)
+            self._close_writer_resources(conn, db_fd, wal_fd, lock_fd)
+            return None
+
+    @staticmethod
+    def _close_writer_resources(
+        conn: sqlite3.Connection | None,
+        db_fd: int | None,
+        wal_fd: int | None,
+        lock_fd: int,
+    ) -> None:
+        if wal_fd is not None:
+            os.close(wal_fd)
+        if db_fd is not None:
+            os.close(db_fd)
+        if conn is not None:
+            conn.close()
+        if lock_fd >= 0:
+            _release_writer_lock(lock_fd)
+
+    def _dequeue_writer_item(self, dirty: bool, next_fsync: float) -> Any:
+        remaining = next_fsync - time.monotonic()
+        if dirty and remaining <= 0:
+            return _TIMER
+        try:
+            return self._queue.get(timeout=max(remaining, 0.0), stop_event=self._stop_requested)
+        except queue.Empty:
+            return _SENTINEL if self._stop_requested.is_set() else _TIMER
+
+    def _handle_writer_exception(
+        self,
+        exc: BaseException,
+        cur_item: _QueueItem | None,
+        cur_pending: _Pending | None,
+        cur_inserted: bool,
+        *,
+        close_error: bool = False,
+    ) -> None:
+        if cur_item is not None:
+            self._account_failed_item(cur_item, inserted=cur_inserted)
+        self._record_writer_failure(exc, close_error=close_error)
+        self._fail_pending(exc)
+        if cur_pending is not None:
+            cur_pending.exc = exc
+            cur_pending.event.set()
+
+    def _writer_loop(self) -> None:
+        opened = self._open_writer_resources()
+        if opened is None:
             return
+        conn, db_fd, wal_fd, lock_fd = opened
 
         dirty = False
         next_fsync = time.monotonic() + self._fsync_interval_s
@@ -1392,7 +1477,6 @@ class EventStore:
         dead_exc = None
 
         def _abort_current_item(item: _QueueItem, pending: _Pending) -> None:
-            """Fail the current item and clear its writer state on stop."""
             nonlocal cur_item, cur_pending
             self._account_failed_item(item, inserted=cur_inserted)
             pending.exc = self._termination_error()
@@ -1402,19 +1486,7 @@ class EventStore:
 
         try:
             while not self._stop_requested.is_set():
-                remaining = next_fsync - time.monotonic()
-                # A busy queue must not starve the periodic durability barrier.
-                if dirty and remaining <= 0:
-                    item = _TIMER
-                else:
-                    try:
-                        item = self._queue.get(
-                            timeout=max(remaining, 0.0), stop_event=self._stop_requested
-                        )
-                    except queue.Empty:
-                        if self._stop_requested.is_set():
-                            break
-                        item = _TIMER
+                item = self._dequeue_writer_item(dirty, next_fsync)
                 if item is _SENTINEL:
                     break
                 if item is _TIMER:
@@ -1425,9 +1497,7 @@ class EventStore:
                     continue
                 item = cast(_QueueItem, item)
                 seq, kind, row, pending = item
-                cur_item = item
-                cur_pending = pending
-                cur_inserted = False
+                cur_item, cur_pending, cur_inserted = item, pending, False
                 if self._stop_requested.is_set():
                     _abort_current_item(item, cur_pending)
                     break
@@ -1445,38 +1515,19 @@ class EventStore:
                     _abort_current_item(item, cur_pending)
                     break
                 pending.event.set()
-                cur_item = None
-                cur_pending = None
-                cur_inserted = False
+                cur_item, cur_pending, cur_inserted = None, None, False
         except BaseException as exc:
             dead_exc = exc
-            if cur_item is not None:
-                self._account_failed_item(cur_item, inserted=cur_inserted)
-            self._record_writer_failure(exc)
-            self._fail_pending(exc)
-            if cur_pending is not None:
-                cur_pending.exc = exc
-                cur_pending.event.set()
+            self._handle_writer_exception(exc, cur_item, cur_pending, cur_inserted)
         finally:
             if dead_exc is None and not self._stop_requested.is_set():
                 try:
                     self._fsync_now()
                 except BaseException as exc:
-                    self._record_writer_failure(exc, close_error=True)
-                    self._fail_pending(exc)
-                    if cur_pending is not None:
-                        if cur_item is not None:
-                            self._account_failed_item(cur_item, inserted=cur_inserted)
-                        cur_pending.exc = exc
-                        cur_pending.event.set()
-            if wal_fd is not None:
-                os.close(wal_fd)
-            if db_fd is not None:
-                os.close(db_fd)
-            if conn is not None:
-                conn.close()
-            if lock_fd >= 0:
-                _release_writer_lock(lock_fd)
+                    self._handle_writer_exception(
+                        exc, cur_item, cur_pending, cur_inserted, close_error=True
+                    )
+            self._close_writer_resources(conn, db_fd, wal_fd, lock_fd)
 
     def _record_writer_failure(self, exc: BaseException, *, close_error: bool = False) -> None:
         with self._lock:

@@ -505,21 +505,98 @@ class MergeSequencer:
         ):
             raise StagingCleanupError("quarantine bounds cannot be satisfied")
 
+    def _restore_quarantined_worktree(
+        self,
+        repo: Path,
+        worktree_path: Path,
+        destination_name: str,
+        task_fd: int,
+        source_parent_fd: int,
+    ) -> None:
+        try:
+            os.rename(
+                destination_name,
+                worktree_path.name,
+                src_dir_fd=task_fd,
+                dst_dir_fd=source_parent_fd,
+            )
+        except OSError as exc:
+            raise StagingCleanupError(
+                "quarantine containment failed and staging could not be restored"
+            ) from exc
+        repaired = self._run_repo(repo, "worktree", "repair", str(worktree_path), check=False)
+        if repaired.returncode != 0:
+            raise StagingCleanupError(
+                "quarantine containment failed and staging could not be restored"
+            )
+
+    def _move_worktree_to_quarantine(
+        self,
+        *,
+        repo: Path,
+        worktree_path: Path,
+        staging_sha: str,
+        destination_name: str,
+        task_fd: int,
+        source_parent_fd: int,
+        flags: int,
+        chain: tuple[tuple[int, str, int], ...],
+    ) -> tuple[int, int]:
+        anchored_destination = Path(f"/proc/{os.getpid()}/fd/{task_fd}/{destination_name}")
+        result = self._run_repo(
+            repo, "worktree", "move", str(worktree_path), str(anchored_destination), check=False
+        )
+        if result.returncode != 0:
+            self._event(
+                "merge_staging_cleanup_failed",
+                task=self._task_id,
+                staging_sha=staging_sha,
+                reason="worktree-move-failed",
+            )
+            raise StagingCleanupError("cannot move dirty staging worktree to quarantine")
+        destination_fd = -1
+        try:
+            if not all(self._is_open_child(*link) for link in chain):
+                raise StagingCleanupError("quarantine path changed during worktree move")
+            destination_fd = os.open(destination_name, flags, dir_fd=task_fd)
+            opened_destination = Path(f"/proc/{os.getpid()}/fd/{destination_fd}")
+            allocated = self._artifact_bytes(repo, opened_destination)
+            if not all(self._is_open_child(*link) for link in chain):
+                raise StagingCleanupError("quarantine path changed during worktree move")
+            return destination_fd, allocated
+        except (OSError, RuntimeError):
+            if destination_fd >= 0:
+                os.close(destination_fd)
+            self._restore_quarantined_worktree(
+                repo, worktree_path, destination_name, task_fd, source_parent_fd
+            )
+            raise
+
+    def _clear_staging_state(self) -> None:
+        self._worktree_path = None
+        self._staging_branch = None
+        self._staging_ref = None
+
     def _quarantine_staging(self, repo: Path, worktree_path: Path, reasons: list[str]) -> Path:
         root = self._quarantine_root()
         task_name = f"task-{self._task_key}"
         destination_name = f"{time.time_ns()}-{secrets.token_hex(8)}"
         staging_sha = self._rev_parse(worktree_path, "HEAD")
-        source_parent_fd = session_fd = cambium_fd = quarantine_fd = root_fd = task_fd = -1
-        destination_fd = -1
+        fds: list[int] = []
         try:
             flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
             source_parent_fd = os.open(worktree_path.parent, flags)
+            fds.append(source_parent_fd)
             session_fd = os.open(cast(Path, self._session_dir), flags)
+            fds.append(session_fd)
             cambium_fd = self._open_directory(session_fd, ".cambium")
+            fds.append(cambium_fd)
             quarantine_fd = self._open_directory(cambium_fd, "quarantine")
+            fds.append(quarantine_fd)
             root_fd = self._open_directory(quarantine_fd, "merge")
+            fds.append(root_fd)
             task_fd = self._open_directory(root_fd, task_name)
+            fds.append(task_fd)
             chain = (
                 (session_fd, ".cambium", cambium_fd),
                 (cambium_fd, "quarantine", quarantine_fd),
@@ -531,55 +608,17 @@ class MergeSequencer:
             anchored_destination = Path(f"/proc/{os.getpid()}/fd/{task_fd}/{destination_name}")
             anchored_root = Path(f"/proc/{os.getpid()}/fd/{root_fd}")
 
-            def restore_staging() -> None:
-                try:
-                    os.rename(
-                        destination_name,
-                        worktree_path.name,
-                        src_dir_fd=task_fd,
-                        dst_dir_fd=source_parent_fd,
-                    )
-                except OSError as exc:
-                    raise StagingCleanupError(
-                        "quarantine containment failed and staging could not be restored"
-                    ) from exc
-                repaired = self._run_repo(
-                    repo, "worktree", "repair", str(worktree_path), check=False
-                )
-                if repaired.returncode != 0:
-                    raise StagingCleanupError(
-                        "quarantine containment failed and staging could not be restored"
-                    )
-
-            result = self._run_repo(
-                repo,
-                "worktree",
-                "move",
-                str(worktree_path),
-                str(anchored_destination),
-                check=False,
+            destination_fd, allocated = self._move_worktree_to_quarantine(
+                repo=repo,
+                worktree_path=worktree_path,
+                staging_sha=staging_sha,
+                destination_name=destination_name,
+                task_fd=task_fd,
+                source_parent_fd=source_parent_fd,
+                flags=flags,
+                chain=chain,
             )
-            allocated: int = 0
-            if result.returncode == 0:
-                try:
-                    if not all(self._is_open_child(*link) for link in chain):
-                        raise StagingCleanupError("quarantine path changed during worktree move")
-                    destination_fd = os.open(destination_name, flags, dir_fd=task_fd)
-                    opened_destination = Path(f"/proc/{os.getpid()}/fd/{destination_fd}")
-                    allocated = self._artifact_bytes(repo, opened_destination)
-                    if not all(self._is_open_child(*link) for link in chain):
-                        raise StagingCleanupError("quarantine path changed during worktree move")
-                except (OSError, RuntimeError):
-                    restore_staging()
-                    raise
-            if result.returncode != 0:
-                self._event(
-                    "merge_staging_cleanup_failed",
-                    task=self._task_id,
-                    staging_sha=staging_sha,
-                    reason="worktree-move-failed",
-                )
-                raise StagingCleanupError("cannot move dirty staging worktree to quarantine")
+            fds.append(destination_fd)
 
             destination = root / task_name / destination_name
             relative_id = Path("merge") / task_name / destination_name
@@ -588,15 +627,12 @@ class MergeSequencer:
 
             def containment_failure(message: str, cause: Exception | None = None) -> None:
                 if durably_recorded:
-                    self._worktree_path = None
-                    self._staging_branch = None
-                    self._staging_ref = None
-                    error = StagingCleanupError(message)
-                    if cause is not None:
-                        raise error from cause
-                    raise error
-                restore_staging()
-                del self._events[recording_event_index:]
+                    self._clear_staging_state()
+                else:
+                    self._restore_quarantined_worktree(
+                        repo, worktree_path, destination_name, task_fd, source_parent_fd
+                    )
+                    del self._events[recording_event_index:]
                 error = StagingCleanupError(message)
                 if cause is not None:
                     raise error from cause
@@ -635,28 +671,15 @@ class MergeSequencer:
                 if not all(self._is_open_child(*link) for link in chain):
                     containment_failure("quarantine path changed during recording", exc)
                 if isinstance(exc, StagingCleanupError):
-                    self._worktree_path = None
-                    self._staging_branch = None
-                    self._staging_ref = None
+                    self._clear_staging_state()
                 raise
             if not all(self._is_open_child(*link) for link in chain):
                 containment_failure("quarantine path changed during recording")
-            self._worktree_path = None
-            self._staging_branch = None
-            self._staging_ref = None
+            self._clear_staging_state()
             return destination
         finally:
-            for fd in (
-                destination_fd,
-                task_fd,
-                root_fd,
-                quarantine_fd,
-                cambium_fd,
-                session_fd,
-                source_parent_fd,
-            ):
-                if fd >= 0:
-                    os.close(fd)
+            for fd in reversed(fds):
+                os.close(fd)
 
     # -- git plumbing -------------------------------------------------------
 
@@ -1030,6 +1053,23 @@ class MergeSequencer:
             )
         raise RuntimeError(f"git update-ref {MAIN_REF} failed: {detail[:512]}")
 
+    def _find_displaced_quarantine(self, device: int, inode: int) -> Path | None:
+        assert self._session_dir is not None
+        for current, directories, _files in os.walk(
+            self._session_dir, topdown=True, followlinks=False
+        ):
+            safe_directories: list[str] = []
+            for name in directories:
+                candidate = Path(current) / name
+                info = candidate.lstat()
+                if stat.S_ISLNK(info.st_mode):
+                    continue
+                if (info.st_dev, info.st_ino) == (device, inode):
+                    return candidate
+                safe_directories.append(name)
+            directories[:] = safe_directories
+        return None
+
     def _restore_recorded_quarantines(self, events: list[dict[str, Any]]) -> None:
         if self._session_dir is None:
             return
@@ -1051,30 +1091,11 @@ class MergeSequencer:
                 raise StagingCleanupError("recorded quarantine path is a symlink")
             if expected.exists():
                 info = expected.stat()
-                if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != (
-                    device,
-                    inode,
-                ):
+                if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != (device, inode):
                     raise StagingCleanupError("recorded quarantine path has changed identity")
                 continue
 
-            displaced: Path | None = None
-            for current, directories, _files in os.walk(
-                self._session_dir, topdown=True, followlinks=False
-            ):
-                safe_directories: list[str] = []
-                for name in directories:
-                    candidate = Path(current) / name
-                    info = candidate.lstat()
-                    if stat.S_ISLNK(info.st_mode):
-                        continue
-                    if (info.st_dev, info.st_ino) == (device, inode):
-                        displaced = candidate
-                        break
-                    safe_directories.append(name)
-                directories[:] = safe_directories
-                if displaced is not None:
-                    break
+            displaced = self._find_displaced_quarantine(device, inode)
             if displaced is None:
                 task_key = Path(quarantine_id).parts[1].removeprefix("task-")
                 allocated_bytes = payload.get("allocated_bytes")
