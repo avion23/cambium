@@ -706,10 +706,6 @@ def provider_exclusion_reason(provider: Any, debt: Mapping[str, Any] | None) -> 
     return f"active {classification} quarantine"
 
 
-_retry_at = retry_at
-_provider_exclusion_reason = provider_exclusion_reason
-
-
 @dataclass(frozen=True)
 class ProviderAssignment:
     """The resolved (provider, model, tier) for one task (AUDIT-063).

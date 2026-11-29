@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 
 import pytest
 
@@ -220,3 +221,45 @@ def test_selection_quality_score_handles_clamped_cost_and_zero_successes() -> No
     )
     assert score_all_fail is not None
     assert score_all_fail[2] == math.inf
+
+
+def test_routing_public_surface_has_no_private_aliases() -> None:
+    """The module exports its admission helpers directly, without private aliases."""
+    import cambium.routing as routing
+
+    assert "retry_at" in routing.__all__
+    assert "provider_exclusion_reason" in routing.__all__
+    assert routing.retry_at is routing.__dict__["retry_at"]
+    # Removed dead aliases must not resurface; nothing else may shadow the public names.
+    assert not hasattr(routing, "_retry_at")
+    assert not hasattr(routing, "_provider_exclusion_reason")
+    for name in routing.__all__:
+        assert not name.startswith("_"), name
+        assert callable(getattr(routing, name)) or not name.islower(), name
+
+
+def test_provider_exclusion_reason_admission_invariant() -> None:
+    """The shared admission exclusion used by every selector stays behavioural."""
+    from types import SimpleNamespace
+
+    import cambium.routing as routing
+    from cambium.routing import provider_exclusion_reason
+
+    provider = SimpleNamespace(name="p1", enabled=True)
+    assert provider_exclusion_reason(provider, None) is None
+    disabled = SimpleNamespace(name="p1", enabled=False)
+    assert provider_exclusion_reason(disabled, None) == "provider config has enabled=false"
+    active_debt = ProviderDebt(disable_reason="auth_error:bad_key", disable_at=1_000.0)
+    assert provider_exclusion_reason(provider, {"p1": active_debt}) is None
+    # Mapping-shaped debt records are honoured the same as ProviderDebt instances.
+    assert provider_exclusion_reason(
+        provider, {"p1": {"disable_reason": "config_error:x", "disable_at": time.time()}}
+    ) == "active config_error quarantine"
+    recent = time.time()
+    active = ProviderDebt(disable_reason="auth_error:bad_key", disable_at=recent)
+    assert provider_exclusion_reason(provider, {"p1": active}) == "active auth_error quarantine"
+    # Expiry: QUARANTINE_RETRY_S after disable_at the provider is admitted again.
+    expired = ProviderDebt(
+        disable_reason="auth_error:bad_key", disable_at=recent - routing.QUARANTINE_RETRY_S - 1
+    )
+    assert provider_exclusion_reason(provider, {"p1": expired}) is None
