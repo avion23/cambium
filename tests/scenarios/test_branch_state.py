@@ -232,3 +232,126 @@ def test_public_api_exports_and_lazy_imports() -> None:
         "assert not any(m.startswith('cambium.ui') for m in sys.modules)"
     )
     subprocess.run([sys.executable, "-c", script], env=env, check=True)
+
+
+def test_assignment_contract_updates_only_present_fields_and_child_progress() -> None:
+    initial = inspect_state(
+        [
+            _event(
+                1,
+                "task_assigned",
+                "root",
+                generation=1,
+                spec={
+                    "objective": "nested",
+                    "requirements": ["keep"],
+                    "verification": ["pytest"],
+                    "repository": "/repo",
+                    "write_scope": ["src"],
+                    "plan": ["first", "second"],
+                    "current_step": 1,
+                    "max_turns": 10,
+                    "provider": "p",
+                    "model": "m",
+                },
+                objective="top level",
+            )
+        ]
+    )
+    updated = reduce(
+        initial,
+        _event(
+            2,
+            "task_assigned",
+            "root",
+            constraints=[],
+            tools=[],
+            current_step=0,
+            max_turns=0,
+            max_wall_s=0,
+            alternative_lane_available=False,
+        ),
+    )
+    assert initial.mission.constraints == ("keep",)
+    assert updated.mission.objective == "top level"
+    assert updated.mission.constraints == ()
+    assert updated.mission.verification_contract == ("pytest",)
+    assert updated.authority.repo == "/repo"
+    assert updated.authority.writable_scope == ("src",)
+    assert updated.control.plan == ("first", "second")
+    assert updated.control.current_step == 0
+    assert updated.resources.remaining_turns == 0
+    assert updated.resources.remaining_wall_s == 0
+    assert updated.resources.alternative_lane_available is False
+    assert updated.resources.provider_lease == "p/m"
+
+    child_state = reduce(
+        updated,
+        _event(3, "task_assigned", "child", parent_task_id="root", provider="child-p"),
+    )
+    child_state = reduce(child_state, _event(4, "run_task", "child", generation=2, turn=3))
+    child_state = reduce(
+        child_state, _event(5, "tool_event", "child", generation=1, turn=1, tool="read")
+    )
+    child = child_state.children[0]
+    assert (child.generation, child.turn, child.current_tool) == (2, 3, "read")
+    assert child.lifecycle is Lifecycle.ACTIVE
+    assert child_state.identity == updated.identity
+    assert child_state.resources == updated.resources
+    assert child_state.mission == updated.mission
+
+    noop = reduce(child_state, _event(6, "merge_progress", "root"))
+    assert noop.unknown_events == 0
+    assert noop.source_watermark == 6
+    unknown = reduce(noop, _event(7, "future_event", "root"))
+    assert unknown.unknown_event_kinds == ("future_event",)
+    assert unknown.identity == noop.identity
+    assert unknown.children == noop.children
+
+
+@pytest.mark.parametrize("task_id", ["root", "child"])
+def test_merge_recovery_requires_matching_generation_and_preserves_result(task_id: str) -> None:
+    events = [_event(1, "task_assigned", "root", generation=2)]
+    if task_id == "child":
+        events.append(_event(2, "task_assigned", "child", parent_task_id="root"))
+    events.extend(
+        [
+            _event(3, "run_task", task_id, generation=2),
+            _event(
+                4,
+                "result",
+                task_id,
+                generation=2,
+                status="succeeded",
+                summary="original",
+                commits=["abc"],
+                files_changed=["a.py"],
+            ),
+            _event(5, "merge_failed", task_id, generation=2, reason="conflict"),
+        ]
+    )
+    failed = inspect_state(events)
+
+    def branch(state: BranchState):
+        return state.children[0] if task_id == "child" else state
+
+    assert branch(failed).lifecycle is Lifecycle.FAILED
+    assert branch(failed).result.failure_source is FailureSource.MERGE_FAILED
+    mismatched = reduce(failed, _event(6, "merge_committed", task_id, generation=1, new="old"))
+    assert branch(mismatched).lifecycle is Lifecycle.FAILED
+    assert mismatched.control.blockers == failed.control.blockers
+
+    recovered = reduce(mismatched, _event(7, "merge_committed", task_id, generation=2, new="new"))
+    assert branch(recovered).lifecycle is Lifecycle.SUCCEEDED
+    assert branch(recovered).result.failure_source is FailureSource.NONE
+    assert branch(recovered).result.failure_reason is None
+    assert recovered.control.blockers == ()
+
+    stale = reduce(
+        recovered,
+        _event(8, "main_worktree_stale", task_id, files_changed=[], summary="stale"),
+    )
+    assert branch(stale).result.files_changed == ()
+    assert branch(stale).result.summary == "stale"
+    assert branch(stale).result.commits == ("abc",)
+    assert from_json(stale.to_json()) == stale

@@ -22,8 +22,13 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, unquote
 
+from .branch_evidence import (
+    checkpoint_messages,
+    extract_tool_exchange,
+    validate_tool_observation,
+)
+from .branch_refs import BranchHistoryError, branch_ref, parse_tool_ref, tool_ref
 from .store import StoreError, iter_event_pages
 
 MAX_HISTORY_ROWS = 64
@@ -63,10 +68,6 @@ class HistoryAction(StrEnum):
     TRANSCRIPT = "transcript"
 
 
-class BranchHistoryError(ValueError):
-    """A branch-history query or referenced artifact is invalid."""
-
-
 @dataclass(frozen=True, slots=True)
 class _Event:
     order: tuple[int, int]
@@ -86,40 +87,6 @@ class _Branch:
     placement: str | None = None
     last_turn: int = 0
     tool_count: int = 0
-
-
-def branch_ref(task_id: str) -> str:
-    """Stable printable reference for one task branch."""
-    return f"branch:{quote(task_id, safe='')}"
-
-
-def tool_ref(
-    task_id: str, generation: int, turn: int, batch_index: int = 0, *, session: str = ""
-) -> str:
-    """Identify a call, including its interactive turn when counters can repeat."""
-    suffix = f"@{session}" if session else ""
-    return f"tool:{quote(task_id, safe='')}:{generation}:{turn}:{batch_index}{suffix}"
-
-
-def _parse_tool_ref(value: Any) -> tuple[str, int, int, int, str | None]:
-    if not isinstance(value, str):
-        raise BranchHistoryError("branch_history action=tool requires ref")
-    identity, separator, session = value.partition("@")
-    if separator and not re.fullmatch(r"turn-[0-9]+", session):
-        raise BranchHistoryError("tool ref session must be turn-<number>")
-    parts = identity.split(":")
-    if len(parts) != 5 or parts[0] != "tool":
-        raise BranchHistoryError("tool ref must be tool:<task>:<generation>:<turn>:<index>")
-    try:
-        task_id = unquote(parts[1])
-        generation = int(parts[2])
-        turn = int(parts[3])
-        batch_index = int(parts[4])
-    except ValueError:
-        raise BranchHistoryError("tool ref generation, turn, and index must be integers") from None
-    if not task_id or generation < 0 or turn < 1 or batch_index < 0:
-        raise BranchHistoryError("tool ref contains an invalid task, generation, turn, or index")
-    return task_id, generation, turn, batch_index, session if separator else None
 
 
 def _positive_limit(value: Any, default: int = 20) -> int:
@@ -175,9 +142,6 @@ def session_event_stores(session_dir: Path) -> tuple[Path, ...]:
         if child.is_dir() and not child.is_symlink():
             add(child / ".cambium" / "events.db")
     return tuple(candidates)
-
-
-_session_event_stores = session_event_stores
 
 
 def _event_payload(event: Mapping[str, Any]) -> dict[str, Any]:
@@ -457,146 +421,15 @@ def _regular_json(path: Path) -> dict[str, Any]:
     return value
 
 
-def _checkpoint_messages(
-    path: Path,
-    *,
-    task_id: str | None = None,
-    generation: int | None = None,
-    turn: int | None = None,
-) -> list[dict[str, str]]:
-    value = _regular_json(path)
-    for key in ("generation", "turn"):
-        actual = value.get(key)
-        if type(actual) is not int or actual <= 0:
-            raise BranchHistoryError(f"checkpoint {key} is missing or invalid")
-    for key, expected in (("task_id", task_id), ("generation", generation), ("turn", turn)):
-        actual = value.get(key)
-        if (
-            expected is not None
-            and actual is not None
-            and (type(actual) is not type(expected) or actual != expected)
-        ):
-            raise BranchHistoryError(f"checkpoint {key} does not match the recorded tool exchange")
-    candidates: Any = value.get("transcript")
-    if candidates is None:
-        content = value.get("content")
-        if isinstance(content, Mapping):
-            candidates = [
-                *(content.get("provider_messages") or []),
-                *(content.get("continuation_suffix") or []),
-            ]
-        else:
-            candidates = [
-                *(value.get("provider_messages") or []),
-                *(value.get("continuation_suffix") or []),
-            ]
-    if not isinstance(candidates, list):
-        raise BranchHistoryError("checkpoint has no transcript")
-    messages: list[dict[str, str]] = []
-    for message in candidates:
-        if not isinstance(message, Mapping):
-            continue
-        role = message.get("role")
-        content = message.get("content")
-        if isinstance(role, str) and isinstance(content, str):
-            messages.append({"role": role, "content": content})
-    return messages
-
-
-def _checkpoint_event(
-    events: Iterable[_Event],
-    task_id: str,
-    generation: int | None,
-    turn: int | None,
-    *,
-    session: str | None = None,
-) -> _Event | None:
-    latest: _Event | None = None
-    for event in events:
-        if event.kind != "checkpoint" or event.task_id != task_id:
-            continue
-        if session is not None and event.session != session:
-            continue
-        if generation is not None and _int(event.payload, "generation") != generation:
-            continue
-        if turn is not None and _int(event.payload, "turn") != turn:
-            continue
-        if isinstance(event.payload.get("state_ref"), str):
-            latest = event
-    return latest
-
-
-def _extract_tool_exchange(
-    messages: Sequence[Mapping[str, str]], tool: str, batch_index: int = 0
-) -> tuple[str, str]:
-    for index in range(len(messages) - 1, -1, -1):
-        message = messages[index]
-        if message.get("role") != "assistant":
-            continue
-        content = message.get("content", "")
-        try:
-            action = json.loads(content)
-        except (json.JSONDecodeError, RecursionError):
-            continue
-        if not isinstance(action, Mapping) or action.get("type") != "tool_call":
-            continue
-        calls = action.get("calls") if "calls" in action else [action]
-        if not isinstance(calls, list) or batch_index < 0 or batch_index >= len(calls):
-            continue
-        selected_call = calls[batch_index]
-        if not isinstance(selected_call, Mapping) or selected_call.get("name") != tool:
-            continue
-        observation = ""
-        observation_count = 0
-        for candidate in messages[index + 1 :]:
-            if candidate.get("role") == "assistant":
-                break
-            if candidate.get("role") != "user":
-                continue
-            candidate_content = candidate.get("content", "")
-            if not candidate_content.startswith("tool "):
-                continue
-            if observation_count == batch_index:
-                observation = candidate_content
-                break
-            observation_count += 1
-        return content, observation
-    return "", ""
-
-
-_TOOL_OBSERVATION_RE = re.compile(
-    r"\Atool (?P<name>\S+) ok=(?P<ok>true|false)(?:\n|\Z)", re.IGNORECASE
-)
-
-
-def _validate_tool_event(event: _Event) -> tuple[str, bool]:
-    tool = event.payload.get("tool")
-    if not isinstance(tool, str) or not tool.strip():
-        raise BranchHistoryError("tool event has no valid tool name")
-    ok = event.payload.get("ok")
-    if type(ok) is not bool:
-        raise BranchHistoryError("tool event has no valid boolean result")
-    return tool, ok
-
-
-def _validate_tool_observation(observation: str, tool: str, expected_ok: bool) -> None:
-    match = _TOOL_OBSERVATION_RE.match(observation)
-    if match is None:
-        raise BranchHistoryError("recorded tool observation is missing its exact header")
-    if match.group("name") != tool:
-        raise BranchHistoryError("recorded tool observation does not match the tool event")
-    observed_ok = match.group("ok").casefold() == "true"
-    if observed_ok != expected_ok:
-        raise BranchHistoryError("recorded tool observation disagrees with the tool event")
-
-
 def _artifact_page(
     root: Path, event: _Event, *, offset: int, limit: int
 ) -> tuple[str, int | None]:
     """Read one byte page from a verified artifact snapshot."""
-    output_ref = event.payload.get("output_ref")
-    output_sha256 = event.payload.get("output_sha256")
-    output_bytes = event.payload.get("output_bytes")
+    payload = event.payload
+    session = event.session
+    output_ref = payload.get("output_ref")
+    output_sha256 = payload.get("output_sha256")
+    output_bytes = payload.get("output_bytes")
     if (
         not isinstance(output_ref, str)
         or not output_ref
@@ -610,7 +443,7 @@ def _artifact_page(
     relative = Path(output_ref)
     if relative.is_absolute() or not relative.parts or ".." in relative.parts:
         raise BranchHistoryError("tool output artifact ref is invalid")
-    session_root = root / event.session if event.session else root
+    session_root = root / session if session else root
     session_root = session_root.resolve()
     candidate = session_root / relative
     current = session_root
@@ -650,10 +483,20 @@ def _artifact_page(
     return page.decode("utf-8", errors="replace"), end if end < output_bytes else None
 
 
+def _validate_tool_event(event: _Event) -> tuple[str, bool]:
+    tool = event.payload.get("tool")
+    if not isinstance(tool, str) or not tool.strip():
+        raise BranchHistoryError("tool event has no valid tool name")
+    ok = event.payload.get("ok")
+    if type(ok) is not bool:
+        raise BranchHistoryError("tool event has no valid boolean result")
+    return tool, ok
+
+
 def _read_tool(
     events: Iterable[_Event], ref: Any, *, root: Path, output_offset: int, output_limit: int
 ) -> str:
-    task_id, generation, turn, batch_index, session = _parse_tool_ref(ref)
+    task_id, generation, turn, batch_index, session = parse_tool_ref(ref)
     latest_tool: _Event | None = None
     latest_artifact: _Event | None = None
     sessions: set[str] = set()
@@ -692,18 +535,18 @@ def _read_tool(
     state_ref = checkpoint.payload.get("state_ref")
     if not isinstance(state_ref, str) or not state_ref:
         raise BranchHistoryError(f"tool call checkpoint has no state_ref: {ref}")
-    messages = _checkpoint_messages(
-        Path(state_ref).expanduser(),
+    messages = checkpoint_messages(
+        _regular_json(Path(state_ref).expanduser()),
         task_id=task_id,
         generation=generation,
         turn=turn,
     )
-    action, observation = _extract_tool_exchange(messages, tool_name, batch_index)
+    action, observation = extract_tool_exchange(messages, tool_name, batch_index)
     if not action:
         raise BranchHistoryError(f"tool call has no matching assistant action: {ref}")
     if not observation:
         raise BranchHistoryError(f"tool call has no matching observation: {ref}")
-    _validate_tool_observation(observation, tool_name, tool_ok)
+    validate_tool_observation(observation, tool_name, tool_ok)
 
     lines = [
         str(ref),
@@ -747,7 +590,9 @@ def _latest_transcript(events: Iterable[_Event], task_id: str, offset: int, limi
             checkpoint = event
     if checkpoint is None:
         raise BranchHistoryError(f"branch has no retrievable checkpoint: {task_id}")
-    messages = _checkpoint_messages(Path(checkpoint.payload["state_ref"]).expanduser())
+    messages = checkpoint_messages(
+        _regular_json(Path(checkpoint.payload["state_ref"]).expanduser())
+    )
     lines = [f"branch={branch_ref(task_id)} messages={len(messages)}"]
     for index, message in enumerate(messages):
         content = _bounded(message["content"], MAX_MESSAGE_BYTES)
