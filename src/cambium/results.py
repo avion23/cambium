@@ -31,134 +31,56 @@ from types import MappingProxyType
 from typing import Any
 
 CHILD_RESULT_KEYS: tuple[str, ...] = (
-    "parent_task_id",
-    "unified_diff",
-    "diff_truncated",
-    "summary",
-    "metric_score",
-    "metric_breakdown",
-    "commits",
-    "files_changed",
-    "status",
+    "parent_task_id", "unified_diff", "diff_truncated", "summary", "metric_score",
+    "metric_breakdown", "commits", "files_changed", "status",
 )
 
 ROOT_RESULT_KEYS: tuple[str, ...] = (
-    "status",
-    "exit_code",
-    "commits",
-    "files_changed",
-    "unified_diff",
-    "diff_truncated",
-    "summary",
-    "provider",
-    "fell_back_from",
-    "metric_score",
-    "metric_breakdown",
-    "parent_task_id",
-    "event_log_ref",
-    "session_id",
-    "started_at",
-    "ended_at",
-    "failure_reason",
-    "suspension_reason",
-    "resumable",
-    "checkpoint_ref",
-    "salvage_ref",
-    "worktree_path",
-    "progress",
-    "resume_command",
+    "status", "exit_code", "commits", "files_changed", "unified_diff", "diff_truncated",
+    "summary", "provider", "fell_back_from", "metric_score", "metric_breakdown",
+    "parent_task_id", "event_log_ref", "session_id", "started_at", "ended_at",
+    "failure_reason", "suspension_reason", "resumable", "checkpoint_ref", "salvage_ref",
+    "worktree_path", "progress", "resume_command",
 )
 
-_SUSPENSION_REASONS = frozenset(
-    {"compaction", "turn_limit", "token_budget", "wall_clock"}
-)
+_SUSPENSION_REASONS = frozenset({"compaction", "turn_limit", "token_budget", "wall_clock"})
 _CHECKPOINT_TASK_COMPONENT = re.compile(r"[A-Za-z0-9_.-]+\Z")
 _TURN_CHECKPOINT_NAME = re.compile(r"turn-[0-9]{3,}\.json\Z")
 _EPOCH_CHECKPOINT_NAME = re.compile(r"epoch-[0-9]{3,}-[0-9a-f]{16}-[0-9a-f]{16}\.json\Z")
 _MAX_PROGRESS_BYTES = 16 * 1024
 _MAX_UNIFIED_DIFF_BYTES = 1_000_000
-_RECOVERY_RESULT_KEYS = frozenset(
-    {
-        "suspension_reason",
-        "resumable",
-        "checkpoint_ref",
-        "salvage_ref",
-        "worktree_path",
-        "progress",
-        "resume_command",
-    }
-)
+_RECOVERY_RESULT_KEYS = frozenset({
+    "suspension_reason", "resumable", "checkpoint_ref", "salvage_ref",
+    "worktree_path", "progress", "resume_command",
+})
 
 EXIT_CODES: dict[str, int] = {
-    "done": 0,
-    "failed": 1,
-    "rejected": 2,
-    "timeout": 3,
-    "cancelled": 4,
-    "suspended": 5,
+    "done": 0, "failed": 1, "rejected": 2, "timeout": 3, "cancelled": 4, "suspended": 5,
 }
 
 _MISSING = object()
-_CANCEL_TOKENS = frozenset(
-    {
-        "cancel",
-        "cancelled",
-        "canceled",
-        "cancellation",
-        "aborted",
-        "shutdown",
-    }
-)
+_CANCEL_TOKENS = frozenset({
+    "cancel", "cancelled", "canceled", "cancellation", "aborted", "shutdown",
+})
 _TIMEOUT_TOKENS = frozenset({"timeout", "timed_out", "watchdog_timeout"})
 _TIMEOUT_REASON_MARKERS = (
-    "timeout",
-    "timed_out",
-    "watchdog_timeout",
-    "ready_timeout",
-    "ping_no_pong",
+    "timeout", "timed_out", "watchdog_timeout", "ready_timeout", "ping_no_pong",
 )
-_REJECT_TOKENS = frozenset(
-    {
-        "reject",
-        "rejected",
-        "evaluator_reject",
-        "evaluator_rejected",
-        "evaluator_rejection",
-        "review_reject",
-        "review_rejected",
-        "review_rejection",
-    }
-)
-_SUCCESS_SIGNAL_TOKENS = frozenset(
-    {"done", "succeeded", "success", "complete", "completed", "ok", "passed"}
-)
+_REJECT_TOKENS = frozenset({
+    "reject", "rejected", "evaluator_reject", "evaluator_rejected", "evaluator_rejection",
+    "review_reject", "review_rejected", "review_rejection",
+})
+_SUCCESS_SIGNAL_TOKENS = frozenset({
+    "done", "succeeded", "success", "complete", "completed", "ok", "passed",
+})
 _EVALUATOR_SUCCESS_SIGNAL_TOKENS = _SUCCESS_SIGNAL_TOKENS | {"approved"}
-_HARD_FAILURE_TOKENS = frozenset(
-    {
-        "crash",
-        "crashed",
-        "failed",
-        "failure",
-        "fatal",
-        "fatal_error",
-        "protocol",
-        "protocol_error",
-        "protocol_failed",
-        "restart_exhausted",
-        "restart_exhaust",
-        "restarts_exhausted",
-        "gate_failed",
-        "merge_failed",
-    }
-)
+_HARD_FAILURE_TOKENS = frozenset({
+    "crash", "crashed", "failed", "failure", "fatal", "fatal_error", "protocol",
+    "protocol_error", "protocol_failed", "restart_exhausted", "restart_exhaust",
+    "restarts_exhausted", "gate_failed", "merge_failed",
+})
 _FAILURE_MARKERS = (
-    "crash",
-    "fatal",
-    "protocol",
-    "restart_exhaust",
-    "max_restart",
-    "gate_fail",
-    "merge_fail",
+    "crash", "fatal", "protocol", "restart_exhaust", "max_restart", "gate_fail", "merge_fail",
 )
 
 
@@ -785,31 +707,18 @@ class Result:
 
     def __post_init__(self) -> None:
         status = _validate_root_identity(
-            self.status,
-            self.exit_code,
-            self.parent_task_id,
-            self.event_log_ref,
-            self.session_id,
+            self.status, self.exit_code, self.parent_task_id, self.event_log_ref, self.session_id
         )
-        if not isinstance(self.unified_diff, str):
-            raise TypeError("unified_diff must be a string")
-        if not isinstance(self.summary, str):
-            raise TypeError("summary must be a string")
-        if self.failure_reason is not None and not isinstance(self.failure_reason, str):
-            raise TypeError("failure_reason must be a string or None")
-        for field_name, value in (
-            ("provider", self.provider),
-            ("fell_back_from", self.fell_back_from),
-        ):
-            if value is not None and not isinstance(value, str):
+        for field_name in ("unified_diff", "summary"):
+            if not isinstance(getattr(self, field_name), str):
+                raise TypeError(f"{field_name} must be a string")
+        for field_name in ("failure_reason", "provider", "fell_back_from"):
+            val = getattr(self, field_name)
+            if val is not None and not isinstance(val, str):
                 raise TypeError(f"{field_name} must be a string or None")
-        for field_name, value in (
-            ("checkpoint_ref", self.checkpoint_ref),
-            ("salvage_ref", self.salvage_ref),
-            ("worktree_path", self.worktree_path),
-            ("resume_command", self.resume_command),
-        ):
-            if value is not None and (not isinstance(value, str) or not value):
+        for field_name in ("checkpoint_ref", "salvage_ref", "worktree_path", "resume_command"):
+            val = getattr(self, field_name)
+            if val is not None and (not isinstance(val, str) or not val):
                 raise ValueError(f"{field_name} must be a non-empty string or None")
         if status == "done" and self.failure_reason is not None:
             raise ValueError("done results must not have a failure_reason")
@@ -829,19 +738,17 @@ class Result:
         final_diff(self.unified_diff)
         started_at = _final_timestamp(self.started_at)
         ended_at = _final_timestamp(self.ended_at)
-        object.__setattr__(self, "status", status)
-        object.__setattr__(self, "commits", _final_sequence(self.commits))
-        object.__setattr__(self, "files_changed", _final_sequence(self.files_changed))
-        object.__setattr__(self, "diff_truncated", self.diff_truncated)
-        object.__setattr__(self, "metric_score", _unit_metric_score(self.metric_score))
-        object.__setattr__(
-            self,
-            "metric_breakdown",
-            MappingProxyType(_final_metric_breakdown(self.metric_breakdown)),
-        )
-        object.__setattr__(self, "progress", progress)
-        object.__setattr__(self, "started_at", started_at)
-        object.__setattr__(self, "ended_at", ended_at)
+        for attr, resolved in (
+            ("status", status),
+            ("commits", _final_sequence(self.commits)),
+            ("files_changed", _final_sequence(self.files_changed)),
+            ("metric_score", _unit_metric_score(self.metric_score)),
+            ("metric_breakdown", MappingProxyType(_final_metric_breakdown(self.metric_breakdown))),
+            ("progress", progress),
+            ("started_at", started_at),
+            ("ended_at", ended_at),
+        ):
+            object.__setattr__(self, attr, resolved)
 
     @classmethod
     def from_wire(
@@ -939,13 +846,7 @@ def _root_from_child(
         ),
         provider=provider,
         fell_back_from=fell_back_from,
-        suspension_reason=recovery.get("suspension_reason"),
-        resumable=recovery.get("resumable"),
-        checkpoint_ref=recovery.get("checkpoint_ref"),
-        salvage_ref=recovery.get("salvage_ref"),
-        worktree_path=recovery.get("worktree_path"),
-        progress=recovery.get("progress"),
-        resume_command=recovery.get("resume_command"),
+        **{key: recovery.get(key) for key in _RECOVERY_RESULT_KEYS},
     )
 
 

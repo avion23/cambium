@@ -1,8 +1,8 @@
 """Append-only semantic summaries for cache-friendly agent context trunks.
 
 The active context is a stable two-message head, followed by immutable summary
-entries and a small raw working tail.  Every summary entry covers one disjoint
-raw tail exactly once.  Previous summaries are never summarized again.
+entries and a small raw working tail. Every summary entry covers one disjoint
+raw tail exactly once; previous summaries are never summarized again.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ import json
 import math
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from typing import Any
 
@@ -25,9 +25,6 @@ SUMMARY_CONTROL_CLOSE = "\n</cambium-summary-control>"
 SUMMARY_MAX_ITEMS = 32
 SUMMARY_MAX_TEXT_BYTES = 2_000
 SUMMARY_MAX_ENTRY_BYTES = 24 * 1024
-# Verbatim evidence is an optional semantic payload, not an identity field.
-# Keep it small enough to carry one compact artifact without allowing a model
-# to turn a summary entry into a second transcript.
 SUMMARY_MAX_VERBATIM_ITEMS = 4
 SUMMARY_MAX_VERBATIM_ITEM_BYTES = 512
 SUMMARY_MAX_VERBATIM_BYTES = 1_536
@@ -36,6 +33,7 @@ SUMMARY_MAX_COERCE_DEPTH = 64
 SUMMARY_TRUNCATION_MARKER = "…[truncated]"
 _SUMMARY_DIGEST_LENGTH = 64
 _SUMMARY_DEEP_PLACEHOLDER = "<deep:unrepresentable>"
+_K0_OBJECTIVE = "CAST K0 active semantic projection"
 
 SUMMARY_FINDING_PRESERVATION_CONTRACT = (
     "PRESERVE concrete file:line references encountered; defect hypotheses with evidence "
@@ -61,6 +59,7 @@ SUMMARY_LIST_FIELDS = (
     "verification_invalidated",
     "verbatim_evidence",
 )
+_SUMMARY_LIST_FIELD_SET = frozenset(SUMMARY_LIST_FIELDS)
 SUMMARY_ENTRY_FIELDS = frozenset(
     {
         "type",
@@ -72,6 +71,40 @@ SUMMARY_ENTRY_FIELDS = frozenset(
         "outcome",
         *SUMMARY_LIST_FIELDS,
     }
+)
+_REQUIRED_SCALAR_FIELDS = SUMMARY_ENTRY_FIELDS - _SUMMARY_LIST_FIELD_SET
+_SUMMARY_FORBIDDEN_MARKERS = (
+    SUMMARY_ENTRY_OPEN.strip(),
+    SUMMARY_ENTRY_CLOSE.strip(),
+    SUMMARY_ENTRY_PROVENANCE.strip(),
+    SUMMARY_CONTROL_OPEN.strip(),
+    SUMMARY_CONTROL_CLOSE.strip(),
+)
+_SAFE_CONTRACT_MESSAGES = frozenset({
+    "summary response must be non-empty JSON",
+    "summary response must be exactly one JSON object",
+    "summary response contains unknown fields; use only the requested schema fields",
+    "summary entry contains unknown fields; use only the requested schema fields",
+    "summary entry must be a JSON object",
+    "summary entry type must be 'summary_entry'",
+    "summary entry source_sha256 must be lowercase sha256 hex",
+    "summary entry verbatim_evidence requires the supplied raw tail",
+    "summary data is not canonical JSON",
+    "supplied raw tail does not match the summary expectation",
+    "summary response could not be normalized",
+})
+_SAFE_CONTRACT_RULES = frozenset({
+    "must be a string",
+    "must be non-empty",
+    "must be valid UTF-8",
+    "must be a list",
+    "must be a positive integer",
+    "must be a non-negative integer",
+    "is not present in the raw tail",
+    "cannot fit the truncation marker within the byte cap",
+})
+_FORBIDDEN_MARKER_RULES = frozenset(
+    f"must not contain the reserved marker {marker!r}" for marker in _SUMMARY_FORBIDDEN_MARKERS
 )
 
 
@@ -90,36 +123,17 @@ class InvalidVerbatimEvidence(SummaryTrunkError):
 
 
 def summary_contract_reason(error: SummaryTrunkError) -> str:
-    """Expose only known validation facts to durable logs and model repair.
-
-    Never forward exception text wholesale: unknown keys and future validator
-    errors may contain model-owned values. Exact rules and canonical schema
-    locations are allowlisted here; unrecognized errors remain fail-closed.
-    """
+    """Expose only allowlisted validation facts to durable logs and model repair."""
     fallback = "summary response violates the summary contract"
     message = str(error)
     if len(message) > 512:
         return fallback
-    safe_messages = {
-        "summary response must be non-empty JSON",
-        "summary response must be exactly one JSON object",
-        "summary response contains unknown fields; use only the requested schema fields",
-        "summary entry contains unknown fields; use only the requested schema fields",
-        "summary entry must be a JSON object",
-        "summary entry type must be 'summary_entry'",
-        "summary entry source_sha256 must be lowercase sha256 hex",
-        "summary entry verbatim_evidence requires the supplied raw tail",
-        "summary data is not canonical JSON",
-        "supplied raw tail does not match the summary expectation",
-        "summary response could not be normalized",
-    }
-    if message in safe_messages:
+    if message in _SAFE_CONTRACT_MESSAGES:
         return message
     missing_prefix = "summary entry is missing required fields: "
     if message.startswith(missing_prefix):
         missing = set(message.removeprefix(missing_prefix).split(", "))
-        if missing <= SUMMARY_ENTRY_FIELDS - set(SUMMARY_LIST_FIELDS):
-            # Reconstruct only canonical names, never arbitrary exception text.
+        if missing <= _REQUIRED_SCALAR_FIELDS:
             return missing_prefix + ", ".join(sorted(missing))
         return fallback
     prefix = "summary entry "
@@ -131,20 +145,10 @@ def summary_contract_reason(error: SummaryTrunkError) -> str:
         return fallback
     field, index = match.groups()
     if index is not None and (
-        field not in SUMMARY_LIST_FIELDS or int(index) >= SUMMARY_MAX_ITEMS
+        field not in _SUMMARY_LIST_FIELD_SET or int(index) >= SUMMARY_MAX_ITEMS
     ):
         return fallback
-    safe_rules = {
-        "must be a string",
-        "must be non-empty",
-        "must be valid UTF-8",
-        "must be a list",
-        "must be a positive integer",
-        "must be a non-negative integer",
-        "is not present in the raw tail",
-        "cannot fit the truncation marker within the byte cap",
-    }
-    if rule in safe_rules:
+    if rule in _SAFE_CONTRACT_RULES:
         return f"{prefix}{location} {rule}"
     if rule == "exceeds the item cap":
         cap = SUMMARY_MAX_VERBATIM_ITEMS if field == SUMMARY_VERBATIM_FIELD else SUMMARY_MAX_ITEMS
@@ -152,21 +156,14 @@ def summary_contract_reason(error: SummaryTrunkError) -> str:
     if rule == "exceeds the byte cap" and field == SUMMARY_VERBATIM_FIELD:
         cap = SUMMARY_MAX_VERBATIM_ITEM_BYTES if index is not None else SUMMARY_MAX_VERBATIM_BYTES
         return f"{prefix}{location} exceeds the byte cap ({cap} UTF-8 bytes)"
-    if rule in {
-        f"must not contain the reserved marker {marker!r}" for marker in _SUMMARY_FORBIDDEN_MARKERS
-    }:
+    if rule in _FORBIDDEN_MARKER_RULES:
         return f"{prefix}{location} must not contain reserved summary markers"
     return fallback
 
 
 @dataclass(frozen=True, slots=True)
 class SummaryEntry:
-    """One immutable semantic delta over one exact raw message range.
-
-    ``verbatim_evidence`` contains small exact excerpts copied from the source
-    raw range.  It is semantic payload only: it does not alter the source
-    digest used for exact-range identity.
-    """
+    """One immutable semantic delta over one exact raw message range."""
 
     type: str
     sequence: int
@@ -190,36 +187,18 @@ class SummaryEntry:
 
 @dataclass(frozen=True, slots=True)
 class SummaryExpectation:
-    """Values the model must copy from the summary control block exactly.
-
-    ``raw_tail`` is transient validation input.  It is retained only long
-    enough to verify claimed verbatim evidence and is never rendered or
-    persisted as part of the expectation.
-    """
+    """Values stamped onto the validated summary entry for the selected raw range."""
 
     sequence: int
     source_sha256: str
     source_message_count: int
     through_turn: int
-    # Transient source content used only to validate model-claimed verbatim
-    # evidence.  It is never rendered, persisted, or included in identity.
     raw_tail: tuple[str, ...] = dataclass_field(default=(), repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
 class K0Projection:
-    """The active semantic state carried into a new CAST cache epoch.
-
-    K0 is deliberately represented with the same bounded semantic values as a
-    normal :class:`SummaryEntry`.  It is a materialized view, not a new
-    summary tier: superseded decisions and invalidated facts are omitted, and
-    the source entries remain immutable historical storage.
-
-    ``constraints`` is sourced from ``relevant_failed_approaches``.  That
-    field is the existing summary format's durable representation for failed
-    approaches which constrain future work, so K0 does not add a field to the
-    wire summary schema.
-    """
+    """Materialized active semantic state carried into a new CAST cache epoch."""
 
     decisions: tuple[str, ...]
     facts: tuple[str, ...]
@@ -227,22 +206,17 @@ class K0Projection:
     verification_state: tuple[str, ...]
     open_work: tuple[str, ...]
     verbatim_evidence: tuple[str, ...]
-    # Keep this field last with a default so callers that construct a
-    # projection positionally retain the previous six-value shape.
     files_and_symbols_changed: tuple[str, ...] = ()
 
     @property
     def verification_results(self) -> tuple[str, ...]:
-        """Compatibility spelling used by the existing summary field."""
         return self.verification_state
 
     @property
     def open_items(self) -> tuple[str, ...]:
-        """Compatibility spelling used by the existing summary field."""
         return self.open_work
 
     def as_mapping(self) -> dict[str, list[str]]:
-        """Return a JSON-safe projection using K0's semantic names."""
         return {
             "decisions": list(self.decisions),
             "facts": list(self.facts),
@@ -257,11 +231,7 @@ class K0Projection:
 def _canonical_json_bytes(value: Any) -> bytes:
     try:
         return json.dumps(
-            value,
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-            allow_nan=False,
+            value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
         ).encode("utf-8")
     except (TypeError, ValueError, UnicodeEncodeError, RecursionError) as exc:
         raise SummaryTrunkError("summary data is not canonical JSON") from exc
@@ -273,8 +243,7 @@ def _copy_message(value: Any, location: str) -> dict[str, str]:
         {"role", "content", "phase"},
     ):
         raise SummaryTrunkError(f"{location} must have role/content and optional phase")
-    role = value.get("role")
-    content = value.get("content")
+    role, content = value.get("role"), value.get("content")
     if role not in {"system", "user", "assistant", "tool"}:
         raise SummaryTrunkError(f"{location}.role is invalid")
     if not isinstance(content, str):
@@ -288,19 +257,9 @@ def _copy_message(value: Any, location: str) -> dict[str, str]:
 
 def raw_tail_sha256(messages: Sequence[Mapping[str, Any]]) -> str:
     """Content identity of the exact ordered raw tail being summarized."""
-    copied = [
-        _copy_message(message, f"raw_tail[{index}]") for index, message in enumerate(messages)
-    ]
+    copied = [_copy_message(m, f"raw_tail[{i}]") for i, m in enumerate(messages)]
     return hashlib.sha256(_canonical_json_bytes(copied)).hexdigest()
 
-
-_SUMMARY_FORBIDDEN_MARKERS = (
-    SUMMARY_ENTRY_OPEN.strip(),
-    SUMMARY_ENTRY_CLOSE.strip(),
-    SUMMARY_ENTRY_PROVENANCE.strip(),
-    SUMMARY_CONTROL_OPEN.strip(),
-    SUMMARY_CONTROL_CLOSE.strip(),
-)
 
 _SUMMARY_LIST_TRIM_ORDER = (
     "relevant_failed_approaches",
@@ -315,30 +274,33 @@ _SUMMARY_LIST_TRIM_ORDER = (
     "open_items",
     "verbatim_evidence",
 )
-_SUMMARY_TEXT_TRIM_ORDER = (
-    *SUMMARY_LIST_FIELDS,
-    "objective",
-    "outcome",
-)
+_SUMMARY_TEXT_TRIM_ORDER = (*SUMMARY_LIST_FIELDS, "objective", "outcome")
+
+
+def _reject_forbidden_markers(value: str, field: str) -> None:
+    for marker in _SUMMARY_FORBIDDEN_MARKERS:
+        if marker and marker in value:
+            raise SummaryTrunkError(
+                f"summary entry {field} must not contain the reserved marker {marker!r}"
+            )
 
 
 def _truncate_text(value: str, field: str, *, max_bytes: int) -> str:
-    """Keep a visible, UTF-8-safe prefix of one model-owned text field."""
     try:
         encoded = value.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise SummaryTrunkError(f"summary entry {field} must be valid UTF-8") from exc
     if len(encoded) <= max_bytes:
         return value
-
-    marker = SUMMARY_TRUNCATION_MARKER
-    marker_bytes = marker.encode("utf-8")
+    marker_bytes = SUMMARY_TRUNCATION_MARKER.encode("utf-8")
     if max_bytes < len(marker_bytes):
         raise SummaryTrunkError(
             f"summary entry {field} cannot fit the truncation marker within the byte cap"
         )
-    prefix = encoded[: max_bytes - len(marker_bytes)].decode("utf-8", errors="ignore")
-    return prefix + marker
+    return (
+        encoded[: max_bytes - len(marker_bytes)].decode("utf-8", errors="ignore")
+        + SUMMARY_TRUNCATION_MARKER
+    )
 
 
 def _bounded_text(value: Any, field: str, *, allow_empty: bool = False) -> str:
@@ -347,58 +309,30 @@ def _bounded_text(value: Any, field: str, *, allow_empty: bool = False) -> str:
     try:
         value.encode("utf-8")
     except UnicodeEncodeError:
-        # Model-owned JSON can contain lone UTF-16 surrogates even though the
-        # surrounding response is otherwise valid.  Keep compaction alive by
-        # retaining the code point's printable escape rather than letting the
-        # filesystem/provider boundary see an unencodable string.
         value = value.encode("utf-8", errors="backslashreplace").decode("utf-8")
     if not allow_empty and not value.strip():
         raise SummaryTrunkError(f"summary entry {field} must be non-empty")
-    for marker in _SUMMARY_FORBIDDEN_MARKERS:
-        if marker and marker in value:
-            raise SummaryTrunkError(
-                f"summary entry {field} must not contain the reserved marker {marker!r}"
-            )
+    _reject_forbidden_markers(value, field)
     return _truncate_text(value, field, max_bytes=SUMMARY_MAX_TEXT_BYTES)
 
 
 def _coerced_summary_text(item: Any) -> Any:
-    """Coerce one untrusted summary item to bounded text.
-
-    Summary CONTENT is model-owned JSON, so list items are occasionally
-    emitted as objects or numbers.  Compaction is recovery infrastructure:
-    coerce such items to their canonical JSON spelling instead of killing
-    the session.  Values that cannot be represented as JSON use a stable
-    placeholder.  Bounds and forbidden-marker checks still apply afterwards.
-    Objects deeper than :data:`SUMMARY_MAX_COERCE_DEPTH` are represented by a
-    bounded placeholder so recovery never recurses through attacker-shaped
-    data.
-    """
+    """Coerce one untrusted non-string summary item to bounded JSON text."""
     if isinstance(item, str):
         return item
-
-    # Walk containers iteratively.  ``json.dumps`` has its own recursion
-    # guard, but checking first keeps a deeply nested JSON value out of that
-    # implementation-specific limit and also handles cyclic values supplied
-    # by direct callers of this recovery helper.
     pending: list[tuple[Any, int]] = [(item, 0)]
-    seen_containers: set[int] = set()
+    seen: set[int] = set()
     while pending:
         candidate, depth = pending.pop()
         if depth > SUMMARY_MAX_COERCE_DEPTH:
             return _SUMMARY_DEEP_PLACEHOLDER
-        if isinstance(candidate, Mapping):
-            identity = id(candidate)
-            if identity in seen_containers:
+        if isinstance(candidate, Mapping | list | tuple):
+            ident = id(candidate)
+            if ident in seen:
                 return _SUMMARY_DEEP_PLACEHOLDER
-            seen_containers.add(identity)
-            pending.extend((child, depth + 1) for child in candidate.values())
-        elif isinstance(candidate, list | tuple):
-            identity = id(candidate)
-            if identity in seen_containers:
-                return _SUMMARY_DEEP_PLACEHOLDER
-            seen_containers.add(identity)
-            pending.extend((child, depth + 1) for child in candidate)
+            seen.add(ident)
+            children = candidate.values() if isinstance(candidate, Mapping) else candidate
+            pending.extend((child, depth + 1) for child in children)
     try:
         return json.dumps(item, sort_keys=True, ensure_ascii=False, allow_nan=False)
     except (TypeError, ValueError, UnicodeEncodeError, RecursionError):
@@ -406,43 +340,22 @@ def _coerced_summary_text(item: Any) -> Any:
 
 
 def _bounded_items(value: Any, field: str) -> tuple[str, ...]:
-    """Normalize one untrusted summary list field.
-
-    Models occasionally emit a bare scalar where a list belongs (live:
-    'summary entry verification_results must be a list') or embed objects in
-    the list ('...[0] must be a string').  Compaction is recovery
-    infrastructure, so scalars are wrapped and non-string items are coerced
-    to canonical JSON text rather than killing the session.
-    """
     if isinstance(value, tuple | list):
         items_raw: list[Any] = list(value)
-    elif value is None:
-        items_raw = []
     else:
-        # Strings, numbers, dicts — every scalar/object shape gets wrapped and
-        # coerced below.  Live failures arrived as list-items-not-strings,
-        # then bare strings, then objects; normalize all shapes uniformly.
-        items_raw = [value]
+        items_raw = [] if value is None else [value]
     if len(items_raw) > SUMMARY_MAX_ITEMS:
         raise SummaryTrunkError(f"summary entry {field} exceeds the item cap")
-    items: list[str] = []
-    for index, item in enumerate(items_raw):
-        coerced = _coerced_summary_text(item)
-        items.append(_bounded_text(coerced, f"{field}[{index}]"))
-    return tuple(items)
+    return tuple(
+        _bounded_text(_coerced_summary_text(item), f"{field}[{idx}]")
+        for idx, item in enumerate(items_raw)
+    )
 
 
 def _bounded_verbatim_items(value: Any) -> tuple[str, ...]:
-    """Normalize compact exact evidence without changing its bytes.
-
-    Verbatim evidence is not ordinary prose: truncating or otherwise
-    rewriting an item would make it impossible to prove that the model copied
-    it from the raw tail.  Reject an item or collection that exceeds its
-    dedicated bounds instead of persisting a misleading prefix.
-    """
     field = SUMMARY_VERBATIM_FIELD
     if isinstance(value, tuple | list):
-        items_raw: list[Any] = list(value)
+        items_raw = list(value)
     elif value is None:
         items_raw = []
     else:
@@ -452,23 +365,19 @@ def _bounded_verbatim_items(value: Any) -> tuple[str, ...]:
 
     items: list[str] = []
     total_bytes = 0
-    for index, item in enumerate(items_raw):
+    for idx, item in enumerate(items_raw):
+        loc = f"{field}[{idx}]"
         if not isinstance(item, str):
-            raise SummaryTrunkError(f"summary entry {field}[{index}] must be a string")
+            raise SummaryTrunkError(f"summary entry {loc} must be a string")
         if not item.strip():
-            raise SummaryTrunkError(f"summary entry {field}[{index}] must be non-empty")
+            raise SummaryTrunkError(f"summary entry {loc} must be non-empty")
         try:
             item_bytes = len(item.encode("utf-8"))
         except UnicodeEncodeError as exc:
-            raise SummaryTrunkError(f"summary entry {field}[{index}] must be valid UTF-8") from exc
-        for marker in _SUMMARY_FORBIDDEN_MARKERS:
-            if marker and marker in item:
-                raise SummaryTrunkError(
-                    f"summary entry {field}[{index}] must not contain the reserved marker "
-                    f"{marker!r}"
-                )
+            raise SummaryTrunkError(f"summary entry {loc} must be valid UTF-8") from exc
+        _reject_forbidden_markers(item, loc)
         if item_bytes > SUMMARY_MAX_VERBATIM_ITEM_BYTES:
-            raise SummaryTrunkError(f"summary entry {field}[{index}] exceeds the byte cap")
+            raise SummaryTrunkError(f"summary entry {loc} exceeds the byte cap")
         total_bytes += item_bytes
         if total_bytes > SUMMARY_MAX_VERBATIM_BYTES:
             raise SummaryTrunkError(f"summary entry {field} exceeds the byte cap")
@@ -477,14 +386,13 @@ def _bounded_verbatim_items(value: Any) -> tuple[str, ...]:
 
 
 def _validate_verbatim_evidence(items: Sequence[str], raw_tail_contents: Sequence[str]) -> None:
-    """Accept only snippets that occur byte-for-byte in one raw message."""
     if not items:
         return
     if not raw_tail_contents:
         raise SummaryTrunkError("summary entry verbatim_evidence requires the supplied raw tail")
-    for index, item in enumerate(items):
+    for idx, item in enumerate(items):
         if not any(item in content for content in raw_tail_contents):
-            raise InvalidVerbatimEvidence(index)
+            raise InvalidVerbatimEvidence(idx)
 
 
 def _positive_int(value: Any, field: str, *, allow_zero: bool = False) -> int:
@@ -498,91 +406,81 @@ def _positive_int(value: Any, field: str, *, allow_zero: bool = False) -> int:
 def _entry_from_mapping(value: Any) -> SummaryEntry:
     if not isinstance(value, Mapping):
         raise SummaryTrunkError("summary entry must be a JSON object")
-    missing = sorted(SUMMARY_ENTRY_FIELDS - set(SUMMARY_LIST_FIELDS) - set(value))
-    unknown = sorted(set(value) - SUMMARY_ENTRY_FIELDS)
-    if unknown:
+    if set(value) - SUMMARY_ENTRY_FIELDS:
         raise SummaryTrunkError(
             "summary entry contains unknown fields; use only the requested schema fields"
         )
+    missing = sorted(_REQUIRED_SCALAR_FIELDS - set(value))
     if missing:
-        # Missing names are canonical schema fields, never model-owned keys.
         raise SummaryTrunkError(f"summary entry is missing required fields: {', '.join(missing)}")
-    entry_type = value.get("type")
-    if entry_type != "summary_entry":
+    if value.get("type") != "summary_entry":
         raise SummaryTrunkError("summary entry type must be 'summary_entry'")
     digest = value.get("source_sha256")
     if (
         not isinstance(digest, str)
         or len(digest) != _SUMMARY_DIGEST_LENGTH
-        or any(character not in "0123456789abcdef" for character in digest)
+        or any(ch not in "0123456789abcdef" for ch in digest)
     ):
         raise SummaryTrunkError("summary entry source_sha256 must be lowercase sha256 hex")
-    kwargs: dict[str, Any] = {"type": entry_type, "source_sha256": digest}
+    kwargs: dict[str, Any] = {"type": "summary_entry", "source_sha256": digest}
     for field in ("sequence", "source_message_count", "through_turn"):
         kwargs[field] = _positive_int(value.get(field), field)
     for field in ("objective", "outcome"):
         kwargs[field] = _bounded_text(value.get(field), field)
     for field in SUMMARY_LIST_FIELDS:
-        if field == SUMMARY_VERBATIM_FIELD:
-            kwargs[field] = _bounded_verbatim_items(value.get(field, []))
-        else:
-            kwargs[field] = _bounded_items(value.get(field, []), field)
-    entry = SummaryEntry(**kwargs)
-    return _fit_entry_size(entry)
+        raw_list = value.get(field, [])
+        kwargs[field] = (
+            _bounded_verbatim_items(raw_list)
+            if field == SUMMARY_VERBATIM_FIELD
+            else _bounded_items(raw_list, field)
+        )
+    return _fit_entry_size(SummaryEntry(**kwargs))
 
 
 def _entry_size_bytes(entry: SummaryEntry) -> int:
     return len(_canonical_json_bytes(entry_mapping(entry)))
 
 
+def _replace_field_item(
+    entry: SummaryEntry, field: str, index: int | None, new_text: str
+) -> SummaryEntry:
+    if index is None:
+        return replace(entry, **{field: new_text})
+    values = list(getattr(entry, field))
+    values[index] = new_text
+    return replace(entry, **{field: tuple(values)})
+
+
 def _shrink_entry_text_field(entry: SummaryEntry, field: str, index: int | None) -> SummaryEntry:
-    """Shrink one already-bounded text field to its smallest visible form."""
     current = getattr(entry, field)
     current_field = f"{field}[{index}]" if index is not None else field
     current_value = current[index] if index is not None else current
     marker_bytes = len(SUMMARY_TRUNCATION_MARKER.encode("utf-8"))
-    if len(current_value.encode("utf-8")) <= marker_bytes:
+    total_bytes = len(current_value.encode("utf-8"))
+    if total_bytes <= marker_bytes:
         return entry
 
-    minimum = _truncate_text(current_value, current_field, max_bytes=marker_bytes)
-    if index is not None:
-        minimum_values = list(current)
-        minimum_values[index] = minimum
-        candidate = replace(entry, **{field: tuple(minimum_values)})
-    else:
-        candidate = replace(entry, **{field: minimum})
+    candidate = _replace_field_item(
+        entry, field, index, _truncate_text(current_value, current_field, max_bytes=marker_bytes)
+    )
     if _entry_size_bytes(candidate) > SUMMARY_MAX_ENTRY_BYTES:
         return candidate
 
-    low = marker_bytes
-    high = len(current_value.encode("utf-8"))
-    best = candidate
+    low, high, best = marker_bytes, total_bytes, candidate
     while low <= high:
         limit = (low + high) // 2
-        shortened = _truncate_text(current_value, current_field, max_bytes=limit)
-        if index is not None:
-            values = list(current)
-            values[index] = shortened
-            candidate = replace(entry, **{field: tuple(values)})
-        else:
-            candidate = replace(entry, **{field: shortened})
-        if _entry_size_bytes(candidate) <= SUMMARY_MAX_ENTRY_BYTES:
-            best = candidate
-            low = limit + 1
+        trial = _replace_field_item(
+            entry, field, index, _truncate_text(current_value, current_field, max_bytes=limit)
+        )
+        if _entry_size_bytes(trial) <= SUMMARY_MAX_ENTRY_BYTES:
+            best, low = trial, limit + 1
         else:
             high = limit - 1
     return best
 
 
 def _fallback_entry(entry: SummaryEntry) -> SummaryEntry:
-    """Keep the hypothesis and next action when normal fitting is insufficient."""
-    # The parser has already rejected structural errors and bounded every
-    # model-owned value.  Do not turn a valid but unusually dense finding into
-    # a compaction failure: retain the hypothesis, the first precise next
-    # action, and an explicit account of the discarded summary fields.
-    dropped = [
-        field for field in SUMMARY_LIST_FIELDS if field != "open_items" and getattr(entry, field)
-    ]
+    dropped = [f for f in SUMMARY_LIST_FIELDS if f != "open_items" and getattr(entry, f)]
     if len(entry.open_items) > 1:
         dropped.append("open_items[1:]")
     if not dropped:
@@ -602,31 +500,28 @@ def _fallback_entry(entry: SummaryEntry) -> SummaryEntry:
         open_items=entry.open_items[:1],
         verbatim_evidence=(),
     )
-    text_fields: list[tuple[str, int | None]] = [("outcome", None), ("objective", None)]
+    targets: list[tuple[str, int | None]] = [("outcome", None), ("objective", None)]
     if fallback.open_items:
-        text_fields.append(("open_items", 0))
-    for field, index in text_fields:
+        targets.append(("open_items", 0))
+    for field, idx in targets:
         if _entry_size_bytes(fallback) <= SUMMARY_MAX_ENTRY_BYTES:
             break
-        fallback = _shrink_entry_text_field(fallback, field, index)
+        fallback = _shrink_entry_text_field(fallback, field, idx)
     return fallback
 
 
 def _fit_entry_size(entry: SummaryEntry) -> SummaryEntry:
-    """Trim low-priority list items before shortening core summary text."""
     if _entry_size_bytes(entry) <= SUMMARY_MAX_ENTRY_BYTES:
         return entry
-
     fitted = entry
     for field in _SUMMARY_LIST_TRIM_ORDER:
         if field == SUMMARY_VERBATIM_FIELD:
-            # Never shorten an exact excerpt.  If the rest of the entry cannot
-            # fit, the optional section is dropped as a whole below.
             continue
-        items = getattr(fitted, field)
-        while len(items) > 1 and _entry_size_bytes(fitted) > SUMMARY_MAX_ENTRY_BYTES:
+        while (
+            len(items := getattr(fitted, field)) > 1
+            and _entry_size_bytes(fitted) > SUMMARY_MAX_ENTRY_BYTES
+        ):
             fitted = replace(fitted, **{field: items[:-1]})
-            items = getattr(fitted, field)
         if _entry_size_bytes(fitted) <= SUMMARY_MAX_ENTRY_BYTES:
             return fitted
 
@@ -638,26 +533,26 @@ def _fit_entry_size(entry: SummaryEntry) -> SummaryEntry:
     for field in _SUMMARY_TEXT_TRIM_ORDER:
         if field == SUMMARY_VERBATIM_FIELD:
             continue
-        values = getattr(fitted, field)
-        if field in SUMMARY_LIST_FIELDS:
-            for index in range(len(values)):
-                fitted = _shrink_entry_text_field(fitted, field, index)
-                if _entry_size_bytes(fitted) <= SUMMARY_MAX_ENTRY_BYTES:
-                    return fitted
-        else:
-            fitted = _shrink_entry_text_field(fitted, field, None)
+        indices = (
+            range(len(getattr(fitted, field))) if field in _SUMMARY_LIST_FIELD_SET else (None,)
+        )
+        for idx in indices:
+            fitted = _shrink_entry_text_field(fitted, field, idx)
             if _entry_size_bytes(fitted) <= SUMMARY_MAX_ENTRY_BYTES:
                 return fitted
-
     return _fallback_entry(entry)
 
 
 def entry_mapping(entry: SummaryEntry) -> dict[str, Any]:
     """Plain canonical JSON representation of one entry."""
-    value = asdict(entry)
-    for field in SUMMARY_LIST_FIELDS:
-        value[field] = list(value[field])
-    return value
+    return {
+        field: (
+            list(getattr(entry, field))
+            if field in _SUMMARY_LIST_FIELD_SET
+            else getattr(entry, field)
+        )
+        for field in entry.__dataclass_fields__
+    }
 
 
 def render_summary_message(entry: SummaryEntry) -> dict[str, str]:
@@ -665,7 +560,7 @@ def render_summary_message(entry: SummaryEntry) -> dict[str, str]:
     content = _canonical_json_bytes(entry_mapping(entry)).decode("utf-8")
     return {
         "role": "user",
-        "content": (SUMMARY_ENTRY_OPEN + SUMMARY_ENTRY_PROVENANCE + content + SUMMARY_ENTRY_CLOSE),
+        "content": SUMMARY_ENTRY_OPEN + SUMMARY_ENTRY_PROVENANCE + content + SUMMARY_ENTRY_CLOSE,
     }
 
 
@@ -673,19 +568,15 @@ def _summary_payload(content: str) -> str | None:
     if not content.startswith(SUMMARY_ENTRY_OPEN) or not content.endswith(SUMMARY_ENTRY_CLOSE):
         return None
     payload = content[len(SUMMARY_ENTRY_OPEN) : -len(SUMMARY_ENTRY_CLOSE)]
-    if not payload.startswith(SUMMARY_ENTRY_PROVENANCE):
-        return None
-    return payload[len(SUMMARY_ENTRY_PROVENANCE) :]
+    return (
+        payload[len(SUMMARY_ENTRY_PROVENANCE) :]
+        if payload.startswith(SUMMARY_ENTRY_PROVENANCE)
+        else None
+    )
 
 
 def parse_summary_message(message: Mapping[str, Any]) -> SummaryEntry | None:
-    """Parse a rendered entry, or return None for an ordinary message.
-
-    A wrapper-shaped message whose payload does not decode is treated as an
-    ordinary message so one poisoned entry demotes the remainder to raw tail
-    instead of permanently breaking partitioning; strict contexts still catch
-    that via ``summary_entries``.
-    """
+    """Parse a rendered entry, or return None for an ordinary message."""
     copied = _copy_message(message, "summary_message")
     payload = _summary_payload(copied["content"])
     if payload is None:
@@ -700,6 +591,14 @@ def parse_summary_message(message: Mapping[str, Any]) -> SummaryEntry | None:
 
 
 _SEMANTIC_ID_RE = re.compile(r"^([DFOV]\d+)(?:\b|:)")
+_K0_SEMANTIC_SPEC: tuple[tuple[str, str, str | None], ...] = (
+    ("decisions", "decisions_added", "decisions_superseded"),
+    ("facts", "facts_added", "facts_invalidated"),
+    ("constraints", "relevant_failed_approaches", None),
+    ("files_and_symbols_changed", "files_and_symbols_changed", None),
+    ("verification_state", "verification_results", "verification_invalidated"),
+    ("open_work", "open_items", "open_items_resolved"),
+)
 
 
 def _partition_summary_trunk(
@@ -707,48 +606,49 @@ def _partition_summary_trunk(
 ) -> tuple[list[dict[str, str]], list[dict[str, str]], tuple[SummaryEntry, ...]]:
     if stable_head_messages < 1:
         raise SummaryTrunkError("stable_head_messages must be positive")
-    copied = [
-        _copy_message(message, f"messages[{index}]") for index, message in enumerate(messages)
-    ]
+    copied = [_copy_message(m, f"messages[{i}]") for i, m in enumerate(messages)]
     if len(copied) < stable_head_messages:
         raise SummaryTrunkError("context is shorter than its stable head")
     if copied[0]["role"] != "system":
         raise SummaryTrunkError("summary trunk must start with a system message")
-    for index, message in enumerate(copied[:stable_head_messages]):
-        if parse_summary_message(message) is not None:
-            raise SummaryTrunkError(f"stable head message {index} must not be a summary entry")
+    for idx, msg in enumerate(copied[:stable_head_messages]):
+        if parse_summary_message(msg) is not None:
+            raise SummaryTrunkError(f"stable head message {idx} must not be a summary entry")
 
     entries: list[SummaryEntry] = []
-    expected_sequence = 1
     previous_through_turn: int | None = None
     index = stable_head_messages
     while index < len(copied):
         entry = parse_summary_message(copied[index])
         if entry is None:
             break
-        if entry.sequence != expected_sequence:
+        expected_seq = len(entries) + 1
+        if entry.sequence != expected_seq:
             raise SummaryTrunkError(
                 "summary entry sequence is not contiguous: "
-                f"expected {expected_sequence}, got {entry.sequence}"
+                f"expected {expected_seq}, got {entry.sequence}"
             )
         if previous_through_turn is not None and entry.through_turn <= previous_through_turn:
             raise SummaryTrunkError("summary entry through_turn must increase monotonically")
         previous_through_turn = entry.through_turn
         entries.append(entry)
-        expected_sequence += 1
         index += 1
     return copied[:index], copied[index:], tuple(entries)
+
+
+def _require_summary_only_trunk(
+    trunk_messages: Sequence[Mapping[str, Any]], stable_head_messages: int, tail_error: str
+) -> tuple[list[dict[str, str]], tuple[SummaryEntry, ...]]:
+    trunk, raw_tail, entries = _partition_summary_trunk(trunk_messages, stable_head_messages)
+    if raw_tail:
+        raise SummaryTrunkError(tail_error)
+    return trunk, entries
 
 
 def partition_summary_trunk(
     messages: Sequence[Mapping[str, Any]], *, stable_head_messages: int = 2,
 ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
-    """Split a context into stable head + contiguous summaries and raw tail.
-
-    Legacy checkpoints are migrated safely: every message after the contiguous
-    summary prefix is returned as raw tail and will be summarized at the next
-    flush.  No existing message is mutated.
-    """
+    """Split a context into stable head + contiguous summaries and raw tail."""
     trunk, raw_tail, _ = _partition_summary_trunk(messages, stable_head_messages)
     return trunk, raw_tail
 
@@ -757,140 +657,88 @@ def summary_entries(
     trunk_messages: Sequence[Mapping[str, Any]], *, stable_head_messages: int = 2
 ) -> tuple[SummaryEntry, ...]:
     """Validate and return all entries from a summary-only trunk."""
-    _, raw_tail, entries = _partition_summary_trunk(trunk_messages, stable_head_messages)
-    if raw_tail:
-        raise SummaryTrunkError("summary trunk contains a non-summary raw tail")
+    _, entries = _require_summary_only_trunk(
+        trunk_messages, stable_head_messages, "summary trunk contains a non-summary raw tail"
+    )
     return entries
 
 
 def estimate_message_tokens(messages: Sequence[Mapping[str, Any]]) -> int:
-    """Estimate serialized message tokens using the existing byte projection.
-
-    Provider tokenizers are intentionally not pulled into the trunk layer.
-    Four UTF-8 bytes per token is the same bounded approximation used by the
-    CAST UI for context sizing; callers should treat the result as a policy
-    hint, not provider accounting.
-    """
-    copied = [
-        _copy_message(message, f"messages[{index}]") for index, message in enumerate(messages)
-    ]
-    if not copied:
-        return 0
-    return max(1, math.ceil(len(_canonical_json_bytes(copied)) / 4))
+    """Estimate serialized message tokens at 4 UTF-8 bytes per token."""
+    copied = [_copy_message(m, f"messages[{i}]") for i, m in enumerate(messages)]
+    return max(1, math.ceil(len(_canonical_json_bytes(copied)) / 4)) if copied else 0
 
 
 def summary_trunk_tokens(
     trunk_messages: Sequence[Mapping[str, Any]], *, stable_head_messages: int = 2
 ) -> int:
     """Return the approximate token size of a validated active trunk."""
-    trunk, raw_tail = partition_summary_trunk(
-        trunk_messages, stable_head_messages=stable_head_messages
+    trunk, _ = _require_summary_only_trunk(
+        trunk_messages, stable_head_messages, "summary trunk contains a non-summary raw tail"
     )
-    if raw_tail:
-        raise SummaryTrunkError("summary trunk contains a non-summary raw tail")
     return estimate_message_tokens(trunk)
 
 
 def _semantic_item_key(item: str) -> str:
-    """Use an explicit semantic ID when present, otherwise the item itself."""
     match = _SEMANTIC_ID_RE.match(item)
     return match.group(1) if match is not None else item
 
 
-def _active_semantic_items_full(
-    entries: Sequence[SummaryEntry],
-    added_fields: tuple[str, ...],
-    invalidated_fields: tuple[str, ...],
+def _fold_semantic_field(
+    entries: Sequence[SummaryEntry], added_field: str, invalidated_field: str | None
 ) -> tuple[str, ...]:
-    """Invalidate old values, then apply replacements from the same delta.
-
-    Values are kept in insertion order.  Replacing an existing semantic ID
-    removes its old position first, so the replacement is treated as the
-    newest active value when the bounded K0 suffix is selected.
-    """
     active: dict[str, str] = {}
     for entry in entries:
-        for field in invalidated_fields:
-            for item in getattr(entry, field):
+        if invalidated_field is not None:
+            for item in getattr(entry, invalidated_field):
                 active.pop(_semantic_item_key(item), None)
-        for field in added_fields:
-            for item in getattr(entry, field):
+            for item in getattr(entry, added_field):
                 key = _semantic_item_key(item)
                 active.pop(key, None)
                 active[key] = item
+        else:
+            for item in getattr(entry, added_field):
+                active.setdefault(_semantic_item_key(item), item)
     return tuple(active.values())
 
 
-def _latest_semantic_items(items: Sequence[str]) -> tuple[str, ...]:
-    """Keep the newest bounded semantic values in source order."""
-    if len(items) <= SUMMARY_MAX_ITEMS:
-        return tuple(items)
-    return tuple(items[-SUMMARY_MAX_ITEMS:])
-
-
-def _active_semantic_items(
-    entries: Sequence[SummaryEntry],
-    added_fields: tuple[str, ...],
-    invalidated_fields: tuple[str, ...],
-) -> tuple[str, ...]:
-    """Fold active semantic values and retain only the newest bounded suffix."""
-    return _latest_semantic_items(
-        _active_semantic_items_full(entries, added_fields, invalidated_fields)
-    )
-
-
-def _unique_semantic_items_full(entries: Sequence[SummaryEntry], field: str) -> tuple[str, ...]:
-    """Fold one append-only semantic field while retaining source order."""
-    values: dict[str, str] = {}
-    for entry in entries:
-        for item in getattr(entry, field):
-            values.setdefault(_semantic_item_key(item), item)
-    return tuple(values.values())
-
-
-def _unique_semantic_items(entries: Sequence[SummaryEntry], field: str) -> tuple[str, ...]:
-    """Fold and bound one append-only semantic field."""
-    return _latest_semantic_items(_unique_semantic_items_full(entries, field))
-
-
-def _unique_verbatim_items_full(entries: Sequence[SummaryEntry]) -> tuple[str, ...]:
-    """Return all unique excerpts in their first-seen source order."""
-    values: list[str] = []
-    seen: set[str] = set()
-    for entry in entries:
-        for item in entry.verbatim_evidence:
-            if item in seen:
-                continue
-            seen.add(item)
-            values.append(item)
-    return tuple(values)
-
-
-def _unique_verbatim_items(entries: Sequence[SummaryEntry]) -> tuple[str, ...]:
-    """Retain a bounded recent exact-evidence history in source order.
-
-    Keep first-seen order for duplicate excerpts, but select from the newest
-    unique values first.  Skipping an item that would exceed the byte bound
-    lets a smaller older artifact remain useful without starving new evidence.
-    Reverse the selected values before returning them so retained snippets stay
-    chronological.
-    """
-    values = _unique_verbatim_items_full(entries)
+def _fold_verbatim(entries: Sequence[SummaryEntry]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    full = tuple(dict.fromkeys(item for entry in entries for item in entry.verbatim_evidence))
     selected: list[str] = []
     selected_bytes = 0
-    for item in reversed(values):
+    for item in reversed(full):
         if len(selected) >= SUMMARY_MAX_VERBATIM_ITEMS:
             break
         item_bytes = len(item.encode("utf-8"))
-        if selected_bytes + item_bytes > SUMMARY_MAX_VERBATIM_BYTES:
-            continue
-        selected.append(item)
-        selected_bytes += item_bytes
-    return tuple(reversed(selected))
+        if selected_bytes + item_bytes <= SUMMARY_MAX_VERBATIM_BYTES:
+            selected.append(item)
+            selected_bytes += item_bytes
+    return full, tuple(reversed(selected))
+
+
+def _normalize_entries(entries: Sequence[SummaryEntry], empty_msg: str) -> tuple[SummaryEntry, ...]:
+    normalized = tuple(
+        e if isinstance(e, SummaryEntry) else _entry_from_mapping(e) for e in entries
+    )
+    if not normalized:
+        raise SummaryTrunkError(empty_msg)
+    return normalized
+
+
+def _compile_k0_state(
+    normalized: tuple[SummaryEntry, ...],
+) -> tuple[dict[str, tuple[str, ...]], tuple[str, ...], K0Projection]:
+    full_fields = {
+        name: _fold_semantic_field(normalized, added, invalidated)
+        for name, added, invalidated in _K0_SEMANTIC_SPEC
+    }
+    full_verbatim, bounded_verbatim = _fold_verbatim(normalized)
+    bounded = {k: v[-SUMMARY_MAX_ITEMS:] for k, v in full_fields.items()}
+    projection = K0Projection(**bounded, verbatim_evidence=bounded_verbatim)
+    return full_fields, full_verbatim, projection
 
 
 def _k0_outcome(segment_count: int, loss_notes: Sequence[str]) -> str:
-    """Describe the K0 boundary and any bounded projection loss."""
     outcome = (
         f"compacted {segment_count} immutable semantic segment(s); "
         "state covers these summaries only. Later raw observations may supersede "
@@ -902,146 +750,46 @@ def _k0_outcome(segment_count: int, loss_notes: Sequence[str]) -> str:
 
 
 def compile_k0_projection(entries: Sequence[SummaryEntry]) -> K0Projection:
-    """Compile the active state of immutable summary segments into K0.
-
-    Corrections and resolved work refer to existing semantic IDs (D/F/O/V) or
-    exact text. Checks must explicitly be invalidated when their artifact is
-    obsolete; this reducer does not infer truth from prose or shell exit codes.
-    No source entry is changed or discarded.
-    """
-    normalized = tuple(
-        entry if isinstance(entry, SummaryEntry) else _entry_from_mapping(entry)
-        for entry in entries
-    )
-    if not normalized:
-        raise SummaryTrunkError("cannot compile K0 from an empty summary trunk")
-    return K0Projection(
-        decisions=_active_semantic_items(
-            normalized,
-            ("decisions_added",),
-            ("decisions_superseded",),
-        ),
-        facts=_active_semantic_items(
-            normalized,
-            ("facts_added",),
-            ("facts_invalidated",),
-        ),
-        constraints=_unique_semantic_items(normalized, "relevant_failed_approaches"),
-        files_and_symbols_changed=_unique_semantic_items(normalized, "files_and_symbols_changed"),
-        verification_state=_active_semantic_items(
-            normalized,
-            ("verification_results",),
-            ("verification_invalidated",),
-        ),
-        open_work=_active_semantic_items(normalized, ("open_items",), ("open_items_resolved",)),
-        verbatim_evidence=_unique_verbatim_items(normalized),
-    )
-
-
-def _k0_source_sha256(entries: Sequence[SummaryEntry]) -> str:
-    """Digest the complete semantic inputs used to construct K0.
-
-    Verbatim excerpts remain provider-neutral semantic payload rather than
-    provider cache identity, but they are still part of K0's durable content.
-    Changing one must therefore change this provenance digest.
-    """
-    return hashlib.sha256(
-        _canonical_json_bytes([entry_mapping(entry) for entry in entries])
-    ).hexdigest()
+    """Compile the active state of immutable summary segments into K0."""
+    normalized = _normalize_entries(entries, "cannot compile K0 from an empty summary trunk")
+    return _compile_k0_state(normalized)[2]
 
 
 def k0_entry(
     entries: Sequence[SummaryEntry], projection: K0Projection | None = None,
 ) -> SummaryEntry:
     """Encode K0 with the existing bounded ``SummaryEntry`` wire shape."""
-    normalized = tuple(
-        entry if isinstance(entry, SummaryEntry) else _entry_from_mapping(entry)
-        for entry in entries
-    )
-    if not normalized:
-        raise SummaryTrunkError("cannot encode K0 from an empty summary trunk")
-    active = projection if projection is not None else compile_k0_projection(normalized)
-    loss_notes: list[str] = []
-    semantic_fields = (
-        (
-            "decisions",
-            _active_semantic_items_full(
-                normalized,
-                ("decisions_added",),
-                ("decisions_superseded",),
-            ),
-            active.decisions,
-        ),
-        (
-            "facts",
-            _active_semantic_items_full(
-                normalized,
-                ("facts_added",),
-                ("facts_invalidated",),
-            ),
-            active.facts,
-        ),
-        (
-            "constraints",
-            _unique_semantic_items_full(normalized, "relevant_failed_approaches"),
-            active.constraints,
-        ),
-        (
-            "files_and_symbols_changed",
-            _unique_semantic_items_full(normalized, "files_and_symbols_changed"),
-            active.files_and_symbols_changed,
-        ),
-        (
-            "verification_state",
-            _active_semantic_items_full(
-                normalized,
-                ("verification_results",),
-                ("verification_invalidated",),
-            ),
-            active.verification_state,
-        ),
-        (
-            "open_work",
-            _active_semantic_items_full(
-                normalized,
-                ("open_items",),
-                ("open_items_resolved",),
-            ),
-            active.open_work,
-        ),
-    )
-    for field, full_values, retained_values in semantic_fields:
-        omitted = len(full_values) - len(retained_values)
-        if omitted > 0:
-            loss_notes.append(f"{field}: omitted {omitted} older active item(s)")
+    normalized = _normalize_entries(entries, "cannot encode K0 from an empty summary trunk")
+    full_fields, full_verbatim, computed = _compile_k0_state(normalized)
+    active = projection if projection is not None else computed
 
-    full_verbatim = _unique_verbatim_items_full(normalized)
+    loss_notes: list[str] = []
+    for name, _, _ in _K0_SEMANTIC_SPEC:
+        omitted = len(full_fields[name]) - len(getattr(active, name))
+        if omitted > 0:
+            loss_notes.append(f"{name}: omitted {omitted} older active item(s)")
     omitted_verbatim = len(full_verbatim) - len(active.verbatim_evidence)
     if omitted_verbatim > 0:
         loss_notes.append(
             f"verbatim_evidence: omitted {omitted_verbatim} older or over-budget item(s)"
         )
-
-    # A K0 entry can itself be rolled over later.  Preserve the fact that an
-    # earlier projection was bounded without copying an ever-growing outcome
-    # transcript into each successor.
-    prior_loss = any(
-        item.objective == "CAST K0 active semantic projection"
-        and SUMMARY_TRUNCATION_MARKER in item.outcome
+    if not loss_notes and any(
+        item.objective == _K0_OBJECTIVE and SUMMARY_TRUNCATION_MARKER in item.outcome
         for item in normalized
-    )
-    if prior_loss and not loss_notes:
+    ):
         loss_notes.append("prior K0 projection retained bounded semantic history")
 
-    outcome = _k0_outcome(len(normalized), loss_notes)
+    source_sha = hashlib.sha256(
+        _canonical_json_bytes([entry_mapping(item) for item in normalized])
+    ).hexdigest()
     entry = SummaryEntry(
         type="summary_entry",
         sequence=1,
-        source_sha256=_k0_source_sha256(normalized),
+        source_sha256=source_sha,
         source_message_count=len(normalized),
         through_turn=max(item.through_turn for item in normalized),
-        objective="CAST K0 active semantic projection",
-        outcome=outcome,
+        objective=_K0_OBJECTIVE,
+        outcome=_k0_outcome(len(normalized), loss_notes),
         decisions_added=active.decisions,
         decisions_superseded=(),
         facts_added=active.facts,
@@ -1055,76 +803,52 @@ def k0_entry(
     fitted = _entry_from_mapping(entry_mapping(entry))
     fit_loss_notes: list[str] = []
     for field in SUMMARY_LIST_FIELDS:
-        before = getattr(entry, field)
-        after = getattr(fitted, field)
-        if before == after:
-            continue
-        if len(after) < len(before):
+        before, after = getattr(entry, field), getattr(fitted, field)
+        if before != after:
             fit_loss_notes.append(
                 f"{field}: entry byte cap omitted {len(before) - len(after)} item(s)"
+                if len(after) < len(before)
+                else f"{field}: entry byte cap shortened values"
             )
-        else:
-            fit_loss_notes.append(f"{field}: entry byte cap shortened values")
     if entry.objective != fitted.objective:
         fit_loss_notes.append("objective: entry byte cap shortened text")
     if fit_loss_notes:
-        fitted = _entry_from_mapping(
-            entry_mapping(
-                replace(
-                    entry,
-                    outcome=_k0_outcome(len(normalized), [*loss_notes, *fit_loss_notes]),
-                )
-            )
+        updated = replace(
+            entry, outcome=_k0_outcome(len(normalized), [*loss_notes, *fit_loss_notes])
         )
+        fitted = _entry_from_mapping(entry_mapping(updated))
     return fitted
 
 
 def is_k0_entry(entry: SummaryEntry) -> bool:
     """Return whether an entry is the CAST K0 materialized projection."""
-    return entry.objective == "CAST K0 active semantic projection"
+    return entry.objective == _K0_OBJECTIVE
 
 
 def rollover_summary_trunk(
     trunk_messages: Sequence[Mapping[str, Any]], *, stable_head_messages: int = 2,
 ) -> tuple[list[dict[str, str]], K0Projection, tuple[SummaryEntry, ...]]:
-    """Replace an active flat trunk with one K0 entry and preserve its head.
-
-    The returned third value is the exact historical segment set used to build
-    K0.  Callers use it for rollover provenance while retaining the original
-    checkpoint/segment files unchanged.
-    """
-    trunk, raw_tail, entries = _partition_summary_trunk(trunk_messages, stable_head_messages)
-    if raw_tail:
-        raise SummaryTrunkError("cannot roll over a trunk with a raw tail")
+    """Replace an active flat trunk with one K0 entry and preserve its head."""
+    trunk, entries = _require_summary_only_trunk(
+        trunk_messages, stable_head_messages, "cannot roll over a trunk with a raw tail"
+    )
     if not entries:
         raise SummaryTrunkError("cannot roll over a trunk with no summary entries")
     replacement = k0_entry(entries)
-    # ``k0_entry`` revalidates and may fit a dense projection to the wire
-    # byte bound.  Return the state represented by that materialized entry,
-    # not an unfit pre-wire projection.
-    materialized_projection = compile_k0_projection((replacement,))
     return (
         [*trunk[:stable_head_messages], render_summary_message(replacement)],
-        materialized_projection,
+        compile_k0_projection((replacement,)),
         entries,
     )
 
 
 def semantic_summary_messages(
-    checkpoint_messages: Sequence[Mapping[str, Any]],
-    *,
-    stable_head_messages: int = 2,
+    checkpoint_messages: Sequence[Mapping[str, Any]], *, stable_head_messages: int = 2,
 ) -> list[dict[str, str]]:
-    """Provider-neutral summary history from a summary-only checkpoint.
-
-    A checkpoint with legacy raw transcript material is not exported to a cold
-    provider as semantic memory; it first needs one normal trunk flush.
-    """
-    trunk, raw_tail = partition_summary_trunk(
-        checkpoint_messages, stable_head_messages=stable_head_messages
+    """Provider-neutral summary history from a summary-only checkpoint."""
+    trunk, _ = _require_summary_only_trunk(
+        checkpoint_messages, stable_head_messages, "checkpoint is not a summary-only trunk"
     )
-    if raw_tail:
-        raise SummaryTrunkError("checkpoint is not a summary-only trunk")
     summaries = trunk[stable_head_messages:]
     if not summaries:
         raise SummaryTrunkError("checkpoint has no semantic summary entries")
@@ -1141,24 +865,18 @@ def build_summary_request(
     tools: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], SummaryExpectation]:
     """Build a cache-friendly request that summarizes only ``raw_tail``."""
-    trunk, unexpected_tail, entries = _partition_summary_trunk(
-        trunk_messages, stable_head_messages
+    trunk, entries = _require_summary_only_trunk(
+        trunk_messages, stable_head_messages, "build_summary_request requires a summary-only trunk"
     )
-    if unexpected_tail:
-        raise SummaryTrunkError("build_summary_request requires a summary-only trunk")
-    raw = [_copy_message(message, f"raw_tail[{index}]") for index, message in enumerate(raw_tail)]
+    raw = [_copy_message(m, f"raw_tail[{i}]") for i, m in enumerate(raw_tail)]
     if not raw:
         raise SummaryTrunkError("cannot summarize an empty raw tail")
-    # Repeating an unchanged read/check across distinct turns legitimately yields
-    # identical raw-tail bytes; contiguous ``sequence`` and strictly increasing
-    # ``through_turn`` guarantee each fold covers a distinct turn range.
-    source_sha256 = raw_tail_sha256(raw)
     validated_through_turn = _positive_int(through_turn, "through_turn")
     if entries and validated_through_turn <= entries[-1].through_turn:
         raise SummaryTrunkError("summary request through_turn must increase monotonically")
     expectation = SummaryExpectation(
         sequence=len(entries) + 1,
-        source_sha256=source_sha256,
+        source_sha256=raw_tail_sha256(raw),
         source_message_count=len(raw),
         through_turn=validated_through_turn,
         raw_tail=tuple(message["content"] for message in raw),
@@ -1223,36 +941,19 @@ def parse_summary_response(
     expected: SummaryExpectation,
     raw_tail: Sequence[Mapping[str, Any]] | None = None,
 ) -> SummaryEntry:
-    """Validate model-owned summary CONTENT and stamp OUR identity onto it.
-
-    ``raw_tail`` is an optional explicit validation source. When supplied, it
-    must have the same count and digest as ``expected``. Normal callers use
-    the transient copy captured by :func:`build_summary_request`.
-
-    The control block's sequence/hash/count/through_turn fields describe the
-    range WE chose to summarize — bookkeeping the caller already knows.
-    Requiring the model to echo them verbatim added no integrity (a prompt
-    injection could copy them too) while failing small models constantly.
-    Identity therefore comes from ``expected``; the echoed ``type`` marker is
-    likewise ignored and normalized to ``"summary_entry"`` whether it is
-    missing or malformed.  The model owns only the semantic delta, and
-    content bounds are still enforced.  Unknown fields remain rejected so
-    arbitrary model content cannot cross the summary schema boundary as
-    prompt-injection text.
-    """
+    """Validate model-owned summary content and stamp caller identity onto it."""
     if not isinstance(content, str) or not content.strip():
         raise SummaryTrunkError("summary response must be non-empty JSON")
     if raw_tail is None:
         raw_tail_contents = expected.raw_tail
     else:
-        copied_raw_tail = [
-            _copy_message(message, f"raw_tail[{index}]") for index, message in enumerate(raw_tail)
-        ]
-        if len(copied_raw_tail) != expected.source_message_count:
+        copied_raw = [_copy_message(m, f"raw_tail[{i}]") for i, m in enumerate(raw_tail)]
+        if (
+            len(copied_raw) != expected.source_message_count
+            or raw_tail_sha256(copied_raw) != expected.source_sha256
+        ):
             raise SummaryTrunkError("supplied raw tail does not match the summary expectation")
-        if raw_tail_sha256(copied_raw_tail) != expected.source_sha256:
-            raise SummaryTrunkError("supplied raw tail does not match the summary expectation")
-        raw_tail_contents = tuple(message["content"] for message in copied_raw_tail)
+        raw_tail_contents = tuple(m["content"] for m in copied_raw)
     try:
         try:
             decoded = json.loads(content)
@@ -1260,42 +961,32 @@ def parse_summary_response(
             raise SummaryTrunkError("summary response must be exactly one JSON object") from exc
         if not isinstance(decoded, dict):
             raise SummaryTrunkError("summary response must be exactly one JSON object")
-        # Unlike the echoed type marker, unknown fields are model-owned content
-        # outside the schema.  Reject them rather than silently carrying
-        # arbitrary prompt-injection text into durable summary history.
-        unknown = set(decoded) - SUMMARY_ENTRY_FIELDS
-        if unknown:
+        if set(decoded) - SUMMARY_ENTRY_FIELDS:
             raise SummaryTrunkError(
                 "summary response contains unknown fields; use only the requested schema fields"
             )
-
-        normalized = dict(decoded)
-        normalized.update(
-            {
-                "type": "summary_entry",
-                "sequence": expected.sequence,
-                "source_sha256": expected.source_sha256,
-                "source_message_count": expected.source_message_count,
-                "through_turn": expected.through_turn,
-                "objective": _bounded_text(decoded.get("objective"), "objective").strip(),
-                "outcome": _bounded_text(decoded.get("outcome"), "outcome").strip(),
-            }
-        )
+        normalized: dict[str, Any] = {
+            **decoded,
+            "type": "summary_entry",
+            "sequence": expected.sequence,
+            "source_sha256": expected.source_sha256,
+            "source_message_count": expected.source_message_count,
+            "through_turn": expected.through_turn,
+            "objective": _bounded_text(decoded.get("objective"), "objective").strip(),
+            "outcome": _bounded_text(decoded.get("outcome"), "outcome").strip(),
+        }
         for field in SUMMARY_LIST_FIELDS:
-            value = decoded[field] if field in decoded else []
+            val = decoded.get(field, [])
             if field == SUMMARY_VERBATIM_FIELD:
-                verbatim_items = _bounded_verbatim_items(value)
-                _validate_verbatim_evidence(verbatim_items, raw_tail_contents)
-                normalized[field] = list(verbatim_items)
+                verbatim = _bounded_verbatim_items(val)
+                _validate_verbatim_evidence(verbatim, raw_tail_contents)
+                normalized[field] = list(verbatim)
             else:
-                normalized[field] = list(_bounded_items(value, field))
+                normalized[field] = list(_bounded_items(val, field))
         return _entry_from_mapping(normalized)
     except SummaryTrunkError:
         raise
     except Exception as exc:
-        # This is an untrusted model boundary.  Keep the public contract
-        # closed even if a future normalizer or the JSON implementation adds a
-        # new data-dependent failure mode.
         raise SummaryTrunkError("summary response could not be normalized") from exc
 
 
@@ -1303,9 +994,9 @@ def append_summary_entry(
     trunk_messages: Sequence[Mapping[str, Any]], entry: SummaryEntry
 ) -> list[dict[str, str]]:
     """Append exactly one next entry; all prior bytes remain unchanged."""
-    trunk, raw_tail, entries = _partition_summary_trunk(trunk_messages, 2)
-    if raw_tail:
-        raise SummaryTrunkError("cannot append to a trunk with a raw tail")
+    trunk, entries = _require_summary_only_trunk(
+        trunk_messages, 2, "cannot append to a trunk with a raw tail"
+    )
     validated_entry = _entry_from_mapping(entry_mapping(entry))
     expected_sequence = len(entries) + 1
     if validated_entry.sequence != expected_sequence:
@@ -1320,13 +1011,20 @@ def append_summary_entry(
 
 
 __all__ = [
+    "InvalidVerbatimEvidence",
+    "K0Projection",
+    "SUMMARY_CONTROL_CLOSE",
+    "SUMMARY_CONTROL_OPEN",
+    "SUMMARY_ENTRY_CLOSE",
+    "SUMMARY_ENTRY_OPEN",
     "SUMMARY_ENTRY_PROVENANCE",
     "SUMMARY_FINDING_PRESERVATION_CONTRACT",
+    "SUMMARY_LIST_FIELDS",
+    "SUMMARY_MAX_ITEMS",
     "SUMMARY_MAX_VERBATIM_BYTES",
     "SUMMARY_MAX_VERBATIM_ITEM_BYTES",
     "SUMMARY_MAX_VERBATIM_ITEMS",
     "SUMMARY_VERBATIM_FIELD",
-    "K0Projection",
     "SummaryEntry",
     "SummaryExpectation",
     "SummaryTrunkError",

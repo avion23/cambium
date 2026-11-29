@@ -1,9 +1,8 @@
-"""Bounded structured code navigation without a daemon or global index.
+"""Bounded structured code navigation and one-shot LSP query boundary.
 
-The scanner is intentionally small and deterministic. It uses iterative
-``os.scandir`` traversal, caps files/bytes/results, skips generated/cache trees,
-and returns compact source locations. An optional LSP tool handles richer
-language-specific queries; these primitives remain the fast portable fallback.
+Iterative ``os.scandir`` traversal caps files, bytes, and results without a
+daemon or global index. Operator-configured ``CAMBIUM_LSP_COMMAND`` (JSON
+string array) runs one fresh bounded JSON-RPC session per ``action="lsp"`` query.
 """
 
 from __future__ import annotations
@@ -13,59 +12,43 @@ import io
 import json
 import os
 import re
+import selectors
+import signal
+import subprocess
+import time
 import tokenize
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-_SOURCE_SUFFIXES = frozenset(
-    {
-        ".py",
-        ".pyi",
-        ".rs",
-        ".go",
-        ".c",
-        ".h",
-        ".cc",
-        ".cpp",
-        ".hpp",
-        ".java",
-        ".kt",
-        ".kts",
-        ".js",
-        ".jsx",
-        ".ts",
-        ".tsx",
-        ".rb",
-        ".php",
-        ".swift",
-        ".scala",
-        ".sh",
-        ".bash",
-        ".zsh",
-        ".toml",
-        ".yaml",
-        ".yml",
-        ".json",
-        ".md",
-    }
-)
-_SKIP_DIRS = frozenset(
-    {
-        ".git",
-        ".cambium",
-        ".venv",
-        "venv",
-        "node_modules",
-        "target",
-        "dist",
-        "build",
-        "__pycache__",
-        ".mypy_cache",
-        ".pytest_cache",
-        ".ruff_cache",
-    }
-)
+_MAX_FILE_BYTES = 2 * 1024 * 1024
+_MAX_LSP_BYTES = 4 * 1024 * 1024
+_SOURCE_SUFFIXES = frozenset({
+    ".py", ".pyi", ".rs", ".go", ".c", ".h", ".cc", ".cpp", ".hpp", ".java",
+    ".kt", ".kts", ".js", ".jsx", ".ts", ".tsx", ".rb", ".php", ".swift",
+    ".scala", ".sh", ".bash", ".zsh", ".toml", ".yaml", ".yml", ".json", ".md",
+})
+_SKIP_DIRS = frozenset({
+    ".git", ".cambium", ".venv", "venv", "node_modules", "target", "dist",
+    "build", "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+})
+_LSP_ENV_ALLOWLIST = frozenset({
+    "PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "GOPATH", "GOROOT",
+    "CARGO_HOME", "RUSTUP_HOME", "JAVA_HOME", "NODE_PATH",
+})
+_LSP_METHODS = {
+    "definition": "textDocument/definition",
+    "references": "textDocument/references",
+    "hover": "textDocument/hover",
+    "document_symbols": "textDocument/documentSymbol",
+    "diagnostics": "textDocument/diagnostic",
+}
+_LSP_LANGUAGE_IDS = {
+    ".py": "python", ".pyi": "python", ".rs": "rust", ".go": "go",
+    ".js": "javascript", ".jsx": "javascriptreact", ".ts": "typescript",
+    ".tsx": "typescriptreact", ".c": "c", ".h": "c", ".cc": "cpp",
+    ".cpp": "cpp", ".hpp": "cpp", ".java": "java", ".kt": "kotlin",
+}
 _GENERIC_SYMBOL = re.compile(
     r"^\s*(?:(?:pub|public|private|protected|static|async|export|default|final|sealed)\s+)*"
     r"(?P<kind>class|struct|enum|interface|trait|type|fn|function|def|module|namespace)\s+"
@@ -73,6 +56,12 @@ _GENERIC_SYMBOL = re.compile(
     re.MULTILINE,
 )
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+_GENERIC_STRING = re.compile(r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)""")
+_GENERIC_COMMENT = re.compile(r"(?:#|//|/\*|--).*$")
+
+
+class LspQueryError(RuntimeError):
+    """Expected protocol, configuration, or timeout failure from an LSP query."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,31 +74,24 @@ class SourceLocation:
     preview: str
 
 
-def _inside(root: Path, candidate: Path) -> Path:
+def _inside(root: Path, candidate: Path, message: str = "path escapes the worktree") -> Path:
     resolved_root = root.resolve()
     resolved = candidate.resolve()
     if not resolved.is_relative_to(resolved_root):
-        raise ValueError("path escapes the worktree")
+        raise ValueError(message)
     return resolved
 
 
 def _walk_source_files(
-    root: Path,
-    *,
-    max_files: int = 10_000,
-    max_total_bytes: int = 64 * 1024 * 1024,
+    root: Path, *, max_files: int = 10_000, max_total_bytes: int = 64 * 1024 * 1024,
 ):
-    resolved = root.resolve()
-    stack = [resolved]
-    files = 0
-    total = 0
+    stack = [root.resolve()]
+    files = total = 0
     while stack:
-        directory = stack.pop()
         try:
-            entries = list(os.scandir(directory))
+            entries = sorted(os.scandir(stack.pop()), key=lambda e: e.name, reverse=True)
         except OSError:
             continue
-        entries.sort(key=lambda entry: entry.name, reverse=True)
         for entry in entries:
             try:
                 if entry.is_dir(follow_symlinks=False):
@@ -124,7 +106,7 @@ def _walk_source_files(
                 size = entry.stat(follow_symlinks=False).st_size
             except OSError:
                 continue
-            if size > 2 * 1024 * 1024:
+            if size > _MAX_FILE_BYTES:
                 continue
             files += 1
             total += size
@@ -143,8 +125,8 @@ def _query_files(root: Path, scope: str | None):
 def _read(path: Path) -> str | None:
     try:
         with path.open("rb") as source:
-            data = source.read(2 * 1024 * 1024 + 1)
-        return data.decode("utf-8") if len(data) <= 2 * 1024 * 1024 else None
+            data = source.read(_MAX_FILE_BYTES + 1)
+        return data.decode("utf-8") if len(data) <= _MAX_FILE_BYTES else None
     except (OSError, UnicodeError):
         return None
 
@@ -160,56 +142,42 @@ def _python_symbols(path: Path, text: str, root: Path) -> list[SourceLocation]:
     except (SyntaxError, ValueError):
         return []
     lines = text.splitlines()
+    rel = str(path.relative_to(root))
     result: list[SourceLocation] = []
     for node in ast.walk(tree):
-        kind = None
-        name = None
+        kind = name = None
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-            kind = "function"
-            name = node.name
+            kind, name = "function", node.name
         elif isinstance(node, ast.ClassDef):
-            kind = "class"
-            name = node.name
+            kind, name = "class", node.name
         elif isinstance(node, ast.Assign | ast.AnnAssign):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             if len(targets) == 1 and isinstance(targets[0], ast.Name):
-                kind = "variable"
-                name = targets[0].id
+                kind, name = "variable", targets[0].id
         if kind is None or name is None or not hasattr(node, "lineno"):
             continue
         line_no = int(node.lineno)
         source_line = lines[line_no - 1] if 0 < line_no <= len(lines) else ""
-        byte_column = int(getattr(node, "col_offset", 0))
-        result.append(
-            SourceLocation(
-                str(path.relative_to(root)),
-                line_no,
-                len(source_line.encode("utf-8")[:byte_column].decode("utf-8")) + 1,
-                kind,
-                name,
-                _preview(source_line),
-            )
-        )
+        byte_col = int(getattr(node, "col_offset", 0))
+        col = len(source_line.encode("utf-8")[:byte_col].decode("utf-8")) + 1
+        result.append(SourceLocation(rel, line_no, col, kind, name, _preview(source_line)))
     return result
 
 
 def _generic_symbols(path: Path, text: str, root: Path) -> list[SourceLocation]:
     lines = text.splitlines()
-    result: list[SourceLocation] = []
-    for match in _GENERIC_SYMBOL.finditer(text):
-        line_no = text.count("\n", 0, match.start("name")) + 1
-        line = lines[line_no - 1] if line_no <= len(lines) else ""
-        result.append(
-            SourceLocation(
-                str(path.relative_to(root)),
-                line_no,
-                match.start("name") - text.rfind("\n", 0, match.start("name")),
-                match.group("kind"),
-                match.group("name"),
-                _preview(line),
-            )
+    rel = str(path.relative_to(root))
+    return [
+        SourceLocation(
+            rel,
+            line_no := text.count("\n", 0, match.start("name")) + 1,
+            match.start("name") - text.rfind("\n", 0, match.start("name")),
+            match.group("kind"),
+            match.group("name"),
+            _preview(lines[line_no - 1] if line_no <= len(lines) else ""),
         )
-    return result
+        for match in _GENERIC_SYMBOL.finditer(text)
+    ]
 
 
 def search_symbols(
@@ -221,10 +189,9 @@ def search_symbols(
     scope: str | None = None,
 ) -> list[SourceLocation]:
     """Search declarations with bounded portable syntax extraction."""
-
     if not isinstance(query, str) or not query.strip():
         raise ValueError("symbol query must be non-empty")
-    if max_results <= 0 or max_results > 500:
+    if not 0 < max_results <= 500:
         raise ValueError("max_results must be in [1, 500]")
     needle = query.strip()
     folded = needle.casefold()
@@ -234,77 +201,45 @@ def search_symbols(
         text = _read(path)
         if text is None:
             continue
-        symbols = (
-            _python_symbols(path, text, resolved)
-            if path.suffix.lower() in {".py", ".pyi"}
-            else _generic_symbols(path, text, resolved)
-        )
-        for location in symbols:
-            accepted = location.name == needle if exact else folded in location.name.casefold()
-            if accepted:
-                matches.append(location)
+        extractor = _python_symbols if path.suffix.lower() in {".py", ".pyi"} else _generic_symbols
+        for loc in extractor(path, text, resolved):
+            if (loc.name == needle) if exact else (folded in loc.name.casefold()):
+                matches.append(loc)
     if not exact:
         matches.sort(
-            key=lambda location: (
-                0
-                if location.name.casefold() == folded
-                else 1
-                if location.name.casefold().startswith(folded)
-                else 2
+            key=lambda loc: (
+                0 if (cf := loc.name.casefold()) == folded else 1 if cf.startswith(folded) else 2
             )
         )
     return matches[:max_results]
 
 
-def _python_reference_positions(text: str, symbol: str) -> list[tuple[int, int]]:
-    positions: list[tuple[int, int]] = []
-    try:
-        tokens = tokenize.generate_tokens(io.StringIO(text).readline)
-        for token in tokens:
-            if token.type == tokenize.NAME and token.string == symbol:
-                positions.append((token.start[0], token.start[1] + 1))
-    except (IndentationError, SyntaxError, tokenize.TokenError):
-        # Tokenize yields useful tokens before reporting an incomplete source
-        # construct; retaining those is preferable to treating comments and
-        # strings as references in the fallback below.
-        pass
-    return positions
-
-
-_GENERIC_STRING = re.compile(r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)""")
-_GENERIC_COMMENT = re.compile(r"(?:#|//|/\*|--).*$")
-
-
-def _generic_reference_positions(text: str, symbol: str) -> list[tuple[int, int]]:
-    """Find identifiers after masking common quoted and comment regions."""
-
-    pattern = re.compile(rf"\b{re.escape(symbol)}\b")
-    positions: list[tuple[int, int]] = []
-    for line_no, line in enumerate(text.splitlines(), start=1):
-        code = _GENERIC_STRING.sub(lambda match: " " * len(match.group(0)), line)
-        code = _GENERIC_COMMENT.sub(lambda match: " " * len(match.group(0)), code)
-        positions.extend((line_no, match.start() + 1) for match in pattern.finditer(code))
-    return positions
-
-
 def _reference_positions(path: Path, text: str, symbol: str) -> list[tuple[int, int]]:
     if path.suffix.lower() in {".py", ".pyi"}:
-        return _python_reference_positions(text, symbol)
-    return _generic_reference_positions(text, symbol)
+        positions: list[tuple[int, int]] = []
+        try:
+            for token in tokenize.generate_tokens(io.StringIO(text).readline):
+                if token.type == tokenize.NAME and token.string == symbol:
+                    positions.append((token.start[0], token.start[1] + 1))
+        except (IndentationError, SyntaxError, tokenize.TokenError):
+            pass
+        return positions
+    pattern = re.compile(rf"\b{re.escape(symbol)}\b")
+    positions = []
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        code = _GENERIC_STRING.sub(lambda m: " " * len(m.group(0)), line)
+        code = _GENERIC_COMMENT.sub(lambda m: " " * len(m.group(0)), code)
+        positions.extend((line_no, m.start() + 1) for m in pattern.finditer(code))
+    return positions
 
 
 def find_references(
-    root: str | Path,
-    symbol: str,
-    *,
-    max_results: int = 100,
-    scope: str | None = None,
+    root: str | Path, symbol: str, *, max_results: int = 100, scope: str | None = None,
 ) -> list[SourceLocation]:
     """Find bounded exact-identifier references across source files."""
-
     if not isinstance(symbol, str) or _IDENTIFIER.fullmatch(symbol) is None:
         raise ValueError("symbol must be one identifier")
-    if max_results <= 0 or max_results > 1000:
+    if not 0 < max_results <= 1000:
         raise ValueError("max_results must be in [1, 1000]")
     resolved = Path(root).resolve()
     matches: list[SourceLocation] = []
@@ -313,35 +248,22 @@ def find_references(
         if text is None:
             continue
         lines = text.splitlines()
-        for line_no, column in _reference_positions(path, text, symbol):
+        rel = str(path.relative_to(resolved))
+        for line_no, col in _reference_positions(path, text, symbol):
             line = lines[line_no - 1] if line_no <= len(lines) else ""
-            matches.append(
-                SourceLocation(
-                    str(path.relative_to(resolved)),
-                    line_no,
-                    column,
-                    "reference",
-                    symbol,
-                    _preview(line),
-                )
-            )
+            matches.append(SourceLocation(rel, line_no, col, "reference", symbol, _preview(line)))
             if len(matches) >= max_results:
                 return matches
     return matches
 
 
 def read_symbol(
-    root: str | Path,
-    path: str,
-    line: int,
-    *,
-    context_lines: int = 40,
+    root: str | Path, path: str, line: int, *, context_lines: int = 40,
 ) -> dict[str, Any]:
     """Return one bounded source window around a declaration/reference."""
-
     if line <= 0:
         raise ValueError("line must be positive")
-    if context_lines <= 0 or context_lines > 200:
+    if not 0 < context_lines <= 200:
         raise ValueError("context_lines must be in [1, 200]")
     resolved_root = Path(root).resolve()
     target = _inside(resolved_root, resolved_root / path)
@@ -357,17 +279,267 @@ def read_symbol(
         "path": str(target.relative_to(resolved_root)),
         "start_line": start,
         "end_line": end,
-        "content": "\n".join(f"{index:>6}  {lines[index - 1]}" for index in range(start, end + 1)),
+        "content": "\n".join(f"{idx:>6}  {lines[idx - 1]}" for idx in range(start, end + 1)),
     }
 
 
+def _lsp_command() -> list[str]:
+    raw = os.environ.get("CAMBIUM_LSP_COMMAND")
+    if not raw:
+        raise LspQueryError("CAMBIUM_LSP_COMMAND is not configured")
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise LspQueryError("CAMBIUM_LSP_COMMAND must be a JSON string array") from exc
+    if not isinstance(value, list) or not value or not all(isinstance(s, str) and s for s in value):
+        raise LspQueryError("CAMBIUM_LSP_COMMAND must be a non-empty JSON string array")
+    return value
+
+
+class _LspTransport:
+    def __init__(self, stdin: Any, stdout_fd: int, deadline: float) -> None:
+        self.stdin = stdin
+        self.fd = stdout_fd
+        self.deadline = deadline
+        self.buffer = bytearray()
+        self.selector = selectors.DefaultSelector()
+        self.selector.register(stdout_fd, selectors.EVENT_READ)
+
+    def close(self) -> None:
+        self.selector.close()
+
+    def send(self, payload: dict[str, Any]) -> None:
+        body = json.dumps(
+            payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        ).encode("utf-8")
+        if len(body) > _MAX_LSP_BYTES:
+            raise LspQueryError("LSP request exceeds the message cap")
+        self.stdin.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+        self.stdin.flush()
+
+    def _fill(self) -> None:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0 or not self.selector.select(remaining):
+            raise TimeoutError
+        chunk = os.read(self.fd, 65536)
+        if not chunk:
+            raise LspQueryError("language server closed stdout")
+        self.buffer.extend(chunk)
+        if len(self.buffer) > _MAX_LSP_BYTES * 2:
+            raise LspQueryError("language server response buffer exceeds the cap")
+
+    def recv(self) -> dict[str, Any]:
+        while b"\r\n\r\n" not in self.buffer:
+            self._fill()
+        header_end = self.buffer.index(b"\r\n\r\n")
+        headers = bytes(self.buffer[:header_end]).decode("ascii", "strict")
+        del self.buffer[: header_end + 4]
+        length = None
+        for line in headers.split("\r\n"):
+            name, sep, value = line.partition(":")
+            if sep and name.lower() == "content-length":
+                try:
+                    length = int(value.strip())
+                except ValueError as exc:
+                    raise LspQueryError("invalid LSP Content-Length") from exc
+        if length is None or not 0 <= length <= _MAX_LSP_BYTES:
+            raise LspQueryError("missing or invalid LSP Content-Length")
+        while len(self.buffer) < length:
+            self._fill()
+        body = bytes(self.buffer[:length])
+        del self.buffer[:length]
+        try:
+            msg = json.loads(body)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise LspQueryError("language server returned invalid JSON") from exc
+        if not isinstance(msg, dict):
+            raise LspQueryError("language server returned a non-object message")
+        return msg
+
+
+def _terminate_lsp(process: subprocess.Popen[bytes]) -> None:
+    if process.poll() is not None:
+        return
+    for sig, wait_s in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 2.0)):
+        try:
+            os.killpg(process.pid, sig)
+        except OSError:
+            process.terminate() if sig == signal.SIGTERM else process.kill()
+        try:
+            process.wait(timeout=wait_s)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def _run_lsp_exchange(
+    transport: _LspTransport,
+    worktree: Path,
+    target: Path,
+    text: str,
+    method: str,
+    protocol_method: str,
+    line: int,
+    column: int,
+    diagnostics: list[Any],
+    published: list[bool],
+) -> Any:
+    root_uri, uri = worktree.as_uri(), target.as_uri()
+    transport.send({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "processId": None,
+            "rootUri": root_uri,
+            "workspaceFolders": [{"uri": root_uri, "name": worktree.name}],
+            "capabilities": {},
+        },
+    })
+    while (msg := transport.recv()).get("id") != 1:
+        pass
+    if "error" in msg:
+        raise LspQueryError(f"language server initialize failed: {msg['error']!r}")
+    transport.send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+    transport.send({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": uri,
+                "languageId": _LSP_LANGUAGE_IDS.get(target.suffix.lower(), "plaintext"),
+                "version": 1,
+                "text": text,
+            }
+        },
+    })
+    params: dict[str, Any] = {"textDocument": {"uri": uri}}
+    if method not in {"document_symbols", "diagnostics"}:
+        params["position"] = {"line": line - 1, "character": column - 1}
+    if method == "references":
+        params["context"] = {"includeDeclaration": True}
+    transport.send({"jsonrpc": "2.0", "id": 2, "method": protocol_method, "params": params})
+    while True:
+        msg = transport.recv()
+        if msg.get("method") == "textDocument/publishDiagnostics":
+            p = msg.get("params")
+            if isinstance(p, dict) and p.get("uri") == uri:
+                if isinstance(diags := p.get("diagnostics"), list):
+                    diagnostics[:] = diags
+                    published[0] = True
+            continue
+        if msg.get("id") == 2:
+            if "error" in msg:
+                raise LspQueryError(f"language server query failed: {msg['error']!r}")
+            return msg.get("result")
+
+
+def _shutdown_lsp(transport: _LspTransport) -> None:
+    try:
+        transport.send({"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": {}})
+        while transport.recv().get("id") != 3:
+            pass
+        transport.send({"jsonrpc": "2.0", "method": "exit", "params": {}})
+    except (BrokenPipeError, OSError, ValueError, LspQueryError, TimeoutError):
+        pass
+
+
+def query_lsp(
+    root: str | Path,
+    *,
+    method: str,
+    path: str,
+    line: int = 1,
+    column: int = 1,
+    timeout_s: float = 8.0,
+) -> dict[str, Any]:
+    """Run one bounded LSP query against an operator-configured server."""
+    protocol_method = _LSP_METHODS.get(method)
+    if protocol_method is None:
+        raise ValueError(f"unsupported LSP query method {method!r}")
+    if line <= 0 or column <= 0:
+        raise ValueError("LSP line and column are one-based positive integers")
+    if not 0 < timeout_s <= 60:
+        raise ValueError("LSP timeout_s must be in (0, 60]")
+    worktree = Path(root).resolve()
+    target = _inside(worktree, worktree / path, "LSP path escapes the worktree")
+    try:
+        text = target.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise ValueError("LSP target is not readable UTF-8") from exc
+    command = _lsp_command()
+    env = {k: v for k, v in os.environ.items() if k in _LSP_ENV_ALLOWLIST and isinstance(v, str)}
+    process = subprocess.Popen(
+        command,
+        cwd=worktree,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    if process.stdin is None or process.stdout is None:
+        _terminate_lsp(process)
+        raise LspQueryError("language server stdio pipes are unavailable")
+    transport = _LspTransport(process.stdin, process.stdout.fileno(), time.monotonic() + timeout_s)
+    diagnostics: list[Any] = []
+    published = [False]
+    rel_path = str(target.relative_to(worktree))
+    try:
+        result = _run_lsp_exchange(
+            transport, worktree, target, text, method, protocol_method,
+            line, column, diagnostics, published,
+        )
+        return {
+            "method": method,
+            "path": rel_path,
+            "result": result,
+            "published_diagnostics": diagnostics,
+        }
+    except TimeoutError as exc:
+        if method == "diagnostics" and published[0]:
+            return {
+                "method": method,
+                "path": rel_path,
+                "result": {"items": diagnostics},
+                "published_diagnostics": diagnostics,
+            }
+        raise LspQueryError("language server query timed out") from exc
+    finally:
+        _shutdown_lsp(transport)
+        transport.close()
+        _terminate_lsp(process)
+
+
 def locations_json(locations: list[SourceLocation]) -> str:
-    return json.dumps([asdict(location) for location in locations], ensure_ascii=False)
+    return json.dumps([asdict(loc) for loc in locations], ensure_ascii=False)
+
+
+def _scan_tree_or_search(root: Path, scope: str | None, query: str | None, limit: int) -> str:
+    rows: list[str] = []
+    for path in _query_files(root, scope):
+        relative = str(path.relative_to(root))
+        if query is None:
+            rows.append(relative)
+        else:
+            text = _read(path)
+            if text is None:
+                continue
+            for line_no, content in enumerate(text.splitlines(), 1):
+                if query in content:
+                    rows.append(f"{relative}:{line_no}: {_preview(content)}")
+                    if len(rows) > limit:
+                        break
+        if len(rows) > limit:
+            break
+    if len(rows) > limit:
+        rows[limit:] = ["[more results; narrow the path or query]"]
+    return "\n".join(rows) or "No matches in the bounded source scan."
 
 
 def query_repository(root: str | Path, arguments: dict[str, Any]) -> str:
     """Dispatch the model's bounded navigation query using the existing scanners."""
-    root = Path(root).resolve()
+    resolved = Path(root).resolve()
     action = arguments["action"]
     required = {
         "search": ("query",),
@@ -383,7 +555,7 @@ def query_repository(root: str | Path, arguments: dict[str, Any]) -> str:
     if action == "symbols":
         return locations_json(
             search_symbols(
-                root,
+                resolved,
                 arguments["query"],
                 exact=arguments.get("exact", False),
                 max_results=limit,
@@ -393,20 +565,18 @@ def query_repository(root: str | Path, arguments: dict[str, Any]) -> str:
     if action == "references":
         return locations_json(
             find_references(
-                root, arguments["query"], max_results=limit, scope=arguments.get("path")
+                resolved, arguments["query"], max_results=limit, scope=arguments.get("path")
             )
         )
     if action == "window":
         return json.dumps(
-            read_symbol(root, arguments["path"], arguments["line"], context_lines=limit),
+            read_symbol(resolved, arguments["path"], arguments["line"], context_lines=limit),
             ensure_ascii=False,
         )
     if action == "lsp":
-        from .lsp_query import query_lsp
-
         return json.dumps(
             query_lsp(
-                root,
+                resolved,
                 method=arguments["method"],
                 path=arguments["path"],
                 line=arguments.get("line", 1),
@@ -416,34 +586,18 @@ def query_repository(root: str | Path, arguments: dict[str, Any]) -> str:
         )
     if action not in {"tree", "search"}:
         raise ValueError(f"unknown repository query: {action}")
-    paths = _query_files(root, arguments.get("path"))
-    query = arguments["query"] if action == "search" else None
-    rows: list[str] = []
-    for path in paths:
-        relative = str(path.relative_to(root))
-        if query is None:
-            rows.append(relative)
-        else:
-            text = _read(path)
-            if text is None:
-                continue
-            for line, content in enumerate(text.splitlines(), 1):
-                if query in content:
-                    rows.append(f"{relative}:{line}: {_preview(content)}")
-                    if len(rows) > limit:
-                        break
-        if len(rows) > limit:
-            break
-    if len(rows) > limit:
-        rows[limit:] = ["[more results; narrow the path or query]"]
-    return "\n".join(rows) or "No matches in the bounded source scan."
+    return _scan_tree_or_search(
+        resolved, arguments.get("path"), arguments["query"] if action == "search" else None, limit
+    )
 
 
 __all__ = [
+    "LspQueryError",
     "SourceLocation",
     "find_references",
     "locations_json",
+    "query_lsp",
+    "query_repository",
     "read_symbol",
     "search_symbols",
-    "query_repository",
 ]

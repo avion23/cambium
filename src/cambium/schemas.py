@@ -1,115 +1,14 @@
 """JSON Schema definitions and validation for worker actions and tool calls.
 
-The module deliberately uses only the standard library.  The schemas are
-plain dictionaries so they can be passed directly to an LLM client, while
-``validate_tool_call`` supplies deterministic feedback when a call is invalid.
+Uses only the standard library. Schemas are plain dictionaries passed directly
+to LLM clients; ``validate_tool_call`` supplies deterministic validation errors.
 """
 
 from __future__ import annotations
 
 import math
 import re
-import types
-from dataclasses import MISSING, fields, is_dataclass
-from enum import Enum
-from pathlib import Path
-from typing import Annotated, Any, Literal, Union, cast, get_args, get_origin, get_type_hints
-
-
-def _enum_schema(enum_type: type[Enum]) -> dict[str, Any]:
-    values = [member.value for member in enum_type]
-    schema: dict[str, Any] = {"enum": values}
-    if values and all(type(value) is type(values[0]) for value in values):
-        schema.update(_type_schema(type(values[0])))
-    return schema
-
-
-_SCALAR_TYPE_SCHEMAS: dict[Any, dict[str, Any]] = {
-    bool: {"type": "boolean"},
-    int: {"type": "integer"},
-    float: {"type": "number"},
-    str: {"type": "string"},
-    None: {"type": "null"},
-    type(None): {"type": "null"},
-}
-
-
-def _type_schema(annotation: Any) -> dict[str, Any]:
-    origin = get_origin(annotation)
-
-    if origin is Annotated:
-        base, *metadata = get_args(annotation)
-        schema = _type_schema(base)
-        descriptions = [item for item in metadata if isinstance(item, str) and item]
-        if descriptions:
-            schema.setdefault("description", descriptions[0])
-        return schema
-
-    if origin in (Union, types.UnionType):
-        return {"anyOf": [_type_schema(option) for option in get_args(annotation)]}
-
-    if origin is Literal:
-        values = list(get_args(annotation))
-        literal_schema: dict[str, Any] = {"enum": values}
-        if values and all(type(value) is type(values[0]) for value in values):
-            literal_schema.update(_type_schema(type(values[0])))
-        return literal_schema
-
-    if annotation in (Any, object):
-        return {}
-    if annotation in _SCALAR_TYPE_SCHEMAS:
-        return dict(_SCALAR_TYPE_SCHEMAS[annotation])
-    if isinstance(annotation, type) and issubclass(annotation, Enum):
-        return _enum_schema(annotation)
-    if isinstance(annotation, type) and issubclass(annotation, Path):
-        return {"type": "string"}
-    if annotation is list or origin is list:
-        args = get_args(annotation)
-        return {"type": "array", "items": _type_schema(args[0]) if args else {}}
-    if annotation is dict or origin is dict:
-        args = get_args(annotation)
-        return {
-            "type": "object",
-            "additionalProperties": _type_schema(args[1]) if len(args) > 1 else {},
-        }
-    if isinstance(annotation, type) and is_dataclass(annotation):
-        return dataclass_to_json_schema(annotation)
-    return {}
-
-
-def dataclass_to_json_schema(cls: type[Any]) -> dict[str, Any]:
-    """Convert a dataclass into a strict JSON Schema object."""
-    if not is_dataclass(cls):
-        raise TypeError("dataclass_to_json_schema() requires a dataclass")
-
-    target = cls if isinstance(cls, type) else type(cls)
-    try:
-        annotations = get_type_hints(target, include_extras=True)
-    except (NameError, TypeError):
-        annotations = {}
-
-    properties: dict[str, Any] = {}
-    required: list[str] = []
-    for field in fields(cls):
-        schema = _type_schema(annotations.get(field.name, field.type))
-        description = getattr(field, "doc", None)
-        if not description:
-            for key in ("description", "doc", "comment", "type_comment"):
-                description = field.metadata.get(key)
-                if description:
-                    break
-        if description:
-            schema["description"] = str(description).strip()
-        properties[field.name] = schema
-        if field.default is MISSING and field.default_factory is MISSING:
-            required.append(field.name)
-
-    return {
-        "type": "object",
-        "properties": properties,
-        "required": required,
-        "additionalProperties": False,
-    }
+from typing import Any, cast
 
 
 def _parameters(properties: dict[str, dict[str, Any]], required: list[str]) -> dict[str, Any]:
@@ -139,7 +38,6 @@ FINISH_ACTION_SCHEMA: dict[str, Any] = {
             "type": "boolean",
             "description": "Whether the task objective was met.",
         },
-        # The worker strips this optional reasoning field before persistence.
         "thought": {},
     },
     "required": ["type", "summary", "objective_met"],
@@ -148,31 +46,20 @@ FINISH_ACTION_SCHEMA: dict[str, Any] = {
 
 
 def _native_control_tool_schema(action_schema: dict[str, Any]) -> dict[str, Any]:
-    """Derive one native control function from its canonical action schema."""
     properties = action_schema["properties"]
-    action_type = properties["type"]["enum"][0]
     return {
-        "name": action_type,
+        "name": properties["type"]["enum"][0],
         "description": action_schema["description"],
-        "parameters": {
-            "type": "object",
-            "properties": {
-                name: schema
-                for name, schema in properties.items()
-                if name not in {"type", "thought"}
-            },
-            "required": [
-                name for name in action_schema["required"] if name not in {"type", "thought"}
-            ],
-            "additionalProperties": False,
-        },
+        "parameters": _parameters(
+            {k: v for k, v in properties.items() if k not in {"type", "thought"}},
+            [k for k in action_schema["required"] if k not in {"type", "thought"}],
+        ),
     }
 
 
-NATIVE_CONTROL_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = tuple(
-    _native_control_tool_schema(schema) for schema in (FINISH_ACTION_SCHEMA,)
+NATIVE_CONTROL_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
+    _native_control_tool_schema(FINISH_ACTION_SCHEMA),
 )
-
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
@@ -420,7 +307,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         },
                         "requirements": {
                             "type": "object",
-                            "description": ("Capability constraints used by supervisor admission."),
+                            "description": "Capability constraints used by supervisor admission.",
                         },
                         "model_candidates": {
                             "type": "array",
@@ -463,6 +350,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
 ]
 
+_TYPE_PREDICATES = {
+    "null": lambda v: v is None,
+    "boolean": lambda v: type(v) is bool,
+    "integer": lambda v: type(v) is int,
+    "number": lambda v: type(v) in (int, float),
+    "string": lambda v: type(v) is str,
+    "array": lambda v: type(v) is list,
+    "object": lambda v: type(v) is dict,
+}
+
 
 def _type_matches(value: Any, schema: dict[str, Any]) -> bool:
     if "anyOf" in schema:
@@ -472,15 +369,8 @@ def _type_matches(value: Any, schema: dict[str, Any]) -> bool:
         return True
     if isinstance(expected, list):
         return any(_type_matches(value, {"type": item}) for item in expected)
-    return {
-        "null": value is None,
-        "boolean": type(value) is bool,
-        "integer": type(value) is int,
-        "number": type(value) in (int, float),
-        "string": type(value) is str,
-        "array": type(value) is list,
-        "object": type(value) is dict,
-    }.get(expected, False)
+    pred = _TYPE_PREDICATES.get(expected)
+    return pred(value) if pred is not None else False
 
 
 def _expected_type(schema: dict[str, Any]) -> str:
@@ -489,22 +379,35 @@ def _expected_type(schema: dict[str, Any]) -> str:
         return " or ".join(expected)
     if isinstance(expected, str):
         return expected
-    options = schema.get("anyOf")
-    if options:
+    if options := schema.get("anyOf"):
         return " or ".join(_expected_type(option) for option in options)
     return "value"
 
 
-def _validate_string_value(schema: dict[str, Any], value: str, label: str) -> list[str]:
+def _check_count_bounds(
+    schema: dict[str, Any], length: int, label: str, min_key: str, max_key: str,
+    singular: str, plural: str,
+) -> list[str]:
     errors: list[str] = []
-    min_length = schema.get("minLength")
-    if isinstance(min_length, int) and not isinstance(min_length, bool) and len(value) < min_length:
-        unit = "character" if min_length == 1 else "characters"
-        errors.append(f"validation failed: '{label}' must have at least {min_length} {unit}")
-    max_length = schema.get("maxLength")
-    if isinstance(max_length, int) and not isinstance(max_length, bool) and len(value) > max_length:
-        unit = "character" if max_length == 1 else "characters"
-        errors.append(f"validation failed: '{label}' must have at most {max_length} {unit}")
+    low = schema.get(min_key)
+    if type(low) is int and length < low:
+        errors.append(
+            f"validation failed: '{label}' must have at least {low} "
+            f"{singular if low == 1 else plural}"
+        )
+    high = schema.get(max_key)
+    if type(high) is int and length > high:
+        errors.append(
+            f"validation failed: '{label}' must have at most {high} "
+            f"{singular if high == 1 else plural}"
+        )
+    return errors
+
+
+def _validate_string_value(schema: dict[str, Any], value: str, label: str) -> list[str]:
+    errors = _check_count_bounds(
+        schema, len(value), label, "minLength", "maxLength", "character", "characters"
+    )
     pattern = schema.get("pattern")
     if isinstance(pattern, str):
         try:
@@ -516,91 +419,61 @@ def _validate_string_value(schema: dict[str, Any], value: str, label: str) -> li
     return errors
 
 
+def _is_num(val: Any) -> bool:
+    return isinstance(val, int | float) and not isinstance(val, bool)
+
+
 def _validate_numeric_value(schema: dict[str, Any], value: int | float, label: str) -> list[str]:
     if not math.isfinite(value):
         return [f"validation failed: '{label}' must be finite"]
     errors: list[str] = []
-    minimum = schema.get("minimum")
-    if isinstance(minimum, int | float) and not isinstance(minimum, bool) and value < minimum:
-        errors.append(f"validation failed: '{label}' must be >= {minimum}")
-    exclusive_minimum = schema.get("exclusiveMinimum")
-    if isinstance(exclusive_minimum, bool):
-        if exclusive_minimum and isinstance(minimum, int | float) and value <= minimum:
-            errors.append(f"validation failed: '{label}' must be > {minimum}")
-    elif (
-        isinstance(exclusive_minimum, int | float)
-        and not isinstance(exclusive_minimum, bool)
-        and value <= exclusive_minimum
-    ):
-        errors.append(f"validation failed: '{label}' must be > {exclusive_minimum}")
-    maximum = schema.get("maximum")
-    if isinstance(maximum, int | float) and not isinstance(maximum, bool) and value > maximum:
-        errors.append(f"validation failed: '{label}' must be <= {maximum}")
-    exclusive_maximum = schema.get("exclusiveMaximum")
-    if isinstance(exclusive_maximum, bool):
-        if exclusive_maximum and isinstance(maximum, int | float) and value >= maximum:
-            errors.append(f"validation failed: '{label}' must be < {maximum}")
-    elif (
-        isinstance(exclusive_maximum, int | float)
-        and not isinstance(exclusive_maximum, bool)
-        and value >= exclusive_maximum
-    ):
-        errors.append(f"validation failed: '{label}' must be < {exclusive_maximum}")
-    return errors
-
-
-def _validate_array_value(schema: dict[str, Any], value: list[Any], label: str) -> list[str]:
-    errors: list[str] = []
-    min_items = schema.get("minItems")
-    if isinstance(min_items, int) and not isinstance(min_items, bool) and len(value) < min_items:
-        errors.append(f"validation failed: '{label}' must have at least {min_items} items")
-    max_items = schema.get("maxItems")
-    if isinstance(max_items, int) and not isinstance(max_items, bool) and len(value) > max_items:
-        errors.append(f"validation failed: '{label}' must have at most {max_items} items")
-    item_schema = schema.get("items", {})
-    if isinstance(item_schema, dict):
-        for index, item in enumerate(value):
-            errors.extend(_validate_value(item_schema, item, f"{label}[{index}]"))
-    return errors
-
-
-def _validate_dict_value(schema: dict[str, Any], value: dict[str, Any], label: str) -> list[str]:
-    errors: list[str] = []
-    min_props = schema.get("minProperties")
-    if isinstance(min_props, int) and not isinstance(min_props, bool) and len(value) < min_props:
-        errors.append(f"validation failed: '{label}' must have at least {min_props} properties")
-    max_props = schema.get("maxProperties")
-    if isinstance(max_props, int) and not isinstance(max_props, bool) and len(value) > max_props:
-        errors.append(f"validation failed: '{label}' must have at most {max_props} properties")
-    errors.extend(_validate_object(schema, value, label))
+    low, exc_low = schema.get("minimum"), schema.get("exclusiveMinimum")
+    high, exc_high = schema.get("maximum"), schema.get("exclusiveMaximum")
+    if _is_num(low) and value < low:
+        errors.append(f"validation failed: '{label}' must be >= {low}")
+    if exc_low is True and _is_num(low) and value <= low:
+        errors.append(f"validation failed: '{label}' must be > {low}")
+    elif _is_num(exc_low) and value <= exc_low:
+        errors.append(f"validation failed: '{label}' must be > {exc_low}")
+    if _is_num(high) and value > high:
+        errors.append(f"validation failed: '{label}' must be <= {high}")
+    if exc_high is True and _is_num(high) and value >= high:
+        errors.append(f"validation failed: '{label}' must be < {high}")
+    elif _is_num(exc_high) and value >= exc_high:
+        errors.append(f"validation failed: '{label}' must be < {exc_high}")
     return errors
 
 
 def _validate_value(schema: dict[str, Any], value: Any, label: str) -> list[str]:
-    """Validate one value, including the constraints on nested schemas."""
     options = schema.get("anyOf")
     if isinstance(options, list):
-        option_errors = [
-            _validate_value(option, value, label) for option in options if isinstance(option, dict)
-        ]
-        if any(not option_error for option_error in option_errors):
+        if any(not _validate_value(opt, value, label) for opt in options if isinstance(opt, dict)):
             return []
         return [f"validation failed: '{label}' must be {_expected_type(schema)}"]
     if not _type_matches(value, schema):
         return [f"validation failed: '{label}' must be {_expected_type(schema)}"]
     allowed = schema.get("enum")
-    if allowed is not None and not any(
-        type(value) is type(item) and value == item for item in allowed
-    ):
+    if allowed is not None and not any(type(value) is type(x) and value == x for x in allowed):
         return [f"validation failed: '{label}' must be one of {allowed!r}"]
     if type(value) is str:
         return _validate_string_value(schema, value, label)
     if type(value) in (int, float):
         return _validate_numeric_value(schema, cast(int | float, value), label)
     if isinstance(value, list):
-        return _validate_array_value(schema, value, label)
+        errors = _check_count_bounds(
+            schema, len(value), label, "minItems", "maxItems", "items", "items"
+        )
+        item_schema = schema.get("items", {})
+        if isinstance(item_schema, dict):
+            for idx, item in enumerate(value):
+                errors.extend(_validate_value(item_schema, item, f"{label}[{idx}]"))
+        return errors
     if isinstance(value, dict):
-        return _validate_dict_value(schema, value, label)
+        errors = _check_count_bounds(
+            schema, len(value), label, "minProperties", "maxProperties", "properties", "properties"
+        )
+        errors.extend(_validate_object(schema, value, label))
+        return errors
     return []
 
 
@@ -608,37 +481,30 @@ def _validate_object(
     schema: dict[str, Any], arguments: dict[str, Any], prefix: str = ""
 ) -> list[str]:
     errors: list[str] = []
-    properties = schema.get("properties", {})
-    if not isinstance(properties, dict):
-        properties = {}
+    raw_props = schema.get("properties", {})
+    properties = raw_props if isinstance(raw_props, dict) else {}
     for name in schema.get("required", []):
         if name not in arguments:
             label = f"{prefix}.{name}" if prefix else name
             errors.append(
                 f"validation failed: missing '{label}' ({_expected_type(properties.get(name, {}))})"
             )
-
     for name, value in arguments.items():
         label = f"{prefix}.{name}" if prefix else name
-        property_schema = properties.get(name)
-        if property_schema is None:
+        prop_schema = properties.get(name)
+        if prop_schema is None:
             additional = schema.get("additionalProperties")
-            if additional == False:  # noqa: E712
+            if additional is False:
                 errors.append(f"validation failed: unknown argument '{label}'")
             elif isinstance(additional, dict):
                 errors.extend(_validate_value(additional, value, label))
-            continue
-        if isinstance(property_schema, dict):
-            errors.extend(_validate_value(property_schema, value, label))
+        elif isinstance(prop_schema, dict):
+            errors.extend(_validate_value(prop_schema, value, label))
     return errors
 
 
 def validate_tool_call(schema: dict[str, Any], call: dict[str, Any]) -> list[str]:
-    """Return LLM-facing structural validation errors for one tool call.
-
-    ``call`` may be the argument object itself or an LLM envelope containing
-    ``name`` and ``arguments``.  No values are coerced.
-    """
+    """Return LLM-facing structural validation errors for one tool call."""
     parameters = schema.get("parameters", schema)
     if not isinstance(parameters, dict) or parameters.get("type") != "object":
         return ["validation failed: schema parameters must be an object"]
@@ -658,7 +524,14 @@ def validate_tool_call(schema: dict[str, Any], call: dict[str, Any]) -> list[str
         arguments = {key: value for key, value in call.items() if key != "name"}
 
     if not isinstance(arguments, dict):
-        errors.append("validation failed: 'arguments' must be an object")
-        return errors
+        return [*errors, "validation failed: 'arguments' must be an object"]
     errors.extend(_validate_object(parameters, arguments))
     return errors
+
+
+__all__ = [
+    "FINISH_ACTION_SCHEMA",
+    "NATIVE_CONTROL_TOOL_SCHEMAS",
+    "TOOL_SCHEMAS",
+    "validate_tool_call",
+]

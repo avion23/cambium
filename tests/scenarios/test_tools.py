@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
-from cambium.schemas import _validate_value, validate_tool_call
+from cambium.schemas import validate_tool_call
 from cambium.tools import (
     ToolContext,
     ToolPermissionPolicy,
@@ -200,10 +202,42 @@ def test_schema_numeric_validation_rejects_non_finite_floats(bad_number: float) 
             "additionalProperties": False,
         },
     }
-    num_schema = {"type": "number", "minimum": 0, "maximum": 10}
-    assert _validate_value(num_schema, bad_number, "limit") == [
-        "validation failed: 'limit' must be finite"
-    ]
     assert validate_tool_call(schema, {"name": "sample", "arguments": {"limit": bad_number}}) == [
         "validation failed: 'limit' must be finite"
     ]
+
+
+def test_repo_query_and_lsp_one_shot_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "mod.py").write_text("def greet(name: str) -> str:\n    return name\n")
+    ctx = ToolContext(tmp_path)
+    symbols = _run("repo_query", {"action": "symbols", "query": "greet"}, ctx)
+    assert symbols.ok and '"name": "greet"' in symbols.output
+
+    lsp_stub = (
+        "import json, sys\n"
+        "def recv():\n"
+        "    hdr = b''\n"
+        "    while b'\\r\\n\\r\\n' not in hdr:\n"
+        "        hdr += sys.stdin.buffer.read(1)\n"
+        "    n = int(hdr.decode().split(':')[1].strip())\n"
+        "    return json.loads(sys.stdin.buffer.read(n))\n"
+        "def send(obj):\n"
+        "    b = json.dumps(obj).encode()\n"
+        "    sys.stdout.buffer.write(f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode() + b)\n"
+        "    sys.stdout.buffer.flush()\n"
+        "while True:\n"
+        "    m = recv()\n"
+        "    if m.get('id') == 1:\n"
+        "        send({'jsonrpc': '2.0', 'id': 1, 'result': {'capabilities': {}}})\n"
+        "    elif m.get('id') == 2:\n"
+        "        send({'jsonrpc': '2.0', 'id': 2, 'result': {'contents': 'greet(name: str)'}})\n"
+        "    elif m.get('id') == 3:\n"
+        "        send({'jsonrpc': '2.0', 'id': 3, 'result': None})\n"
+        "        break\n"
+    )
+    monkeypatch.setenv("CAMBIUM_LSP_COMMAND", json.dumps([sys.executable, "-c", lsp_stub]))
+    lsp_res = _run("repo_query", {"action": "lsp", "path": "mod.py", "method": "hover"}, ctx)
+    assert lsp_res.ok
+    assert json.loads(lsp_res.output)["result"] == {"contents": "greet(name: str)"}

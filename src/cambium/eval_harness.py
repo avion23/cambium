@@ -228,21 +228,34 @@ def _record_tool(acc: _SessionAccumulator, payload: Mapping[str, Any]) -> None:
             acc.seen_reads.add(sig)
 
 
-def _record_lifecycle(
+_EVENT_COUNTER_ATTR: dict[str, str] = {
+    "task_assigned": "task_assigned",
+    "task_started": "task_started",
+    "run_task": "run_task",
+    "task_succeeded": "tasks_succeeded",
+    "task_failed": "tasks_failed",
+    "worker_failed": "tasks_failed",
+    "merge_failed": "tasks_failed",
+    "task_suspended": "tasks_suspended",
+    "merge_started": "merges_started",
+    "merge_committed": "merges_committed",
+    "compaction_deferred": "folds_deferred",
+    "compaction_failed": "folds_failed",
+    "context_fork": "context_forks",
+    "context_fork_skipped": "context_fork_skipped",
+    "child_admitted": "children_admitted",
+    "child_integrated": "children_integrated",
+    "child_failed": "children_failed",
+    "child_rejected": "children_rejected",
+    "heartbeat": "heartbeats",
+}
+
+
+def _record_event_kind(
     acc: _SessionAccumulator, kind: str, payload: Mapping[str, Any]
 ) -> None:
-    if kind == "task_assigned":
-        acc.task_assigned += 1
-    elif kind == "task_started":
-        acc.task_started += 1
-    elif kind == "run_task":
-        acc.run_task += 1
-    elif kind == "task_succeeded":
-        acc.tasks_succeeded += 1
-    elif kind in {"task_failed", "worker_failed", "merge_failed"}:
-        acc.tasks_failed += 1
-    elif kind == "task_suspended":
-        acc.tasks_suspended += 1
+    if counter := _EVENT_COUNTER_ATTR.get(kind):
+        setattr(acc, counter, getattr(acc, counter) + 1)
     elif kind == "result":
         status = payload.get("status")
         if status == "succeeded":
@@ -255,39 +268,12 @@ def _record_lifecycle(
         session_status = payload.get("session_status")
         if isinstance(session_status, str) and session_status:
             acc.last_session_status = session_status
-    elif kind == "merge_started":
-        acc.merges_started += 1
-    elif kind == "merge_committed":
-        acc.merges_committed += 1
-
-
-def _record_cast_and_delegation(
-    acc: _SessionAccumulator, kind: str, payload: Mapping[str, Any]
-) -> None:
-    if kind == "context_epoch_advanced":
+    elif kind == "context_epoch_advanced":
         reason = str(payload.get("reason") or "").casefold()
         if "k0" in reason or "rollover" in reason:
             acc.k0_rollovers += 1
         else:
             acc.folds_succeeded += 1
-    elif kind == "compaction_deferred":
-        acc.folds_deferred += 1
-    elif kind == "compaction_failed":
-        acc.folds_failed += 1
-    elif kind == "context_fork":
-        acc.context_forks += 1
-    elif kind == "context_fork_skipped":
-        acc.context_fork_skipped += 1
-    elif kind == "child_admitted":
-        acc.children_admitted += 1
-    elif kind == "child_integrated":
-        acc.children_integrated += 1
-    elif kind == "child_failed":
-        acc.children_failed += 1
-    elif kind == "child_rejected":
-        acc.children_rejected += 1
-    elif kind == "heartbeat":
-        acc.heartbeats += 1
     elif kind == "log":
         message = payload.get("message")
         if isinstance(message, str) and message.startswith("invalid_action:"):
@@ -326,8 +312,7 @@ def inspect_session(session_dir: Path | str) -> dict[str, Any]:
             elif kind == "tool_event":
                 _record_tool(acc, payload)
             else:
-                _record_lifecycle(acc, kind, payload)
-                _record_cast_and_delegation(acc, kind, payload)
+                _record_event_kind(acc, kind, payload)
 
     if acc.mono_count >= 2 and acc.min_mono_ms is not None and acc.max_mono_ms is not None:
         wall_s = max(0.0, (acc.max_mono_ms - acc.min_mono_ms) / 1000.0)
@@ -808,16 +793,15 @@ def run_eval(args: Any) -> int:
 
 def _load_target(path: Path) -> tuple[str, dict[str, Any]]:
     resolved = Path(path).expanduser().resolve()
-    if resolved.is_file() and resolved.suffix == ".json":
-        data = json.loads(resolved.read_text(encoding="utf-8"))
+    json_target = (
+        resolved
+        if resolved.is_file() and resolved.suffix == ".json"
+        else (resolved / "summary.json" if resolved.is_dir() else None)
+    )
+    if json_target is not None and json_target.is_file():
+        data = json.loads(json_target.read_text(encoding="utf-8"))
         if not isinstance(data, dict) or "cases" not in data:
-            raise ValueError(f"invalid eval summary JSON: {resolved}")
-        return "eval", data
-    summary_file = resolved / "summary.json"
-    if resolved.is_dir() and summary_file.is_file():
-        data = json.loads(summary_file.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or "cases" not in data:
-            raise ValueError(f"invalid eval summary JSON: {summary_file}")
+            raise ValueError(f"invalid eval summary JSON: {json_target}")
         return "eval", data
     metrics = inspect_session(resolved)
     if metrics["db_count"] == 0:
@@ -1095,6 +1079,9 @@ def format_comparison(report: Mapping[str, Any]) -> str:
             if deltas["cache_hit_rate"] is None
             else f"{deltas['cache_hit_rate'] * 100:+.1f}pp"
         )
+        def _int_row(key: str) -> tuple[str, str, str, str]:
+            return (key, str(base[key]), str(cand[key]), f"{deltas[key]:+d}")
+
         rows = (
             (
                 "wall_s",
@@ -1102,12 +1089,7 @@ def format_comparison(report: Mapping[str, Any]) -> str:
                 _fmt_float(cand["wall_s"], 2),
                 _fmt_float(deltas["wall_s"], 2),
             ),
-            (
-                "calls_total",
-                str(base["calls_total"]),
-                str(cand["calls_total"]),
-                f"{deltas['calls_total']:+d}",
-            ),
+            _int_row("calls_total"),
             (
                 "effective_tokens_d",
                 _fmt_float(base["effective_tokens_d"], 1),
@@ -1120,35 +1102,15 @@ def format_comparison(report: Mapping[str, Any]) -> str:
                 _fmt_pct(cand.get("cache_hit_rate")),
                 cache_delta,
             ),
-            (
-                "folds_succeeded",
-                str(base["folds_succeeded"]),
-                str(cand["folds_succeeded"]),
-                f"{deltas['folds_succeeded']:+d}",
-            ),
-            (
-                "k0_rollovers",
-                str(base["k0_rollovers"]),
-                str(cand["k0_rollovers"]),
-                f"{deltas['k0_rollovers']:+d}",
-            ),
-            (
-                "invalid_actions",
-                str(base["invalid_actions"]),
-                str(cand["invalid_actions"]),
-                f"{deltas['invalid_actions']:+d}",
-            ),
-            (
-                "tool_failures",
-                str(base["tool_failures"]),
-                str(cand["tool_failures"]),
-                f"{deltas['tool_failures']:+d}",
-            ),
-            (
-                "read_repeats",
-                str(base["read_repeats"]),
-                str(cand["read_repeats"]),
-                f"{deltas['read_repeats']:+d}",
+            *(
+                _int_row(k)
+                for k in (
+                    "folds_succeeded",
+                    "k0_rollovers",
+                    "invalid_actions",
+                    "tool_failures",
+                    "read_repeats",
+                )
             ),
         )
         for label, bv, cv, dv in rows:

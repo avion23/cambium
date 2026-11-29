@@ -534,21 +534,15 @@ def _build_report_row(
     exit_code: int,
     error: str,
 ) -> dict[str, Any]:
-    accepted, changed = verification.accepted, verification.changed
-    checked = verification.checked
-    diagnostic = verification.diagnostic
-    scope_ok = verification.scope_ok
-    trace = _evaluate_trace(case, events, base, accepted, turn_heads, user_summaries)
-    trace_ok, missing_tools = trace.trace_ok, trace.missing_tools
-    peak_children, peak_pending_children = trace.peak_children, trace.peak_pending_children
-    summary_call_count = trace.summary_call_count
-    passed = exit_code == 0 and checked and scope_ok and trace_ok
+    trace = _evaluate_trace(
+        case, events, base, verification.accepted, turn_heads, user_summaries
+    )
+    passed = exit_code == 0 and verification.checked and verification.scope_ok and trace.trace_ok
     calls, tokens = tracker.rollout_calls, tracker.rollout_tokens
     user_summary_chars = sum(len(text.strip()) for text in user_summaries)
     user_summary_lines = sum(
         len(text.strip().splitlines()) for text in user_summaries if text.strip()
     )
-    # Correctness dominates. Resource use and operator-visible verbosity only break ties.
     score = (
         0.0
         if not passed
@@ -573,8 +567,14 @@ def _build_report_row(
 
     def reported_tokens(key: str, alternate: str) -> int:
         return sum(
-            (item.get("usage") or {}).get(key, (item.get("usage") or {}).get(alternate, 0)) or 0
-            for item in usage
+            (u := item.get("usage") or {}).get(key, u.get(alternate, 0)) or 0 for item in usage
+        )
+
+    def log_prefix_count(prefix: str) -> int:
+        return sum(
+            e.get("kind") == "log"
+            and str(e.get("payload", {}).get("message", "")).startswith(prefix)
+            for e in events
         )
 
     return {
@@ -586,35 +586,25 @@ def _build_report_row(
         "calls": calls,
         "tokens": tokens,
         "cost_usd": tracker.rollout_cost,
-        "head": accepted,
+        "head": verification.accepted,
         "base": base,
-        "changed": changed,
+        "changed": verification.changed,
         "providers": sorted({name for names in task_providers.values() for name in names}),
         "children": trace.children,
-        "peak_pending_children": peak_pending_children,
-        "peak_executing_children": peak_children,
+        "peak_pending_children": trace.peak_pending_children,
+        "peak_executing_children": trace.peak_children,
         "directory": str(root),
         "session_dir": str(root / "session"),
         "turn_heads": turn_heads,
         "source": case.get("source"),
         "family": case.get("family"),
         "rollovers": trace.rollovers,
-        "summary_calls": summary_call_count,
+        "summary_calls": trace.summary_call_count,
         "user_summary_chars": user_summary_chars,
         "user_summary_lines": user_summary_lines,
         "failed_provider_calls": sum(bool(e.get("failure_reason")) for e in usage),
-        "malformed_actions": sum(
-            e.get("kind") == "log"
-            and str(e.get("payload", {}).get("message", "")).startswith("invalid_action:")
-            for e in events
-        ),
-        "summary_contract_failures": sum(
-            e.get("kind") == "log"
-            and str(e.get("payload", {}).get("message", "")).startswith(
-                "summary_contract_failure:"
-            )
-            for e in events
-        ),
+        "malformed_actions": log_prefix_count("invalid_action:"),
+        "summary_contract_failures": log_prefix_count("summary_contract_failure:"),
         "tool_failures": sum(
             e.get("kind") == "tool_event" and e.get("payload", {}).get("ok") is False
             for e in events
@@ -625,23 +615,19 @@ def _build_report_row(
         "child_policies": [
             {
                 k: e["payload"].get(k)
-                for k in (
-                    "child_task_id",
-                    "resolved_context_mode",
-                    "resolved_placement",
-                )
+                for k in ("child_task_id", "resolved_context_mode", "resolved_placement")
             }
             for e in events
             if e.get("kind") == "context_fork"
         ],
         "feedback": (
-            f"exit={exit_code}; check={checked}; scope={scope_ok}; trace={trace_ok}; "
-            f"missing_tools={sorted(missing_tools)}; "
-            f"parallel_children={peak_children}/{case.get('required_parallel_children', 0)}; "
-            f"pending_children={peak_pending_children}; "
-            f"summary_calls={summary_call_count}/{case.get('required_summary_calls', 0)}; "
-            f"{error}\n"
-            f"{diagnostic}\n{json.dumps(json_finite(failures), allow_nan=False)[-3000:]}"
+            f"exit={exit_code}; check={verification.checked}; scope={verification.scope_ok}; "
+            f"trace={trace.trace_ok}; missing_tools={sorted(trace.missing_tools)}; "
+            f"parallel_children={trace.peak_children}/{case.get('required_parallel_children', 0)}; "
+            f"pending_children={trace.peak_pending_children}; "
+            f"summary_calls={trace.summary_call_count}/{case.get('required_summary_calls', 0)}; "
+            f"{error}\n{verification.diagnostic}\n"
+            f"{json.dumps(json_finite(failures), allow_nan=False)[-3000:]}"
         ),
     }
 
