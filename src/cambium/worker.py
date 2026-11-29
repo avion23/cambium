@@ -207,6 +207,7 @@ from cambium.worker_actions import (
     parse_provider_action,
     permission_denied,
     phase_failure,
+    prose_finish_action,
     provider_call_failure_reason,
     resolve_fork_prefix,
     strip_finalization_directive,
@@ -742,6 +743,21 @@ def _observe_progress(
     progress_detector.observe(content, action, tool_results)
 
 
+def _transcript_has_completed_work(messages: Sequence[Mapping[str, Any]]) -> bool:
+    """Return whether prior transcript messages record at least one completed tool/child result."""
+    for message in messages:
+        if message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if not isinstance(content, str):
+            continue
+        if (content.startswith("tool ") and " ok=True\n" in content) or content.startswith(
+            "Child task result:"
+        ):
+            return True
+    return False
+
+
 class _AgentLoopRunner:
     """State holder and phase driver for one bounded worker agent loop."""
 
@@ -844,6 +860,8 @@ class _AgentLoopRunner:
         self.verified_after_change = False
         self.verification_failed = False
         self.code_changed = False
+        self.had_successful_tool_call = False
+        self.last_tool_batch_ok = True
         self.base_messages: tuple[dict[str, Any], ...] | None = None
         self.context_continuation: list[dict[str, Any]] = []
         self.continuation_suffix: list[dict[str, Any]] = []
@@ -1131,6 +1149,9 @@ class _AgentLoopRunner:
             self.cumulative_usage = dict(turn_checkpoint["usage"])
             self._restore_turn_budget_accounting(turn_checkpoint, standalone_resume)
             self.code_changed = turn_checkpoint["code_changed"]
+            self.had_successful_tool_call = self.code_changed or _transcript_has_completed_work(
+                self.transcript
+            )
             self.progress_detector.restore(self.transcript)
             self.no_progress_actions = turn_checkpoint["no_progress_actions"]
             self.progress_detector.no_progress_actions = self.no_progress_actions
@@ -1206,6 +1227,11 @@ class _AgentLoopRunner:
             )
         workspace_changed = resume["workspace_changed"]
         self.code_changed = resume_checkpoint.code_changed or workspace_changed
+        self.had_successful_tool_call = (
+            self.code_changed
+            or bool(resume["child_results"])
+            or _transcript_has_completed_work(resume_checkpoint.full_messages)
+        )
         self.verified_after_change = (
             resume_checkpoint.verified_after_change and not workspace_changed
         )
@@ -1889,6 +1915,18 @@ class _AgentLoopRunner:
         self.previous_usage_source = usage_source
         self.budget_new_tokens += usage_charge
 
+    def _provider_supports_native_tools(self, result: Any) -> bool:
+        checker = getattr(self.router, "supports_native_tools", None)
+        provider = getattr(result, "provider", None)
+        return callable(checker) and isinstance(provider, str) and bool(checker(provider))
+
+    def _can_accept_prose_finish(self) -> bool:
+        if self.verification_failed or not self.last_tool_batch_ok:
+            return False
+        if self.code_changed:
+            return self.verified_after_change or not self.config.shell_permission
+        return self.had_successful_tool_call and not self.config.requires_commit
+
     async def _handle_invalid_action(
         self, turn: int, result: Any, exc: ValueError
     ) -> dict[str, Any] | None:
@@ -1896,23 +1934,30 @@ class _AgentLoopRunner:
         assistant_content = bounded_text(response_content, MAX_ACTION_CONTENT_BYTES)
         if not assistant_content:
             assistant_content = "[invalid action omitted]"
+        if self._provider_supports_native_tools(result):
+            repair_text = (
+                f"invalid action: {exc}. Call one of the exposed native function tools "
+                "(or call the native finish tool with summary and objective_met when done). "
+                "Do not write JSON tool calls as text."
+            )
+        else:
+            repair_text = (
+                f"invalid action: {exc}. If native function tools are present, call "
+                "them through the native tool channel instead of writing a tool JSON "
+                "object. Otherwise return exactly one JSON object. Textual tool "
+                "actions use "
+                '{"calls":[{"name":"TOOL","arguments":{}}]}; put every tool '
+                "field inside arguments. Batch only independent work. JSON-escape "
+                "string values. For completion, use the native finish control when "
+                "present (summary and objective_met arguments); otherwise return "
+                f"exactly {FINISH_ACTION_EXAMPLE}, not a tool call or calls envelope. "
+                "No prose or markdown."
+            )
         invalid_messages: list[dict[str, Any]] = [
             {"role": "assistant", "content": assistant_content},
             {
                 "role": "user",
-                "content": bounded_text(
-                    f"invalid action: {exc}. If native function tools are present, call "
-                    "them through the native tool channel instead of writing a tool JSON "
-                    "object. Otherwise return exactly one JSON object. Textual tool "
-                    "actions use "
-                    '{"calls":[{"name":"TOOL","arguments":{}}]}; put every tool '
-                    "field inside arguments. Batch only independent work. JSON-escape "
-                    "string values. For completion, use the native finish control when "
-                    "present (summary and objective_met arguments); otherwise return "
-                    f"exactly {FINISH_ACTION_EXAMPLE}, not a tool call or calls envelope. "
-                    "No prose or markdown.",
-                    MAX_OBSERVATION_BYTES,
-                ),
+                "content": bounded_text(repair_text, MAX_OBSERVATION_BYTES),
             },
         ]
         phase = getattr(result, "assistant_phase", None)
@@ -2098,6 +2143,7 @@ class _AgentLoopRunner:
         tool_calls: list[dict[str, Any]],
         denials: list[str | None],
     ) -> dict[str, Any] | None:
+        self.last_tool_batch_ok = False
         if self.writer is not None:
             for index, (call, denial) in enumerate(zip(tool_calls, denials, strict=True)):
                 await _emit_tool_event(
@@ -2311,6 +2357,8 @@ class _AgentLoopRunner:
         batch_deadline_exceeded: bool,
     ) -> None:
         for batch_index, (name, _arguments, tool_result) in enumerate(batch_results):
+            if tool_result.ok:
+                self.had_successful_tool_call = True
             record_situation_tool(
                 self.situation_events,
                 self.config,
@@ -2319,6 +2367,12 @@ class _AgentLoopRunner:
                 turn,
                 batch_index=batch_index,
             )
+        self.last_tool_batch_ok = (
+            bool(batch_results)
+            and all(tool_result.ok for _, _, tool_result in batch_results)
+            and not batch_cancelled
+            and not batch_deadline_exceeded
+        )
         batch_messages = [action_message]
         progress_tool_results: list[tuple[Mapping[str, Any], bool, str]] = []
         for name, arguments, tool_result in batch_results:
@@ -2672,7 +2726,12 @@ class _AgentLoopRunner:
         try:
             result, action = parse_provider_action(result)
         except ValueError as exc:
-            return await self._handle_invalid_action(turn, result, exc)
+            fallback = prose_finish_action(
+                result, can_finish_from_prose=self._can_accept_prose_finish()
+            )
+            if fallback is None:
+                return await self._handle_invalid_action(turn, result, exc)
+            action = fallback
         self.consecutive_invalid_actions = 0
         action_message = canonical_action_message(action)
         phase = getattr(result, "assistant_phase", None)

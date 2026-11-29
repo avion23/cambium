@@ -118,6 +118,7 @@ from typing import Protocol as TypingProtocol
 from urllib.parse import urlparse, urlsplit
 
 from . import __version__
+from .prompts import adapt_system_prompt_for_native_tools
 from .provider_config import CODEX_CHATGPT_PROFILE, AuthMode, Protocol, is_loopback_host
 from .provider_scheduler import (
     BillingMode,
@@ -1869,12 +1870,209 @@ def _codex_input_item(message: Mapping[str, Any]) -> dict[str, Any]:
     return item
 
 
-def _strip_embedded_tool_schema(prompt: Mapping[str, Any]) -> dict[str, Any]:
-    """Remove the textual schema from a native-tool request copy.
+def _is_summary_control_prompt(messages: Any) -> bool:
+    if not isinstance(messages, list) or not messages:
+        return False
+    final = messages[-1]
+    return (
+        isinstance(final, Mapping)
+        and final.get("role") == "user"
+        and isinstance(final.get("content"), str)
+        and final["content"].startswith("<cambium-summary-control>\n")
+    )
 
-    Worker prompts retain the schema for text-only providers. Native providers
-    receive the same schemas through the top-level function tools, so sending
-    the serialized copy in the system message would duplicate every schema.
+
+def _should_replay_native_tools(prompt: Mapping[str, Any]) -> bool:
+    tools = prompt.get("tools")
+    return (isinstance(tools, list) and bool(tools)) or _is_summary_control_prompt(
+        prompt.get("messages")
+    )
+
+
+def _parse_canonical_tool_call_message(message: Mapping[str, Any]) -> list[dict[str, Any]] | None:
+    if message.get("role") != "assistant" or message.get("tool_calls"):
+        return None
+    content = message.get("content")
+    if not isinstance(content, str) or not content.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(content)
+    except (json.JSONDecodeError, RecursionError):
+        return None
+    if (
+        not isinstance(parsed, dict)
+        or parsed.get("type") != "tool_call"
+        or not isinstance(parsed.get("calls"), list)
+        or not parsed["calls"]
+    ):
+        return None
+    calls: list[dict[str, Any]] = []
+    for entry in parsed["calls"]:
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("name"), str)
+            or not entry["name"]
+            or not isinstance(entry.get("arguments"), dict)
+        ):
+            return None
+        calls.append(entry)
+    return calls
+
+
+def _paired_tool_observations(
+    messages: Sequence[Any], start_index: int, calls: Sequence[Mapping[str, Any]]
+) -> list[str] | None:
+    if start_index + len(calls) > len(messages):
+        return None
+    observations: list[str] = []
+    for offset, call in enumerate(calls):
+        obs = messages[start_index + offset]
+        if not isinstance(obs, Mapping) or obs.get("role") != "user":
+            return None
+        obs_content = obs.get("content")
+        if not isinstance(obs_content, str):
+            return None
+        expected_prefix = f"tool {call['name']} ok="
+        if not (obs_content.startswith(expected_prefix) or obs_content.startswith("not executed:")):
+            return None
+        observations.append(obs_content)
+    return observations
+
+
+def _unwrap_canonical_finish_content(message: Mapping[str, Any]) -> str | None:
+    if message.get("role") != "assistant":
+        return None
+    content = message.get("content")
+    if not isinstance(content, str) or not content.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(content)
+    except (json.JSONDecodeError, RecursionError):
+        return None
+    if (
+        isinstance(parsed, dict)
+        and parsed.get("type") == "finish"
+        and isinstance(parsed.get("summary"), str)
+        and parsed["summary"].strip()
+    ):
+        return parsed["summary"]
+    return None
+
+
+def _chat_wire_messages(messages: list[Any], *, replay_native_tools: bool) -> list[Any]:
+    result: list[Any] = []
+    index = 0
+    total = len(messages)
+    while index < total:
+        message = messages[index]
+        if not isinstance(message, Mapping):
+            result.append(message)
+            index += 1
+            continue
+        if replay_native_tools:
+            calls = _parse_canonical_tool_call_message(message)
+            if calls is not None:
+                observations = _paired_tool_observations(messages, index + 1, calls)
+                if observations is not None:
+                    wire_calls = []
+                    tool_messages = []
+                    for call_idx, (call, obs_text) in enumerate(
+                        zip(calls, observations, strict=True)
+                    ):
+                        call_id = f"call_{index}_{call_idx}"
+                        wire_calls.append(
+                            {
+                                "id": call_id,
+                                "type": "function",
+                                "function": {
+                                    "name": call["name"],
+                                    "arguments": json.dumps(
+                                        call["arguments"],
+                                        separators=(",", ":"),
+                                        sort_keys=True,
+                                    ),
+                                },
+                            }
+                        )
+                        tool_messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call_id,
+                                "content": obs_text,
+                            }
+                        )
+                    result.append({"role": "assistant", "content": "", "tool_calls": wire_calls})
+                    result.extend(tool_messages)
+                    index += 1 + len(calls)
+                    continue
+            finish_text = _unwrap_canonical_finish_content(message)
+            if finish_text is not None:
+                cleaned = {key: value for key, value in message.items() if key != "phase"}
+                cleaned["content"] = finish_text
+                result.append(cleaned)
+                index += 1
+                continue
+        result.append({key: value for key, value in message.items() if key != "phase"})
+        index += 1
+    return result
+
+
+def _codex_wire_input_items(
+    messages: list[Any], *, replay_native_tools: bool
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    index = 0
+    total = len(messages)
+    while index < total:
+        message = messages[index]
+        if not isinstance(message, Mapping):
+            index += 1
+            continue
+        if replay_native_tools:
+            calls = _parse_canonical_tool_call_message(message)
+            if calls is not None:
+                observations = _paired_tool_observations(messages, index + 1, calls)
+                if observations is not None:
+                    for call_idx, call in enumerate(calls):
+                        items.append(
+                            {
+                                "type": "function_call",
+                                "call_id": f"call_{index}_{call_idx}",
+                                "name": call["name"],
+                                "arguments": json.dumps(
+                                    call["arguments"],
+                                    separators=(",", ":"),
+                                    sort_keys=True,
+                                ),
+                            }
+                        )
+                    for call_idx, obs_text in enumerate(observations):
+                        items.append(
+                            {
+                                "type": "function_call_output",
+                                "call_id": f"call_{index}_{call_idx}",
+                                "output": obs_text,
+                            }
+                        )
+                    index += 1 + len(calls)
+                    continue
+            finish_text = _unwrap_canonical_finish_content(message)
+            if finish_text is not None:
+                items.append(_codex_input_item({**message, "content": finish_text}))
+                index += 1
+                continue
+        items.append(_codex_input_item(message))
+        index += 1
+    return items
+
+
+def _strip_embedded_tool_schema(prompt: Mapping[str, Any]) -> dict[str, Any]:
+    """Remove the textual schema and JSON fallback prose from a native-tool request copy.
+
+    Worker prompts retain the schema and textual fallback for text-only
+    providers. Native providers receive the same schemas through the top-level
+    function tools, so sending the serialized copy or JSON fallback instructions
+    in the system message would duplicate schemas and teach JSON-text tool calls.
     The input prompt stays unchanged because one router call can retry it on a
     text-only fallback provider. Tool-less CAST summary requests may also carry
     the worker's embedded schema. Other tool-less requests retain that schema
@@ -1893,13 +2091,7 @@ def _strip_embedded_tool_schema(prompt: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(tools, list):
         schemas = [json.dumps(tools, sort_keys=True)]
     elif "tools" not in prompt:
-        final = messages[-1]
-        if not (
-            isinstance(final, Mapping)
-            and final.get("role") == "user"
-            and isinstance(final.get("content"), str)
-            and final["content"].startswith("<cambium-summary-control>\n")
-        ):
+        if not _is_summary_control_prompt(messages):
             return dict(prompt)
         # CAST summaries omit top-level tools but inherit the worker system
         # head. Match only the worker's current permission-filtered schemas.
@@ -1924,18 +2116,21 @@ def _strip_embedded_tool_schema(prompt: Mapping[str, Any]) -> dict[str, Any]:
         schemas = [json.dumps(schema, sort_keys=True) for schema in schema_variants]
     else:
         return dict(prompt)
+    updated = content
     for schema in schemas:
         suffix = f"\n{schema}"
-        if content.endswith(suffix):
-            content = content[: -len(suffix)]
+        if updated.endswith(suffix):
+            updated = updated[: -len(suffix)]
             break
-        if content == schema:
-            content = ""
+        if updated == schema:
+            updated = ""
             break
-    else:
+    if (isinstance(tools, list) and tools) or updated != content:
+        updated = adapt_system_prompt_for_native_tools(updated)
+    if updated == content:
         return dict(prompt)
     first_copy = dict(first)
-    first_copy["content"] = content
+    first_copy["content"] = updated
     copied_messages = list(messages)
     copied_messages[0] = first_copy
     return {**prompt, "messages": copied_messages}
@@ -2030,9 +2225,8 @@ def _codex_request_body(
     }
     messages = prompt.get("messages")
     if isinstance(messages, list):
-        body["input"] = [
-            _codex_input_item(message) for message in messages if isinstance(message, Mapping)
-        ]
+        replay_native = provider.supports_native_tools and _should_replay_native_tools(prompt)
+        body["input"] = _codex_wire_input_items(messages, replay_native_tools=replay_native)
     if provider.supports_native_tools:
         tools = _codex_tools(prompt.get("tools"))
         if tools:
@@ -2684,16 +2878,17 @@ class _ChatCompletionsTransport:
             "stream_options": {"include_usage": True},
         }
         if isinstance(body.get("messages"), list):
-            body["messages"] = [
-                {key: value for key, value in message.items() if key != "phase"}
-                if isinstance(message, dict)
-                else message
-                for message in body["messages"]
-            ]
+            replay_native = provider.supports_native_tools and _should_replay_native_tools(prompt)
+            body["messages"] = _chat_wire_messages(
+                body["messages"], replay_native_tools=replay_native
+            )
         if provider.supports_native_tools and isinstance(body.get("tools"), list):
             # Internal tool schemas carry {name, description, parameters}; the
             # chat-completions wire format requires the function wrapper.
-            body["tools"] = _chat_wire_tools(cast(list[dict[str, Any]], body["tools"]))
+            raw_tools = cast(list[dict[str, Any]], body["tools"])
+            if _codex_agent_tools(raw_tools):
+                raw_tools = [*raw_tools, *NATIVE_CONTROL_TOOL_SCHEMAS]
+            body["tools"] = _chat_wire_tools(raw_tools)
         elif not provider.supports_native_tools:
             # The textual JSON action protocol is provider-neutral. Keep the
             # messages byte-identical while omitting native-only wire fields.
@@ -3545,6 +3740,13 @@ class Diffundo:
         ):
             return summary_parent._pinned_model_override
         return self._runtime(name).provider.model
+
+    def supports_native_tools(self, name: str) -> bool:
+        """Return whether the named provider uses native function tool calling."""
+        try:
+            return bool(self._runtime(name).provider.supports_native_tools)
+        except KeyError:
+            return False
 
     def status(self, name: str) -> ProviderStatus:
         """Current selection-filter status for a provider."""

@@ -844,14 +844,24 @@ def _git_schema_ops() -> frozenset[str]:
 GIT_OPS = _git_schema_ops()
 
 
+def _normalize_git_op_tokens(op: str, raw_args: str, cwd: Path) -> list[str]:
+    try:
+        tokens = shlex.split(raw_args)
+    except ValueError as exc:
+        raise _ToolFailure(f"invalid git arguments: {exc}") from exc
+    if len(tokens) >= 2 and tokens[0] == "git" and tokens[1] == op:
+        return tokens[2:]
+    if tokens and tokens[0] == op and not (len(tokens) == 1 and (cwd / op).exists()):
+        return tokens[1:]
+    return tokens
+
+
 async def _git_op(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
     op = args["op"]
     if op not in GIT_OPS:
         raise _ToolFailure(f"git operation is not allowlisted: {op!r}")
-    try:
-        argument_tokens = shlex.split(args["args"])
-    except ValueError as exc:
-        raise _ToolFailure(f"invalid git arguments: {exc}") from exc
+    cwd = Path(ctx.cwd)
+    argument_tokens = _normalize_git_op_tokens(op, args.get("args", ""), cwd)
 
     command = ["git", op, *argument_tokens]
     if op in {"status", "diff", "log"}:

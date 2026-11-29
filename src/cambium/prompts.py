@@ -44,14 +44,22 @@ SUMMARY_POLICY = (
 )
 
 # Protocol is code-owned. Optimization replaces policies, not actions or tool schemas.
-_ACTION_PROTOCOL = (
+_TEXTUAL_ACTION_PROTOCOL_HEADER = (
     "You are Cambium's coding agent in the assigned Git worktree.\n"
     "Return one action, no XML or prose. Use exposed native tools; finish via native finish "
     "when present, otherwise return this JSON (escape strings):\n"
     f"  {FINISH_ACTION_EXAMPLE}\n"
     "Without native operational tools, use this JSON fallback:\n"
     '  {"calls":[{"name":"TOOL","arguments":{}}]}\n'
-    "Each calls item has exactly name/arguments (cmd goes inside arguments). Batch independent "
+    "Each calls item has exactly name/arguments (cmd goes inside arguments). "
+)
+_NATIVE_ACTION_PROTOCOL_HEADER = (
+    "You are Cambium's coding agent in the assigned Git worktree.\n"
+    "Use the exposed native tools for every action and call finish(summary, objective_met) "
+    "when done. Never write JSON tool calls as text. "
+)
+_ACTION_PROTOCOL_BODY = (
+    "Batch independent "
     "calls only; run independent reads concurrently and mutations in listed order. Keep trivial "
     "lookups and one-turn read-only probes local; batch reads in one read_batch where possible. "
     "Delegate substantial independent reasoning/editing/long verification together, one bounded "
@@ -71,6 +79,17 @@ _ACTION_PROTOCOL = (
     "commands. Unless asked, omit tool names, hashes, checkpoint/worktree details, routine paths, "
     "lint/dependency chatter and no-change boilerplate."
 )
+_ACTION_PROTOCOL = _TEXTUAL_ACTION_PROTOCOL_HEADER + _ACTION_PROTOCOL_BODY
+
+
+def adapt_system_prompt_for_native_tools(content: str) -> str:
+    """Rewrite the provider-neutral protocol header for native-tool lanes."""
+    updated = content
+    if updated.startswith(_TEXTUAL_ACTION_PROTOCOL_HEADER):
+        updated = _NATIVE_ACTION_PROTOCOL_HEADER + updated[len(_TEXTUAL_ACTION_PROTOCOL_HEADER) :]
+    if updated.endswith("\nAvailable tools:"):
+        updated = updated[: -len("\nAvailable tools:")]
+    return updated
 def validate_policy(value: object) -> dict[str, str]:
     """Validate one complete text artifact at the configuration boundary."""
     if not isinstance(value, Mapping) or set(value) != {"coding", "summary"}:
@@ -147,6 +166,7 @@ __all__ = [
     "CODING_POLICY",
     "SUMMARY_POLICY",
     "PROMPTS_VERSION",
+    "adapt_system_prompt_for_native_tools",
     "coding_prompt",
     "load_policy",
     "prompt_path",

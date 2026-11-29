@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import re
+import shlex
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
@@ -145,7 +146,31 @@ _USAGE_EVIDENCE_COUNT_FIELDS = _USAGE_COUNT_FIELDS | {
 }
 
 _ALL_TOOL_NAMES = frozenset(schema["name"] for schema in TOOL_SCHEMAS)
+_TOOL_PROPERTIES_BY_NAME: dict[str, frozenset[str]] = {
+    schema["name"]: frozenset(schema["parameters"]["properties"]) for schema in TOOL_SCHEMAS
+}
+_GIT_SCHEMA_OPS: frozenset[str] = frozenset(
+    next(schema for schema in TOOL_SCHEMAS if schema["name"] == "git_op")["parameters"][
+        "properties"
+    ]["op"]["enum"]
+)
+_DISALLOWED_GIT_OPS: frozenset[str] = _GIT_SCHEMA_OPS - INSPECTION_GIT_OPS
 _NATIVE_CONTROL_SCHEMAS = {schema["name"]: schema for schema in NATIVE_CONTROL_TOOL_SCHEMAS}
+_FINISH_CONFLICTING_KEYS = frozenset({"calls", "name", "arguments", "tool_calls"})
+_MIN_PROSE_FINISH_CHARS = 20
+_PROSE_PREAMBLE_RE = re.compile(
+    r"^(?:let me|i(?:'ll| will| am going to)|next,?\s+i(?:'ll| will)|"
+    r"first,?\s+i(?:'ll| will)|now\s+(?:let me|i(?:'ll| will))|sure,?\s+let me)\b",
+    re.IGNORECASE,
+)
+_PROSE_JSON_ACTION_MARKERS = (
+    '"type":"tool_call"',
+    '"type": "tool_call"',
+    '"calls":[',
+    '"calls": [',
+    '"type":"finish"',
+    '"type": "finish"',
+)
 _STRICT_ACTION_DECODER = json.JSONDecoder()
 _LENIENT_ACTION_DECODER = json.JSONDecoder(strict=False)
 _FENCED_ACTION_RE = re.compile(r"^```[A-Za-z0-9_-]*\r?\n(.*)\r?\n?```\s*$", re.DOTALL)
@@ -184,9 +209,32 @@ def exposed_tool_schemas(config: AgentConfig) -> list[dict[str, Any]]:
 def permission_denied(name: str, args: dict[str, Any], config: AgentConfig) -> str | None:
     if name == "git_op":
         op = args.get("op")
-        if op not in INSPECTION_GIT_OPS:
+        if isinstance(op, str) and op in _DISALLOWED_GIT_OPS:
             return f"git_op is restricted to inspection operations {sorted(INSPECTION_GIT_OPS)!r}"
     return None
+
+
+def normalize_git_op_arguments(arguments: Mapping[str, Any]) -> dict[str, Any]:
+    """Default omitted ``args`` and infer obvious read-only ``op`` prefixes."""
+    normalized = dict(arguments)
+    if "args" not in normalized:
+        normalized["args"] = ""
+    raw_args = normalized.get("args")
+    if not isinstance(raw_args, str):
+        return normalized
+    op = normalized.get("op")
+    if op is None or op == "":
+        try:
+            tokens = shlex.split(raw_args)
+        except ValueError:
+            return normalized
+        if len(tokens) >= 2 and tokens[0] == "git" and tokens[1] in INSPECTION_GIT_OPS:
+            normalized["op"] = tokens[1]
+            normalized["args"] = shlex.join(tokens[2:])
+        elif tokens and tokens[0] in INSPECTION_GIT_OPS:
+            normalized["op"] = tokens[0]
+            normalized["args"] = shlex.join(tokens[1:])
+    return normalized
 
 
 def is_evidence_read_call(call: Mapping[str, Any]) -> bool:
@@ -255,6 +303,9 @@ def _complete_delegates(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     siblings = sum(call["name"] == "delegate" for call in calls)
     for call in calls:
+        if call["name"] == "git_op":
+            call["arguments"] = normalize_git_op_arguments(call["arguments"])
+            continue
         if call["name"] != "delegate":
             continue
         arguments = dict(call["arguments"])
@@ -305,13 +356,36 @@ def _coerce_flat_read_call(raw_call: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _salvage_misplaced_call_kwargs(raw_call: dict[str, Any]) -> dict[str, Any] | None:
+    """Fold misplaced schema kwargs (e.g. timeout_s beside arguments) into arguments."""
+    name = raw_call.get("name")
+    arguments = raw_call.get("arguments")
+    if not isinstance(name, str) or name not in _TOOL_PROPERTIES_BY_NAME:
+        return None
+    if not isinstance(arguments, dict):
+        return None
+    allowed_props = _TOOL_PROPERTIES_BY_NAME[name]
+    merged = dict(arguments)
+    for key, value in raw_call.items():
+        if key in {"name", "arguments"}:
+            continue
+        if key == "type" and value in {"tool_call", "function"}:
+            continue
+        if key == "id" and isinstance(value, str):
+            continue
+        if key not in allowed_props or key in merged:
+            return None
+        merged[key] = value
+    return {"name": name, "arguments": merged}
+
+
 def _normalize_batch_call_entry(
     raw_call: Any, index: int
 ) -> tuple[dict[str, Any] | None, list[str]]:
     if not isinstance(raw_call, dict):
         return None, [f"tool_call calls[{index}] must be an object"]
     if not _has_only_call_keys(raw_call):
-        coerced = _coerce_flat_read_call(raw_call)
+        coerced = _coerce_flat_read_call(raw_call) or _salvage_misplaced_call_kwargs(raw_call)
         if coerced is None:
             return None, [f"tool_call calls[{index}] must carry exactly name/arguments"]
         raw_call = coerced
@@ -390,20 +464,23 @@ def _decode_single_action_object(content: str) -> dict[str, Any]:
 
 
 def _parse_finish_action(parsed: dict[str, Any]) -> dict[str, Any]:
-    if not _action_keys(parsed, frozenset({"type", "summary", "objective_met"})):
+    if not {"type", "summary", "objective_met"} <= parsed.keys() or (
+        parsed.keys() & _FINISH_CONFLICTING_KEYS
+    ):
         raise ValueError(
             "finish must carry exactly type/summary/objective_met (plus optional thought)"
         )
-    schema_errors = validate_tool_call(FINISH_ACTION_SCHEMA, parsed)
+    core = {key: parsed[key] for key in ("type", "summary", "objective_met")}
+    schema_errors = validate_tool_call(FINISH_ACTION_SCHEMA, core)
     if schema_errors:
         raise ValueError(schema_errors[0])
-    summary = parsed.get("summary")
+    summary = core["summary"]
     if not isinstance(summary, str) or not summary.strip():
         raise ValueError("finish summary must be a non-empty string")
     return {
         "type": "finish",
         "summary": user_response(summary),
-        "objective_met": parsed["objective_met"],
+        "objective_met": core["objective_met"],
     }
 
 
@@ -458,57 +535,89 @@ def tool_observation(name: str, result: ToolResult) -> str:
     return bounded_text(f"tool {name} ok={result.ok}\n{body}", MAX_OBSERVATION_BYTES)
 
 
+def _parse_native_call_entry(call: Any, index: int) -> dict[str, Any]:
+    function = call.get("function") if isinstance(call, dict) else None
+    if not isinstance(function, dict):
+        raise ValueError(f"provider native tool call {index} has no function object")
+    name = function.get("name")
+    if "arguments" not in function:
+        raise ValueError(f"provider native tool call {index} has no arguments object")
+    arguments = function["arguments"]
+    if not isinstance(name, str) or not name:
+        raise ValueError(f"provider native tool call {index} has no function name")
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except (json.JSONDecodeError, RecursionError) as exc:
+            raise ValueError(
+                f"provider native tool call {index} arguments are invalid JSON"
+            ) from exc
+    if not isinstance(arguments, dict):
+        raise ValueError(f"provider native tool call {index} arguments must be an object")
+    return {"name": name, "arguments": arguments}
+
+
 def native_tool_action(result: CallResult) -> dict[str, Any] | None:
     """Translate provider-native function calls to one canonical Cambium action."""
     calls = getattr(result, "tool_calls", None)
     if not calls:
         return None
-    normalized: list[dict[str, Any]] = []
-    for index, call in enumerate(calls):
-        function = call.get("function") if isinstance(call, dict) else None
-        if not isinstance(function, dict):
-            raise ValueError(f"provider native tool call {index} has no function object")
-        name = function.get("name")
-        if "arguments" not in function:
-            raise ValueError(f"provider native tool call {index} has no arguments object")
-        arguments = function["arguments"]
-        if not isinstance(name, str) or not name:
-            raise ValueError(f"provider native tool call {index} has no function name")
-        if isinstance(arguments, str):
-            try:
-                arguments = json.loads(arguments)
-            except (json.JSONDecodeError, RecursionError) as exc:
-                raise ValueError(
-                    f"provider native tool call {index} arguments are invalid JSON"
-                ) from exc
-        if not isinstance(arguments, dict):
-            raise ValueError(f"provider native tool call {index} arguments must be an object")
-        normalized.append({"name": name, "arguments": arguments})
+    normalized = [_parse_native_call_entry(call, index) for index, call in enumerate(calls)]
 
     control_calls = [call for call in normalized if call["name"] in _NATIVE_CONTROL_SCHEMAS]
     if control_calls:
         if len(normalized) != 1:
             raise ValueError("provider native control action cannot be mixed with other calls")
         control = control_calls[0]
+        control_args = control["arguments"]
+        if control_args.keys() & _FINISH_CONFLICTING_KEYS:
+            raise ValueError("provider native control action cannot carry tool-call fields")
+        core_args = {
+            key: control_args[key] for key in ("summary", "objective_met") if key in control_args
+        }
         schema = _NATIVE_CONTROL_SCHEMAS[control["name"]]
-        validation_errors = validate_tool_call(schema, control["arguments"])
+        validation_errors = validate_tool_call(schema, core_args)
         if validation_errors:
             raise ValueError(f"provider native control action {validation_errors[0]}")
         return {
             "type": "finish",
-            "summary": user_response(control["arguments"]["summary"]),
-            "objective_met": control["arguments"]["objective_met"],
+            "summary": user_response(core_args["summary"]),
+            "objective_met": core_args["objective_met"],
         }
 
-    for index, call in enumerate(normalized):
-        name = call["name"]
-        if name not in _ALL_TOOL_NAMES:
-            raise ValueError(f"unknown tool: {name!r}")
-        schema = next(schema for schema in TOOL_SCHEMAS if schema["name"] == name)
-        validation_errors = validate_tool_call(schema, call["arguments"])
-        if validation_errors:
-            raise ValueError(f"provider native tool call {index} {validation_errors[0]}")
+    for call in normalized:
+        if call["name"] not in _ALL_TOOL_NAMES:
+            raise ValueError(f"unknown tool: {call['name']!r}")
     return {"type": "tool_call", "calls": normalize_tool_calls({"calls": normalized})}
+
+
+def prose_finish_action(
+    result: CallResult, *, can_finish_from_prose: bool
+) -> dict[str, Any] | None:
+    """Accept a substantive non-JSON final prose reply when loop state allows finishing."""
+    if not can_finish_from_prose:
+        return None
+    if getattr(result, "tool_calls", None):
+        return None
+    if getattr(result, "assistant_phase", None) == "commentary":
+        return None
+    content = getattr(result, "content", None)
+    if not isinstance(content, str):
+        return None
+    text = content.strip()
+    if len(text) < _MIN_PROSE_FINISH_CHARS:
+        return None
+    if text.startswith(("{", "[", "```")):
+        return None
+    if any(marker in text for marker in _PROSE_JSON_ACTION_MARKERS):
+        return None
+    if _PROSE_PREAMBLE_RE.match(text):
+        return None
+    return {
+        "type": "finish",
+        "summary": user_response(text),
+        "objective_met": True,
+    }
 
 
 def parse_provider_action(result: CallResult) -> tuple[CallResult, dict[str, Any]]:

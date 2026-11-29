@@ -207,17 +207,26 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "git_op",
-        "description": "Run an allowlisted git operation in the worker worktree.",
+        "description": (
+            "Run an allowlisted git operation in the worker worktree. "
+            "Pass only flags/paths in args without repeating op."
+        ),
         "parameters": _parameters(
             {
                 "op": {
                     "type": "string",
                     "enum": ["add", "commit", "status", "diff", "log", "stash"],
-                    "description": "Git operation to run.",
+                    "description": "Git subcommand to run (e.g. status, diff, log).",
                 },
-                "args": {"type": "string", "description": "Arguments for the operation."},
+                "args": {
+                    "type": "string",
+                    "default": "",
+                    "description": (
+                        "Optional arguments/flags for the subcommand (do not repeat op)."
+                    ),
+                },
             },
-            ["op", "args"],
+            ["op"],
         ),
     },
     {
