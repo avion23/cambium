@@ -34,6 +34,7 @@ from .history import (
     context_line,
     provider_billing_labels,
     response_markdown,
+    response_summaries,
     restore_history,
     timing_line,
 )
@@ -274,19 +275,16 @@ def _read_multiline(value: str, read_next: Callable[[], str | None]) -> str | No
             lines.append(next_value)
 
     lines = []
-    while True:
-        if value == "":
-            return "\n".join(lines)
-        if not value.endswith("\\"):
-            if lines:
-                lines.append(value)
-                return "\n".join(lines)
-            return value
+    while value.endswith("\\"):
         lines.append(value[:-1])
         next_value = read_next()
         if next_value is None:
-            return "\n".join(lines)
+            break
         value = next_value
+    else:
+        if value:
+            lines.append(value)
+    return "\n".join(lines)
 
 
 def _read_prompt(source: TextIO, out: TextIO, *, native: bool = False) -> str | None:
@@ -330,17 +328,7 @@ def _history_path(session: InteractiveSession) -> Path:
 
 
 def _bind_readline_paste_key() -> None:
-    """Route terminal paste framing through readline's paste handler.
-
-    ``_input_line`` enables terminal bracketed paste around every native
-    ``input()`` read, but only readline builds that bind the paste-begin key
-    consume the ``\\e[200~`` / ``\\e[201~`` framing.  Where the key is unbound
-    (libedit, GNU readline < 8.0, an inputrc remap) readline swallows the
-    markers and every newline inside a paste accepts its own prompt line.
-    Binding the key here — after readline initialized, before the first
-    ``input()`` — keeps a pasted multiline payload in one prompt regardless
-    of the system inputrc.
-    """
+    """Bind paste-begin before input() so embedded newlines do not submit separate prompts."""
     if _readline is None:
         return
     _readline.parse_and_bind('"\\e[200~": bracketed-paste-begin')
@@ -371,13 +359,8 @@ def _save_history(path: Path) -> None:
 def _write_result(out: TextIO, render: Any, response: Any) -> None:
     text = sanitize_terminal_text(render.render_text_result(response), single_line=True)
     _write_line(out, text)
-    summaries = [
-        entry.summary
-        for entry in getattr(response, "results", ())
-        if getattr(entry, "summary", None)
-    ]
-    if summaries:
-        rendered = render_markdown_if_tty("\n\n".join(summaries), out)
+    if summaries := response_summaries(response):
+        rendered = render_markdown_if_tty(summaries, out)
         _write_line(out, rendered)
 
 
@@ -483,6 +466,8 @@ def _cmd_focus(
         return "focus: " + ", ".join(choices) + " (F6 cycles without submitting input)"
     if argument not in choices:
         return f"unknown task: {argument}"
+    if timeline is None:
+        return "focus unavailable without a timeline"
     timeline.selected_task_id = argument
     return f"focused: {argument}; /inspect shows its recorded state"
 
@@ -491,10 +476,10 @@ def _cmd_inspect(
     argument: str, session: InteractiveSession, timeline: LinearTimeline | None
 ) -> str:
     from ..state_view import state_text
-    from ..store import StoreError
 
+    selected = timeline.selected_task_id if timeline is not None else None
     try:
-        return state_text(session.root, argument or getattr(timeline, "selected_task_id", None))
+        return state_text(session.root, argument or selected)
     except (OSError, ValueError, StoreError) as exc:
         return f"state unavailable: {exc}"
 
@@ -766,6 +751,11 @@ class _InteractiveTuiRunner:
             return
         self._draw_timeline(snapshot, activity_line=activity_line, force=True)
 
+    def _guarded_draw(self, draw: Callable[[], None]) -> None:
+        self.live_render_enabled = _safe_live_draw(
+            draw, error=self.err, disable=self._disable_live_render,
+        )
+
     def _redraw_for_resize(self) -> None:
         """Repaint the complete current frame after SIGWINCH."""
         if not self.live_render_enabled or not self.timeline.enabled:
@@ -788,18 +778,14 @@ class _InteractiveTuiRunner:
                 snapshot, active=running, activity_line=activity_line, force=True,
             )
 
-        self.live_render_enabled = _safe_live_draw(
-            redraw,
-            error=self.err,
-            disable=self._disable_live_render,
-        )
+        self._guarded_draw(redraw)
 
     def _focus_next(self) -> None:
         snapshot = self.state.snapshot() if self.turn_active else self.last_snapshot
         choices = [agent.task_id for agent in snapshot.agents]
         if not choices:
             return
-        selected = getattr(self.timeline, "selected_task_id", None)
+        selected = self.timeline.selected_task_id
         index = choices.index(selected) if selected in choices else 0
         self.timeline.selected_task_id = choices[(index + 1) % len(choices)]
         self._redraw_for_resize()
@@ -819,20 +805,19 @@ class _InteractiveTuiRunner:
                 result.set_exception(error)
 
         def read() -> None:
+            error: BaseException | None
             try:
                 value = _read_timeline_prompt(
                     self.source, self.timeline, native=self.native_input
                 )
             except BaseException as exc:
-                try:
-                    self.loop.call_soon_threadsafe(deliver, None, exc)
-                except RuntimeError:
-                    pass
+                value, error = None, exc
             else:
-                try:
-                    self.loop.call_soon_threadsafe(deliver, value)
-                except RuntimeError:
-                    pass
+                error = None
+            try:
+                self.loop.call_soon_threadsafe(deliver, value, error)
+            except RuntimeError:
+                pass
             finally:
                 self.reader_threads.discard(threading.current_thread())
 
@@ -935,11 +920,7 @@ class _InteractiveTuiRunner:
             while activity.active:
                 await asyncio.sleep(0.1)
                 if activity.active and self.live_render_enabled:
-                    self.live_render_enabled = _safe_live_draw(
-                        lambda: self._draw_timeline_activity(activity.tick()),
-                        error=self.err,
-                        disable=self._disable_live_render,
-                    )
+                    self._guarded_draw(lambda: self._draw_timeline_activity(activity.tick()))
                     if not self.live_render_enabled:
                         return
         except asyncio.CancelledError:
@@ -963,12 +944,10 @@ class _InteractiveTuiRunner:
         self.state.apply({**record, "seq": self.sequence})
         if self.live_render_enabled:
             live_snapshot = self.state.snapshot(session_dir=turn.session_dir)
-            self.live_render_enabled = _safe_live_draw(
+            self._guarded_draw(
                 lambda: self._draw_timeline(
                     live_snapshot, active=True, activity_line=activity.render(),
                 ),
-                error=self.err,
-                disable=self._disable_live_render,
             )
 
     def _handle_active_input(
@@ -1008,10 +987,8 @@ class _InteractiveTuiRunner:
         if not self.live_render_enabled:
             return
         queued_snapshot = self.state.snapshot(session_dir=turn.session_dir)
-        self.live_render_enabled = _safe_live_draw(
+        self._guarded_draw(
             lambda: self._draw_timeline(queued_snapshot, active=True, force=True),
-            error=self.err,
-            disable=self._disable_live_render,
         )
 
     async def _await_turn_task(

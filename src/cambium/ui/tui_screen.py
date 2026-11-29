@@ -11,6 +11,7 @@ import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
+from itertools import groupby
 from typing import Any, TextIO
 
 from ..textutil import sanitize_terminal_text, terminal_display_width, terminal_grapheme_spans
@@ -50,6 +51,7 @@ from .transcript import (
     tool_line,
 )
 
+_readline: Any
 try:
     import readline as _readline
 except ImportError:  # pragma: no cover - platform dependent
@@ -57,6 +59,20 @@ except ImportError:  # pragma: no cover - platform dependent
 
 
 _MD_FENCE_RE = re.compile(r"^\s*```([^`]*)\s*$")
+
+
+def _split_display_cells(chunk: str, width: int) -> list[str]:
+    pieces: list[str] = []
+    while terminal_display_width(chunk) > width:
+        head, tail = take_display_width(chunk, width)
+        if not head:
+            _, tail = take_first_grapheme(chunk)
+            if tail == chunk:
+                tail = chunk[1:]
+            head = "?"
+        pieces.append(head)
+        chunk = tail
+    return [*pieces, chunk] if chunk or not pieces else pieces
 
 
 def _wrap_display_cells(line: str, width: int) -> list[str]:
@@ -95,17 +111,7 @@ def _wrap_display_cells(line: str, width: int) -> list[str]:
             current_width = chunk_width
             continue
 
-        pieces: list[str] = []
-        remaining = chunk
-        while remaining:
-            head, tail = take_display_width(remaining, width)
-            if not head:
-                _, tail = take_first_grapheme(remaining)
-                if tail == remaining:
-                    tail = remaining[1:]
-                head = "?"
-            pieces.append(head)
-            remaining = tail
+        pieces = _split_display_cells(chunk, width)
         output.extend(pieces[:-1])
         current = pieces[-1]
         current_width = terminal_display_width(current)
@@ -212,15 +218,13 @@ def _render_markdown_lines_rich(text: str, width: int, color: bool | int) -> lis
     lines = text.splitlines()
     rendered: list[str] = []
     cursor = 0
-    for start, end in table_ranges:
+    for start, end in (*table_ranges, (len(lines), len(lines))):
         prefix = "\n".join(lines[cursor:start])
         if prefix.strip():
             rendered.extend(_render_markdown_lines_rich_document(prefix, width, color))
-        rendered.extend(_render_narrow_table_lines("\n".join(lines[start:end]), width, color))
+        if start < end:
+            rendered.extend(_render_narrow_table_lines("\n".join(lines[start:end]), width, color))
         cursor = end
-    suffix = "\n".join(lines[cursor:])
-    if suffix.strip():
-        rendered.extend(_render_markdown_lines_rich_document(suffix, width, color))
     while rendered and not visible(rendered[-1]).strip():
         rendered.pop()
     return rendered
@@ -266,20 +270,7 @@ def _wrap_markdown(text: str, width: int) -> list[str]:
                 break_long_words=False,
                 break_on_hyphens=False,
             ) or [""]
-        output_lines: list[str] = []
-        for chunk in wrapped:
-            while terminal_display_width(chunk) > line_width:
-                head, tail = take_display_width(chunk, line_width)
-                if not head:
-                    # Keep this helper bounded for direct callers too.
-                    _, tail = take_first_grapheme(chunk)
-                    if tail == chunk:
-                        tail = chunk[1:]
-                    head = "?"
-                output_lines.append(head)
-                chunk = tail
-            output_lines.append(chunk)
-        return output_lines
+        return [piece for chunk in wrapped for piece in _split_display_cells(chunk, line_width)]
 
     for raw_line in sanitize_terminal_text(text).splitlines() or [""]:
         stripped = raw_line.strip()
@@ -362,49 +353,36 @@ def entry_lines(
         label_prefix = ""
     continuation_prefix = "    " if label_prefix else ""
     body_width = max(1, width - terminal_display_width(label_prefix))
+    def detail_lines(text: str) -> list[str]:
+        if detail_limit is not None:
+            return _bounded_markdown_lines(text, body_width, detail_limit, color=color)
+        return render_markdown_lines(text, body_width, color=color)
+
     if entry.tool_name is not None:
-        summary_lines = _dense_rendered_lines(_wrap_markdown(tool_line(entry), body_width))
-        rendered = [
-            (entry.role, clip(label_prefix + (summary_lines[0] if summary_lines else ""), width))
-        ]
-        rendered.extend(
-            (entry.role, clip(continuation_prefix + line, width)) for line in summary_lines[1:]
-        )
-        summary = f"{entry.tool_name}: "
+        lines = _dense_rendered_lines(_wrap_markdown(tool_line(entry), body_width)) or [""]
         detail = entry.text
-        if detail.startswith(summary):
-            detail = detail.split("\n", 1)[1] if "\n" in detail else ""
+        if detail.startswith(f"{entry.tool_name}: "):
+            detail = detail.partition("\n")[2]
         if detail:
-            detail_lines = (
-                _bounded_markdown_lines(detail, body_width, detail_limit, color=color)
-                if detail_limit is not None
-                else render_markdown_lines(detail, body_width, color=color)
-            )
-            rendered.extend(
-                (entry.role, clip(continuation_prefix + line, width))
-                for line in _dense_rendered_lines(detail_lines)
-            )
+            lines.extend(_dense_rendered_lines(detail_lines(detail)))
     else:
         long_field = any(
             "=" in word and terminal_display_width(word) > body_width for word in entry.text.split()
         )
-        if entry.role == "system" and detail_limit is None and long_field:
-            lines = _wrap_markdown(entry.text, body_width)
-        else:
-            lines = (
-                _bounded_markdown_lines(entry.text, body_width, detail_limit, color=color)
-                if detail_limit is not None
-                else render_markdown_lines(entry.text, body_width, color=color)
-            )
-        lines = _dense_rendered_lines(lines)
-        rendered = [(entry.role, clip(label_prefix + (lines[0] if lines else ""), width))]
-        for line in lines[1:]:
-            role = (
-                "dim"
-                if entry.role == "error" and line.lstrip().startswith(FAILURE_CONTEXT_PREFIX)
-                else entry.role
-            )
-            rendered.append((role, clip(continuation_prefix + line, width)))
+        lines = _dense_rendered_lines(
+            _wrap_markdown(entry.text, body_width)
+            if entry.role == "system" and detail_limit is None and long_field
+            else detail_lines(entry.text)
+        ) or [""]
+    rendered = [(entry.role, clip(label_prefix + lines[0], width))]
+    for line in lines[1:]:
+        role = (
+            "dim"
+            if entry.role == "error" and entry.tool_name is None
+            and line.lstrip().startswith(FAILURE_CONTEXT_PREFIX)
+            else entry.role
+        )
+        rendered.append((role, clip(continuation_prefix + line, width)))
     return rendered
 
 
@@ -415,31 +393,18 @@ def transcript_blocks(
     color: bool | int = False,
 ) -> list[list[tuple[str, str]]]:
     blocks: list[list[tuple[str, str]]] = []
-    index = 0
-    while index < len(entries):
-        entry = entries[index]
-        if entry.role != "tool" or entry.tool_name is None:
-            detail_limit = TOOL_DETAIL_RENDER_LIMIT if entry.role == "error" else None
-            blocks.append(entry_lines(entry, width, detail_limit=detail_limit, color=color))
-            index += 1
-            continue
-
-        if not entry.tool_ok:
-            blocks.append(entry_lines(entry, width, color=color))
-            index += 1
-            continue
-
-        end = index + 1
-        while (
-            end < len(entries)
-            and entries[end].role == "tool"
-            and entries[end].tool_name == entry.tool_name
-            and entries[end].tool_ok
-        ):
-            end += 1
-        line = tool_line(entry, count=end - index, last_duration_ms=entries[end - 1].duration_ms)
-        blocks.append([("dim", clip("  " + line, max(1, width)))])
-        index = end
+    for name, group in groupby(
+        entries,
+        key=lambda entry: entry.tool_name if entry.role == "tool" and entry.tool_ok else None,
+    ):
+        if name is None:
+            for entry in group:
+                detail_limit = TOOL_DETAIL_RENDER_LIMIT if entry.role == "error" else None
+                blocks.append(entry_lines(entry, width, detail_limit=detail_limit, color=color))
+        else:
+            run = list(group)
+            line = tool_line(run[0], count=len(run), last_duration_ms=run[-1].duration_ms)
+            blocks.append([("dim", clip("  " + line, max(1, width)))])
     return blocks
 
 
@@ -506,6 +471,7 @@ class LinearTimeline:
 
     def __init__(self, stream: TextIO, *, enabled: bool = True) -> None:
         self.stream = stream
+        self.selected_task_id: str | None = None
         # Keep the line renderer usable for direct draws to pipes and dumb
         # terminals, but reserve cursor choreography for terminals that expose
         # it explicitly.  The interactive TUI only constructs this class for
@@ -696,8 +662,7 @@ class LinearTimeline:
     def _restore_input_line(self, text: str, *, force: bool = False) -> None:
         if not self._input_active:
             return
-        managed = getattr(self, "_managed_input", None)
-        cursor = managed[1] if managed is not None and self._managed_input_active else len(text)
+        cursor = self._managed_input[1] if self._managed_input_active else len(text)
         label = sanitize_terminal_text(self._input_prompt_label)
         if "\n" in text:
             label += f" {text.count(chr(10), 0, cursor) + 1}/{text.count(chr(10)) + 1}"
@@ -742,13 +707,11 @@ class LinearTimeline:
             # Without cursor addressing, input is line-oriented.  Keep each
             # draft readable and avoid carriage-return/erase sequences.
             self.stream.write(f"{label} {rendered}\n")
-            self._last_restored_input_text = text
-            self._last_restored_input_label = label
-            return
-        self.stream.write(f"\r{CLEAR_LINE}{label} {rendered}")
-        back = terminal_display_width(rendered) - cursor_cells
-        if back > 0:
-            self.stream.write(f"\x1b[{back}D")
+        else:
+            self.stream.write(f"\r{CLEAR_LINE}{label} {rendered}")
+            back = terminal_display_width(rendered) - cursor_cells
+            if back > 0:
+                self.stream.write(f"\x1b[{back}D")
         self._last_restored_input_text = text
         self._last_restored_input_label = label
 
@@ -763,10 +726,7 @@ class LinearTimeline:
 
     def _write_status_and_input(self, status: str, input_text: str = "") -> None:
         rendered = paint(status, DIM_CYAN, self.color)
-        if self._cursor_controls:
-            self.stream.write(f"\r{CLEAR_LINE}{rendered}\n")
-        else:
-            self.stream.write(f"{rendered}\n")
+        self.stream.write(("\r" + CLEAR_LINE if self._cursor_controls else "") + rendered + "\n")
         self._write_input_blank()
         if self._input_active:
             self._restore_input_line(input_text, force=True)
@@ -788,10 +748,8 @@ class LinearTimeline:
         for role, text in rows:
             clean = clip(safe_rendered(text), max(1, self._last_size.columns))
             rendered = paint(clean, role_color(role, self.color), self.color)
-            if self._cursor_controls:
-                self.stream.write(f"\r{CLEAR_LINE}{rendered}\n")
-            else:
-                self.stream.write(f"{rendered}\n")
+            prefix = "\r" + CLEAR_LINE if self._cursor_controls else ""
+            self.stream.write(f"{prefix}{rendered}\n")
 
     def _render_request(self, request: _TimelineRequest, *, force: bool = False) -> None:
         self._draw_in_flight = True
@@ -825,17 +783,7 @@ class LinearTimeline:
             sanitize_terminal_text(cumulative_line).replace(chr(10), " "),
             sanitize_terminal_text(activity_line).replace(chr(10), " "),
         )
-        if self._draw_in_flight:
-            self._pending_draw = request
-            return
-        if (
-            self._input_active
-            and not force
-            and (
-                self._input_line_text() is None
-                or (not self._native_input and not self._managed_input_active)
-            )
-        ):
+        if self._draw_in_flight or (not force and self._input_owns_line()):
             # Native readline owns its mutable line.  Keep the newest event
             # until Enter/Ctrl-C releases that storage.
             self._pending_draw = request
@@ -959,7 +907,7 @@ class LinearTimeline:
             activity_line=request.activity,
             show_detail=self._show_detail,
             color=self.color,
-            selected_task_id=getattr(self, "selected_task_id", None),
+            selected_task_id=self.selected_task_id,
             prefix=False,
         )
         input_text = self._input_line_text()
@@ -979,12 +927,9 @@ class LinearTimeline:
             self.stream.write(f"{paint(status, DIM_CYAN, self.color)}\n")
             self._write_input_blank()
             self._timeline_initialized = True
-        elif timeline_new:
+        elif timeline_new or status != self._last_status_line or width_changed or force:
             self._move_to_status()
             self._append_timeline(timeline_new)
-            self._write_status_and_input(status, input_text)
-        elif status != self._last_status_line or width_changed or force:
-            self._move_to_status()
             self._write_status_and_input(status, input_text)
 
         if self._input_active:
@@ -1020,6 +965,12 @@ class LinearTimeline:
         self._pending_draw = None
         self._render_request(request, force=True)
 
+    def _input_owns_line(self) -> bool:
+        return self._input_active and (
+            self._input_line_text() is None
+            or (not self._native_input and not self._managed_input_active)
+        )
+
     def draw_activity(self, activity_line: str) -> None:
         """Refresh the transient status row without touching timeline history."""
         if not self.enabled or self._last_request is None or self._draw_in_flight:
@@ -1028,10 +979,7 @@ class LinearTimeline:
         self._last_size = shutil.get_terminal_size((120, 40))
         activity = sanitize_terminal_text(activity_line).replace(chr(10), " ")
         request = replace(self._last_request, activity=activity)
-        if self._input_active and (
-            self._input_line_text() is None
-            or (not self._native_input and not self._managed_input_active)
-        ):
+        if self._input_owns_line():
             self._pending_draw = request
             return
         self._render_request(request, force=previous_size != self._last_size)
@@ -1049,11 +997,10 @@ class LinearTimeline:
         if self._timeline_initialized:
             self._write_input_blank()
             self._restore_input_line("", force=True)
+        elif self._cursor_controls:
+            self.stream.write(f"{label_text} ")
         else:
-            if self._cursor_controls:
-                self.stream.write(f"{label_text} ")
-            else:
-                self._restore_input_line("", force=True)
+            self._restore_input_line("", force=True)
         self.stream.flush()
 
     def hide_cursor(self, *, commit: bool = False) -> None:

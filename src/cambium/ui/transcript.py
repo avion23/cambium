@@ -6,7 +6,7 @@ import json
 import re
 from collections import deque
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from ..textutil import sanitize_terminal_text
@@ -178,8 +178,8 @@ def stream_update(
     return None
 
 
-def _response_stream_key(record: Mapping[str, Any]) -> str | None:
-    """Return a bounded internal key for one response stream identity."""
+def response_identity(record: Mapping[str, Any]) -> tuple[str, int, str] | None:
+    """Return a complete trusted response identity from an event envelope."""
     task_id = record.get("task_id")
     generation = record.get("generation")
     request_id = record.get("request_id")
@@ -191,9 +191,25 @@ def _response_stream_key(record: Mapping[str, Any]) -> str | None:
         and isinstance(request_id, str)
         and request_id
     ):
-        return repr((task_id, generation, request_id))
+        return task_id, generation, request_id
+    return None
+
+
+def _response_stream_key(record: Mapping[str, Any]) -> str | None:
+    if identity := response_identity(record):
+        return repr(identity)
+    request_id = record.get("request_id")
     return request_id if isinstance(request_id, str) and request_id else None
 
+
+def event_tool_id(data: Mapping[str, Any]) -> str | None:
+    """Return the wire identity for one tool stream when it is present."""
+    for key in ("tool_call_id", "tool_id", "call_id", "request_id", "id"):
+        value = data.get(key)
+        tool_id = safe_bounded_text(value, 72)
+        if tool_id:
+            return tool_id
+    return None
 
 def _duration_ms(value: Any) -> int | float | None:
     if type(value) not in (int, float):
@@ -241,6 +257,13 @@ def _tool_detail_value(value: Any) -> str | None:
     return sanitize_terminal_text(value)
 
 
+def _tool_details(data: Mapping[str, Any]) -> list[tuple[str, str]]:
+    return [
+        (key, detail) for key in TOOL_DETAIL_KEYS
+        if (detail := _tool_detail_value(data.get(key)))
+    ]
+
+
 def _tool_entry_text(
     data: Mapping[str, Any],
     tool: str,
@@ -251,10 +274,7 @@ def _tool_entry_text(
     state = "ok" if ok else "failed" if ok is not None else "done"
     duration = f" · {_format_duration(duration_ms)}" if duration_ms is not None else ""
     lines = [f"{tool}: {state}{duration}"]
-    for key in TOOL_DETAIL_KEYS:
-        detail = _tool_detail_value(data.get(key))
-        if detail:
-            lines.append(f"{key}: {clip(single_line(detail), 512)}")
+    lines.extend(f"{key}: {clip(single_line(detail), 512)}" for key, detail in _tool_details(data))
     return "\n".join(lines)
 
 
@@ -348,39 +368,35 @@ def _event_field(data: Mapping[str, Any], *keys: str, limit: int = 96) -> str | 
     return None
 
 
-def _event_metadata(data: Mapping[str, Any]) -> dict[str, str]:
-    """Collect safe status metadata without copying reasoning or action JSON."""
-    metadata: dict[str, str] = {}
-    aliases = {
-        "provider": ("assigned_provider", "provider"),
-        "model": ("model",),
-        "tool": ("tool", "tool_name"),
-        "cmd": ("cmd", "command"),
-        "path": ("path", "file_path"),
-        "rate": ("output_tokens_per_s", "tokens_per_s", "out_per_s"),
-        "phase": ("phase",),
-    }
-    for name, keys in aliases.items():
-        value = _event_field(data, *keys)
-        if value is not None:
-            metadata[name] = value
-    if "path" not in metadata:
-        paths = data.get("paths")
-        if isinstance(paths, list | tuple):
-            for path in paths:
-                clean = safe_bounded_text(path, 96)
-                if clean:
-                    metadata["path"] = clean
-                    break
-    duration = _event_field(data, "duration_ms")
-    if duration is not None:
-        metadata["elapsed"] = _format_duration(usage_float(duration))
-    else:
+_STATUS_EVENT_KEYS = {
+    "provider": ("assigned_provider", "provider"),
+    "model": ("model",),
+    "tool": ("tool", "tool_name"),
+    "cmd": ("cmd", "command"),
+    "path": ("path", "file_path", "paths"),
+    "elapsed": ("duration_ms", "elapsed_s", "elapsed"),
+    "rate": ("output_tokens_per_s", "tokens_per_s", "out_per_s"),
+    "phase": ("phase",),
+}
+
+
+def _status_event_value(name: str, keys: tuple[str, ...], data: Mapping[str, Any]) -> str | None:
+    if name == "elapsed":
+        duration = _event_field(data, "duration_ms")
+        if duration is not None:
+            return _format_duration(usage_float(duration))
         elapsed = _event_field(data, "elapsed_s", "elapsed")
-        if elapsed is not None:
-            number = usage_float(elapsed, default=-1.0)
-            metadata["elapsed"] = f"{number:g}s" if number >= 0 else elapsed
-    return metadata
+        if elapsed is None:
+            return None
+        number = usage_float(elapsed, default=-1.0)
+        return f"{number:g}s" if number >= 0 else elapsed
+    if name == "path":
+        path = _event_field(data, "path", "file_path")
+        paths = data.get("paths")
+        if path is None and isinstance(paths, list | tuple):
+            return next((clean for value in paths if (clean := safe_bounded_text(value, 96))), None)
+        return path
+    return _event_field(data, *keys)
 
 
 def _child_id(record: Mapping[str, Any], data: Mapping[str, Any]) -> str:
@@ -417,10 +433,8 @@ def _failure_context_line(kind: str, data: Mapping[str, Any]) -> str | None:
         if not clean_tool:
             return "tool failed"
         line = f"{clean_tool}: failed"
-        for key in TOOL_DETAIL_KEYS:
-            detail = _tool_detail_value(data.get(key))
-            if detail:
-                line += f" · {key}: {detail}"
+        for key, tool_detail in _tool_details(data):
+            line += f" · {key}: {tool_detail}"
         return sanitize_terminal_text(line)
 
     if kind == "timeout":
@@ -523,27 +537,16 @@ class Transcript:
         if max_entries < 8:
             raise ValueError("max_entries must be at least 8")
         self._entries: deque[TranscriptEntry] = deque(maxlen=max_entries)
-        self._stream_role: str | None = None
-        self._stream_text = ""
-        self._stream_message_id: str | None = None
-        self._stream_truncated = False
-        self._stream_tool_key: str | None = None
-        self._stream_owner_task_id: str | None = None
-        self._stream_tool_name: str | None = None
+        self._clear_stream()
         self._turn_serial = 0
         self._turn_by_task: dict[str, int] = {}
         self._failure_context: dict[tuple[str, int | None, int], list[str]] = {}
         self._failure_blocks: dict[tuple[str, int | None, int], _FailureBlock] = {}
         self._failure_order: deque[tuple[str, int | None, int]] = deque()
-        self._tool_failure_key: int | None = None
-        self._tool_failure_count = 0
         self._tool_error_total = 0
         self._tool_count = 0
-        self._last_tool_name: str | None = None
-        self._last_tool_duration_ms: int | float | None = None
         self._tool_details_expanded = False
-        self._last_event_task_id: str | None = None
-        self._last_event_metadata: dict[str, str] = {}
+        self._reset_turn_details()
 
     @property
     def capacity(self) -> int:
@@ -570,14 +573,9 @@ class Transcript:
         self._failure_context.clear()
         self._failure_blocks.clear()
         self._failure_order.clear()
-        self._tool_failure_key = None
-        self._tool_failure_count = 0
         self._tool_error_total = 0
         self._tool_count = 0
-        self._last_tool_name = None
-        self._last_tool_duration_ms = None
-        self._last_event_task_id = None
-        self._last_event_metadata.clear()
+        self._reset_turn_details()
 
     @property
     def tool_details_expanded(self) -> bool:
@@ -599,14 +597,16 @@ class Transcript:
     def user(self, text: str) -> None:
         self._turn_serial += 1
         self._turn_by_task.clear()
-        self._tool_failure_key = None
-        self._tool_failure_count = 0
-        self._last_tool_name = None
-        self._last_tool_duration_ms = None
-        self._last_event_task_id = None
-        self._last_event_metadata.clear()
+        self._reset_turn_details()
         self._clear_stream()
         self.add("user", text)
+
+    def _reset_turn_details(self) -> None:
+        self._tool_failure_count = 0
+        self._last_tool_name: str | None = None
+        self._last_tool_duration_ms: int | float | None = None
+        self._last_event_task_id: str | None = None
+        self._last_event_metadata: dict[str, str] = {}
 
     def assistant(self, text: str) -> None:
         self.add("assistant", text)
@@ -685,41 +685,27 @@ class Transcript:
             return ""
         return safe_bounded_text(value, 72) or ""
 
-    @staticmethod
-    def _event_tool_id(data: Mapping[str, Any]) -> str | None:
-        """Return the wire identity for one tool stream when it is present."""
-        for key in ("tool_call_id", "tool_id", "call_id", "request_id", "id"):
-            value = data.get(key)
-            tool_id = safe_bounded_text(value, 72)
-            if tool_id:
-                return tool_id
-        return None
-
     def _clear_stream(self) -> None:
-        self._stream_role = None
+        self._stream_role: str | None = None
         self._stream_text = ""
-        self._stream_message_id = None
+        self._stream_message_id: str | None = None
         self._stream_truncated = False
-        self._stream_tool_key = None
-        self._stream_owner_task_id = None
-        self._stream_tool_name = None
+        self._stream_tool_key: str | None = None
+        self._stream_owner_task_id: str | None = None
+        self._stream_tool_name: str | None = None
+
+    def _stream_entry(self) -> TranscriptEntry | None:
+        role, text = self._stream_role, self._stream_text
+        if role is None or not text or is_private_runtime_text(text):
+            return None
+        if role == "tool" and self._stream_tool_name:
+            text = f"[{self._stream_tool_name}] {text}"
+        return TranscriptEntry(role=role, text=text, owner_task_id=self._stream_owner_task_id)
 
     def _commit_stream(self) -> None:
-        if (
-            self._stream_role is not None
-            and self._stream_text
-            and not is_private_runtime_text(self._stream_text)
-        ):
-            text = self._stream_text
-            if self._stream_role == "tool" and self._stream_tool_name:
-                text = f"[{self._stream_tool_name}] {text}"
-            self._entries.append(
-                TranscriptEntry(
-                    role=self._stream_role,
-                    text=sanitize_terminal_text(text).strip("\n"),
-                    owner_task_id=self._stream_owner_task_id,
-                )
-            )
+        if (entry := self._stream_entry()) is not None:
+            clean = sanitize_terminal_text(entry.text).strip("\n")
+            self._entries.append(replace(entry, text=clean))
         self._clear_stream()
 
     def _bounded_stream_text(self, text: str) -> str:
@@ -786,13 +772,9 @@ class Transcript:
             message_id is not None
             and self._stream_message_id is not None
             and message_id != self._stream_message_id
-        ):
+        ) or (tool_key is not None and tool_key != self._stream_tool_key):
             self._commit_stream()
-        elif tool_key is not None and tool_key != self._stream_tool_key:
-            # Tool output streams are per-tool: a second tool's first delta
-            # commits the previous tool's tail so history can never hold a
-            # cross-tool mixture ("OLD-ANEW-B").
-            self._commit_stream()
+
         self._stream_role = role
         self._stream_message_id = message_id
         self._stream_tool_key = tool_key
@@ -804,11 +786,7 @@ class Transcript:
             merged = text
         elif text == current or (append and current.endswith(text)):
             merged = current
-        elif text.startswith(current):
-            # Some transports call a cumulative snapshot a delta.  Prefer the
-            # longer snapshot so a redraw never duplicates the existing tail.
-            merged = text
-        elif not append:
+        elif text.startswith(current) or not append:
             merged = text
         else:
             merged = current + text
@@ -816,10 +794,8 @@ class Transcript:
 
     def finish_stream(self, final_text: str | None = None) -> None:
         """Commit the active stream and optionally replace it with final text."""
-        current = self._stream_text
-        role = self._stream_role
-        tool_name = self._stream_tool_name
-        owner_task_id = self._stream_owner_task_id
+        entry = self._stream_entry()
+        current, role = self._stream_text, self._stream_role
         truncated = self._stream_truncated
         self._clear_stream()
         final = (
@@ -827,35 +803,18 @@ class Transcript:
         )
         if final and is_private_runtime_text(final):
             return
-        summary_failure = _failure_summary(final) if final else None
-        if summary_failure is not None:
-            task_id, cause = summary_failure
-            self._record_failure(task_id, None, cause)
-            # The detailed task/cause/context is already in the red failure
-            # block. Never render the worker's failure summary as model text.
+        if final and (summary_failure := _failure_summary(final)) is not None:
+            self._record_failure(summary_failure[0], None, summary_failure[1])
             return
-        if not final:
-            if current and role is not None and not is_private_runtime_text(current):
-                text = f"[{tool_name}] {current}" if role == "tool" and tool_name else current
-                self._entries.append(
-                    TranscriptEntry(role=role, text=text, owner_task_id=owner_task_id)
-                )
-            return
-        if current and role == "assistant" and not truncated:
+        if final and current and role == "assistant" and not truncated:
             if final.startswith(current) or current.startswith(final):
-                final = final if len(final) >= len(current) else current
+                final = max(final, current, key=len)
             elif current != final:
                 final = f"{current}\n{final}"
-        elif current and role is not None:
-            if not is_private_runtime_text(current):
-                text = f"[{tool_name}] {current}" if role == "tool" and tool_name else current
-                self._entries.append(
-                    TranscriptEntry(role=role, text=text, owner_task_id=owner_task_id)
-                )
-        self.assistant(final)
-
-    def _failure_key(self, task_id: str | None, turn: int | None) -> tuple[str, int | None, int]:
-        return task_id or "?", turn, self._turn_serial
+        elif entry is not None:
+            self._entries.append(entry)
+        if final:
+            self.assistant(final)
 
     def _remember_turn(self, task_id: str | None, turn: int | None) -> None:
         if task_id is not None and turn is not None:
@@ -864,7 +823,7 @@ class Transcript:
     def _context_key(self, task_id: str | None, turn: int | None) -> tuple[str, int | None, int]:
         if turn is None and task_id is not None:
             turn = self._turn_by_task.get(task_id)
-        return self._failure_key(task_id, turn)
+        return task_id or "?", turn, self._turn_serial
 
     def _failure_block_for(
         self, task_id: str | None, turn: int | None
@@ -907,15 +866,9 @@ class Transcript:
     def _remember_tool_failure(
         self,
         task_id: str | None,
-        turn: int | None,
         tool: Any,
     ) -> None:
-        del turn
         self._tool_error_total += 1
-        key = self._turn_serial
-        if self._tool_failure_key != key:
-            self._tool_failure_key = key
-            self._tool_failure_count = 0
         self._tool_failure_count += 1
         name = safe_bounded_text(tool, 72) or "tool"
         self._entries.append(
@@ -927,16 +880,6 @@ class Transcript:
                 owner_task_id=task_id,
             )
         )
-
-    def _remember_tool_activity(self, tool: Any, duration: int | float | None) -> None:
-        self._tool_count += 1
-        self._last_tool_name = safe_bounded_text(tool, 72) or "tool"
-        self._last_tool_duration_ms = duration
-
-    def _clear_tool_failure_notice(self, task_id: str | None, turn: int | None) -> None:
-        del task_id, turn
-        self._tool_failure_key = None
-        self._tool_failure_count = 0
 
     @staticmethod
     def _prefer_failure_cause(current: str | None, candidate: str | None) -> bool:
@@ -963,7 +906,7 @@ class Transcript:
         turn: int | None,
         cause: str | None,
     ) -> None:
-        self._clear_tool_failure_notice(task_id, turn)
+        self._tool_failure_count = 0
         found = self._failure_block_for(task_id, turn)
         if found is None:
             key = self._context_key(task_id, turn)
@@ -999,26 +942,15 @@ class Transcript:
             self._refresh_failure_entry(found)
 
     def _update_event_metadata(self, data: Mapping[str, Any]) -> None:
-        metadata = _event_metadata(data)
-        for name, keys in (
-            ("provider", ("provider", "assigned_provider")),
-            ("model", ("model",)),
-            ("tool", ("tool", "tool_name")),
-            ("cmd", ("cmd", "command")),
-            ("path", ("path", "file_path", "paths")),
-            ("elapsed", ("elapsed_s", "elapsed", "duration_ms")),
-            ("rate", ("output_tokens_per_s", "tokens_per_s", "out_per_s")),
-            ("phase", ("phase",)),
-        ):
-            if not any(key in data for key in keys):
-                if name in {"tool", "cmd", "path", "elapsed"}:
-                    self._last_event_metadata.pop(name, None)
+        for name, keys in _STATUS_EVENT_KEYS.items():
+            if any(key in data for key in keys):
+                value = _status_event_value(name, keys, data)
+                if value:
+                    self._last_event_metadata[name] = value
+                    continue
+            elif name not in {"tool", "cmd", "path", "elapsed"}:
                 continue
-            value = metadata.get(name)
-            if value:
-                self._last_event_metadata[name] = value
-            else:
-                self._last_event_metadata.pop(name, None)
+            self._last_event_metadata.pop(name, None)
 
     def _apply_stream_event(
         self,
@@ -1032,7 +964,7 @@ class Transcript:
         if kind == "tool_event" and self._stream_role == "tool":
             owner = task_id or "?"
             tool_name = self._event_tool(data) or ""
-            tool_id = self._event_tool_id(data) or ""
+            tool_id = event_tool_id(data) or ""
             active_tool_key = f"{owner}:run:{tool_name}:{tool_id}"
             if self._stream_tool_key == active_tool_key:
                 self._commit_stream()
@@ -1060,7 +992,7 @@ class Transcript:
             # children running the same tool must never share one tail.
             owner = task_id or "?"
             tool_name = self._event_tool(data) or ""
-            tool_id = self._event_tool_id(data) or ""
+            tool_id = event_tool_id(data) or ""
             phase = "end" if kind == "tool_event" else "run"
             tool_key = f"{owner}:{phase}:{tool_name}:{tool_id}"
         self._update_stream(
@@ -1080,12 +1012,14 @@ class Transcript:
         tool = self._event_tool(data)
         ok = _tool_status(data)
         duration = _duration_ms(data.get("duration_ms"))
-        self._remember_tool_activity(tool, duration)
+        self._tool_count += 1
+        self._last_tool_name = safe_bounded_text(tool, 72) or "tool"
+        self._last_tool_duration_ms = duration
         if ok is not None and not ok:
             context_line = _failure_context_line(kind, data)
             if context_line is not None:
                 self._remember_failure_context(task_id, turn, context_line)
-            self._remember_tool_failure(task_id, turn, tool)
+            self._remember_tool_failure(task_id, tool)
             return
         if not tool:
             return
@@ -1110,66 +1044,49 @@ class Transcript:
         task_id: str | None,
         turn: int | None,
     ) -> bool:
+        details: tuple[str | None, ...]
         if kind in {"child_admitted", "child_rejected"}:
             message = f"{kind.replace('_', ' ')}: {_child_descriptor(record, data)}"
-            reason = _event_field(data, "reason", limit=96)
-            if reason:
-                message += f" · {reason}"
-            detail = _event_field(data, "message", limit=160)
-            if detail:
-                message += f" · {detail}"
-            self.system(clip(message, 320))
-            return True
-        if kind in CHILD_START_KINDS and (
+            details = (
+                _event_field(data, "reason", limit=96), _event_field(data, "message", limit=160),
+            )
+        elif kind in CHILD_START_KINDS and (
             data.get("child_task_id") is not None
             or data.get("parent_task_id") is not None
             or kind.startswith("child")
         ):
-            self.system(clip(f"child task started: {_child_descriptor(record, data)}", 320))
-            return True
-        if kind in CHILD_RESULT_KINDS:
+            message = f"child task started: {_child_descriptor(record, data)}"
+            details = ()
+        elif kind in CHILD_RESULT_KINDS:
             status = _event_field(data, "status") or "done"
             message = f"child {_child_id(record, data)}: {status}"
-            summary = _event_field(data, "summary", "failure_reason", "reason", limit=160)
-            if summary:
-                message += f" · {summary}"
-            self.system(clip(message, 320))
-            return True
-        if kind == "child_failed":
-            reason = _event_field(data, "reason", "failure_reason", limit=160)
+            details = (_event_field(data, "summary", "failure_reason", "reason", limit=160),)
+        elif kind == "child_failed":
             message = f"child {_child_id(record, data)} failed"
-            if reason:
-                message += f" · {reason}"
-            self.system(clip(message, 320))
+            details = (_event_field(data, "reason", "failure_reason", limit=160),)
+        else:
+            return False
+        message = " · ".join([message, *(detail for detail in details if detail)])
+        self.system(clip(message, 320))
+        if kind == "child_failed" and kind not in CHILD_RESULT_KINDS:
             self._remember_failure_context(task_id, turn, sanitize_terminal_text(message))
-            return True
-        return False
+        return True
 
     def _observe_parent_or_context_event(
         self, kind: str, data: Mapping[str, Any], task_id: str | None
     ) -> bool:
-        if kind in PARENT_WAIT_KINDS or (
+        waiting = kind in PARENT_WAIT_KINDS or (
             kind == "result" and (_event_field(data, "status") or "").casefold() == "suspended"
-        ):
-            child_count = _event_field(data, "child_count")
-            message = "parent waiting for children"
+        )
+        if waiting or kind in PARENT_RESUME_KINDS:
+            parts = ["parent waiting for children" if waiting else "parent resumed"]
             if task_id:
-                message += f" · task={task_id}"
-            if child_count:
-                message += f" · children={child_count}"
-            self.system(clip(message, 240))
-            return True
-        if kind in PARENT_RESUME_KINDS:
-            child_count = _event_field(data, "child_count")
-            message = "parent resumed"
-            if task_id:
-                message += f" · task={task_id}"
-            if child_count:
-                message += f" · children={child_count}"
-            epoch = _event_field(data, "epoch")
-            if epoch:
-                message += f" · epoch={epoch}"
-            self.system(clip(message, 240))
+                parts.append(f"task={task_id}")
+            if child_count := _event_field(data, "child_count"):
+                parts.append(f"children={child_count}")
+            if not waiting and (epoch := _event_field(data, "epoch")):
+                parts.append(f"epoch={epoch}")
+            self.system(clip(" · ".join(parts), 240))
             return True
         if kind in {"context_epoch_advanced", "context_checkpoint"}:
             epoch = data.get("epoch")

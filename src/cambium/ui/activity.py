@@ -29,7 +29,15 @@ from .event_kinds import (
     TURN_ERROR_KINDS,
 )
 from .formatting import clip, fmt_secs
-from .transcript import event_data, is_private_runtime_text, safe_bounded_text, stream_update
+from .transcript import (
+    event_data,
+    event_tool_id,
+    is_private_runtime_text,
+    safe_bounded_text,
+    stream_update,
+)
+
+_FINAL_STATUS = {"DONE": "✓ DONE", "ERROR": "✗ ERROR", "IDLE": "IDLE"}
 
 
 def _activity_tail(value: Any) -> str:
@@ -45,10 +53,13 @@ class ActivityState:
     """Small mutable view of the work currently keeping a turn busy."""
 
     def __init__(self) -> None:
-        self._active = False
+        self._reset(None)
+
+    def _reset(self, started_at: float | None) -> None:
+        self._active = started_at is not None
         self._finished = False
-        self._state = "IDLE"
-        self._turn_started_at = 0.0
+        self._state = "WAITING" if self._active else "IDLE"
+        self._turn_started_at = started_at if started_at is not None else 0.0
         self._spinner_index = 0
         self._responding = False
         self._stream_tokens = 0
@@ -62,7 +73,7 @@ class ActivityState:
         self._heartbeat_tool: tuple[str, float] | None = None
         self._heartbeat_phase: str | None = None
         self._heartbeat_tail = ""
-        self._last_progress_at = 0.0
+        self._last_progress_at = self._turn_started_at
         self._progress_signature: tuple[Any, ...] | None = None
 
     @property
@@ -76,25 +87,7 @@ class ActivityState:
 
     def start(self, *, now: float | None = None) -> None:
         """Start a fresh turn clock and reset any previous in-flight work."""
-        self._active = True
-        self._finished = False
-        self._state = "WAITING"
-        self._turn_started_at = time.monotonic() if now is None else now
-        self._spinner_index = 0
-        self._responding = False
-        self._stream_tokens = 0
-        self._stream_rate = 0.0
-        self._cooldown = None
-        self._provider = None
-        self._model = None
-        self._cache_hit = None
-        self._next_tool_id = 0
-        self._tools.clear()
-        self._heartbeat_tool = None
-        self._heartbeat_phase = None
-        self._heartbeat_tail = ""
-        self._last_progress_at = self._turn_started_at
-        self._progress_signature = None
+        self._reset(time.monotonic() if now is None else now)
 
     def stop(self) -> None:
         """Stop the line without leaving stale tool state for a later turn."""
@@ -116,13 +109,8 @@ class ActivityState:
 
     def status_line(self) -> str:
         """Return a final status label suitable for the bottom status pane."""
-        if self._state == "DONE":
-            return "✓ DONE"
-        if self._state == "ERROR":
-            return "✗ ERROR"
-        if self._state == "IDLE":
-            return "IDLE"
-        return self.render()
+        label = _FINAL_STATUS.get(self._state)
+        return label if label is not None else self.render()
 
     @staticmethod
     def _tool_name(data: Mapping[str, Any]) -> str:
@@ -138,15 +126,6 @@ class ActivityState:
             if clean:
                 return clean
         return "tool"
-
-    @staticmethod
-    def _tool_id(data: Mapping[str, Any]) -> str | None:
-        for key in ("tool_call_id", "tool_id", "call_id", "request_id", "id"):
-            value = data.get(key)
-            tool_id = safe_bounded_text(value, 72)
-            if tool_id:
-                return tool_id
-        return None
 
     @staticmethod
     def _phase(data: Mapping[str, Any]) -> str | None:
@@ -180,7 +159,7 @@ class ActivityState:
             self._last_progress_at = now
 
     def _start_tool(self, data: Mapping[str, Any], now: float) -> None:
-        tool_id = self._tool_id(data)
+        tool_id = event_tool_id(data)
         if tool_id is None:
             self._next_tool_id += 1
             key = f"anonymous:{self._next_tool_id}"
@@ -192,7 +171,8 @@ class ActivityState:
         self._mark_progress(("tool", tool_name), now)
 
     def _finish_tool(self, data: Mapping[str, Any], now: float) -> None:
-        tool_id = self._tool_id(data)
+        tool_id = event_tool_id(data)
+        label: str | None
         if tool_id is not None:
             key, label = f"id:{tool_id}", tool_id
         else:
@@ -213,7 +193,7 @@ class ActivityState:
             self._state = "WAITING"
         self._mark_progress(("tool-finished", label), now)
 
-    def _render_multiple_tools(self, current: float, quiet_for: float) -> str:
+    def _render_multiple_tools(self, current: float) -> str:
         tools = tuple(reversed(self._tools.values()))
         parts = [f"TOOLS · {len(tools)} running"]
         for tool_name, started_at in tools[:ACTIVITY_TOOL_PREVIEW_LIMIT]:
@@ -223,10 +203,7 @@ class ActivityState:
         omitted = len(tools) - ACTIVITY_TOOL_PREVIEW_LIMIT
         if omitted > 0:
             parts.append(f"+{omitted} more")
-        label = " · ".join(parts)
-        if quiet_for >= STALL_AFTER_S:
-            label += f" · no output {fmt_secs(quiet_for)}"
-        return label
+        return " · ".join(parts)
 
     @staticmethod
     def _number(data: Mapping[str, Any], *keys: str) -> float | None:
@@ -247,14 +224,10 @@ class ActivityState:
         return None
 
     def _observe_provider(self, data: Mapping[str, Any]) -> None:
-        provider = data.get("provider")
-        model = data.get("model")
-        clean_provider = safe_bounded_text(provider, 96)
-        if clean_provider:
-            self._provider = clean_provider
-        clean_model = safe_bounded_text(model, 96)
-        if clean_model:
-            self._model = clean_model
+        if provider := safe_bounded_text(data.get("provider"), 96):
+            self._provider = provider
+        if model := safe_bounded_text(data.get("model"), 96):
+            self._model = model
         cache_hit = data.get("provider_cache_hit")
         if type(cache_hit) is bool:
             self._cache_hit = cache_hit
@@ -294,7 +267,7 @@ class ActivityState:
             elapsed = max(0.001, event_now - self._turn_started_at)
             self._stream_rate = self._stream_tokens / elapsed
 
-    def _observe_heartbeat(self, data: Mapping[str, Any], event_now: float) -> bool:
+    def _observe_heartbeat(self, data: Mapping[str, Any], event_now: float) -> None:
         phase = data.get("phase")
         tool = data.get("tool")
         if phase == "waiting" and type(data.get("provider_cache_hit")) is not bool:
@@ -314,7 +287,7 @@ class ActivityState:
             self._mark_progress(("heartbeat", None, self._heartbeat_tool), event_now)
             self._state = "RUNNING" if self._heartbeat_tool is not None else "WAITING"
             self._responding = False
-            return True
+            return
         self._heartbeat_phase = phase
         self._heartbeat_tail = _activity_tail(data.get("tail"))
         revision = data.get("phase_revision")
@@ -326,7 +299,6 @@ class ActivityState:
         if self._heartbeat_tool is not None:
             self._state = "RUNNING"
         self._responding = phase == "streaming"
-        return True
 
     def observe_event(self, record: Mapping[str, Any], *, now: float | None = None) -> None:
         """Fold one synthetic or durable event into the activity view."""
@@ -357,7 +329,8 @@ class ActivityState:
                 self.complete()
             return
 
-        if kind == "heartbeat" and self._observe_heartbeat(data, event_now):
+        if kind == "heartbeat":
+            self._observe_heartbeat(data, event_now)
             return
 
         if self._is_tool_start(kind, data):
@@ -387,17 +360,14 @@ class ActivityState:
         self, current: float, quiet_for: float, spinner: str, turn_elapsed: float
     ) -> str | None:
         if len(self._tools) >= 2:
-            label = self._render_multiple_tools(current, quiet_for)
-            return f"{spinner} {label} · turn {fmt_secs(turn_elapsed)}"
-        tool = self._heartbeat_tool or next(
-            (self._tools[key] for key in reversed(self._tools)),
-            None,
-        )
-        if tool is None:
-            return None
-        tool_name, tool_started_at = tool
-        tool_elapsed = fmt_secs(max(0.0, current - tool_started_at))
-        label = f"TOOL · {sanitize_terminal_text(tool_name)} {tool_elapsed}"
+            label = self._render_multiple_tools(current)
+        else:
+            tool = self._heartbeat_tool or next(reversed(self._tools.values()), None)
+            if tool is None:
+                return None
+            tool_name, started_at = tool
+            elapsed = fmt_secs(max(0.0, current - started_at))
+            label = f"TOOL · {sanitize_terminal_text(tool_name)} {elapsed}"
         if quiet_for >= STALL_AFTER_S:
             label += f" · no output {fmt_secs(quiet_for)}"
         return f"{spinner} {label} · turn {fmt_secs(turn_elapsed)}"
@@ -473,10 +443,8 @@ class ActivityState:
         if phase_row is not None:
             return phase_row
 
-        if self._state == "DONE":
-            return "✓ DONE"
-        if self._state == "ERROR":
-            return "✗ ERROR"
+        if self._state in {"DONE", "ERROR"}:
+            return _FINAL_STATUS[self._state]
         if self._state == "SUSPENDED":
             return f"{spinner} CHILDREN · waiting {fmt_secs(turn_elapsed)}"
         return f"{spinner} ORCHESTRATING · {fmt_secs(turn_elapsed)}"

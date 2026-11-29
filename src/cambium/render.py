@@ -22,6 +22,7 @@ import os
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, is_dataclass
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -91,12 +92,7 @@ _FAIL_RED = "\x1b[31m"
 
 
 def should_color(stream: Any = None) -> bool:
-    """Return whether ``stream`` (default ``sys.stdout``) may receive ANSI color.
-
-    Applies the shared normalized ``TERM`` and ``NO_COLOR`` policy without
-    importing ``cambium.ui``.  A zero color depth also covers non-TTY streams
-    and terminals whose capabilities are unknown.
-    """
+    """Apply the shared TERM/NO_COLOR policy without importing cambium.ui."""
     target = sys.stdout if stream is None else stream
     try:
         tty = bool(getattr(target, "isatty", lambda: False)())
@@ -141,6 +137,7 @@ def _filter_safe(record: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _result_record(result: Any) -> dict[str, Any]:
+    record: Mapping[str, Any]
     if isinstance(result, Result):
         record = result_to_dict(result)
     elif is_dataclass(result) and not isinstance(result, type):
@@ -429,16 +426,7 @@ def _render_usage_tokens_group(record: Mapping[str, Any]) -> str | None:
 
 
 def render_usage_stats_line(stats: Any, *, worktree: str | None = None) -> str:
-    """Render one usage-stats record as one deterministic line.
-
-    Accepts a ``cambium.stats.UsageStats`` dataclass or a JSON-like mapping
-    with the same fields. Untyped mapping values are validated; fields whose
-    values have the wrong type are skipped rather than raising. Counts render
-    human-readable (``3.2k``, ``347``) except ``calls``; ``tokens``/``in``/
-    ``out``/``cached`` form one group, and ``worktree`` is shortened to its
-    last two path segments. ``worktree`` is appended only when the argument
-    (or the record) provides a non-empty string.
-    """
+    """Render usage stats or a mapping; skip invalid fields and abbreviate counts."""
     if stats is None:
         return ""
     record = _coerce_usage_mapping(stats)
@@ -462,9 +450,7 @@ def render_usage_stats_line(stats: Any, *, worktree: str | None = None) -> str:
     if isinstance(worktree, str) and worktree:
         clean_worktree = _sanitize_field(worktree)
         groups.append(f"worktree={_sanitize_field(_short_worktree(clean_worktree))}")
-    if not groups:
-        return "stats:"
-    return "stats: " + " · ".join(groups)
+    return "stats: " + " · ".join(groups) if groups else "stats:"
 
 
 def _positive_usd_amount(value: Any) -> float:
@@ -511,32 +497,18 @@ def _usage_line_with_cost(prefix: str, stats: Any) -> str:
 
 
 def render_usage_breakdown(breakdown: Any) -> str:
-    """Render a ``cambium.stats.UsageBreakdown`` as a deterministic report.
-
-    Accepts the ``UsageBreakdown`` dataclass or a JSON-like mapping with the
-    same fields (``total`` plus ``by_task``/``by_provider`` as iterables of
-    ``(name, UsageStats)`` pairs). One header line with the session totals, one
-    line per task group and one per provider group. Returns ``""`` when the
-    breakdown is None.
-    """
+    """Render session totals followed by each task and provider usage group."""
     if breakdown is None:
         return ""
     total, by_task, by_provider = _usage_breakdown_parts(breakdown)
     lines: list[str] = [_usage_line_with_cost("usage", total)]
-    for name, stats in by_task:
-        lines.append(_usage_line_with_cost(_sanitize_field(str(name)), stats))
-    for name, stats in by_provider:
+    for name, stats in chain(by_task, by_provider):
         lines.append(_usage_line_with_cost(_sanitize_field(str(name)), stats))
     return "\n".join(lines)
 
 
 def _sanitize_field(text: str) -> str:
-    """Make one interpolated field safe for single-line terminal output.
-
-    Remove ANSI CSI/OSC sequences and the remaining C0/C1 controls; collapse
-    tab/newline runs to one space so a model-controlled value can neither emit
-    escape sequences nor break the line.
-    """
+    """Sanitize model-controlled fields before single-line interpolation."""
     return sanitize_terminal_text(text, single_line=True)
 
 
@@ -633,12 +605,9 @@ def _format_result(payload: Mapping[str, Any], stream: Any = None) -> str:
     status = payload.get("status")
     if not isinstance(status, str) or not status:
         status_part = None
-    elif status == "succeeded":
-        status_part = f"status={_accent(status, _OK_GREEN, stream)}"
-    elif status == "failed":
-        status_part = f"status={_accent(status, _FAIL_RED, stream)}"
     else:
-        status_part = f"status={_sanitize_field(status)}"
+        code = {"succeeded": _OK_GREEN, "failed": _FAIL_RED}.get(status)
+        status_part = f"status={_accent(status, code, stream) if code else _sanitize_field(status)}"
     return _join(status_part, f"reason={reason}" if reason else None)
 
 
@@ -669,66 +638,33 @@ _EVENT_FORMATTERS: dict[str, _EventFormatter] = {
     "context_checkpoint": _format_context_checkpoint,
     "context_epoch_advanced": _format_context_epoch_advanced,
     "checkpoint": _format_checkpoint,
-    "heartbeat": lambda payload: "",
-    "log": lambda payload: "",
-    "ping": lambda payload: "",
-    "pong": lambda payload: "",
     "usage_event": _format_usage_event,
     "spawned": _format_spawned,
-    "init": lambda payload: _join(_pair(payload, "request_id")),
-    "run_task": lambda payload: _join(_pair(payload, "request_id")),
-    "ready": lambda payload: _join(_pair(payload, "pid")),
-    "reuse_ready": lambda payload: _join(_pair(payload, "pid")),
-    "exit": lambda payload: _join(_pair(payload, "reason")),
-    "worker_failed": lambda payload: _join(_pair(payload, "reason")),
-    "worker_terminated": lambda payload: _join(_pair(payload, "reason"), _pair(payload, "status")),
-    "task_failed": lambda payload: _join(_pair(payload, "reason")),
     "result": _format_result,
-    "session_ended": lambda payload: _join(_pair(payload, "session_status", "status")),
-    "task_assigned": lambda payload: _join(
-        _pair(payload, "branch"), _pair(payload, "assigned_provider")
-    ),
-    "merge_started": lambda payload: _join(_pair(payload, "branch")),
     "merge_committed": _format_merge_committed,
-    "worktree_created": lambda payload: _join(_pair(payload, "branch")),
-    "worktree_pruned": lambda payload: _join(_pair(payload, "branch")),
-    "context_fork": lambda payload: _join(
-        _pair(payload, "child_task_id", "child"), _pair(payload, "epoch")
-    ),
-    "context_resume": lambda payload: _join(
-        _pair(payload, "epoch"), _pair(payload, "child_count", "children")
-    ),
-    "child_admitted": lambda payload: _join(
-        _pair(payload, "child_task_id", "child"), _pair(payload, "branch")
-    ),
-    "protocol": lambda payload: _join(
-        _pair(payload, "error_type"), _pair(payload, "note"), _pair(payload, "message", "msg")
-    ),
-    "parse_error": lambda payload: _join(_pair(payload, "message", "msg")),
-    "compaction_failed": lambda payload: _join(_pair(payload, "epoch"), _pair(payload, "reason")),
-    "context_resume_failed": lambda payload: _join(_pair(payload, "reason")),
-    "child_rejected": lambda payload: _join(
-        _pair(payload, "child_task_id", "child"),
-        _pair(payload, "reason"),
-        _pair(payload, "message", "msg"),
-    ),
+}
+
+_EVENT_FIELDS: dict[str, tuple[str | tuple[str, str], ...]] = {
+    **dict.fromkeys(("heartbeat", "log", "ping", "pong"), ()),
+    **dict.fromkeys(("init", "run_task"), ("request_id",)),
+    **dict.fromkeys(("ready", "reuse_ready"), ("pid",)),
+    **dict.fromkeys(("exit", "worker_failed", "task_failed", "context_resume_failed"), ("reason",)),
+    **dict.fromkeys(("merge_started", "worktree_created", "worktree_pruned"), ("branch",)),
+    "worker_terminated": ("reason", "status"),
+    "session_ended": (("session_status", "status"),),
+    "task_assigned": ("branch", "assigned_provider"),
+    "context_fork": (("child_task_id", "child"), "epoch"),
+    "context_resume": ("epoch", ("child_count", "children")),
+    "child_admitted": (("child_task_id", "child"), "branch"),
+    "protocol": ("error_type", "note", ("message", "msg")),
+    "parse_error": (("message", "msg"),),
+    "compaction_failed": ("epoch", "reason"),
+    "child_rejected": (("child_task_id", "child"), "reason", ("message", "msg")),
 }
 
 
 def render_event_line(event: Mapping[str, Any], *, stream: Any = None) -> str:
-    """Render one event record as one concise human-readable line.
-
-    The line keeps the ``{seq:>6} {kind:>16} {task}  {body}`` prefix shape,
-    with ``seq`` and ``task`` omitted when absent. Envelope ``kind`` and
-    ``task_id`` pass through ``_sanitize_field`` before the prefix is padded,
-    so padding aligns on the sanitized width. The body comes from the
-    module-level ``_EVENT_FORMATTERS`` table for known kinds (an empty body
-    prints nothing); unknown kinds fall back to a compact-JSON dump with
-    non-ASCII characters escaped so unseen payloads stay visible and
-    single-line.  Severity accents (tool OK|FAIL, result succeeded|failed)
-    are emitted only when ``stream`` is the writing stream and
-    ``should_color(stream)`` holds; ``stream=None`` renders plain.
-    """
+    """Render a safe event line with JSON fallback and stream-dependent color."""
     if not isinstance(event, Mapping):
         raise TypeError("render_event_line requires an event mapping")
     kind = event.get("kind")
@@ -738,7 +674,12 @@ def render_event_line(event: Mapping[str, Any], *, stream: Any = None) -> str:
     if not isinstance(payload, Mapping):
         payload = {key: value for key, value in event.items() if key not in _EVENT_ENVELOPE_KEYS}
     formatter = _EVENT_FORMATTERS.get(kind)
-    if formatter is None:
+    if kind in _EVENT_FIELDS:
+        body = _join(*(
+            _pair(payload, field) if isinstance(field, str) else _pair(payload, *field)
+            for field in _EVENT_FIELDS[kind]
+        ))
+    elif formatter is None:
         body = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     elif formatter in _STREAM_FORMATTERS:
         body = formatter(payload, stream)
@@ -760,9 +701,7 @@ def render_event_line(event: Mapping[str, Any], *, stream: Any = None) -> str:
 def agent_model(agent: Any) -> str:
     provider = sanitize_terminal_text(agent.provider, single_line=True) if agent.provider else ""
     model = sanitize_terminal_text(agent.model, single_line=True) if agent.model else ""
-    if provider and model:
-        return f"{provider}/{model}"
-    return model or provider or "?"
+    return "/".join(filter(None, (provider, model))) or "?"
 
 
 def agent_rate(agent: Any) -> str:

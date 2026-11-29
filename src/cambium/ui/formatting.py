@@ -204,6 +204,25 @@ def format_duration(value: Any, *, precision: int = 2) -> str | None:
     return f"{seconds:.{precision}f}".rstrip("0").rstrip(".") + "s"
 
 
+def phase_duration_parts(
+    timings: Any, labels: tuple[str, ...], *, precision: int = 2,
+) -> list[str]:
+    fields = (
+        "provider_time_s", "summary_time_s", "child_admission_to_ready_s",
+        "child_runtime_s", "child_integration_s", "join_resume_s",
+    )
+    parts = []
+    for field, label in zip(fields, labels, strict=True):
+        if not label or (
+            field in {"provider_time_s", "summary_time_s"}
+            and not getattr(timings, field.removesuffix("_s") + "_samples", 0)
+        ):
+            continue
+        if rendered := format_duration(getattr(timings, field, None), precision=precision):
+            parts.append(f"{label}={rendered}")
+    return parts
+
+
 def fmt_secs(seconds: float) -> str:
     """Whole-second duration label; durations never render decimal delimiters."""
     return f"{int(seconds)}s"
