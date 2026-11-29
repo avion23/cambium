@@ -130,9 +130,10 @@ def make_program(component: str, policy: dict[str, str], runner: Any) -> Any:
     class Rollout(dspy.Predict):
         def __init__(self) -> None:
             # dspy accepts a Signature instance and a positional string; its stubs reject both.
+            sig_cls: Any = dspy.Signature
             super().__init__(
-                dspy.Signature(  # type: ignore[reportArgumentType]
-                    "case: dict -> report: str, score: float",  # type: ignore[reportCallIssue]
+                sig_cls(
+                    "case: dict -> report: str, score: float",
                     instructions=policy[component],
                 )
             )

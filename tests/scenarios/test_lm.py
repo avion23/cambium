@@ -143,3 +143,8 @@ def test_cambium_lm_call_copy_and_state_round_trip_without_retaining_history() -
     assert calls[-1]["prompt"]["messages"] == [{"role": "user", "content": "ping"}]
     assert reloaded.history == []
     assert len(GLOBAL_HISTORY) == history_before
+    assert reloaded.callbacks == []
+    with pytest.raises(TypeError, match="callbacks are disabled"):
+        reloaded.callbacks.append(object())
+    with pytest.raises(TypeError, match="callbacks are disabled"):
+        reloaded.callbacks = [object()]

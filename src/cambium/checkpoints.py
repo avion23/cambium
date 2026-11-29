@@ -996,7 +996,7 @@ def _extract_delegate_child_task_ids(messages: Sequence[Mapping[str, Any]]) -> l
     return child_ids
 
 
-def _is_non_negative_int(value: Any) -> TypeGuard[int]:
+def is_non_negative_int(value: Any) -> TypeGuard[int]:
     return not isinstance(value, bool) and isinstance(value, int) and value >= 0
 
 
@@ -1014,7 +1014,7 @@ def _is_finite_number(value: Any) -> TypeGuard[int | float]:
 
 def _valid_usage_counts(value: Any) -> TypeGuard[Mapping[str, int]]:
     return isinstance(value, Mapping) and all(
-        isinstance(key, str) and _is_non_negative_int(count) for key, count in value.items()
+        isinstance(key, str) and is_non_negative_int(count) for key, count in value.items()
     )
 
 
@@ -1035,7 +1035,7 @@ def _validate_epoch_write_scalars(
         ("previous_prompt_tokens", previous_prompt_tokens),
         ("no_progress_actions", no_progress_actions),
     ):
-        if not _is_non_negative_int(value):
+        if not is_non_negative_int(value):
             raise ContextForkError(f"checkpoint {name} must be a non-negative integer")
     if not _valid_usage_counts(cumulative_usage):
         raise ContextForkError("checkpoint cumulative_usage has invalid counts")
@@ -1302,7 +1302,7 @@ def _validate_epoch_cache_key_fields(
         if not isinstance(digest, str) or SHA256_HEX_RE.fullmatch(digest) is None:
             raise ContextForkError(f"checkpoint cache_key {key} invalid")
     for key in ("prefix_bytes", "message_count"):
-        if not _is_non_negative_int(cache_key.get(key)):
+        if not is_non_negative_int(cache_key.get(key)):
             raise ContextForkError(f"checkpoint cache_key {key} invalid")
     if type(cache_key.get("redacted")) is not bool:
         raise ContextForkError("checkpoint cache_key redacted invalid")
@@ -1346,7 +1346,7 @@ def _validate_epoch_runtime_state(data: Mapping[str, Any]) -> tuple[dict[str, in
         if type(data.get(key)) is not bool:
             raise ContextForkError(f"checkpoint {key} invalid")
     for key in ("budget_new_tokens", "previous_prompt_tokens", "no_progress_actions"):
-        if not _is_non_negative_int(data.get(key)):
+        if not is_non_negative_int(data.get(key)):
             raise ContextForkError(f"checkpoint {key} invalid")
     usage = data.get("cumulative_usage")
     if not isinstance(usage, dict) or not _valid_usage_counts(usage):
@@ -1458,7 +1458,7 @@ def budget_window_descriptor(value: Any, source: str) -> dict[str, Any]:
     turn_limit = value["turn_limit"]
     if type(window_id) is not str or not window_id:
         raise ValueError(f"{source} budget_window id must be a non-empty string")
-    if not _is_non_negative_int(turn_limit):
+    if not is_non_negative_int(turn_limit):
         raise ValueError(f"{source} budget_window turn_limit must be a non-negative integer")
     return {"id": window_id, "turn_limit": turn_limit}
 
@@ -1479,7 +1479,7 @@ def _validate_turn_budget_window(budget_window: Any) -> dict[str, Any]:
     except ValueError as exc:
         raise ContextForkError(str(exc)) from exc
     for key in ("new_tokens", "previous_prompt_tokens"):
-        if not _is_non_negative_int(budget_window[key]):
+        if not is_non_negative_int(budget_window[key]):
             raise ContextForkError("checkpoint budget_window token count invalid")
     usage_source = budget_window["usage_source"]
     if usage_source is not None and (
@@ -1545,10 +1545,10 @@ def _validate_turn_body(
     if not isinstance(ws_hash, str) or SHA256_HEX_RE.fullmatch(ws_hash) is None:
         raise ContextForkError("checkpoint workspace_hash invalid")
     no_progress = data.get("no_progress_actions")
-    if not _is_non_negative_int(no_progress):
+    if not is_non_negative_int(no_progress):
         raise ContextForkError("checkpoint no_progress_actions invalid")
     deferrals = data.get("consecutive_compaction_deferrals", int(compaction_deferred))
-    if not _is_non_negative_int(deferrals) or deferrals > MAX_CONSECUTIVE_COMPACTION_DEFERRALS:
+    if not is_non_negative_int(deferrals) or deferrals > MAX_CONSECUTIVE_COMPACTION_DEFERRALS:
         raise ContextForkError("checkpoint consecutive compaction deferral count invalid")
     code_changed = data.get("code_changed", False)
     if type(code_changed) is not bool:

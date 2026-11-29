@@ -3036,7 +3036,6 @@ async def run_plan(
     routing_state_path: str | Path | None = None,
     reject_reused_session: bool = False,
     oauth_store: OAuthStore | None = None,
-    conversations: bool | None = None,
     warm_pool_size: int = 0,
     context_reuse: bool = True,
     resolver_child_enabled: bool = False,
@@ -3067,7 +3066,6 @@ async def run_plan(
     The supervisor's own reconciliation path (re-running a session) keeps the
     default ``False``.
 
-    ``conversations`` is accepted for compatibility and ignored.
     The warm pool defaults off; context reuse defaults on and can be disabled
     by internal callers. Conflict resolver
     children are opt-in through ``resolver_child_enabled`` and are capped at
@@ -3228,7 +3226,6 @@ async def _amain_plan(
     session_dir: Path,
     plan: dict[str, Any],
     *,
-    conversations: bool | None = None,
     max_concurrent_tasks: int = 0,
     warm_pool_size: int = 0,
     context_reuse: bool = True,

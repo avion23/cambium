@@ -436,6 +436,25 @@ def test_complex_function_is_rejected(hook_repo: Path) -> None:
     assert "C901" in result.stdout + result.stderr
 
 
+@requires_ruff
+def test_noqa_c901_bypass_and_partial_stage_index_check(hook_repo: Path) -> None:
+    branches = "".join(f"    if value == {n}:\n        return {n}\n" for n in range(16))
+    bypass = f"def pick(value: int) -> int:  # noqa\n{branches}    return -1\n"
+    result, _elapsed = _commit(hook_repo, {"lib/bypass.py": bypass})
+    assert result.returncode != 0
+    assert "C901" in result.stdout + result.stderr
+    _git(hook_repo, "rm", "-f", "lib/bypass.py")
+
+    # Partial stage: clean formatted file in index, unformatted unstaged edit in working tree.
+    target = hook_repo / "lib" / "partial.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("VALUE = 1\n", encoding="utf-8")
+    _git(hook_repo, "add", "lib/partial.py")
+    target.write_text("def ugly(a,b):\n    return a+b\n", encoding="utf-8")
+    ok = _git(hook_repo, "commit", "-m", "partial clean index")
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+
+
 def test_trailing_whitespace_is_rejected(hook_repo: Path) -> None:
     result, _elapsed = _commit(hook_repo, {"lib/space.py": "VALUE = 1   \n"})
     assert result.returncode != 0

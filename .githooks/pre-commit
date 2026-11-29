@@ -49,12 +49,27 @@ if [ -n "$STAGED_PY" ]; then
     else
         OLD_IFS=$IFS
         IFS=$NL
-        # shellcheck disable=SC2086  # one argument per staged path
-        "$RUFF" check --quiet -- $STAGED_PY || status=1
+        # When working tree matches index for staged *.py (common case), check in one fast batch;
+        # when partially staged (git add -p), pipe exact staged index blobs via --stdin-filename.
         # shellcheck disable=SC2086
-        if ! "$RUFF" format --check --quiet -- $STAGED_PY; then
-            echo "pre-commit: unformatted files; run: ruff format" $STAGED_PY >&2
-            status=1
+        if git diff --quiet -- $STAGED_PY; then
+            "$RUFF" check --quiet -- $STAGED_PY || status=1
+            "$RUFF" check --isolated --select C901 --ignore-noqa \
+                --config "lint.mccabe.max-complexity = 15" --quiet -- $STAGED_PY || status=1
+            if ! "$RUFF" format --check --quiet -- $STAGED_PY; then
+                echo "pre-commit: unformatted files; run: ruff format" $STAGED_PY >&2
+                status=1
+            fi
+        else
+            for f in $STAGED_PY; do
+                git show ":$f" | "$RUFF" check --quiet --stdin-filename "$f" - || status=1
+                git show ":$f" | "$RUFF" check --isolated --select C901 --ignore-noqa \
+                    --config "lint.mccabe.max-complexity = 15" --quiet --stdin-filename "$f" - || status=1
+                if ! git show ":$f" | "$RUFF" format --check --quiet --stdin-filename "$f" -; then
+                    echo "pre-commit: unformatted staged hunk in $f; run: ruff format $f" >&2
+                    status=1
+                fi
+            done
         fi
         IFS=$OLD_IFS
     fi

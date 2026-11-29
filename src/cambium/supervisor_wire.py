@@ -606,50 +606,6 @@ def epoch_checkpoint_path(session_dir: Path, task_id: str, checkpoint_ref: str) 
     return path
 
 
-def _valid_checkpoint_message(message: Any) -> bool:
-    if not isinstance(message, dict):
-        return False
-    if set(message) not in ({"role", "content"}, {"role", "content", "phase"}):
-        return False
-    if message.get("role") not in {"system", "user", "assistant", "tool"}:
-        return False
-    if "phase" in message and (
-        message.get("role") != "assistant" or message["phase"] not in {"commentary", "final_answer"}
-    ):
-        return False
-    return isinstance(message.get("content"), str)
-
-
-def load_epoch_checkpoint_messages(
-    session_dir: Path, task_id: str, checkpoint_ref: str
-) -> dict[str, list[dict[str, str]]]:
-    """Load the raw message lists from one immutable epoch checkpoint."""
-    path = epoch_checkpoint_path(session_dir, task_id, checkpoint_ref)
-    try:
-        if path.stat().st_size > MAX_LINE_BYTES * 4:
-            raise ValueError("checkpoint exceeds the size cap")
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise ValueError("checkpoint unreadable") from exc
-    if not isinstance(data, dict):
-        raise ValueError("checkpoint is not an object")
-
-    loaded: dict[str, list[dict[str, str]]] = {}
-    for field_name in ("provider_messages", "continuation_suffix"):
-        raw_messages = data.get(field_name)
-        if not isinstance(raw_messages, list):
-            raise ValueError(f"checkpoint {field_name} is invalid")
-        messages: list[dict[str, str]] = []
-        for message in raw_messages:
-            if not _valid_checkpoint_message(message):
-                raise ValueError(f"checkpoint {field_name} contains an invalid message")
-            messages.append(dict(message))
-        loaded[field_name] = messages
-    if not loaded["provider_messages"]:
-        raise ValueError("checkpoint provider_messages is empty")
-    return loaded
-
-
 def load_epoch_checkpoint_data(
     session_dir: Path, task_id: str, checkpoint_ref: str
 ) -> dict[str, Any]:

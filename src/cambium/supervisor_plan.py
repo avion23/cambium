@@ -156,10 +156,6 @@ class ResolverJoinInvariantError(RuntimeError):
     """A resolver lost the parent join barrier before its ref publication."""
 
 
-class ConversationAppendError(RuntimeError):
-    """A revision could not be persisted to the conversation store."""
-
-
 class SessionAlreadyRunningError(RuntimeError):
     """Another supervisor already owns the requested session."""
 

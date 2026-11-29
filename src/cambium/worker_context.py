@@ -27,12 +27,12 @@ from cambium.checkpoints import (
     MAX_CONTEXT_MESSAGES,
     ContextCheckpoint,
     ContextForkError,
-    _is_non_negative_int,
     atomic_json_write,
     budget_window_descriptor,
     cap_utf8,
     create_epoch_checkpoint,
     fit_checkpoint_messages,
+    is_non_negative_int,
     load_epoch_checkpoint,
     provider_boundary_supports_cache_identity,
     safe_task_id,
@@ -816,17 +816,17 @@ def write_checkpoint_file(
 ) -> Path | None:
     if config.checkpoint_root is None:
         return None
-    if not _is_non_negative_int(no_progress_actions):
+    if not is_non_negative_int(no_progress_actions):
         raise ValueError("invalid no-progress action count")
     if (
-        not _is_non_negative_int(consecutive_compaction_deferrals)
+        not is_non_negative_int(consecutive_compaction_deferrals)
         or consecutive_compaction_deferrals > MAX_CONSECUTIVE_COMPACTION_DEFERRALS
     ):
         raise ValueError("invalid consecutive compaction deferral count")
     if (budget_new_tokens is None) != (previous_prompt_tokens is None):
         raise ValueError("incomplete token budget state")
     if budget_new_tokens is not None and any(
-        not _is_non_negative_int(value) for value in (budget_new_tokens, previous_prompt_tokens)
+        not is_non_negative_int(value) for value in (budget_new_tokens, previous_prompt_tokens)
     ):
         raise ValueError("invalid token budget state")
     if previous_usage_source is not None and (

@@ -296,3 +296,27 @@ def test_ignored_file_inside_tracked_directory_becoming_file_blocks_resync(
 
     assert state["reason"] == "ignored_path_collision"
     assert (repo / "pkg" / "debug.log").read_text(encoding="utf-8") == "keep\n"
+
+
+def test_ignored_symlink_dir_inside_tracked_directory_becoming_file_blocks_resync(
+    tmp_path: Path,
+) -> None:
+    ext = tmp_path / "external_dir"
+    ext.mkdir()
+    (ext / "secret.txt").write_text("do-not-touch\n", encoding="utf-8")
+    repo = tmp_path / "repo"
+    _make_repo(repo)
+    (repo / ".gitignore").write_text("ignlink\n", encoding="utf-8")
+    (repo / "pkg").mkdir()
+    (repo / "pkg" / "inner.py").write_text("inner\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore", "pkg")
+    _git(repo, "commit", "-q", "-m", "pkg dir")
+    (repo / "pkg" / "ignlink").symlink_to(ext)
+
+    _old, _new, state, _events = _publish_and_resync(
+        repo, {"pkg": "file\n"}, ("pkg/inner.py",)
+    )
+
+    assert state["reason"] == "ignored_path_collision"
+    assert (repo / "pkg" / "ignlink").is_symlink()
+    assert (ext / "secret.txt").read_text(encoding="utf-8") == "do-not-touch\n"

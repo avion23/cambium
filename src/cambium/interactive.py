@@ -733,7 +733,7 @@ class InteractiveSession:
         provider_config_path = "~/.config/cambium/providers.json"
         try:
             provider_config_path = str(oneshot.provider_config_path(self._base_config, self.repo))
-        except Exception:  # noqa: BLE001 - refusal guidance must never raise
+        except Exception:
             pass
 
         if requested_model is None:

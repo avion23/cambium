@@ -404,7 +404,7 @@ def _interactive_observed_metrics(
         turn_output = 0.0
         try:
             events = supervisor.read_events(turn_dir)
-        except Exception:  # noqa: BLE001 - history is advisory, never fatal
+        except Exception:
             continue
         for event in events:
             if event.get("kind") != "usage_event":
@@ -1141,11 +1141,11 @@ async def run_oneshot(config: OneShotConfig, on_event: EventSink | None = None) 
     if result.exit_code == 0 and oneshot_branch is not None:
         try:
             _delete_oneshot_branch(repo, oneshot_branch)
-        except Exception as exc:  # noqa: BLE001 - cleanup must not fail publication
+        except Exception as exc:
             _warn_oneshot_cleanup(f"one-shot branch {oneshot_branch!r}", exc)
     if result.exit_code == 0:
         try:
             _delete_routing_state_lock(routing_state_lock_path)
-        except Exception as exc:  # noqa: BLE001 - cleanup must not fail publication
+        except Exception as exc:
             _warn_oneshot_cleanup(f"routing-state lock {routing_state_lock_path!s}", exc)
     return result
