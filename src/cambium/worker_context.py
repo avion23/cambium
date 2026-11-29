@@ -1881,6 +1881,31 @@ def _select_fold_range(
     return raw_tail, []
 
 
+def _fold_tail_ready(
+    fold_tail: Sequence[dict[str, Any]],
+    raw_tail: Sequence[dict[str, Any]],
+    *,
+    force: bool,
+    trunk_len: int,
+    max_context_messages: int,
+    config: AgentConfig,
+) -> bool:
+    """Return True when ``fold_tail`` has real content and warrants a summary fold."""
+    substantive_fold = _strip_loop_state_messages(fold_tail)
+    if not substantive_fold:
+        return False
+    if force:
+        return True
+    at_hard_ceiling = (
+        trunk_len + len(raw_tail) >= max_context_messages
+        or transcript_chars(raw_tail) > config.max_transcript_chars
+    )
+    return (
+        at_hard_ceiling
+        or transcript_chars(substantive_fold) > config.rolling_compact_threshold_high
+    )
+
+
 async def bound_context_continuation(
     turn: int,
     *,
@@ -1969,8 +1994,14 @@ async def bound_context_continuation(
         max_context_messages=max_context_messages,
         max_transcript_chars=config.max_transcript_chars,
     )
-    summary_raw_tail = _strip_loop_state_messages(fold_tail)
-    if not summary_raw_tail:
+    if not _fold_tail_ready(
+        fold_tail,
+        raw_tail,
+        force=force,
+        trunk_len=len(trunk_messages),
+        max_context_messages=max_context_messages,
+        config=config,
+    ):
         return False, None, state.as_tuple()
 
     request_id = (
@@ -1991,9 +2022,10 @@ async def bound_context_continuation(
             summary_through_turn = max(summary_through_turn, existing_entries[-1].through_turn + 1)
         summary_prompt, expectation = build_summary_request(
             trunk_messages,
-            summary_raw_tail,
+            fold_tail,
             through_turn=summary_through_turn,
             summary_policy=(config.prompt_policy or {}).get("summary"),
+            tools=tools,
         )
         summary_entry, deferred_reason, wall_pause = await _run_summary_attempts(
             summary_prompt=summary_prompt,

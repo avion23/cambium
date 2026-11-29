@@ -1281,4 +1281,44 @@ def test_rolling_compaction_allows_repeated_identical_read_across_folds(tmp_path
     assert not any(m["type"] == "compaction_failed" for m in messages)
     summary_prompts = [p for p in router.prompts if _is_summary_prompt(p)]
     assert len(summary_prompts) == 3
+
+
+def test_rolling_compaction_skips_micro_fold_and_preserves_summary_prefix(tmp_path: Path) -> None:
+    """Large unseen turns must not micro-fold tiny prior turns; summaries keep prefix."""
+    worktree = _make_worktree(tmp_path / "repo")
+    (worktree / "big1.txt").write_text("BIG1-" + ("a" * 900) + "\n", encoding="utf-8")
+    (worktree / "tiny.txt").write_text("hi\n", encoding="utf-8")
+    (worktree / "big2.txt").write_text("BIG2-" + ("b" * 900) + "\n", encoding="utf-8")
+    config = _agent_config(
+        worktree,
+        context_reuse=True,
+        rolling_compact=True,
+        rolling_compact_threshold_high=400,
+        checkpoint_root=tmp_path / "checkpoints",
+        max_turns=10,
+    )
+    router = _SummaryFlushRouter(
+        responses=[
+            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["big1.txt"]}}',
+            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["tiny.txt"]}}',
+            '{"type":"tool_call","name":"read_batch","arguments":{"paths":["big2.txt"]}}',
+            '{"type":"finish","summary":"done without micro-fold","objective_met":true}',
+        ]
+    )
+    writer = _FakeWriter()
+    outcome = asyncio.run(_drive_loop(config, worktree, router, writer, "no-micro-fold"))
+    assert outcome["status"] == "succeeded", outcome
+
+    # Turn 1 (big1) -> Turn 2 (tiny) -> Fold 1 (big1, >400 chars) -> Turn 3 (big2)
+    # -> NO micro-fold of tiny.txt (~140 chars <= 400) before Turn 4 finish!
+    kinds = ["summary" if _is_summary_prompt(p) else "agent" for p in router.prompts]
+    assert kinds == ["agent", "agent", "summary", "agent", "agent"]
+
+    turn2_agent = router.prompts[1]
+    fold1_summary = router.prompts[2]
+    # Summary prompt preserves exact messages prefix from turn 2 agent call (including loop-state)
+    # and carries tools with tool_choice="none" for prompt-cache continuity.
+    assert fold1_summary["messages"][:-1] == turn2_agent["messages"]
+    assert fold1_summary["tools"] == turn2_agent["tools"]
+    assert fold1_summary["tool_choice"] == "none"
 # ---------------------------------------------------------------------------

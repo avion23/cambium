@@ -44,8 +44,8 @@ SUMMARY_FINDING_PRESERVATION_CONTRACT = (
     "tool findings (measurements, test results, thresholds); and open questions with what "
     "is needed to answer them. For open_items, state the NEXT ACTION precisely, naming "
     "which file, symbol, or exact lines to inspect next and the evidence needed; never "
-    "repeat a vague goal verbatim. If evidence had to be dropped for space, add a "
-    "truncation note naming exactly what was dropped so it can be re-derived."
+    "repeat a vague goal verbatim. If evidence had to be dropped for space, note in "
+    "outcome or open_items what was dropped so it can be re-derived; never add extra JSON keys."
 )
 
 SUMMARY_LIST_FIELDS = (
@@ -1160,6 +1160,7 @@ def build_summary_request(
     through_turn: int,
     stable_head_messages: int = 2,
     summary_policy: str | None = None,
+    tools: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], SummaryExpectation]:
     """Build a cache-friendly request that summarizes only ``raw_tail``."""
     trunk, unexpected_tail = partition_summary_trunk(
@@ -1206,12 +1207,14 @@ def build_summary_request(
                 ),
             },
             "instruction": (
-                "Return only summary JSON. Summarize the new raw range, not earlier entries. "
-                "Put durable facts, requirements, bounds, grammar and output formats in "
-                "facts_added, decisions in decisions_added, checks in verification_results, "
-                "and remaining work in open_items. Use the relevant lists whenever the raw "
-                "range establishes that information. Keep outcome to brief progress: K0 "
-                "retains the typed lists, not facts buried in outcome."
+                "Return only one JSON object using ONLY the required and optional_string_lists "
+                "keys (no extra keys). Summarize the new raw range, not earlier entries. "
+                "Put concrete requirements, validation rules, bounds, grammar, and output "
+                "schemas in facts_added (not vague pointers to a file), decisions in "
+                "decisions_added, checks in verification_results, and remaining work in "
+                "open_items. Use the relevant lists whenever the raw range establishes that "
+                "information. Keep outcome to brief progress: K0 retains the typed lists, "
+                "not facts buried in outcome."
             ),
         },
         "corrections": (
@@ -1231,7 +1234,11 @@ def build_summary_request(
             + SUMMARY_CONTROL_CLOSE
         ),
     }
-    return {"messages": [*trunk, *raw, control_message]}, expectation
+    request: dict[str, Any] = {"messages": [*trunk, *raw, control_message]}
+    if tools:
+        request["tools"] = [dict(tool) for tool in tools]
+        request["tool_choice"] = "none"
+    return request, expectation
 
 
 def parse_summary_response(

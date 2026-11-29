@@ -100,3 +100,16 @@ def test_identical_raw_tail_across_distinct_turns_folds_and_rolls_over() -> None
     rolled, _state, sources = summary_trunk.rollover_summary_trunk(trunk)
     assert len(sources) == 2
     assert len(summary_entries(rolled)) == 1
+
+
+def test_build_summary_request_preserves_tools_with_tool_choice_none() -> None:
+    """Passing tools keeps native-tool prefix alignment while disabling tool calls."""
+    raw = [{"role": "user", "content": "observed output"}]
+    without_tools, _ = build_summary_request(HEAD, raw, through_turn=1)
+    assert "tools" not in without_tools
+    assert "tool_choice" not in without_tools
+
+    tools = [{"name": "read_batch", "description": "read files", "parameters": {"type": "object"}}]
+    with_tools, _ = build_summary_request(HEAD, raw, through_turn=1, tools=tools)
+    assert with_tools["tools"] == tools
+    assert with_tools["tool_choice"] == "none"

@@ -6,9 +6,11 @@ import asyncio
 import json
 import socket
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, cast
 
 import pytest
@@ -16,13 +18,16 @@ from diffundo_helpers import PROMPT, FakeServer, _config, _ok_payload
 
 from cambium.diffundo import (
     AllProvidersFailed,
+    CredentialSource,
     Diffundo,
     HealthState,
     ProviderConfig,
     ProviderError,
     ProviderOutcome,
     ProviderTier,
+    _chat_stream_progress,
     _codex_request_body,
+    _codex_stream_progress,
     _CodexRawResponse,
     _estimate_cost,
     _parse_codex_sse,
@@ -31,7 +36,7 @@ from cambium.diffundo import (
     tool_call_arguments,
 )
 from cambium.lm import _CambiumLMMixin
-from cambium.provider_config import Protocol
+from cambium.provider_config import AuthMode, Protocol
 from cambium.schemas import TOOL_SCHEMAS
 from cambium.worker import _parse_provider_action
 
@@ -611,3 +616,277 @@ def test_pinned_provider_honors_explicit_model_override_and_lease() -> None:
         assert unpinned_server.calls == []
     finally:
         unpinned_server.close()
+
+
+@pytest.mark.parametrize(
+    ("effort", "expected_timeout"),
+    [
+        (None, 30.0),
+        ("low", 30.0),
+        ("medium", 45.0),
+        ("high", 60.0),
+        ("max", 60.0),
+        ("xhigh", 90.0),
+        (" XHIGH ", 90.0),
+    ],
+)
+def test_reasoning_effort_timeout_scaling_covers_xhigh_and_case_folding(
+    effort: str | None, expected_timeout: float
+) -> None:
+    server = FakeServer([(200, _ok_payload("ok"), 0.0)])
+    seen_timeouts: list[float] = []
+    provider = _config(
+        "p_effort",
+        server,
+        "K_EFFORT",
+        timeout_s=30.0,
+        reasoning_effort=effort,
+    )
+    router = Diffundo((provider,), call_budget_s=360.0)
+    base_transport = router._transports[Protocol.CHAT_COMPLETIONS]
+
+    class _SpyTransport:
+        classify_error = staticmethod(base_transport.classify_error)
+
+        @staticmethod
+        def post_sync(
+            owner: Diffundo,
+            prov: ProviderConfig,
+            prompt: dict[str, Any],
+            timeout_s: float,
+            on_delta: Any = None,
+        ) -> Any:
+            seen_timeouts.append(timeout_s)
+            if on_delta is None:
+                return base_transport.post_sync(owner, prov, prompt, timeout_s)
+            return base_transport.post_sync(owner, prov, prompt, timeout_s, on_delta)
+
+    router._transports = {**router._transports, Protocol.CHAT_COMPLETIONS: cast(Any, _SpyTransport)}
+    try:
+        asyncio.run(router.call(ProviderTier.FAST, PROMPT))
+        assert seen_timeouts[-1] == pytest.approx(expected_timeout, abs=1.0)
+    finally:
+        server.close()
+
+
+def test_streaming_idle_vs_total_timeout_semantics() -> None:
+    """Active SSE streams survive past timeout_s; stalled sockets and hard budgets still cut off."""
+    mode = ["active"]
+    stop_drip = threading.Event()
+
+    class _SSEHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                if mode[0] == "active":
+                    chunks = [
+                        {"choices": [{"index": 0, "delta": {"content": "hel"}}]},
+                        {"choices": [{"index": 0, "delta": {"content": "lo"}}]},
+                        {"choices": [{"index": 0, "delta": {"content": " "}}]},
+                        {"choices": [{"index": 0, "delta": {"content": "world"}}]},
+                        {
+                            "choices": [
+                                {"index": 0, "delta": {}, "finish_reason": "stop"}
+                            ]
+                        },
+                    ]
+                    for chunk in chunks:
+                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                        self.wfile.flush()
+                        time.sleep(0.04)
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                elif mode[0] == "stall":
+                    first = {"choices": [{"index": 0, "delta": {"content": "partial"}}]}
+                    self.wfile.write(f"data: {json.dumps(first)}\n\n".encode())
+                    self.wfile.flush()
+                    stop_drip.wait(timeout=0.35)
+                else:
+                    for _ in range(20):
+                        if stop_drip.is_set():
+                            break
+                        chunk = {"choices": [{"index": 0, "delta": {"content": "."}}]}
+                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                        self.wfile.flush()
+                        time.sleep(0.03)
+            except OSError:
+                pass
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    httpd = HTTPServer(("127.0.0.1", 0), _SSEHandler)
+    thread = threading.Thread(
+        target=httpd.serve_forever, kwargs={"poll_interval": 0.005}, daemon=True
+    )
+    thread.start()
+    base_url = f"http://127.0.0.1:{httpd.server_port}"
+
+    def _provider(timeout_s: float) -> ProviderConfig:
+        return ProviderConfig(
+            name="sse",
+            tier=ProviderTier.FAST,
+            base_url=base_url,
+            api_key_env="K_SSE",
+            api_key="test-key",
+            timeout_s=timeout_s,
+            max_retries=0,
+            cooldown_s=0.0,
+            model="m-sse",
+        )
+
+    try:
+        # 1. Active stream (~0.20s total) succeeds even though timeout_s is 0.09s.
+        mode[0] = "active"
+        router_ok = Diffundo((_provider(0.09),), call_budget_s=2.0, pause_timeout_s=0.01)
+        result = asyncio.run(router_ok.call(ProviderTier.FAST, PROMPT))
+        assert result.content == "hello world"
+
+        # 2. Mid-stream silent stall fails fast near idle timeout (~0.08s), well before 2.0s budget.
+        mode[0] = "stall"
+        stop_drip.clear()
+        router_stall = Diffundo((_provider(0.08),), call_budget_s=2.0, pause_timeout_s=0.01)
+
+        async def _call_and_release(router: Diffundo) -> Any:
+            try:
+                return await router.call(ProviderTier.FAST, PROMPT)
+            finally:
+                stop_drip.set()
+
+        started = time.monotonic()
+        with pytest.raises(AllProvidersFailed) as exc_stall:
+            asyncio.run(_call_and_release(router_stall))
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.6
+        assert isinstance(exc_stall.value.last_error, ProviderError)
+        assert exc_stall.value.last_error.outcome is ProviderOutcome.TIMEOUT
+
+        # 3. Endless slow-drip stream still hits the hard call_budget_s deadline.
+        mode[0] = "drip"
+        stop_drip.clear()
+        router_drip = Diffundo((_provider(0.10),), call_budget_s=0.18, pause_timeout_s=0.01)
+        with pytest.raises(AllProvidersFailed) as exc_drip:
+            asyncio.run(_call_and_release(router_drip))
+        assert isinstance(exc_drip.value.last_error, ProviderError)
+        assert exc_drip.value.last_error.outcome is ProviderOutcome.TIMEOUT
+        assert exc_drip.value.last_error.budget_exhausted is True
+    finally:
+        stop_drip.set()
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join()
+
+
+def test_stream_progress_reports_function_call_argument_deltas() -> None:
+    seen: list[tuple[str, str]] = []
+    _codex_stream_progress(
+        {"type": "response.function_call_arguments.delta", "delta": '{"path":"a.py"}'},
+        lambda phase, text: seen.append((phase, text)),
+    )
+    _chat_stream_progress(
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [{"index": 0, "function": {"arguments": '{"x":1}'}}]
+                    }
+                }
+            ]
+        },
+        lambda phase, text: seen.append((phase, text)),
+    )
+    assert seen == [("streaming", '{"path":"a.py"}'), ("streaming", '{"x":1}')]
+
+
+def test_summary_call_preserves_session_id_on_same_provider_and_mints_on_fallback() -> None:
+    codex_a = ProviderConfig(
+        name="codex-a",
+        tier=ProviderTier.FAST,
+        base_url="",
+        api_key_env="",
+        auth=AuthMode.CODEX_CHATGPT,
+        protocol=Protocol.CODEX_RESPONSES,
+        model="gpt-6-luna",
+        priority=0,
+        cooldown_s=0.0,
+    )
+    codex_b = ProviderConfig(
+        name="codex-b",
+        tier=ProviderTier.FAST,
+        base_url="",
+        api_key_env="",
+        auth=AuthMode.CODEX_CHATGPT,
+        protocol=Protocol.CODEX_RESPONSES,
+        model="gpt-6-mini",
+        priority=1,
+        cooldown_s=0.0,
+    )
+    router = Diffundo(
+        (codex_a, codex_b),
+        primary_provider="codex-a",
+        credential_source=CredentialSource("tok"),
+        pause_timeout_s=0.01,
+    )
+    seen_calls: list[tuple[str, str]] = []
+    fail_primary_summary = [False]
+    raw_codex_transport = router._transports[Protocol.CODEX_RESPONSES]
+
+    class _SessionSpyTransport:
+        classify_error = staticmethod(raw_codex_transport.classify_error)
+
+        @staticmethod
+        def post_sync(
+            owner: Diffundo,
+            prov: ProviderConfig,
+            _prompt: dict[str, Any],
+            _timeout_s: float,
+            _on_delta: Any = None,
+        ) -> _CodexRawResponse:
+            seen_calls.append((prov.name, owner._codex_session_id))
+            if fail_primary_summary[0] and prov.name == "codex-a":
+                raise ProviderError(prov.name, ProviderOutcome.ERROR, "primary busy")
+            return _CodexRawResponse(
+                {
+                    "response": {
+                        "model": prov.model,
+                        "output": [
+                            {
+                                "type": "message",
+                                "phase": "final_answer",
+                                "content": [{"type": "output_text", "text": "ok"}],
+                            }
+                        ],
+                        "usage": {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7},
+                    }
+                },
+                0.01,
+                "ok",
+            )
+
+    router._transports = {
+        **router._transports,
+        Protocol.CODEX_RESPONSES: cast(Any, _SessionSpyTransport),
+    }
+
+    asyncio.run(router.call(ProviderTier.FAST, PROMPT))
+    asyncio.run(router.summary_call(ProviderTier.FAST, PROMPT, allow_model_substitution=True))
+    assert seen_calls[0][0] == "codex-a"
+    assert seen_calls[1] == seen_calls[0]
+    parent_session = router._codex_session_id
+
+    fail_primary_summary[0] = True
+    fallback_result = asyncio.run(
+        router.summary_call(ProviderTier.FAST, PROMPT, allow_model_substitution=True)
+    )
+    assert fallback_result.provider == "codex-b"
+    assert seen_calls[-1][0] == "codex-b"
+    assert seen_calls[-1][1] != parent_session
+    assert router._codex_session_id == parent_session

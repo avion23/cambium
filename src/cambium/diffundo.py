@@ -89,6 +89,7 @@ that all request-shape changes are cache-neutral from those older probes.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import copy
 import errno
 import hashlib
@@ -157,7 +158,22 @@ _URL_CREDENTIALS_RE = re.compile(
 _REDACTED = "[REDACTED]"
 MAX_PROVIDER_RESPONSE_BYTES = 4 * 1024 * 1024
 DEFAULT_SUMMARY_CALL_BUDGET_S = 120.0
-_REASONING_EFFORT_MULTIPLIERS = {"max": 2.0}
+_REASONING_EFFORT_MULTIPLIERS: Mapping[str, float] = {
+    "medium": 1.5,
+    "high": 2.0,
+    "max": 2.0,
+    "xhigh": 3.0,
+}
+_STREAM_ACTIVITY_TOUCH: contextvars.ContextVar[Callable[[], None] | None] = (
+    contextvars.ContextVar("_cambium_stream_activity_touch", default=None)
+)
+
+
+def _touch_stream_activity() -> None:
+    """Signal that the active streaming transport received fresh data."""
+    callback = _STREAM_ACTIVITY_TOUCH.get()
+    if callback is not None:
+        callback()
 _CLOUDFLARE_1010_RE = re.compile(
     r"(?=.*\b1010\b)(?=.*(?:cloudflare|cf[- ]error|"
     r"error\s*(?:code\s*)?[:#-]?\s*1010|browser(?:['’]s)?\s+signature))",
@@ -771,7 +787,8 @@ class ProviderConfig:
 
 def _attempt_budget(base: float, provider: ProviderConfig) -> float:
     """Return the per-attempt budget for a provider's reasoning effort."""
-    return base * _REASONING_EFFORT_MULTIPLIERS.get(provider.reasoning_effort or "", 1.0)
+    effort = (provider.reasoning_effort or "").strip().casefold()
+    return base * _REASONING_EFFORT_MULTIPLIERS.get(effort, 1.0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1140,6 +1157,7 @@ def _read_provider_sse(
             ) from exc
         if not chunk:
             break
+        _touch_stream_activity()
         body.extend(chunk)
         if len(body) > MAX_PROVIDER_RESPONSE_BYTES:
             raise ProviderError(
@@ -2208,7 +2226,7 @@ def _codex_stream_progress(
         return
     if "reason" in event_type or "think" in event_type:
         on_delta("thinking", delta)
-    elif "text" in event_type and "delta" in event_type:
+    elif ("text" in event_type or "arguments" in event_type) and "delta" in event_type:
         on_delta("streaming", delta)
 
 
@@ -2232,6 +2250,16 @@ def _chat_stream_progress(
         content = delta.get("content")
         if isinstance(content, str) and content:
             on_delta("streaming", content)
+        tool_calls = delta.get("tool_calls")
+        if isinstance(tool_calls, list):
+            for call in tool_calls:
+                if not isinstance(call, Mapping):
+                    continue
+                function = call.get("function")
+                if isinstance(function, Mapping):
+                    arguments = function.get("arguments")
+                    if isinstance(arguments, str) and arguments:
+                        on_delta("streaming", arguments)
 
 
 def _chat_stream_error(provider: ProviderConfig, error: Mapping[str, Any]) -> ProviderError:
@@ -3338,21 +3366,15 @@ class Diffundo:
         summary = copy.copy(self)
         summary._runtimes = tuple(self._summary_runtime(runtime) for runtime in self._runtimes)
         summary._pauses = tuple(_PauseTracker() for _ in ProviderTier)
-        # A semantic summary is a separate branch. It can use any eligible
-        # provider and must never inherit coding ownership or its selection
-        # state. The summary's local success/failure state is discarded
-        # after the call, while shared admission evidence remains merged at
-        # the accounting boundary below.
+        # A semantic summary may fall back to any eligible sibling without
+        # acquiring or releasing the coding branch's lease. Prefer the coding
+        # branch's warm provider/session identity first so the summary prefix
+        # hits its prompt cache; if it falls back to another provider/model,
+        # ``_prepare_transport_cache_identity`` mints a fresh identity on this
+        # copy without mutating the parent router.
         summary._provider_lease = None
         summary._pinned_provider = None
         summary._pinned_model_override = None
-        summary._primary_provider = None
-        # Summary prompts are provider-neutral semantic work, not an exact
-        # continuation. Do not let a shallow copy accidentally reuse the
-        # coding branch's provider session identity.
-        summary._opencode_session_id = f"summary-{uuid.uuid4().hex}"
-        summary._codex_session_id = str(uuid.uuid4())
-        summary._cache_identity_owner = None
         summary._fallback_origin = None
         summary._active_tier = None
         summary._terminal_death_providers = frozenset()
@@ -4446,18 +4468,6 @@ class Diffundo:
                         timeout_s = max(timeout_s, 120.0)
                     if remaining is not None:
                         timeout_s = min(timeout_s, remaining)
-                    # Summary calls already have their own logical deadline.
-                    # Keep the socket inactivity timeout, but do not cut an
-                    # actively streaming summary off at the ordinary HTTP
-                    # timeout before its summary headroom can be used.
-                    request_deadline = (
-                        deadline
-                        if deadline is None or getattr(self, "_summary_parent", None) is not None
-                        else min(
-                            deadline,
-                            time.monotonic() + _attempt_budget(provider.timeout_s, provider),
-                        )
-                    )
                     try:
                         _notify_observer(
                             on_status,
@@ -4471,7 +4481,8 @@ class Diffundo:
                             provider,
                             prompt,
                             timeout_s=timeout_s,
-                            deadline=request_deadline,
+                            deadline=deadline,
+                            idle_timeout_s=timeout_s,
                             on_delta=on_delta,
                         )
                         result = raw.to_result(
@@ -4662,42 +4673,101 @@ class Diffundo:
         *,
         timeout_s: float,
         deadline: float | None,
+        idle_timeout_s: float | None = None,
         on_delta: Callable[[str, str], None] | None = None,
     ) -> _RawResponse:
-        """Run one threaded HTTP operation under the call's wall deadline."""
-        if deadline is None:
+        """Run one threaded HTTP operation under idle and hard wall deadlines.
+
+        ``idle_timeout_s`` bounds silence (connect, first-byte reasoning, or a
+        stalled mid-stream socket) and extends whenever streaming chunks or
+        deltas arrive. ``deadline`` remains the hard total call ceiling.
+        """
+        if deadline is None and idle_timeout_s is None:
             return await self._post(provider, prompt, timeout_s=timeout_s, on_delta=on_delta)
-        remaining = self._remaining(deadline)
-        if remaining is None or remaining <= 0:
-            raise ProviderError(
-                provider.name,
-                ProviderOutcome.TIMEOUT,
-                "call budget exhausted",
-                budget_exhausted=True,
-            )
-        post_task = asyncio.create_task(
-            self._post(provider, prompt, timeout_s=timeout_s, on_delta=on_delta)
-        )
+        if deadline is not None:
+            remaining = self._remaining(deadline)
+            if remaining is None or remaining <= 0:
+                raise ProviderError(
+                    provider.name,
+                    ProviderOutcome.TIMEOUT,
+                    "call budget exhausted",
+                    budget_exhausted=True,
+                )
+        last_activity = [time.monotonic()]
+
+        def _mark_activity() -> None:
+            last_activity[0] = time.monotonic()
+
+        wrapped_on_delta: Callable[[str, str], None] | None
+        if on_delta is None:
+            wrapped_on_delta = None
+        else:
+
+            def wrapped_on_delta(phase: str, fragment: str) -> None:
+                _mark_activity()
+                on_delta(phase, fragment)
+
+        token = _STREAM_ACTIVITY_TOUCH.set(_mark_activity)
         try:
-            # Shield the task so wait_for returns at the deadline even though
-            # cancellation cannot stop the underlying executor thread.
-            result = await asyncio.wait_for(asyncio.shield(post_task), timeout=remaining)
-        except asyncio.CancelledError:
-            # The blocking transport may outlive its logical asyncio caller.
-            # Consume any late failure so cancellation never leaves an
-            # unobserved task exception; the subprocess remains the hard kill
-            # boundary for the underlying thread/socket.
-            post_task.add_done_callback(self._consume_post_task)
-            raise
-        except TimeoutError as exc:
-            post_task.add_done_callback(self._consume_post_task)
-            raise ProviderError(
-                provider.name,
-                ProviderOutcome.TIMEOUT,
-                "call budget exhausted",
-                exc,
-                budget_exhausted=True,
-            ) from exc
+            post_task = asyncio.create_task(
+                self._post(provider, prompt, timeout_s=timeout_s, on_delta=wrapped_on_delta)
+            )
+        finally:
+            _STREAM_ACTIVITY_TOUCH.reset(token)
+
+        while True:
+            now = time.monotonic()
+            wait_until = deadline
+            if idle_timeout_s is not None:
+                idle_deadline = last_activity[0] + idle_timeout_s
+                wait_until = idle_deadline if wait_until is None else min(wait_until, idle_deadline)
+            assert wait_until is not None
+            wait_s = wait_until - now
+            if wait_s <= 0:
+                post_task.add_done_callback(self._consume_post_task)
+                if deadline is not None and now >= deadline:
+                    raise ProviderError(
+                        provider.name,
+                        ProviderOutcome.TIMEOUT,
+                        "call budget exhausted",
+                        budget_exhausted=True,
+                    )
+                raise ProviderError(
+                    provider.name,
+                    ProviderOutcome.TIMEOUT,
+                    f"timeout after {idle_timeout_s}s",
+                )
+            try:
+                # Shield the task so wait_for returns at the deadline even though
+                # cancellation cannot stop the underlying executor thread.
+                result = await asyncio.wait_for(asyncio.shield(post_task), timeout=wait_s)
+                break
+            except asyncio.CancelledError:
+                # The blocking transport may outlive its logical asyncio caller.
+                # Consume any late failure so cancellation never leaves an
+                # unobserved task exception; the subprocess remains the hard kill
+                # boundary for the underlying thread/socket.
+                post_task.add_done_callback(self._consume_post_task)
+                raise
+            except TimeoutError as exc:
+                now = time.monotonic()
+                if deadline is not None and now >= deadline:
+                    post_task.add_done_callback(self._consume_post_task)
+                    raise ProviderError(
+                        provider.name,
+                        ProviderOutcome.TIMEOUT,
+                        "call budget exhausted",
+                        exc,
+                        budget_exhausted=True,
+                    ) from exc
+                if idle_timeout_s is not None and now >= last_activity[0] + idle_timeout_s:
+                    post_task.add_done_callback(self._consume_post_task)
+                    raise ProviderError(
+                        provider.name,
+                        ProviderOutcome.TIMEOUT,
+                        f"timeout after {idle_timeout_s}s",
+                        exc,
+                    ) from exc
         remaining = self._remaining(deadline)
         if remaining is not None and remaining <= 0:
             raise ProviderError(
