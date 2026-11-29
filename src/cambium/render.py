@@ -213,18 +213,116 @@ def render_json_result(result: Any) -> str:
     return _dumps(_result_record(result))
 
 
-def render_text_result(result: Any) -> str:
-    """Render one result record as one concise human-readable line.
+_RECOVERY_REF_FIELDS: tuple[tuple[str, str], ...] = (
+    ("checkpoint", "checkpoint_ref"),
+    ("salvage", "salvage_ref"),
+    ("worktree", "worktree_path"),
+    ("resume", "resume_command"),
+)
 
-    Nested plan entries surface their non-succeeded ``reason`` values and any
-    non-empty worker ``summary`` values without widening the safe field set.
-    """
-    record = _result_record(result)
-    parts: list[str] = []
 
+def _append_recovery_refs(target: list[str], mapping: Mapping[str, Any]) -> None:
+    for label, key in _RECOVERY_REF_FIELDS:
+        value = mapping.get(key)
+        if isinstance(value, str) and value:
+            target.append(f"{label}={_sanitize_field(value)}")
+
+
+def _append_progress_fields(target: list[str], mapping: Mapping[str, Any]) -> None:
+    progress = mapping.get("progress")
+    if not isinstance(progress, Mapping):
+        return
+    turns = progress.get("turns_used")
+    tokens = progress.get("tokens_used")
+    commits_so_far = progress.get("commits_so_far")
+    if (
+        type(turns) is int
+        and turns >= 0
+        and (tokens is None or (type(tokens) is int and tokens >= 0))
+        and isinstance(commits_so_far, list | tuple)
+    ):
+        token_text = "unknown" if tokens is None else str(tokens)
+        target.append(
+            f"progress=turns:{turns},tokens:{token_text},commits:{len(commits_so_far)}"
+        )
+    next_action = progress.get("next_action")
+    if isinstance(next_action, str) and next_action:
+        target.append(f"next_action={_sanitize_field(next_action)}")
+
+
+def _render_plan_entry_recovery(entry: Mapping[str, Any], task: str) -> str | None:
+    recovery: list[str] = []
+    suspension_reason = entry.get("suspension_reason")
+    if isinstance(suspension_reason, str):
+        recovery.append(f"{task}:suspension={_sanitize_field(suspension_reason)}")
+    if type(entry.get("resumable")) is bool:
+        recovery.append(f"resumable={str(entry['resumable']).lower()}")
+    _append_recovery_refs(recovery, entry)
+    _append_progress_fields(recovery, entry)
+    if not recovery:
+        return None
+    return f"plan_recovery={task}:" + ",".join(recovery)
+
+
+def _render_plan_entry_salvage(entry: Mapping[str, Any], task: str) -> str | None:
+    salvage_ref = entry.get("salvage_ref")
+    if not salvage_ref:
+        return None
+    diff = entry.get("unified_diff")
+    truncated = entry.get("diff_truncated") is True
+    suffix = "; diff_truncated=true" if truncated else ""
+    heading = f"--- salvage {task} ({_sanitize_field(salvage_ref)}){suffix} ---"
+    if isinstance(diff, str) and diff:
+        return f"{heading}\n{sanitize_terminal_text(diff)}"
+    return f"{heading}\n[salvage diff unavailable in result record]"
+
+
+def _append_plan_results(
+    parts: list[str], results: list[Any] | tuple[Any, ...]
+) -> list[str]:
     def safe(value: Any) -> str:
         return _sanitize_field(str(value))
 
+    parts.append(f"plan=tasks:{len(results)}")
+    statuses = ", ".join(
+        safe(entry.get("status")) for entry in results if isinstance(entry, Mapping)
+    )
+    if statuses:
+        parts.append(f"plan_status={{{statuses}}}")
+    failures = [
+        f"{safe(entry.get('task_id') or index)}:{_sanitize_field(entry['reason'])!r}"
+        for index, entry in enumerate(results)
+        if isinstance(entry, Mapping)
+        and entry.get("status") != "succeeded"
+        and isinstance(entry.get("reason"), str)
+        and entry["reason"]
+    ]
+    if failures:
+        parts.append(f"plan_failures={{{', '.join(failures)}}}")
+    summaries = [
+        f"{safe(entry.get('task_id') or index)}:{_sanitize_field(entry['summary'])!r}"
+        for index, entry in enumerate(results)
+        if isinstance(entry, Mapping)
+        and isinstance(entry.get("summary"), str)
+        and entry["summary"]
+    ]
+    if summaries:
+        parts.append(f"plan_summaries={{{', '.join(summaries)}}}")
+    salvage_sections: list[str] = []
+    for index, entry in enumerate(results):
+        if not isinstance(entry, Mapping):
+            continue
+        task = safe(entry.get("task_id") or index)
+        recovery_text = _render_plan_entry_recovery(entry, task)
+        if recovery_text is not None:
+            parts.append(recovery_text)
+        salvage_section = _render_plan_entry_salvage(entry, task)
+        if salvage_section is not None:
+            salvage_sections.append(salvage_section)
+    return salvage_sections
+
+
+def _append_top_level_result_fields(parts: list[str], record: Mapping[str, Any]) -> None:
     status = record.get("status")
     if isinstance(status, str) and status:
         parts.append(f"status={_sanitize_field(status)}")
@@ -245,33 +343,9 @@ def render_text_result(result: Any) -> str:
         parts.append(f"resumable={str(resumable).lower()}")
     if record.get("diff_truncated") is True:
         parts.append("diff_truncated=true")
-    for label, key in (
-        ("checkpoint", "checkpoint_ref"),
-        ("salvage", "salvage_ref"),
-        ("worktree", "worktree_path"),
-        ("resume", "resume_command"),
-    ):
-        value = record.get(key)
-        if isinstance(value, str) and value:
-            parts.append(f"{label}={_sanitize_field(value)}")
-    progress = record.get("progress")
-    if isinstance(progress, Mapping):
-        turns = progress.get("turns_used")
-        tokens = progress.get("tokens_used")
-        commits_so_far = progress.get("commits_so_far")
-        if (
-            type(turns) is int
-            and turns >= 0
-            and (tokens is None or (type(tokens) is int and tokens >= 0))
-            and isinstance(commits_so_far, list | tuple)
-        ):
-            token_text = "unknown" if tokens is None else str(tokens)
-            parts.append(
-                f"progress=turns:{turns},tokens:{token_text},commits:{len(commits_so_far)}"
-            )
-        next_action = progress.get("next_action")
-        if isinstance(next_action, str) and next_action:
-            parts.append(f"next_action={_sanitize_field(next_action)}")
+
+
+def _append_result_metrics(parts: list[str], record: Mapping[str, Any]) -> None:
     for label, key in (("commits", "commits"), ("files", "files_changed")):
         items = record.get(key)
         if isinstance(items, list | tuple) and items:
@@ -282,88 +356,11 @@ def render_text_result(result: Any) -> str:
     merge_sha = record.get("merge_sha")
     if isinstance(merge_sha, str) and merge_sha:
         parts.append(f"merge={_sanitize_field(merge_sha)[:12]}")
-    results = record.get("results")
-    salvage_sections: list[str] = []
-    if isinstance(results, list | tuple) and results:
-        parts.append(f"plan=tasks:{len(results)}")
-        statuses = ", ".join(
-            safe(entry.get("status")) for entry in results if isinstance(entry, Mapping)
-        )
-        if statuses:
-            parts.append(f"plan_status={{{statuses}}}")
-        failures = [
-            f"{safe(entry.get('task_id') or index)}:{_sanitize_field(entry['reason'])!r}"
-            for index, entry in enumerate(results)
-            if isinstance(entry, Mapping)
-            and entry.get("status") != "succeeded"
-            and isinstance(entry.get("reason"), str)
-            and entry["reason"]
-        ]
-        if failures:
-            parts.append(f"plan_failures={{{', '.join(failures)}}}")
-        summaries = [
-            f"{safe(entry.get('task_id') or index)}:{_sanitize_field(entry['summary'])!r}"
-            for index, entry in enumerate(results)
-            if isinstance(entry, Mapping)
-            and isinstance(entry.get("summary"), str)
-            and entry["summary"]
-        ]
-        if summaries:
-            parts.append(f"plan_summaries={{{', '.join(summaries)}}}")
-        for index, entry in enumerate(results):
-            if not isinstance(entry, Mapping):
-                continue
-            task = safe(entry.get("task_id") or index)
-            recovery: list[str] = []
-            suspension_reason = entry.get("suspension_reason")
-            if isinstance(suspension_reason, str):
-                recovery.append(f"{task}:suspension={_sanitize_field(suspension_reason)}")
-            if type(entry.get("resumable")) is bool:
-                recovery.append(f"resumable={str(entry['resumable']).lower()}")
-            for label, key in (
-                ("checkpoint", "checkpoint_ref"),
-                ("salvage", "salvage_ref"),
-                ("worktree", "worktree_path"),
-                ("resume", "resume_command"),
-            ):
-                value = entry.get(key)
-                if isinstance(value, str) and value:
-                    recovery.append(f"{label}={_sanitize_field(value)}")
-            progress = entry.get("progress")
-            if isinstance(progress, Mapping):
-                turns = progress.get("turns_used")
-                tokens = progress.get("tokens_used")
-                commits_so_far = progress.get("commits_so_far")
-                if type(turns) is int and turns >= 0 and (
-                    tokens is None or (type(tokens) is int and tokens >= 0)
-                ) and isinstance(commits_so_far, list | tuple):
-                    recovery.append(
-                        f"progress=turns:{turns},tokens:{'unknown' if tokens is None else tokens},"
-                        f"commits:{len(commits_so_far)}"
-                    )
-                next_action = progress.get("next_action")
-                if isinstance(next_action, str) and next_action:
-                    recovery.append(f"next_action={_sanitize_field(next_action)}")
-            if recovery:
-                parts.append(f"plan_recovery={task}:" + ",".join(recovery))
-            if not entry.get("salvage_ref"):
-                continue
-            diff = entry.get("unified_diff")
-            truncated = entry.get("diff_truncated") is True
-            suffix = "; diff_truncated=true" if truncated else ""
-            if isinstance(diff, str) and diff:
-                heading = (
-                    f"--- salvage {task} ({_sanitize_field(entry['salvage_ref'])}){suffix} ---"
-                )
-                salvage_sections.append(
-                    f"{heading}\n{sanitize_terminal_text(diff)}"
-                )
-            elif entry.get("salvage_ref"):
-                salvage_sections.append(
-                    f"--- salvage {task} ({_sanitize_field(entry['salvage_ref'])}){suffix} ---\n"
-                    "[salvage diff unavailable in result record]"
-                )
-    line = " ".join(parts)
+
+
+def _format_result_output(
+    line: str, record: Mapping[str, Any], salvage_sections: list[str]
+) -> str:
     salvage_diff = record.get("unified_diff")
     if isinstance(salvage_diff, str) and salvage_diff:
         label = "salvage" if record.get("salvage_ref") else "diff"
@@ -379,12 +376,72 @@ def render_text_result(result: Any) -> str:
     return line
 
 
+def render_text_result(result: Any) -> str:
+    """Render one result record as one concise human-readable line.
+
+    Nested plan entries surface their non-succeeded ``reason`` values and any
+    non-empty worker ``summary`` values without widening the safe field set.
+    """
+    record = _result_record(result)
+    parts: list[str] = []
+    _append_top_level_result_fields(parts, record)
+    _append_recovery_refs(parts, record)
+    _append_progress_fields(parts, record)
+    _append_result_metrics(parts, record)
+    results = record.get("results")
+    salvage_sections = (
+        _append_plan_results(parts, results)
+        if isinstance(results, list | tuple) and results
+        else []
+    )
+    return _format_result_output(" ".join(parts), record, salvage_sections)
+
+
 def _short_worktree(worktree: str) -> str:
     """Shorten a worktree path to its last two segments (``…/run-x/wt``)."""
     parts = [p for p in Path(worktree.replace("\\", "/")).parts if p != "/"]
     if len(parts) <= 1:
         return worktree
     return "…/" + "/".join(parts[-2:])
+
+
+def _coerce_usage_mapping(stats: Any) -> dict[str, Any]:
+    if is_dataclass(stats) and not isinstance(stats, type):
+        return asdict(stats)
+    if isinstance(stats, Mapping):
+        return dict(stats)
+    raise TypeError(
+        "render_usage_stats_line requires a cambium.stats.UsageStats "
+        "dataclass or a JSON-like mapping"
+    )
+
+
+def _usage_count(record: Mapping[str, Any], key: str) -> int | None:
+    value = record.get(key)
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return int(value)
+
+
+def _render_usage_tokens_group(record: Mapping[str, Any]) -> str | None:
+    tokens_group: list[str] = []
+    total = _usage_count(record, "total_tokens")
+    if total is not None:
+        tokens_group.append(f"tokens={format_human_count(total)}")
+    inner: list[str] = []
+    for key, label in (
+        ("input_tokens", "in"),
+        ("output_tokens", "out"),
+        ("cached_tokens", "cached"),
+    ):
+        value = _usage_count(record, key)
+        if value is not None:
+            inner.append(f"{label}={format_human_count(value)}")
+    if inner:
+        tokens_group.append(f"({' '.join(inner)})")
+    return " ".join(tokens_group) if tokens_group else None
 
 
 def render_usage_stats_line(stats: Any, *, worktree: str | None = None) -> str:
@@ -400,48 +457,17 @@ def render_usage_stats_line(stats: Any, *, worktree: str | None = None) -> str:
     """
     if stats is None:
         return ""
-    if is_dataclass(stats) and not isinstance(stats, type):
-        record = asdict(stats)
-    elif isinstance(stats, Mapping):
-        record = dict(stats)
-    else:
-        raise TypeError(
-            "render_usage_stats_line requires a cambium.stats.UsageStats "
-            "dataclass or a JSON-like mapping"
-        )
-
-    def count(key: str) -> int | None:
-        value = record.get(key)
-        if isinstance(value, bool) or not isinstance(value, int | float):
-            return None
-        if isinstance(value, float) and not math.isfinite(value):
-            return None
-        return int(value)
-
+    record = _coerce_usage_mapping(stats)
     groups: list[str] = []
-    calls = count("calls")
+    calls = _usage_count(record, "calls")
     if calls is not None:
         groups.append(f"calls={calls}")
-    tokens_group: list[str] = []
-    total = count("total_tokens")
-    if total is not None:
-        tokens_group.append(f"tokens={format_human_count(total)}")
-    inner: list[str] = []
-    for key, label in (
-        ("input_tokens", "in"),
-        ("output_tokens", "out"),
-        ("cached_tokens", "cached"),
-    ):
-        value = count(key)
-        if value is not None:
-            inner.append(f"{label}={format_human_count(value)}")
-    if inner:
-        tokens_group.append(f"({' '.join(inner)})")
-    if tokens_group:
-        groups.append(" ".join(tokens_group))
+    tokens_text = _render_usage_tokens_group(record)
+    if tokens_text is not None:
+        groups.append(tokens_text)
     turns = record.get("turns")
     if isinstance(turns, int) and not isinstance(turns, bool):
-        last_turn = count("last_turn_tokens")
+        last_turn = _usage_count(record, "last_turn_tokens")
         if last_turn is not None:
             groups.append(f"last_turn=+{format_human_count(last_turn)}")
     model = record.get("model")
@@ -457,6 +483,51 @@ def render_usage_stats_line(stats: Any, *, worktree: str | None = None) -> str:
     return "stats: " + " · ".join(groups)
 
 
+def _positive_usd_amount(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return 0.0
+    amount = float(value)
+    if not math.isfinite(amount) or amount <= 0:
+        return 0.0
+    return amount
+
+
+def _stats_cost_usd(stats: Any) -> float:
+    if is_dataclass(stats) and not isinstance(stats, type):
+        return _positive_usd_amount(getattr(stats, "estimated_cost_usd", None))
+    if isinstance(stats, Mapping):
+        return _positive_usd_amount(stats.get("estimated_cost_usd"))
+    return 0.0
+
+
+def _usage_breakdown_parts(breakdown: Any) -> tuple[Any, Any, Any]:
+    if is_dataclass(breakdown) and not isinstance(breakdown, type):
+        return (
+            getattr(breakdown, "total", None),
+            getattr(breakdown, "by_task", ()),
+            getattr(breakdown, "by_provider", ()),
+        )
+    if isinstance(breakdown, Mapping):
+        raw = dict(breakdown)
+        return (
+            raw.get("total"),
+            list(raw.get("by_task") or ()),
+            list(raw.get("by_provider") or ()),
+        )
+    raise TypeError(
+        "render_usage_breakdown requires a cambium.stats.UsageBreakdown "
+        "dataclass or a JSON-like mapping"
+    )
+
+
+def _usage_line_with_cost(prefix: str, stats: Any) -> str:
+    line = render_usage_stats_line(stats)
+    cost = _stats_cost_usd(stats)
+    if cost > 0:
+        line = f"{line} · cost=${cost:.6f}"
+    return f"{prefix}: {line}"
+
+
 def render_usage_breakdown(breakdown: Any) -> str:
     """Render a ``cambium.stats.UsageBreakdown`` as a deterministic report.
 
@@ -468,56 +539,12 @@ def render_usage_breakdown(breakdown: Any) -> str:
     """
     if breakdown is None:
         return ""
-    by_task: Any = ()
-    by_provider: Any = ()
-    total: Any = None
-    if is_dataclass(breakdown) and not isinstance(breakdown, type):
-        by_task = getattr(breakdown, "by_task", ())
-        by_provider = getattr(breakdown, "by_provider", ())
-        total = getattr(breakdown, "total", None)
-    elif isinstance(breakdown, Mapping):
-        raw = dict(breakdown)
-        by_task = list(raw.get("by_task") or ())
-        by_provider = list(raw.get("by_provider") or ())
-        total = raw.get("total")
-    else:
-        raise TypeError(
-            "render_usage_breakdown requires a cambium.stats.UsageBreakdown "
-            "dataclass or a JSON-like mapping"
-        )
-
-    def _amount(value: Any) -> float:
-        if isinstance(value, bool) or not isinstance(value, int | float):
-            return 0.0
-        value = float(value)
-        if not math.isfinite(value) or value <= 0:
-            return 0.0
-        return value
-
-    def _group_line(name: str, stats: Any) -> str:
-        line = render_usage_stats_line(stats)
-        cost = 0.0
-        if is_dataclass(stats) and not isinstance(stats, type):
-            cost = _amount(getattr(stats, "estimated_cost_usd", None))
-        elif isinstance(stats, Mapping):
-            cost = _amount(stats.get("estimated_cost_usd"))
-        if cost > 0:
-            line = f"{line} · cost=${cost:.6f}"
-        return f"{_sanitize_field(str(name))}: {line}"
-
-    lines: list[str] = [f"usage: {render_usage_stats_line(total)}"]
-    if total is not None and (isinstance(total, Mapping) or is_dataclass(total)):
-        cost = 0.0
-        if is_dataclass(total) and not isinstance(total, type):
-            cost = _amount(getattr(total, "estimated_cost_usd", None))
-        elif isinstance(total, Mapping):
-            cost = _amount(total.get("estimated_cost_usd"))
-        if cost > 0:
-            lines[0] = f"{lines[0]} · cost=${cost:.6f}"
+    total, by_task, by_provider = _usage_breakdown_parts(breakdown)
+    lines: list[str] = [_usage_line_with_cost("usage", total)]
     for name, stats in by_task:
-        lines.append(_group_line(name, stats))
+        lines.append(_usage_line_with_cost(_sanitize_field(str(name)), stats))
     for name, stats in by_provider:
-        lines.append(_group_line(name, stats))
+        lines.append(_usage_line_with_cost(_sanitize_field(str(name)), stats))
     return "\n".join(lines)
 
 

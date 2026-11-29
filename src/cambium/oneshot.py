@@ -15,7 +15,7 @@ import os
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -650,6 +650,251 @@ def _report_provider_quarantine(providers: list[Any]) -> None:
         raise ValueError(f"all providers quarantined to {quarantine_path}; fix or remove entries")
 
 
+def _eligible_authorized_providers(
+    providers: Sequence[Any],
+    store: AuthStore,
+    routing_debt: Mapping[str, Any],
+    *,
+    allowed_names: Sequence[str] = (),
+    allowed_models: Sequence[str] = (),
+) -> list[Any]:
+    from .routing import provider_exclusion_reason
+
+    authorized = [
+        provider
+        for provider in _authorized_provider_names(providers, store)
+        if provider_exclusion_reason(provider, routing_debt) is None
+    ]
+    if allowed_names:
+        authorized = [provider for provider in authorized if provider.name in allowed_names]
+    if allowed_models:
+        authorized = [provider for provider in authorized if provider.model in allowed_models]
+    return authorized
+
+
+def _validate_single_codex_oauth(authorized: Sequence[Any]) -> None:
+    codex_authorized = [p for p in authorized if _is_codex_oauth_provider(p)]
+    if len(codex_authorized) > 1:
+        raise ValueError(
+            "multiple codex_chatgpt providers have stored oauth sessions; "
+            "only one is supported per run"
+        )
+
+
+def _collect_provider_env(
+    authorized: Sequence[Any],
+    store: AuthStore,
+    config_path: Path | None,
+) -> tuple[dict[str, str], tuple[str, ...]]:
+    environment: dict[str, str] = {}
+    env_keys: list[str] = []
+    for candidate in authorized:
+        if _is_codex_oauth_provider(candidate) or candidate.auth is AuthMode.NONE:
+            continue
+        environment.update(
+            _stored_provider_environment(
+                candidate.name, store, provider_config_path=config_path
+            )
+        )
+        if candidate.api_key_env:
+            env_keys.append(candidate.api_key_env)
+    return environment, tuple(env_keys)
+
+
+def _resolve_pool_provider(
+    config: OneShotConfig,
+    repo: Path,
+    auth_store: AuthStore | None,
+    routing_debt: Mapping[str, Any],
+) -> tuple[OneShotConfig, dict[str, str]]:
+    from .routing import provider_exclusion_reason
+
+    config_path = _provider_config_path(config, repo)
+    try:
+        providers = load_providers(config_path)
+    except (OSError, ProviderSelectionError, ValueError) as exc:
+        raise ValueError(f"provider selection failed: {exc}") from exc
+    _report_provider_quarantine(providers)
+    store = auth_store if auth_store is not None else AuthStore()
+    authorized = _eligible_authorized_providers(
+        providers,
+        store,
+        routing_debt,
+        allowed_names=config.authorized_providers,
+        allowed_models=config.model_candidates,
+    )
+    _validate_single_codex_oauth(authorized)
+    if not authorized:
+        exclusions = [
+            f"{provider.name} ({reason})"
+            for provider in providers
+            if (reason := provider_exclusion_reason(provider, routing_debt)) is not None
+        ]
+        detail = "; excluded " + ", ".join(exclusions) if exclusions else ""
+        raise ValueError(
+            "no eligible provider with stored credentials; configure an API key or OAuth "
+            f"session{detail}"
+        )
+    environment, provider_env_keys = _collect_provider_env(authorized, store, config_path)
+    resolved = replace(
+        config,
+        provider=None,
+        model=None,
+        provider_config_path=config_path,
+        authorized_providers=tuple(candidate.name for candidate in authorized),
+        # The fanout model/tier are left to the supervisor's routing
+        # resolution so the ledger balances the pick; the worker requires
+        # a concrete (tier, model) which admission always writes before
+        # spawn.
+        fanout_config=dict(config.fanout_config or {}),
+        provider_env_keys=provider_env_keys,
+        model_candidates=tuple(sorted({candidate.model for candidate in authorized})),
+    )
+    return _apply_interactive_wall_budget(resolved, authorized), environment
+
+
+def _resolve_env_key_providers(
+    config: OneShotConfig,
+    auth_store: AuthStore | None,
+    routing_debt: Mapping[str, Any],
+) -> tuple[OneShotConfig, dict[str, str]]:
+    from .routing import provider_exclusion_reason
+
+    environment: dict[str, str] = {}
+    env_store = auth_store if auth_store is not None else AuthStore()
+    candidates = [
+        p
+        for p in load_providers(config.provider_config_path)
+        if p.api_key_env in config.provider_env_keys
+    ]
+    if set(config.provider_env_keys) - {p.api_key_env for p in candidates}:
+        raise ValueError("provider credential is not configured")
+    excluded = [
+        f"{provider.name} ({reason})"
+        for provider in candidates
+        if (reason := provider_exclusion_reason(provider, routing_debt)) is not None
+    ]
+    if excluded:
+        raise ValueError("provider credential lane is excluded: " + ", ".join(excluded))
+    candidates = [
+        provider
+        for provider in candidates
+        if provider_exclusion_reason(provider, routing_debt) is None
+    ]
+    for candidate in candidates:
+        environment.update(
+            _stored_provider_environment(
+                candidate.name,
+                env_store,
+                provider_config_path=config.provider_config_path,
+            )
+        )
+    return _apply_interactive_wall_budget(config, ()), environment
+
+
+def _select_pinned_provider(
+    providers: Sequence[Any],
+    config: OneShotConfig,
+    routing_debt: Mapping[str, Any],
+) -> Any:
+    from .routing import provider_exclusion_reason
+
+    if config.provider is None and config.model is not None:
+        model_matches = [
+            candidate for candidate in providers if candidate.model == config.model
+        ]
+        exclusions = [
+            f"{candidate.name} ({reason})"
+            for candidate in model_matches
+            if (reason := provider_exclusion_reason(candidate, routing_debt)) is not None
+        ]
+        matching = [
+            candidate
+            for candidate in model_matches
+            if provider_exclusion_reason(candidate, routing_debt) is None
+        ]
+        if not matching and exclusions:
+            raise ProviderSelectionError(
+                f"no eligible provider for model {config.model!r}; excluded "
+                + ", ".join(exclusions)
+            )
+        selected = select_provider(matching)
+    else:
+        selected = select_provider(providers, name=config.provider)
+    exclusion = provider_exclusion_reason(selected, routing_debt)
+    if exclusion is not None:
+        raise ProviderSelectionError(
+            f"provider selection: provider {selected.name!r} is excluded: {exclusion}"
+        )
+    return selected
+
+
+def _resolve_pinned_provider(
+    config: OneShotConfig,
+    repo: Path,
+    auth_store: AuthStore | None,
+    routing_debt: Mapping[str, Any],
+) -> tuple[OneShotConfig, dict[str, str]]:
+    config_path = _provider_config_path(config, repo)
+    try:
+        providers = load_providers(config_path)
+        _report_provider_quarantine(providers)
+        selected = _select_pinned_provider(providers, config, routing_debt)
+    except (OSError, ProviderSelectionError, ValueError) as exc:
+        raise ValueError(f"provider selection failed: {exc}") from exc
+
+    # AUDIT-001: an explicitly selected provider must be authorized before it
+    # can become the pinned primary. Otherwise a credentialed sibling could
+    # be handed to the worker while the selected provider silently fell back.
+    # Authorization covers inline keys and AuthStore entries alike; OAuth
+    # providers are the intentional exception to the key check since their
+    # credential is an OAuth document, not an api_key_env key.
+    store = auth_store if auth_store is not None else AuthStore()
+    authorized = _eligible_authorized_providers(
+        providers,
+        store,
+        routing_debt,
+        allowed_names=config.authorized_providers,
+    )
+    if not any(candidate.name == selected.name for candidate in authorized):
+        raise ValueError(
+            f"selected provider {selected.name!r} is not authorized: credential is unavailable"
+        )
+
+    effective_model = config.model if config.model is not None else selected.model
+    if not isinstance(effective_model, str) or not effective_model.strip():
+        raise ValueError(f"provider {selected.name!r} has no configured model")
+    if config.provider is None and selected.model != effective_model:
+        raise ValueError(
+            f"model {effective_model!r} is not configured for provider {selected.name!r}"
+        )
+
+    # The selected provider is the pinned primary. Keep every enabled,
+    # credential-ready provider in the authorization carrier: Diffundo uses
+    # that bounded set to substitute after endpoint-death or timeout evidence,
+    # with same-tier candidates before other tiers. A sibling without its
+    # credential is never handed to the worker.
+    _validate_single_codex_oauth(authorized)
+    fanout_config = dict(config.fanout_config or {})
+    fanout_config["tier"] = selected.tier.value
+    fanout_config["model"] = effective_model
+    environment, provider_env_keys = _collect_provider_env(authorized, store, config_path)
+    resolved = replace(
+        config,
+        provider=selected.name,
+        model=effective_model,
+        assigned_provider=selected.name,
+        provider_config_path=config_path,
+        authorized_providers=tuple(candidate.name for candidate in authorized),
+        provider_env_keys=provider_env_keys,
+        model_candidates=tuple(sorted({candidate.model for candidate in authorized})),
+        fanout_config=fanout_config,
+    )
+    # Interactive budgeting should account for the ready fallback pool too;
+    # the selected provider remains the pinned primary in ``assigned_provider``.
+    return _apply_interactive_wall_budget(resolved, authorized), environment
+
+
 def resolve_provider(
     config: OneShotConfig,
     repo: Path,
@@ -670,8 +915,6 @@ def resolve_provider(
     if marker_mode:
         return config, {}
 
-    from .routing import provider_exclusion_reason
-
     routing_debt = _routing_debt(config, repo)
 
     use_pool = (
@@ -683,71 +926,7 @@ def resolve_provider(
         )
     )
     if use_pool:
-        config_path = _provider_config_path(config, repo)
-        try:
-            providers = load_providers(config_path)
-        except (OSError, ProviderSelectionError, ValueError) as exc:
-            raise ValueError(f"provider selection failed: {exc}") from exc
-        _report_provider_quarantine(providers)
-        store = auth_store if auth_store is not None else AuthStore()
-        authorized = [
-            provider
-            for provider in _authorized_provider_names(providers, store)
-            if provider_exclusion_reason(provider, routing_debt) is None
-        ]
-        if config.authorized_providers:
-            authorized = [p for p in authorized if p.name in config.authorized_providers]
-        if config.model_candidates:
-            authorized = [p for p in authorized if p.model in config.model_candidates]
-        codex_authorized = [p for p in authorized if _is_codex_oauth_provider(p)]
-        if len(codex_authorized) > 1:
-            raise ValueError(
-                "multiple codex_chatgpt providers have stored oauth sessions; "
-                "only one is supported per run"
-            )
-        if not authorized:
-            exclusions = [
-                f"{provider.name} ({reason})"
-                for provider in providers
-                if (reason := provider_exclusion_reason(provider, routing_debt)) is not None
-            ]
-            detail = "; excluded " + ", ".join(exclusions) if exclusions else ""
-            raise ValueError(
-                "no eligible provider with stored credentials; configure an API key or OAuth "
-                f"session{detail}"
-            )
-        environment: dict[str, str] = {}
-        for candidate in authorized:
-            if _is_codex_oauth_provider(candidate) or candidate.auth is AuthMode.NONE:
-                continue
-            environment.update(
-                _stored_provider_environment(
-                    candidate.name, store, provider_config_path=config_path
-                )
-            )
-        resolved = replace(
-            config,
-            provider=None,
-            model=None,
-            provider_config_path=config_path,
-            authorized_providers=tuple(candidate.name for candidate in authorized),
-            # The fanout model/tier are left to the supervisor's routing
-            # resolution so the ledger balances the pick; the worker requires
-            # a concrete (tier, model) which admission always writes before
-            # spawn.
-            fanout_config=dict(config.fanout_config or {}),
-            provider_env_keys=tuple(
-                candidate.api_key_env
-                for candidate in authorized
-                if (
-                    not _is_codex_oauth_provider(candidate)
-                    and candidate.auth is not AuthMode.NONE
-                    and candidate.api_key_env
-                )
-            ),
-            model_candidates=tuple(sorted({candidate.model for candidate in authorized})),
-        )
-        return _apply_interactive_wall_budget(resolved, authorized), environment
+        return _resolve_pool_provider(config, repo, auth_store, routing_debt)
 
     if (
         config.fanout_config is not None
@@ -757,148 +936,9 @@ def resolve_provider(
         raise ValueError("provider mode requires a selected provider")
 
     if config.provider is None and config.provider_env_keys:
-        environment = {}
-        env_store = auth_store if auth_store is not None else AuthStore()
-        candidates = [
-            p
-            for p in load_providers(config.provider_config_path)
-            if p.api_key_env in config.provider_env_keys
-        ]
-        if set(config.provider_env_keys) - {p.api_key_env for p in candidates}:
-            raise ValueError("provider credential is not configured")
-        excluded = [
-            f"{provider.name} ({reason})"
-            for provider in candidates
-            if (reason := provider_exclusion_reason(provider, routing_debt)) is not None
-        ]
-        if excluded:
-            raise ValueError("provider credential lane is excluded: " + ", ".join(excluded))
-        candidates = [
-            provider
-            for provider in candidates
-            if provider_exclusion_reason(provider, routing_debt) is None
-        ]
-        for candidate in candidates:
-            environment.update(
-                _stored_provider_environment(
-                    candidate.name,
-                    env_store,
-                    provider_config_path=config.provider_config_path,
-                )
-            )
-        return _apply_interactive_wall_budget(config, ()), environment
+        return _resolve_env_key_providers(config, auth_store, routing_debt)
 
-    config_path = _provider_config_path(config, repo)
-    try:
-        providers = load_providers(config_path)
-        _report_provider_quarantine(providers)
-        if config.provider is None and config.model is not None:
-            model_matches = [
-                candidate
-                for candidate in providers
-                if candidate.model == config.model
-            ]
-            exclusions = [
-                f"{candidate.name} ({reason})"
-                for candidate in model_matches
-                if (reason := provider_exclusion_reason(candidate, routing_debt)) is not None
-            ]
-            matching = [
-                candidate
-                for candidate in model_matches
-                if provider_exclusion_reason(candidate, routing_debt) is None
-            ]
-            if not matching and exclusions:
-                raise ProviderSelectionError(
-                    f"no eligible provider for model {config.model!r}; excluded "
-                    + ", ".join(exclusions)
-                )
-            selected = select_provider(matching)
-        else:
-            selected = select_provider(providers, name=config.provider)
-        exclusion = provider_exclusion_reason(selected, routing_debt)
-        if exclusion is not None:
-            raise ProviderSelectionError(
-                f"provider selection: provider {selected.name!r} is excluded: {exclusion}"
-            )
-    except (OSError, ProviderSelectionError, ValueError) as exc:
-        raise ValueError(f"provider selection failed: {exc}") from exc
-
-    # AUDIT-001: an explicitly selected provider must be authorized before it
-    # can become the pinned primary. Otherwise a credentialed sibling could
-    # be handed to the worker while the selected provider silently fell back.
-    # Authorization covers inline keys and AuthStore entries alike; OAuth
-    # providers are the intentional exception to the key check since their
-    # credential is an OAuth document, not an api_key_env key.
-    store = auth_store if auth_store is not None else AuthStore()
-    authorized = [
-        candidate
-        for candidate in _authorized_provider_names(providers, store)
-        if provider_exclusion_reason(candidate, routing_debt) is None
-    ]
-    if config.authorized_providers:
-        authorized = [
-            candidate
-            for candidate in authorized
-            if candidate.name in config.authorized_providers
-        ]
-    if not any(candidate.name == selected.name for candidate in authorized):
-        raise ValueError(
-            f"selected provider {selected.name!r} is not authorized: credential is unavailable"
-        )
-    codex_authorized = [p for p in authorized if _is_codex_oauth_provider(p)]
-
-    effective_model = config.model if config.model is not None else selected.model
-    if not isinstance(effective_model, str) or not effective_model.strip():
-        raise ValueError(f"provider {selected.name!r} has no configured model")
-    if config.provider is None and selected.model != effective_model:
-        raise ValueError(
-            f"model {effective_model!r} is not configured for provider {selected.name!r}"
-        )
-
-    # The selected provider is the pinned primary. Keep every enabled,
-    # credential-ready provider in the authorization carrier: Diffundo uses
-    # that bounded set to substitute after endpoint-death or timeout evidence,
-    # with same-tier candidates before other tiers. A sibling without its
-    # credential is never handed to the worker.
-    if len(codex_authorized) > 1:
-        raise ValueError(
-            "multiple codex_chatgpt providers have stored oauth sessions; "
-            "only one is supported per run"
-        )
-    fanout_config = dict(config.fanout_config or {})
-    fanout_config["tier"] = selected.tier.value
-    fanout_config["model"] = effective_model
-    environment = {}
-    for candidate in authorized:
-        if not _is_codex_oauth_provider(candidate) and candidate.auth is not AuthMode.NONE:
-            environment.update(
-                _stored_provider_environment(
-                    candidate.name, store, provider_config_path=config_path
-                )
-            )
-    resolved = replace(
-        config,
-        provider=selected.name,
-        model=effective_model,
-        assigned_provider=selected.name,
-        provider_config_path=config_path,
-        authorized_providers=tuple(candidate.name for candidate in authorized),
-        provider_env_keys=tuple(
-            candidate.api_key_env
-            for candidate in authorized
-            if (
-                not _is_codex_oauth_provider(candidate)
-                and candidate.auth is not AuthMode.NONE
-                and candidate.api_key_env
-            )
-        ),
-        model_candidates=tuple(sorted({candidate.model for candidate in authorized})),
-        fanout_config=fanout_config,
-    )
-    # Interactive budgeting should account for the ready fallback pool too;
-    # the selected provider remains the pinned primary in ``assigned_provider``.
-    return _apply_interactive_wall_budget(resolved, authorized), environment
+    return _resolve_pinned_provider(config, repo, auth_store, routing_debt)
 
 
 _resolve_provider = resolve_provider
@@ -966,6 +1006,49 @@ def _warn_oneshot_cleanup(target: str, error: Exception) -> None:
     )
 
 
+_PLAN_TUNING_FIELDS: tuple[str, ...] = (
+    "max_transcript_chars",
+    "rolling_compact",
+    "rolling_compact_threshold_high",
+    "cast_policy",
+)
+
+
+def _apply_optional_plan_fields(
+    spec: dict[str, Any], config: OneShotConfig, target_repo: Path
+) -> None:
+    if config.provider is not None:
+        spec["_provider_pinned"] = True
+    if config.prompt_policy is not None:
+        spec["prompt_policy"] = dict(config.prompt_policy)
+    for name in _PLAN_TUNING_FIELDS:
+        value = getattr(config, name)
+        if value is not None:
+            spec[name] = dict(value) if isinstance(value, Mapping) else value
+    if config.authorized_providers:
+        spec["authorized_providers"] = list(config.authorized_providers)
+    if config.assigned_provider is not None:
+        spec["assigned_provider"] = config.assigned_provider
+    if config.model_candidates:
+        spec["model_candidates"] = list(config.model_candidates)
+    if config.fanout_config is not None:
+        spec["fanout_config"] = dict(config.fanout_config)
+    if config.provider_config_path is not None and config.fanout_config is not None:
+        spec["provider_config_path"] = str(Path(config.provider_config_path).resolve())
+    base_commit = config.base_commit
+    if base_commit is None:
+        base_commit = _git_stdout(target_repo, "rev-parse", "--verify", "refs/heads/main^{commit}")
+    if base_commit is not None:
+        spec["base_commit"] = base_commit
+    if config.target_file is not None:
+        spec["target_file"] = config.target_file
+    if config.marker is not None:
+        spec["marker"] = config.marker
+        # Marker one-shots have no provider: they explicitly opt into the
+        # protocol-fixture worker instead of the fail-closed real worker.
+        spec["worker"] = str(Path(__file__).resolve().parents[2] / "scripts" / "fake_worker.py")
+
+
 def build_plan(
     config: OneShotConfig,
     repo: Path | None = None,
@@ -1013,38 +1096,7 @@ def build_plan(
         "max_restarts": max_restarts,
         "session_mode": config.session_mode.value,
     }
-    if config.provider is not None:
-        spec["_provider_pinned"] = True
-    if config.prompt_policy is not None:
-        spec["prompt_policy"] = dict(config.prompt_policy)
-    for name in (
-        "max_transcript_chars", "rolling_compact", "rolling_compact_threshold_high", "cast_policy"
-    ):
-        value = getattr(config, name)
-        if value is not None:
-            spec[name] = dict(value) if isinstance(value, Mapping) else value
-    if config.authorized_providers:
-        spec["authorized_providers"] = list(config.authorized_providers)
-    if config.assigned_provider is not None:
-        spec["assigned_provider"] = config.assigned_provider
-    if config.model_candidates:
-        spec["model_candidates"] = list(config.model_candidates)
-    if config.fanout_config is not None:
-        spec["fanout_config"] = dict(config.fanout_config)
-    if config.provider_config_path is not None and config.fanout_config is not None:
-        spec["provider_config_path"] = str(Path(config.provider_config_path).resolve())
-    base_commit = config.base_commit
-    if base_commit is None:
-        base_commit = _git_stdout(target_repo, "rev-parse", "--verify", "refs/heads/main^{commit}")
-    if base_commit is not None:
-        spec["base_commit"] = base_commit
-    if config.target_file is not None:
-        spec["target_file"] = config.target_file
-    if config.marker is not None:
-        spec["marker"] = config.marker
-        # Marker one-shots have no provider: they explicitly opt into the
-        # protocol-fixture worker instead of the fail-closed real worker.
-        spec["worker"] = str(Path(__file__).resolve().parents[2] / "scripts" / "fake_worker.py")
+    _apply_optional_plan_fields(spec, config, target_repo)
     return {"tasks": [spec]}
 
 

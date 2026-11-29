@@ -19,7 +19,7 @@ import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 from . import __version__
 from .auth import (
@@ -1152,6 +1152,102 @@ def _run_optimize(args: argparse.Namespace) -> int:
         return 2
 
 
+def _session_target_path(root: Path, session_id: str) -> Path:
+    candidate = Path(session_id).expanduser()
+    return candidate if candidate.is_absolute() else root / candidate
+
+
+def _run_session_list(session: Any, root: Path) -> int:
+    try:
+        paths = session.list_sessions(root)
+    except OSError as exc:
+        print(f"cambium session: {exc}", file=sys.stderr)
+        return 1
+    for path in paths:
+        print(path)
+    return 0
+
+
+def _run_session_latest(session: Any, root: Path) -> int:
+    try:
+        path = session.latest_session(root)
+    except OSError as exc:
+        print(f"cambium session: {exc}", file=sys.stderr)
+        return 1
+    if path is None:
+        print(f"cambium session: no completed sessions under {root}", file=sys.stderr)
+        return 1
+    print(path)
+    return 0
+
+
+def _run_session_show(session: Any, render: Any, root: Path, session_id: str) -> int:
+    path = _session_target_path(root, session_id)
+    try:
+        view = session.show_session(path)
+        rendered = render.render_json_result(view.result)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        print(f"cambium session: {exc}", file=sys.stderr)
+        return 1
+    print(rendered)
+    return 0
+
+
+def _run_session_status(render: Any, root: Path, session_id: str) -> int:
+    from . import supervisor
+    from .store import StoreError
+
+    path = _session_target_path(root, session_id)
+    try:
+        events = supervisor.read_status_events(path)
+    except (OSError, StoreError, ValueError, sqlite3.Error) as exc:
+        print(f"cambium session: {exc}", file=sys.stderr)
+        return 1
+    if not events:
+        print(
+            f"cambium session: event log is missing: {path / '.cambium' / 'events.db'}",
+            file=sys.stderr,
+        )
+        return 1
+    print(render.render_subagent_status(events))
+    return 0
+
+
+def _run_session_usage(render: Any, root: Path, session_id: str) -> int:
+    from . import stats as stats_module
+    from .store import StoreError
+
+    path = _session_target_path(root, session_id)
+    try:
+        breakdown = stats_module.session_usage_breakdown(path)
+    except (OSError, StoreError, ValueError, sqlite3.Error) as exc:
+        print(f"cambium session: {exc}", file=sys.stderr)
+        return 1
+    if breakdown is None:
+        print(
+            f"cambium session: no usage event log for {path}",
+            file=sys.stderr,
+        )
+        return 1
+    print(render.render_usage_breakdown(breakdown))
+    return 0
+
+
+def _run_session_resume(session_id: str) -> int:
+    from . import supervisor
+
+    path = Path(session_id).expanduser().resolve()
+    plan = path / "plan.json"
+    if not plan.is_file():
+        print(
+            f"cambium session: cannot resume without a persisted plan: {plan}",
+            file=sys.stderr,
+        )
+        return 1
+    code = supervisor.main(["--session-dir", str(path), "--plan", str(plan)])
+    return 130 if code == 130 else code
+
+
 def _run_session(args: argparse.Namespace) -> int:
     session = _import_or_fail("cambium.session", "session")
     if session is None:
@@ -1164,89 +1260,19 @@ def _run_session(args: argparse.Namespace) -> int:
         if getattr(args, "session_dir", None) is not None
         else session.session_root(Path.cwd())
     )
-    if args.session_command == "list":
-        try:
-            paths = session.list_sessions(root)
-        except OSError as exc:
-            print(f"cambium session: {exc}", file=sys.stderr)
-            return 1
-        for path in paths:
-            print(path)
-        return 0
-    if args.session_command == "latest":
-        try:
-            path = session.latest_session(root)
-        except OSError as exc:
-            print(f"cambium session: {exc}", file=sys.stderr)
-            return 1
-        if path is None:
-            print(f"cambium session: no completed sessions under {root}", file=sys.stderr)
-            return 1
-        print(path)
-        return 0
-    if args.session_command == "show":
-        candidate = Path(args.session_id).expanduser()
-        path = candidate if candidate.is_absolute() else root / candidate
-        try:
-            view = session.show_session(path)
-            rendered = render.render_json_result(view.result)
-        except (OSError, ValueError, sqlite3.Error) as exc:
-            print(f"cambium session: {exc}", file=sys.stderr)
-            return 1
-        print(rendered)
-        return 0
-    if args.session_command == "status":
-        from . import supervisor
-        from .store import StoreError
-
-        candidate = Path(args.session_id).expanduser()
-        path = candidate if candidate.is_absolute() else root / candidate
-        try:
-            events = supervisor.read_status_events(path)
-        except (OSError, StoreError, ValueError, sqlite3.Error) as exc:
-            print(f"cambium session: {exc}", file=sys.stderr)
-            return 1
-        if not events:
-            print(
-                f"cambium session: event log is missing: {path / '.cambium' / 'events.db'}",
-                file=sys.stderr,
-            )
-            return 1
-        text = render.render_subagent_status(events)
-        print(text)
-        return 0
-    if args.session_command == "usage":
-        from . import stats as stats_module
-        from .store import StoreError
-
-        candidate = Path(args.session_id).expanduser()
-        path = candidate if candidate.is_absolute() else root / candidate
-        try:
-            breakdown = stats_module.session_usage_breakdown(path)
-        except (OSError, StoreError, ValueError, sqlite3.Error) as exc:
-            print(f"cambium session: {exc}", file=sys.stderr)
-            return 1
-        if breakdown is None:
-            print(
-                f"cambium session: no usage event log for {path}",
-                file=sys.stderr,
-            )
-            return 1
-        print(render.render_usage_breakdown(breakdown))
-        return 0
-    if args.session_command == "resume":
-        from . import supervisor
-
-        path = Path(args.session_id).expanduser().resolve()
-        plan = path / "plan.json"
-        if not plan.is_file():
-            print(
-                f"cambium session: cannot resume without a persisted plan: {plan}",
-                file=sys.stderr,
-            )
-            return 1
-        code = supervisor.main(["--session-dir", str(path), "--plan", str(plan)])
-        return 130 if code == 130 else code
+    command = args.session_command
+    if command == "list":
+        return _run_session_list(session, root)
+    if command == "latest":
+        return _run_session_latest(session, root)
+    if command == "show":
+        return _run_session_show(session, render, root, args.session_id)
+    if command == "status":
+        return _run_session_status(render, root, args.session_id)
+    if command == "usage":
+        return _run_session_usage(render, root, args.session_id)
+    if command == "resume":
+        return _run_session_resume(args.session_id)
     raise AssertionError(f"unhandled session command: {args.session_command!r}")
 
 
