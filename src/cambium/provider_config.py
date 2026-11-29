@@ -927,11 +927,37 @@ def _require_bool(value: object, location: str) -> bool:
     return value
 
 
-def _validate_provider_mapping(raw: object, index: int) -> _ProviderMapping:
-    location = f"providers[{index}]"
-    if not isinstance(raw, dict):
-        raise _error(location, "must be an object")
+def _require_positive_number(value: object, location: str) -> float:
+    number = _require_number(value, location)
+    if number <= 0:
+        raise _error(location, "must be greater than 0")
+    return number
 
+
+def _require_nonnegative_number(value: object, location: str) -> float:
+    number = _require_number(value, location)
+    if number < 0:
+        raise _error(location, "must not be negative")
+    return number
+
+
+def _require_positive_integer(value: object, location: str) -> int:
+    integer = _require_integer(value, location)
+    if integer <= 0:
+        raise _error(location, "must be greater than 0")
+    return integer
+
+
+def _require_nonnegative_integer(value: object, location: str) -> int:
+    integer = _require_integer(value, location)
+    if integer < 0:
+        raise _error(location, "must not be negative")
+    return integer
+
+
+def _validate_provider_identity_and_transport(
+    raw: dict[str, object], location: str
+) -> tuple[str, str, AuthMode, str | None, Protocol, str, str]:
     unknown = sorted(set(raw) - _PROVIDER_FIELDS)
     if unknown:
         raise _error(location, f"unknown field(s): {', '.join(map(repr, unknown))}")
@@ -978,99 +1004,60 @@ def _validate_provider_mapping(raw: object, index: int) -> _ProviderMapping:
                     f"must not be set with auth {AuthMode.CODEX_CHATGPT.value!r}: "
                     "the pinned CODEX_CHATGPT_PROFILE fixes the endpoint and token flow",
                 )
-        base_url = ""
-        api_key_env = ""
-    else:
-        if "base_url" not in raw:
-            raise _error(location, "missing required field(s): base_url")
-        base_url = _validate_base_url(raw["base_url"], f"{location}.base_url")
-        api_key_env = (
-            _validate_api_key_env(raw["api_key_env"], f"{location}.api_key_env", name)
-            if "api_key_env" in raw
-            else ""
-        )
+        return name, tier_value, auth, api_key, protocol, "", ""
 
-    values = {**_DEFAULTS, **raw}
-    timeout_s = _require_number(values["timeout_s"], f"{location}.timeout_s")
-    if timeout_s <= 0:
-        raise _error(f"{location}.timeout_s", "must be greater than 0")
+    if "base_url" not in raw:
+        raise _error(location, "missing required field(s): base_url")
+    base_url = _validate_base_url(raw["base_url"], f"{location}.base_url")
+    api_key_env = (
+        _validate_api_key_env(raw["api_key_env"], f"{location}.api_key_env", name)
+        if "api_key_env" in raw
+        else ""
+    )
+    return name, tier_value, auth, api_key, protocol, base_url, api_key_env
 
-    max_retries = _require_integer(values["max_retries"], f"{location}.max_retries")
-    if max_retries < 0:
-        raise _error(f"{location}.max_retries", "must not be negative")
 
-    rpm = _require_integer(values["rpm"], f"{location}.rpm")
-    if rpm <= 0:
-        raise _error(f"{location}.rpm", "must be greater than 0")
-
+def _validate_provider_rate_and_retry(
+    raw: dict[str, object], values: dict[str, object], location: str
+) -> tuple[float, int, int, int | None]:
+    timeout_s = _require_positive_number(values["timeout_s"], f"{location}.timeout_s")
+    max_retries = _require_nonnegative_integer(values["max_retries"], f"{location}.max_retries")
+    rpm = _require_positive_integer(values["rpm"], f"{location}.rpm")
     raw_requests_per_minute = raw.get("requests_per_minute")
-    requests_per_minute: int | None
     if raw_requests_per_minute is None:
         # An rpm-only provider stays on the legacy path.  ProviderConfig
         # derives its conservative in-flight default while retaining rpm for
         # the transport token bucket.
-        requests_per_minute = None
-    else:
-        requests_per_minute = _require_integer(
-            raw_requests_per_minute, f"{location}.requests_per_minute"
-        )
-        if requests_per_minute <= 0:
-            raise _error(f"{location}.requests_per_minute", "must be greater than 0")
-        if "rpm" in raw and requests_per_minute != rpm:
-            raise _error(
-                location,
-                "rpm and requests_per_minute must agree when both are declared",
-            )
-
-    enabled = values["enabled"]
-    if not isinstance(enabled, bool):
-        raise _error(f"{location}.enabled", "must be a boolean")
-
-    required = values["required"]
-    if not isinstance(required, bool):
-        raise _error(f"{location}.required", "must be a boolean")
-
-    model = _require_string(values["model"], f"{location}.model")
-    if not model.strip():
-        raise _error(f"{location}.model", "must not be blank")
-    priority = _require_integer(values["priority"], f"{location}.priority")
-
-    cooldown_s = _require_number(values["cooldown_s"], f"{location}.cooldown_s")
-    if cooldown_s < 0:
-        raise _error(f"{location}.cooldown_s", "must not be negative")
-
-    price = _require_number(values["price"], f"{location}.price")
-    if price < 0:
-        raise _error(f"{location}.price", "must not be negative")
-
-    token_window_allowance = _require_number(
-        values["token_window_allowance"], f"{location}.token_window_allowance"
+        return timeout_s, max_retries, rpm, None
+    requests_per_minute = _require_positive_integer(
+        raw_requests_per_minute, f"{location}.requests_per_minute"
     )
-    if token_window_allowance < 0:
-        raise _error(f"{location}.token_window_allowance", "must not be negative")
+    if "rpm" in raw and requests_per_minute != rpm:
+        raise _error(location, "rpm and requests_per_minute must agree when both are declared")
+    return timeout_s, max_retries, rpm, requests_per_minute
 
-    context_window = _require_integer(values["context_window"], f"{location}.context_window")
-    if context_window < 0:
-        raise _error(f"{location}.context_window", "must not be negative")
-    max_concurrency = _require_integer(values["max_concurrency"], f"{location}.max_concurrency")
-    if max_concurrency <= 0:
-        raise _error(f"{location}.max_concurrency", "must be greater than 0")
+
+def _validate_provider_concurrency(
+    raw: dict[str, object], values: dict[str, object], location: str
+) -> tuple[int, int | None]:
+    max_concurrency = _require_positive_integer(
+        values["max_concurrency"], f"{location}.max_concurrency"
+    )
     raw_max_in_flight = raw.get("max_in_flight")
-    max_in_flight: int | None
     if raw_max_in_flight is None:
-        max_in_flight = None
-    else:
-        max_in_flight = _require_integer(raw_max_in_flight, f"{location}.max_in_flight")
-        if max_in_flight <= 0:
-            raise _error(f"{location}.max_in_flight", "must be greater than 0")
-        if "max_concurrency" in raw and max_concurrency != max_in_flight:
-            raise _error(
-                location,
-                "max_concurrency and max_in_flight must agree when both are declared",
-            )
-    billing_mode = _parse_billing_mode(values["billing_mode"], f"{location}.billing_mode")
-    quota_windows = _parse_quota_windows(raw.get("quota_windows", []), f"{location}.quota_windows")
-    legacy_price = price
+        return max_concurrency, None
+    max_in_flight = _require_positive_integer(raw_max_in_flight, f"{location}.max_in_flight")
+    if "max_concurrency" in raw and max_concurrency != max_in_flight:
+        raise _error(
+            location,
+            "max_concurrency and max_in_flight must agree when both are declared",
+        )
+    return max_concurrency, max_in_flight
+
+
+def _validate_provider_pricing(
+    raw: dict[str, object], legacy_price: float, location: str
+) -> tuple[float, float, float, bool]:
     price_per_1m_in = _require_number(
         raw.get("price_per_1m_in", legacy_price), f"{location}.price_per_1m_in"
     )
@@ -1103,6 +1090,12 @@ def _validate_provider_mapping(raw: object, index: int) -> _ProviderMapping:
         ),
         f"{location}.pricing_known",
     )
+    return price_per_1m_in, price_per_1m_cached_in, price_per_1m_out, pricing_known
+
+
+def _validate_provider_throughput_and_wall(
+    raw: dict[str, object], values: dict[str, object], location: str
+) -> tuple[float, float | None, float | None]:
     throughput_hint_tps = _require_number(
         values["throughput_hint_tps"], f"{location}.throughput_hint_tps"
     )
@@ -1120,35 +1113,30 @@ def _validate_provider_mapping(raw: object, index: int) -> _ProviderMapping:
                 "throughput_hint_tps and tokens_per_s must agree when both are declared",
             )
     interactive_wall_budget_value = values["interactive_wall_budget_s"]
-    if interactive_wall_budget_value is None:
-        interactive_wall_budget_s = None
-    else:
-        interactive_wall_budget_s = _require_number(
+    interactive_wall_budget_s = (
+        None
+        if interactive_wall_budget_value is None
+        else _require_positive_number(
             interactive_wall_budget_value, f"{location}.interactive_wall_budget_s"
         )
-        if interactive_wall_budget_s <= 0:
-            raise _error(f"{location}.interactive_wall_budget_s", "must be greater than 0")
+    )
     if throughput_hint_tps < 0:
         raise _error(f"{location}.throughput_hint_tps", "must be non-negative")
-    supports_native_tools = _require_bool(
-        values["supports_native_tools"], f"{location}.supports_native_tools"
-    )
-    supports_python_tool = _require_bool(
-        values["supports_python_tool"], f"{location}.supports_python_tool"
-    )
-    allow_model_substitution = _require_bool(
-        values["allow_model_substitution"], f"{location}.allow_model_substitution"
-    )
+    return throughput_hint_tps, tokens_per_s, interactive_wall_budget_s
+
+
+def _resolve_provider_cache_capability(
+    raw: dict[str, object], location: str
+) -> CacheCapability:
     cache_capability = _parse_cache_capability(raw, location)
     # ``price_per_1m_cached_in`` predates the typed capability object.  Keep it
     # as the effective read tariff when a provider has not supplied one in the
     # new cache block, so existing configurations participate in CAST pricing
     # without a migration.
-    if (
-        "price_per_1m_cached_in" in raw
-        and "cache_read_price" not in raw
-        and "cache_read_price_per_1m" not in raw
-        and not any(
+    has_explicit_read_price = (
+        "cache_read_price" in raw
+        or "cache_read_price_per_1m" in raw
+        or any(
             isinstance(raw.get(key), dict)
             and any(
                 field_name in raw[key]
@@ -1156,21 +1144,27 @@ def _validate_provider_mapping(raw: object, index: int) -> _ProviderMapping:
             )
             for key in ("cache_capability", "cache_capabilities", "cache")
         )
-    ):
-        try:
-            cache_capability = CacheCapability(
-                minimum_cacheable_tokens=cache_capability.minimum_cacheable_tokens,
-                cache_ttl_s=cache_capability.cache_ttl_s,
-                cache_granularity_tokens=cache_capability.cache_granularity_tokens,
-                cache_read_price=_require_number(
-                    raw["price_per_1m_cached_in"],
-                    f"{location}.price_per_1m_cached_in",
-                ),
-                cache_write_price=cache_capability.cache_write_price,
-            )
-        except ValueError as exc:
-            raise _error(f"{location}.price_per_1m_cached_in", str(exc)) from exc
+    )
+    if "price_per_1m_cached_in" not in raw or has_explicit_read_price:
+        return cache_capability
+    try:
+        return CacheCapability(
+            minimum_cacheable_tokens=cache_capability.minimum_cacheable_tokens,
+            cache_ttl_s=cache_capability.cache_ttl_s,
+            cache_granularity_tokens=cache_capability.cache_granularity_tokens,
+            cache_read_price=_require_number(
+                raw["price_per_1m_cached_in"],
+                f"{location}.price_per_1m_cached_in",
+            ),
+            cache_write_price=cache_capability.cache_write_price,
+        )
+    except ValueError as exc:
+        raise _error(f"{location}.price_per_1m_cached_in", str(exc)) from exc
 
+
+def _validate_provider_optional_strings(
+    raw: dict[str, object], protocol: Protocol, location: str
+) -> tuple[str | None, str | None]:
     # Optional Responses-API reasoning effort (codex_responses providers); an
     # absent value keeps the request body free of the reasoning field.
     reasoning_effort = raw.get("reasoning_effort")
@@ -1191,6 +1185,66 @@ def _validate_provider_mapping(raw: object, index: int) -> _ProviderMapping:
         if not isinstance(user_agent, str) or not user_agent.strip():
             raise _error(f"{location}.user_agent", "must be a non-empty string")
         user_agent = user_agent.strip()
+    return reasoning_effort, user_agent
+
+
+def _validate_provider_mapping(raw: object, index: int) -> _ProviderMapping:
+    location = f"providers[{index}]"
+    if not isinstance(raw, dict):
+        raise _error(location, "must be an object")
+
+    (
+        name,
+        tier_value,
+        auth,
+        api_key,
+        protocol,
+        base_url,
+        api_key_env,
+    ) = _validate_provider_identity_and_transport(raw, location)
+    values = {**_DEFAULTS, **raw}
+    timeout_s, max_retries, rpm, requests_per_minute = _validate_provider_rate_and_retry(
+        raw, values, location
+    )
+    enabled = _require_bool(values["enabled"], f"{location}.enabled")
+    required = _require_bool(values["required"], f"{location}.required")
+    model = _require_string(values["model"], f"{location}.model")
+    if not model.strip():
+        raise _error(f"{location}.model", "must not be blank")
+    priority = _require_integer(values["priority"], f"{location}.priority")
+    cooldown_s = _require_nonnegative_number(values["cooldown_s"], f"{location}.cooldown_s")
+    price = _require_nonnegative_number(values["price"], f"{location}.price")
+    token_window_allowance = _require_nonnegative_number(
+        values["token_window_allowance"], f"{location}.token_window_allowance"
+    )
+    context_window = _require_nonnegative_integer(
+        values["context_window"], f"{location}.context_window"
+    )
+    max_concurrency, max_in_flight = _validate_provider_concurrency(raw, values, location)
+    billing_mode = _parse_billing_mode(values["billing_mode"], f"{location}.billing_mode")
+    quota_windows = _parse_quota_windows(raw.get("quota_windows", []), f"{location}.quota_windows")
+    (
+        price_per_1m_in,
+        price_per_1m_cached_in,
+        price_per_1m_out,
+        pricing_known,
+    ) = _validate_provider_pricing(raw, price, location)
+    (
+        throughput_hint_tps,
+        tokens_per_s,
+        interactive_wall_budget_s,
+    ) = _validate_provider_throughput_and_wall(raw, values, location)
+    supports_native_tools = _require_bool(
+        values["supports_native_tools"], f"{location}.supports_native_tools"
+    )
+    supports_python_tool = _require_bool(
+        values["supports_python_tool"], f"{location}.supports_python_tool"
+    )
+    allow_model_substitution = _require_bool(
+        values["allow_model_substitution"], f"{location}.allow_model_substitution"
+    )
+    cache_capability = _resolve_provider_cache_capability(raw, location)
+    reasoning_effort, user_agent = _validate_provider_optional_strings(raw, protocol, location)
 
     return {
         "name": name,
@@ -1232,6 +1286,48 @@ def _validate_provider_mapping(raw: object, index: int) -> _ProviderMapping:
     }
 
 
+def _reject_duplicate_raw_provider_names(entries: list[object]) -> None:
+    # Duplicate names are a document-level invariant and remain fatal even if
+    # one of the duplicate entries would otherwise be quarantined.
+    names_by_value: dict[str, int] = {}
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        if not isinstance(name, str):
+            continue
+        if name in names_by_value:
+            raise _error(f"providers[{index}].name", f"duplicate provider name {name!r}")
+        names_by_value[name] = index
+
+
+def _register_validated_provider(
+    mapping: _ProviderMapping,
+    index: int,
+    names: set[str],
+    env_names: dict[str, str],
+) -> None:
+    name = mapping["name"]
+    if not isinstance(name, str):  # _validate_provider_mapping guarantees this.
+        raise TypeError("validated provider name is not a string")
+    if name in names:
+        raise _error(f"providers[{index}].name", f"duplicate provider name {name!r}")
+    names.add(name)
+    env_name = mapping["api_key_env"]
+    if not isinstance(env_name, str):
+        raise TypeError("validated provider environment name is not a string")
+    # Only api_key providers carry an env-var name; codex_chatgpt providers
+    # share the empty marker and must not collide with each other.
+    if env_name:
+        previous = env_names.get(env_name)
+        if previous is not None:
+            raise _error(
+                f"providers[{index}].name",
+                f"provider mapping collides with provider {previous!r}",
+            )
+        env_names[env_name] = name
+
+
 def _validated_provider_mappings(
     raw: object,
     *,
@@ -1251,18 +1347,7 @@ def _validated_provider_mappings(
     if not isinstance(entries, list):
         raise _error("providers", "must be a list")
 
-    # Duplicate names are a document-level invariant and remain fatal even if
-    # one of the duplicate entries would otherwise be quarantined.
-    names_by_value: dict[str, int] = {}
-    for index, entry in enumerate(entries):
-        if not isinstance(entry, dict):
-            continue
-        name = entry.get("name")
-        if not isinstance(name, str):
-            continue
-        if name in names_by_value:
-            raise _error(f"providers[{index}].name", f"duplicate provider name {name!r}")
-        names_by_value[name] = index
+    _reject_duplicate_raw_provider_names(entries)
 
     mappings: list[_ProviderMapping] = []
     names: set[str] = set()
@@ -1276,25 +1361,7 @@ def _validated_provider_mappings(
                 raise
             records.append(_quarantine_record(entry, str(exc)))
             continue
-        name = mapping["name"]
-        if not isinstance(name, str):  # _validate_provider_mapping guarantees this.
-            raise TypeError("validated provider name is not a string")
-        if name in names:
-            raise _error(f"providers[{index}].name", f"duplicate provider name {name!r}")
-        names.add(name)
-        env_name = mapping["api_key_env"]
-        if not isinstance(env_name, str):
-            raise TypeError("validated provider environment name is not a string")
-        # Only api_key providers carry an env-var name; codex_chatgpt providers
-        # share the empty marker and must not collide with each other.
-        if env_name:
-            previous = env_names.get(env_name)
-            if previous is not None:
-                raise _error(
-                    f"providers[{index}].name",
-                    f"provider mapping collides with provider {previous!r}",
-                )
-            env_names[env_name] = name
+        _register_validated_provider(mapping, index, names, env_names)
         mappings.append(mapping)
     if source is not None and records:
         quarantine_path = _append_quarantine(source, records)

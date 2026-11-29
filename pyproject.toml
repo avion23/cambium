@@ -73,4 +73,3 @@ max-complexity = 15
 
 [tool.ruff.lint.per-file-ignores]
 "src/cambium/diffundo.py" = ["C901"]
-"src/cambium/provider_config.py" = ["C901"]
