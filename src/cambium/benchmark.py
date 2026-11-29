@@ -59,20 +59,22 @@ class ExperimentBudget:
                 + (usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0)
             )
         )
-        self.cost_usd += max(0.0, float(cost))
+        parsed_cost = float(cost)
+        if math.isfinite(parsed_cost) and parsed_cost > 0:
+            self.cost_usd += parsed_cost
 
 
 def json_finite(value: Any) -> Any:
-    """Copy value with non-finite floats mapped to 0.0 so strict JSON cannot fail.
+    """Copy value with non-finite floats mapped to None so strict JSON cannot fail.
 
-    Provider-reported numbers can be non-finite (an ``inf`` ``estimated_cost_usd``
-    genuinely accumulates into ``budget.cost_usd``; nan/-inf are clamped to 0.0
-    by ``ExperimentBudget.record``), which ``json.dumps(allow_nan=False)``
-    rejects and strict readers refuse. Dicts and lists are rebuilt; ordinary
-    JSON scalars pass through unchanged.
+    Provider-reported numbers can be non-finite (NaN, inf, -inf), which
+    ``json.dumps(allow_nan=False)`` rejects and strict readers refuse. Mapping
+    them to ``None`` (JSON ``null``) preserves the distinction between missing
+    measurements and genuine ``0.0`` cost or duration. Dicts and lists are
+    rebuilt; ordinary JSON scalars pass through unchanged.
     """
     if isinstance(value, float):
-        return value if math.isfinite(value) else 0.0
+        return value if math.isfinite(value) else None
     if isinstance(value, dict):
         return {key: json_finite(item) for key, item in value.items()}
     if isinstance(value, list | tuple):
@@ -81,7 +83,7 @@ def json_finite(value: Any) -> Any:
 
 
 def write_json_report(path: Path, payload: Any) -> None:
-    """Write an experiment report as strict JSON; non-finite floats become 0.0."""
+    """Write an experiment report as strict JSON; non-finite floats become null."""
     path.write_text(
         json.dumps(json_finite(payload), indent=2, allow_nan=False) + "\n",
         encoding="utf-8",

@@ -5,13 +5,23 @@ from __future__ import annotations
 import json
 import math
 import sys
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from statistics import mean
 from typing import Any, cast
 
-from .benchmark import ExperimentBudget, ExperimentBudgetExceeded, load_cases, run_case
+from .benchmark import (
+    ExperimentBudget,
+    ExperimentBudgetExceeded,
+    json_finite,
+    load_cases,
+    run_case,
+    write_json_report,
+)
 from .prompts import coding_prompt, load_policy, prompt_path, save_policy
+
+_MIN_CALL_BUDGET_USD = 0.01
 
 _FEEDBACK_CHARS = 6000
 _PROMPT_CHARS = 3500
@@ -73,14 +83,19 @@ def _render_component_prompt(component: str, selected: dict[str, str]) -> str:
     """Render the production prompt shape the candidate text actually flows into."""
     if component != "summary":
         return coding_prompt(selected)
-    from .summary_trunk import SUMMARY_CONTROL_CLOSE, SUMMARY_CONTROL_OPEN
+    from .summary_trunk import build_summary_request
 
-    control = {
-        "type": "summarize_tail",
-        "finding_preservation_contract": selected["summary"],
-    }
-    payload = json.dumps(control, ensure_ascii=False, allow_nan=False)
-    return SUMMARY_CONTROL_OPEN + payload + SUMMARY_CONTROL_CLOSE
+    system_head = coding_prompt(selected) if "coding" in selected else "<cambium-head/>"
+    request, _ = build_summary_request(
+        (
+            {"role": "system", "content": system_head},
+            {"role": "user", "content": "<cambium-task/>"},
+        ),
+        ({"role": "user", "content": "<raw-tail-sample/>"},),
+        through_turn=1,
+        summary_policy=selected["summary"],
+    )
+    return str(request["messages"][-1]["content"])
 
 
 def grounded_feedback(component: str, selected: dict[str, str], row: dict[str, Any]) -> str:
@@ -164,11 +179,96 @@ def metric(
     return dspy.Prediction(score=score, feedback=pred.report)
 
 
+class _CostLedger:
+    """Per-run reflection spend ledger backed by ExperimentBudget."""
+
+    def __init__(self, budget: ExperimentBudget) -> None:
+        self._budget = budget
+
+    @property
+    def remaining_usd(self) -> float:
+        return max(0.0, self._budget.max_usd - self._budget.cost_usd)
+
+    def check_available(self) -> None:
+        self._budget.check()
+        if self._budget.max_usd < _MIN_CALL_BUDGET_USD:
+            raise ExperimentBudgetExceeded(
+                f"reflection budget ${self._budget.max_usd:.6f} is below the "
+                f"${_MIN_CALL_BUDGET_USD:.2f} minimum for one provider call"
+            )
+        if self.remaining_usd < _MIN_CALL_BUDGET_USD:
+            raise ExperimentBudgetExceeded(
+                f"reflection budget exhausted: spent ${self._budget.cost_usd:.6f} "
+                f"of ${self._budget.max_usd:.6f}; only ${self.remaining_usd:.6f} remains"
+            )
+
+    def record(self, value: Any) -> None:
+        usage = getattr(value, "usage", None)
+        cost = getattr(value, "estimated_cost_usd", None)
+        self._budget.record(
+            dict(usage) if isinstance(usage, Mapping) else {},
+            float(cost) if isinstance(cost, int | float) and not isinstance(cost, bool) else 0.0,
+        )
+        if self._budget.cost_usd > self._budget.max_usd:
+            raise ExperimentBudgetExceeded(
+                f"reflection budget exceeded: spent ${self._budget.cost_usd:.6f} "
+                f"of ${self._budget.max_usd:.6f}"
+            )
+
+
+def _wrap_tracking_diffundo(delegate: Any, ledger: _CostLedger) -> Any:
+    """Delegate Diffundo calls while enforcing and recording reflection budget."""
+    from .diffundo import Diffundo, ProviderTier
+
+    class _TrackingDiffundo(Diffundo):
+        def __init__(self, target: Diffundo, cost_ledger: _CostLedger) -> None:
+            self._delegate = target
+            self._ledger = cost_ledger
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._delegate, name)
+
+        def __copy__(self) -> _TrackingDiffundo:
+            return self
+
+        def __deepcopy__(self, memo: dict[int, Any]) -> _TrackingDiffundo:
+            del memo
+            return self
+
+        async def call(
+            self,
+            tier: ProviderTier,
+            prompt: dict[str, Any],
+            *,
+            model: str | None = None,
+            budget_usd: float | None = None,
+            allow_model_substitution: bool = False,
+            requirements: Mapping[str, Any] | None = None,
+            **kwargs: Any,
+        ) -> Any:
+            del kwargs
+            self._ledger.check_available()
+            call_budget = self._ledger.remaining_usd
+            if budget_usd is not None:
+                call_budget = min(call_budget, budget_usd)
+            result = await self._delegate.call(
+                tier,
+                prompt,
+                model=model,
+                budget_usd=call_budget,
+                allow_model_substitution=allow_model_substitution,
+                requirements=requirements,
+            )
+            self._ledger.record(result)
+            return result
+
+    return _TrackingDiffundo(delegate, ledger)
+
+
 def _reflection_lm(args: Any, budget: ExperimentBudget) -> Any:
     from .diffundo import CredentialSource, Diffundo, ProviderTier
     from .lm import CambiumLM
     from .oneshot import OneShotConfig, _resolve_provider
-    from .optimize import _CostLedger, _TrackingDiffundo
     from .provider_config import AuthMode, load_providers, select_provider
 
     resolved, environment = _resolve_provider(
@@ -192,16 +292,7 @@ def _reflection_lm(args: Any, budget: ExperimentBudget) -> Any:
         token, account = TokenManager(selected.name).ensure_fresh()
         options["credential_source"] = CredentialSource(access_token=token, account_id=account)
 
-    class Ledger(_CostLedger):
-        def check_available(self) -> None:
-            budget.check()
-            super().check_available()
-
-        def record(self, value: Any, *, provider: Any = None) -> None:
-            super().record(value, provider=provider)
-            budget.record(dict(value.usage or {}), value.estimated_cost_usd or 0.0)
-
-    router = _TrackingDiffundo(Diffundo(providers, **options), Ledger(args.budget_usd))
+    router = _wrap_tracking_diffundo(Diffundo(providers, **options), _CostLedger(budget))
     return CambiumLM(router, selected.tier, budget_usd=args.budget_usd, max_tokens=2048)
 
 
@@ -237,6 +328,49 @@ def _effective_search_evals(
     if effective < 1:
         raise ExperimentBudgetExceeded("budget leaves no GEPA search call after evaluation reserve")
     return int(effective)
+
+
+def should_promote(
+    policy: Mapping[str, str],
+    winner: Mapping[str, str],
+    baseline_val: Sequence[Mapping[str, Any]],
+    candidate_val: Sequence[Mapping[str, Any]],
+    baseline_test: Sequence[Mapping[str, Any]],
+    candidate_test: Sequence[Mapping[str, Any]],
+    *,
+    min_score_gain: float = 0.01,
+) -> bool:
+    """Promote only when winner differs, neither split regresses, and gain is genuine."""
+    if winner == policy:
+        return False
+    if (
+        not baseline_val
+        or not baseline_test
+        or len(candidate_val) != len(baseline_val)
+        or len(candidate_test) != len(baseline_test)
+    ):
+        return False
+    base_val_passed = sum(bool(row["passed"]) for row in baseline_val)
+    cand_val_passed = sum(bool(row["passed"]) for row in candidate_val)
+    base_test_passed = sum(bool(row["passed"]) for row in baseline_test)
+    cand_test_passed = sum(bool(row["passed"]) for row in candidate_test)
+    if cand_val_passed < base_val_passed or cand_test_passed < base_test_passed:
+        return False
+    if cand_val_passed > base_val_passed or cand_test_passed > base_test_passed:
+        return True
+    base_val_scores = [float(row["score"]) for row in baseline_val]
+    cand_val_scores = [float(row["score"]) for row in candidate_val]
+    base_test_scores = [float(row["score"]) for row in baseline_test]
+    cand_test_scores = [float(row["score"]) for row in candidate_test]
+    if not all(
+        math.isfinite(score)
+        for score in (*base_val_scores, *cand_val_scores, *base_test_scores, *cand_test_scores)
+    ):
+        return False
+    return (
+        mean(cand_val_scores) - mean(base_val_scores) >= min_score_gain
+        and mean(cand_test_scores) >= mean(base_test_scores)
+    )
 
 
 def run(args: Any) -> int:
@@ -321,10 +455,11 @@ def run(args: Any) -> int:
                 raise ValueError(
                     "summary GEPA needs a validation rollout that actually performs a summary call"
                 )
+            baseline_test = [rollout(c, policy) for c in splits["test"]]
             effective_max_evals = _effective_search_evals(
                 args.max_evals,
                 budget,
-                baseline,
+                baseline + baseline_test,
                 len(splits["val"]) + len(splits["test"]),
             )
             report["effective_max_evals"] = effective_max_evals
@@ -350,15 +485,18 @@ def run(args: Any) -> int:
             winner = {**policy, args.component: cast(Any, compiled.policy).signature.instructions}
             comparison = [rollout(c, winner) for c in splits["val"]]
             held_out = [rollout(c, winner) for c in splits["test"]]
-            improved = (
-                winner != policy
-                and sum(r["passed"] for r in comparison) >= sum(r["passed"] for r in baseline)
-                and mean(r["score"] for r in comparison) > mean(r["score"] for r in baseline)
-                and all(r["passed"] for r in held_out)
+            improved = should_promote(
+                policy,
+                winner,
+                baseline,
+                comparison,
+                baseline_test,
+                held_out,
             )
             save_policy(winner, output / "candidate.json")
             report.update(
                 baseline=baseline,
+                baseline_test=baseline_test,
                 validation=comparison,
                 test=held_out,
                 improved=improved,
@@ -376,16 +514,16 @@ def run(args: Any) -> int:
             cost_usd=budget.cost_usd,
             runs=budget.rows,
         )
-        (output / "report.json").write_text(
-            json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"
-        )
+        write_json_report(output / "report.json", report)
     print(
         json.dumps(
-            {
-                key: value
-                for key, value in {**report, "report": str(output / "report.json")}.items()
-                if key not in {"runs", "baseline", "validation", "test"}
-            },
+            json_finite(
+                {
+                    key: value
+                    for key, value in {**report, "report": str(output / "report.json")}.items()
+                    if key not in {"runs", "baseline", "baseline_test", "validation", "test"}
+                }
+            ),
             indent=2,
             allow_nan=False,
         )
