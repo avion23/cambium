@@ -1,8 +1,7 @@
 """Executable implementations for the worker tool catalogue.
 
-The LLM-facing schemas remain the source of truth for argument validation.
-Every operation runs inside an injected :class:`ToolContext`; this keeps
-linting and dependency wiring out of process-global state.
+LLM-facing schemas in ``schemas.py`` are the source of truth for argument
+validation; every operation executes inside an injected :class:`ToolContext`.
 """
 
 from __future__ import annotations
@@ -19,7 +18,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from inspect import isawaitable
 from itertools import count
 from pathlib import Path
@@ -53,78 +52,30 @@ OWN_SESSION_READ_ERROR = (
 _SPILL_COUNTER = count(1)
 _ALLOWED_TASK_KINDS = frozenset(member.value for member in TaskKind)
 _ALLOWED_TASK_KINDS_TEXT = ", ".join(member.value for member in TaskKind)
+_SCHEMA_BY_NAME: dict[str, dict[str, Any]] = {s["name"]: s for s in TOOL_SCHEMAS}
 
-# ``run_shell`` is deliberately conservative when a worker asks to overlap
-# commands.  The command still runs under the normal shell permission and
-# environment policy; this allowlist only decides whether two *already
-# requested* calls may share a turn.  Keep wrappers (``sh -c``, package
-# managers, ``sudo``) out because their command shape is opaque here.
-_PARALLEL_CHECK_EXECUTABLES = frozenset(
-    {
-        "pytest",
-        "py.test",
-        "ruff",
-        "mypy",
-        "pyright",
-        "flake8",
-        "pylint",
-        "black",
-        "isort",
-        "eslint",
-        "shellcheck",
-        "clang-tidy",
-        "go",
-        "cargo",
-        "git",
-    }
-)
-_PARALLEL_CHECK_MODULES = frozenset(
-    {
-        "pytest",
-        "unittest",
-        "ruff",
-        "mypy",
-        "pyright",
-    }
-)
-_PARALLEL_MUTATION_FLAGS = frozenset(
-    {
-        "--accept",
-        "--basetemp",
-        "--cache",
-        "--cache-clear",
-        "--cache-dir",
-        "--cache-location",
-        "--createstub",
-        "--deploy",
-        "--exec",
-        "--export-fixes",
-        "--ext-diff",
-        "--fix",
-        "--fix-errors",
-        "--fix-only",
-        "--html",
-        "--in-place",
-        "--init",
-        "--install",
-        "--install-types",
-        "--junit-xml",
-        "--junitxml",
-        "--json-report-file",
-        "--out-dir",
-        "--output",
-        "--output-file",
-        "--push",
-        "--sqlite-cache",
-        "--snapshot-update",
-        "--target-dir",
-        "--textconv",
-        "--update-snapshots",
-        "--upload",
-        "--write",
-    }
-)
+_PARALLEL_CHECK_EXECUTABLES = frozenset({
+    "pytest", "py.test", "ruff", "mypy", "pyright", "flake8", "pylint",
+    "black", "isort", "eslint", "shellcheck", "clang-tidy", "go", "cargo", "git",
+})
+_PARALLEL_CHECK_MODULES = frozenset({"pytest", "unittest", "ruff", "mypy", "pyright"})
+_PARALLEL_MUTATION_FLAGS = frozenset({
+    "--accept", "--basetemp", "--cache", "--cache-clear", "--cache-dir", "--cache-location",
+    "--createstub", "--deploy", "--exec", "--export-fixes", "--ext-diff", "--fix",
+    "--fix-errors", "--fix-only", "--html", "--in-place", "--init", "--install",
+    "--install-types", "--junit-xml", "--junitxml", "--json-report-file", "--out-dir",
+    "--output", "--output-file", "--push", "--sqlite-cache", "--snapshot-update",
+    "--target-dir", "--textconv", "--update-snapshots", "--upload", "--write",
+})
 _PARALLEL_CONTROL_TOKENS = frozenset({";", "&&", "||", "|", ">", ">>", "<", "<<"})
+_PARALLEL_EXECUTABLE_RULES: dict[str, Callable[[tuple[str, ...]], bool]] = {
+    "git": lambda a: len(a) >= 2 and a[0] == "diff" and "--check" in a,
+    "go": lambda a: bool(a) and a[0] == "test",
+    "cargo": lambda a: bool(a) and a[0] in {"test", "check", "clippy"},
+    "ruff": lambda a: bool(a) and a[0] == "check",
+    "black": lambda a: "--check" in a,
+    "isort": lambda a: any(x in {"--check", "--check-only"} for x in a),
+}
 _PARALLEL_BATCH_REJECTION = (
     "run_shell parallel batch rejected: every call must set parallel=true and use "
     "an allowlisted local check/test command"
@@ -176,21 +127,11 @@ class ToolResult:
     output_bytes: int | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class _Outcome:
-    ok: bool
-    output: str = ""
-    error: str | None = None
-    output_ref: str | None = None
-    output_sha256: str | None = None
-    output_bytes: int | None = None
-
-
 class _ToolFailure(Exception):
     """An expected tool-level failure that belongs in ``ToolResult.error``."""
 
 
-ToolImplementation = Callable[[dict[str, Any], ToolContext], Awaitable[_Outcome]]
+ToolImplementation = Callable[[dict[str, Any], ToolContext], Awaitable[ToolResult]]
 
 
 def _duration_ms(started_ns: int) -> int:
@@ -198,23 +139,17 @@ def _duration_ms(started_ns: int) -> int:
 
 
 def _truncate_bytes(raw: bytes, limit: int, marker: str) -> str:
-    marker_bytes = marker.encode("utf-8")
     if len(raw) <= limit:
         return raw.decode("utf-8")
-    prefix_limit = max(0, limit - len(marker_bytes))
-    prefix = raw[:prefix_limit].decode("utf-8", errors="ignore")
-    return prefix + marker
-
-
-def _utf8_failure(display_path: str, exc: UnicodeDecodeError) -> _ToolFailure:
-    return _ToolFailure(f"file is not valid UTF-8: {display_path}")
+    marker_bytes = marker.encode("utf-8")
+    return raw[: max(0, limit - len(marker_bytes))].decode("utf-8", errors="ignore") + marker
 
 
 def _decode_utf8(raw: bytes, display_path: str) -> str:
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise _utf8_failure(display_path, exc) from exc
+        raise _ToolFailure(f"file is not valid UTF-8: {display_path}") from exc
 
 
 def _truncate_text(text: str, limit: int, marker: str) -> str:
@@ -223,18 +158,9 @@ def _truncate_text(text: str, limit: int, marker: str) -> str:
 
 def _display_path(ctx: ToolContext, path: Path) -> str:
     try:
-        relative = path.relative_to(Path(ctx.cwd))
+        return path.relative_to(Path(ctx.cwd)).as_posix() or "."
     except ValueError:
         return str(path)
-    return relative.as_posix() or "."
-
-
-def _inside(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-    except ValueError:
-        return False
-    return True
 
 
 def _assigned_worktree_file(path: Path, worktree: Path) -> bool:
@@ -263,41 +189,41 @@ def _reject_active_session_read(
     if not session_id:
         return
     session_dir = Path(session_id).expanduser().resolve()
-    requested_absolute = requested_path.absolute()
-    in_session = _inside(requested_absolute, session_dir) or _inside(resolved_path, session_dir)
+    requested_abs = requested_path.absolute()
+    in_session = requested_abs.is_relative_to(session_dir) or resolved_path.is_relative_to(
+        session_dir
+    )
     worktree = Path(ctx.cwd).resolve()
     assigned_worktree = (
         worktree != session_dir
-        and _inside(worktree, session_dir)
+        and worktree.is_relative_to(session_dir)
         and (worktree / ".git").exists()
-        and _assigned_worktree_file(requested_absolute, worktree)
+        and _assigned_worktree_file(requested_abs, worktree)
         and _assigned_worktree_file(resolved_path, worktree)
     )
     if in_session and not assigned_worktree:
-        # Report the path as submitted (symlinks intact). The resolved form
-        # would leak host-internal spellings (macOS /tmp -> /private/tmp)
-        # into tool output and downstream redacted artifacts.
-        raise _ToolFailure(f"{OWN_SESSION_READ_ERROR}: {requested_absolute}")
+        raise _ToolFailure(f"{OWN_SESSION_READ_ERROR}: {requested_abs}")
+
+
+def _ensure_regular_file(path: Path, label: str) -> None:
+    mode = path.stat().st_mode
+    if stat.S_ISDIR(mode):
+        raise IsADirectoryError(path)
+    if not stat.S_ISREG(mode):
+        raise _ToolFailure(f"path is not a regular file: {label}")
 
 
 def _read_text(path: Path) -> str:
     try:
-        mode = path.stat().st_mode
-        if stat.S_ISDIR(mode):
-            raise IsADirectoryError(path)
-        if not stat.S_ISREG(mode):
-            raise _ToolFailure(f"path is not a regular file: {path}")
+        _ensure_regular_file(path, str(path))
         with path.open("rb") as handle:
             raw = handle.read(MAX_EDIT_BYTES + 1)
     except FileNotFoundError as exc:
         raise _ToolFailure(f"file not found: {path}") from exc
     except IsADirectoryError as exc:
         raise _ToolFailure(f"path is a directory: {path}") from exc
-    except UnicodeDecodeError as exc:
-        raise _ToolFailure(f"file is not valid UTF-8: {path}") from exc
     except OSError as exc:
         raise _ToolFailure(f"could not read {path}: {exc}") from exc
-
     if len(raw) > MAX_EDIT_BYTES:
         raise _ToolFailure(
             f"edit_file source exceeds MAX_EDIT_BYTES ({MAX_EDIT_BYTES} bytes): {path}"
@@ -332,91 +258,50 @@ def _atomic_write(path: Path, content: str) -> None:
                 pass
 
 
-def _line_window(
-    text: str,
-    start_line: int,
-    max_lines: int,
-) -> tuple[str, int]:
-    # Keep one selected range, not a second full-file list of line strings.
+def _line_window(text: str, start_line: int, max_lines: int) -> str:
     selected_start: int | None = None
-    selected_end = 0
-    selected_count = selected_chars = 0
-    begin = total_lines = line_start = 0
-    for newline in re.finditer(r"\r\n|\r|\n", text):
-        line_end = newline.end()
-        line_number = total_lines + 1
-        if line_number < start_line:
-            begin = line_end
-        elif line_number < start_line + max_lines:
+    selected_end = selected_chars = selected_count = total_lines = 0
+    cap = READ_BATCH_MAX_BYTES_PER_FILE + 1
+    for match in re.finditer(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+", text):
+        total_lines += 1
+        ls, le = match.start(), match.end()
+        if start_line <= total_lines < start_line + max_lines:
             selected_count += 1
             if selected_start is None:
-                selected_start = line_start
-            if selected_chars <= READ_BATCH_MAX_BYTES_PER_FILE + 1:
-                selected_end = min(
-                    line_end, selected_start + READ_BATCH_MAX_BYTES_PER_FILE + 1
-                )
-            selected_chars += line_end - line_start
-        total_lines = line_number
-        line_start = line_end
-
-    if line_start < len(text):
-        line_number = total_lines + 1
-        if line_number < start_line:
-            begin = len(text)
-        elif line_number < start_line + max_lines:
-            selected_count += 1
-            if selected_start is None:
-                selected_start = line_start
-            if selected_chars <= READ_BATCH_MAX_BYTES_PER_FILE + 1:
-                selected_end = min(
-                    len(text), selected_start + READ_BATCH_MAX_BYTES_PER_FILE + 1
-                )
-            selected_chars += len(text) - line_start
-        total_lines = line_number
-
+                selected_start = ls
+            if selected_chars <= cap:
+                selected_end = min(le, selected_start + cap)
+            selected_chars += le - ls
     if not selected_count:
         header = f"showing no lines from {start_line}; file has {total_lines} lines\n"
-        return (
-            _truncate_text(header, READ_BATCH_MAX_BYTES_PER_FILE, READ_TRUNCATION_MARKER),
-            begin,
-        )
-
+        return _truncate_text(header, READ_BATCH_MAX_BYTES_PER_FILE, READ_TRUNCATION_MARKER)
     assert selected_start is not None
-    end_line = start_line + selected_count - 1
-    header = f"showing lines {start_line}-{end_line} of {total_lines}\n"
-    # Cap by characters: UTF-8 uses at least one byte per character, so this
-    # prefix is sufficient for the byte trimmer without copying the whole window.
-    window = header + text[selected_start:selected_end]
-    return (
-        _truncate_text(window, READ_BATCH_MAX_BYTES_PER_FILE, READ_TRUNCATION_MARKER),
-        begin,
+    header = f"showing lines {start_line}-{start_line + selected_count - 1} of {total_lines}\n"
+    return _truncate_text(
+        header + text[selected_start:selected_end],
+        READ_BATCH_MAX_BYTES_PER_FILE,
+        READ_TRUNCATION_MARKER,
     )
 
 
 def _read_file_sync(
-    path: Path,
-    display_path: str,
-    offset: int | None = None,
-    limit: int | None = None,
-) -> _Outcome:
+    path: Path, display_path: str, offset: int | None = None, limit: int | None = None,
+) -> ToolResult:
     try:
-        mode = path.stat().st_mode
-        if stat.S_ISDIR(mode):
-            raise IsADirectoryError(path)
-        if not stat.S_ISREG(mode):
-            raise _ToolFailure(f"path is not a regular file: {display_path}")
-
+        _ensure_regular_file(path, display_path)
         if offset is not None or limit is not None:
-            start_line = offset if offset is not None else 1
-            max_lines = limit if limit is not None else MAX_READ_LINES
             with path.open("r", encoding="utf-8", newline="") as handle:
                 text = handle.read()
-            output, _begin = _line_window(text, start_line, max_lines)
-            return _Outcome(ok=True, output=output)
-
+            return ToolResult(
+                ok=True,
+                output=_line_window(
+                    text,
+                    offset if offset is not None else 1,
+                    limit if limit is not None else MAX_READ_LINES,
+                ),
+            )
         with path.open("rb") as handle:
             raw = handle.read(READ_BATCH_MAX_BYTES_PER_FILE + 1)
-        # Validate the sampled bytes; only a cut-off final character may be incomplete.
         codecs.getincrementaldecoder("utf-8")().decode(
             raw, final=len(raw) <= READ_BATCH_MAX_BYTES_PER_FILE
         )
@@ -425,126 +310,116 @@ def _read_file_sync(
     except IsADirectoryError as exc:
         raise _ToolFailure(f"path is a directory: {display_path}") from exc
     except UnicodeDecodeError as exc:
-        raise _utf8_failure(display_path, exc) from exc
+        raise _ToolFailure(f"file is not valid UTF-8: {display_path}") from exc
     except OSError as exc:
         raise _ToolFailure(f"could not read {display_path}: {exc}") from exc
 
-    if len(raw) > READ_BATCH_MAX_BYTES_PER_FILE:
-        output = _truncate_bytes(raw, READ_BATCH_MAX_BYTES_PER_FILE, READ_TRUNCATION_MARKER)
-    else:
-        output = _decode_utf8(raw, display_path)
-    return _Outcome(ok=True, output=output)
+    output = (
+        _truncate_bytes(raw, READ_BATCH_MAX_BYTES_PER_FILE, READ_TRUNCATION_MARKER)
+        if len(raw) > READ_BATCH_MAX_BYTES_PER_FILE
+        else _decode_utf8(raw, display_path)
+    )
+    return ToolResult(ok=True, output=output)
 
 
-async def _read_file(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
+async def _read_file(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     requested_path = Path(ctx.cwd) / Path(args["path"]).expanduser()
     path = requested_path.resolve()
-    display_path = _display_path(ctx, path)
     _reject_active_session_read(ctx, requested_path, path)
-    offset = args.get("offset")
-    limit = args.get("limit")
-    return await asyncio.to_thread(_read_file_sync, path, display_path, offset, limit)
+    return await asyncio.to_thread(
+        _read_file_sync, path, _display_path(ctx, path), args.get("offset"), args.get("limit")
+    )
+
+
+def _is_lint_warning(diagnostic: dict[str, Any]) -> bool:
+    severity = diagnostic.get("severity", diagnostic.get("level"))
+    if isinstance(severity, str):
+        return severity.casefold() in {"warning", "warn", "w"}
+    if isinstance(severity, int):
+        return severity == 2
+    code = diagnostic.get("code", diagnostic.get("rule", ""))
+    return isinstance(code, str) and code.upper().startswith("W")
 
 
 def _lint_feedback(ctx: ToolContext, path: Path) -> str:
     if ctx.lint is None:
         return "lint: clean"
     try:
-        diagnostics = ctx.lint.lint_file(path)
-        if not isinstance(diagnostics, list):
-            diagnostics = list(diagnostics)
-        diagnostics = [item for item in diagnostics if isinstance(item, dict)]
+        raw_diags = ctx.lint.lint_file(path)
+        diagnostics = [
+            item for item in (raw_diags if isinstance(raw_diags, list) else list(raw_diags))
+            if isinstance(item, dict)
+        ]
         if not diagnostics:
             return "lint: clean"
-
-        def is_warning(diagnostic: dict[str, Any]) -> bool:
-            severity = diagnostic.get("severity", diagnostic.get("level"))
-            if isinstance(severity, str):
-                return severity.casefold() in {"warning", "warn", "w"}
-            if isinstance(severity, int):
-                return severity == 2
-            code = diagnostic.get("code", diagnostic.get("rule", ""))
-            return isinstance(code, str) and code.upper().startswith("W")
-
-        warnings = sum(is_warning(diagnostic) for diagnostic in diagnostics)
+        warnings = sum(_is_lint_warning(d) for d in diagnostics)
         errors = len(diagnostics) - warnings
         summary = (
             f"lint: {errors} error{'s' if errors != 1 else ''}, "
             f"{warnings} warning{'s' if warnings != 1 else ''}"
         )
-        error_lines = [diagnostic for diagnostic in diagnostics if not is_warning(diagnostic)][:3]
+        error_lines = [d for d in diagnostics if not _is_lint_warning(d)][:3]
         if error_lines:
-            details = ctx.lint.format_diags(error_lines)
-            if not isinstance(details, str):
-                details = str(details)
+            details = str(ctx.lint.format_diags(error_lines))
             if details:
                 summary += f"\nLint diagnostics:\n{details}"
         return _truncate_text(summary, LINT_FEEDBACK_MAX_BYTES, LINT_FEEDBACK_TRUNCATION_MARKER)
     except Exception:
-        # Lint is advisory: a broken/missing linter must never turn a durable
-        # write into a failed tool call.
         return "lint: unavailable"
 
 
-async def _write_file(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
+async def _write_or_edit_finish(ctx: ToolContext, path: Path, verb: str) -> ToolResult:
+    output = f"{verb} {_display_path(ctx, path)}"
+    feedback = await asyncio.to_thread(_lint_feedback, ctx, path)
+    if feedback:
+        output += f"\n{feedback}"
+    return ToolResult(ok=True, output=output)
+
+
+async def _write_file(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     path = _mutation_path(ctx, args["path"])
     try:
         await asyncio.to_thread(_atomic_write, path, args["content"])
     except OSError as exc:
         raise _ToolFailure(f"could not write {_display_path(ctx, path)}: {exc}") from exc
-
-    output = f"wrote {_display_path(ctx, path)}"
-    feedback = await asyncio.to_thread(_lint_feedback, ctx, path)
-    if feedback:
-        output += f"\n{feedback}"
-    return _Outcome(ok=True, output=output)
+    return await _write_or_edit_finish(ctx, path, "wrote")
 
 
 def _edit_context(content: str, old_string: str) -> str:
-    if old_string:
-        position = content.find(old_string)
-        if position >= 0:
-            start = max(0, position - 80)
-            end = min(len(content), position + len(old_string) + 80)
-            return repr(content[start:end])
+    if old_string and (pos := content.find(old_string)) >= 0:
+        return repr(content[max(0, pos - 80) : min(len(content), pos + len(old_string) + 80)])
     return repr(content[:160]) if content else "<empty file>"
 
 
-async def _edit_file(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
+async def _edit_file(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     path = _mutation_path(ctx, args["path"])
     content = await asyncio.to_thread(_read_text, path)
     old_string = args["old_string"]
     occurrences = content.count(old_string)
     if occurrences != 1:
-        context = _edit_context(content, old_string)
         raise _ToolFailure(
             "edit_file requires exactly one occurrence of old_string; "
-            f"found {occurrences}. Context: {context}"
+            f"found {occurrences}. Context: {_edit_context(content, old_string)}"
         )
-
-    replacement = content.replace(old_string, args["new_string"], 1)
     try:
-        await asyncio.to_thread(_atomic_write, path, replacement)
+        await asyncio.to_thread(
+            _atomic_write, path, content.replace(old_string, args["new_string"], 1)
+        )
     except OSError as exc:
         raise _ToolFailure(f"could not edit {_display_path(ctx, path)}: {exc}") from exc
-    output = f"edited {_display_path(ctx, path)}"
-    feedback = await asyncio.to_thread(_lint_feedback, ctx, path)
-    if feedback:
-        output += f"\n{feedback}"
-    return _Outcome(ok=True, output=output)
+    return await _write_or_edit_finish(ctx, path, "edited")
 
 
 def _process_output(stdout: Any, stderr: Any) -> str:
-    standard_output = (
+    out = (
         stdout.decode("utf-8", errors="replace") if isinstance(stdout, bytes) else str(stdout or "")
     )
-    standard_error = (
+    err = (
         stderr.decode("utf-8", errors="replace") if isinstance(stderr, bytes) else str(stderr or "")
     )
-    if standard_output and standard_error:
-        separator = "" if standard_output.endswith("\n") else "\n"
-        return standard_output + separator + standard_error
-    return standard_output or standard_error
+    if out and err:
+        return out + ("" if out.endswith("\n") else "\n") + err
+    return out or err
 
 
 _PROCESS_CAPTURE_BYTES = MAX_OUTPUT_BYTES + 1
@@ -555,7 +430,6 @@ _PROCESS_PROGRESS_MAX_LINES = 2
 
 
 def _bounded_process_delta(raw: bytes) -> str:
-    """Return a small, terminal-safe tail of one process read."""
     text = sanitize_terminal_text(raw.decode("utf-8", errors="replace"))
     lines = text.splitlines()
     if len(lines) > _PROCESS_PROGRESS_MAX_LINES:
@@ -567,14 +441,9 @@ def _bounded_process_delta(raw: bytes) -> str:
 
 
 async def _notify_progress(
-    progress: ToolProgressSink | None,
-    stream_name: str,
-    raw: bytes,
+    progress: ToolProgressSink | None, stream_name: str, raw: bytes,
 ) -> None:
-    if progress is None:
-        return
-    delta = _bounded_process_delta(raw)
-    if not delta:
+    if progress is None or not (delta := _bounded_process_delta(raw)):
         return
     try:
         result = progress(stream_name, delta)
@@ -583,8 +452,6 @@ async def _notify_progress(
     except asyncio.CancelledError:
         raise
     except Exception:
-        # Progress is advisory. A broken observer must not change the command
-        # result or stop us draining the child process.
         return
 
 
@@ -595,13 +462,8 @@ def _spill_directory(ctx: ToolContext) -> Path:
 
 
 def _read_logical_slice(
-    stdout: Any,
-    stdout_size: int,
-    separator: bytes,
-    stderr: Any,
-    stderr_size: int,
-    start: int,
-    length: int,
+    stdout: Any, stdout_size: int, separator: bytes, stderr: Any, stderr_size: int,
+    start: int, length: int,
 ) -> bytes:
     if length <= 0:
         return b""
@@ -609,25 +471,20 @@ def _read_logical_slice(
     cursor = 0
     pieces: list[bytes] = []
     for source, size in ((stdout, stdout_size), (separator, len(separator)), (stderr, stderr_size)):
-        overlap_start = max(start, cursor)
-        overlap_end = min(wanted_end, cursor + size)
-        if overlap_start < overlap_end:
-            source_start = overlap_start - cursor
-            source_length = overlap_end - overlap_start
+        lo, hi = max(start, cursor), min(wanted_end, cursor + size)
+        if lo < hi:
+            offset, span = lo - cursor, hi - lo
             if isinstance(source, bytes):
-                pieces.append(source[source_start : source_start + source_length])
+                pieces.append(source[offset : offset + span])
             else:
-                source.seek(source_start)
-                pieces.append(source.read(source_length))
+                source.seek(offset)
+                pieces.append(source.read(span))
         cursor += size
     return b"".join(pieces)
 
 
 def _write_spill(
-    stdout: Any,
-    stderr: Any,
-    separator: bytes,
-    directory: Path,
+    stdout: Any, stderr: Any, separator: bytes, directory: Path,
 ) -> tuple[Path, str] | None:
     try:
         directory.mkdir(parents=True, exist_ok=True)
@@ -637,11 +494,7 @@ def _write_spill(
     while True:
         path = directory / f"run-{os.getpid()}-{next(_SPILL_COUNTER)}.txt"
         try:
-            descriptor = os.open(
-                path,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                0o600,
-            )
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError:
             continue
         except OSError:
@@ -650,18 +503,14 @@ def _write_spill(
             digest = hashlib.sha256()
             with os.fdopen(descriptor, "wb") as handle:
                 descriptor = -1
-                for source in (stdout,):
-                    source.seek(0)
-                    while chunk := source.read(64 * 1024):
+                for stream, sep in ((stdout, separator), (stderr, b"")):
+                    stream.seek(0)
+                    while chunk := stream.read(64 * 1024):
                         handle.write(chunk)
                         digest.update(chunk)
-                if separator:
-                    handle.write(separator)
-                    digest.update(separator)
-                stderr.seek(0)
-                while chunk := stderr.read(64 * 1024):
-                    handle.write(chunk)
-                    digest.update(chunk)
+                    if sep:
+                        handle.write(sep)
+                        digest.update(sep)
                 handle.flush()
                 os.fsync(handle.fileno())
         except OSError:
@@ -676,7 +525,7 @@ def _write_spill(
 
 
 def _shell_output(
-    stdout: Any, stderr: Any, ctx: ToolContext, output_limit: int = SHELL_OUTPUT_MAX_BYTES
+    stdout: Any, stderr: Any, ctx: ToolContext, output_limit: int = SHELL_OUTPUT_MAX_BYTES,
 ) -> tuple[str, str | None, str | None, int | None]:
     stdout.seek(0, os.SEEK_END)
     stdout_size = stdout.tell()
@@ -707,13 +556,40 @@ def _shell_output(
         stdout, stdout_size, separator, stderr, stderr_size,
         total - SHELL_OUTPUT_TAIL_BYTES, SHELL_OUTPUT_TAIL_BYTES,
     )
-    marker = (
-        f"\n[... {total} bytes truncated, full output: {output_ref or 'unavailable'} ...]\n"
-    )
+    marker = f"\n[... {total} bytes truncated, full output: {output_ref or 'unavailable'} ...]\n"
     output = (
         head.decode("utf-8", errors="replace") + marker + tail.decode("utf-8", errors="replace")
     )
     return output, output_ref, output_sha256, total if output_ref is not None else None
+
+
+def _timeout_expired(
+    command: list[str],
+    timeout: float,
+    ctx: ToolContext,
+    hard_limited: bool,
+    output: str | None = None,
+    meta: tuple[str | None, str | None, int | None] = (None, None, None),
+) -> subprocess.TimeoutExpired:
+    err = subprocess.TimeoutExpired(command, timeout, output=output)
+    err.output_ref, err.output_sha256, err.output_bytes = meta  # type: ignore[attr-defined]
+    err.hard_deadline = hard_limited or (  # type: ignore[attr-defined]
+        ctx.hard_deadline is not None and time.monotonic() >= ctx.hard_deadline
+    )
+    return err
+
+
+def _cap_timeout(
+    command: list[str], timeout: float, ctx: ToolContext, *, raise_immediately: bool,
+) -> tuple[float, bool]:
+    if ctx.hard_deadline is None:
+        return timeout, False
+    remaining = ctx.hard_deadline - time.monotonic()
+    if remaining <= 0:
+        if raise_immediately:
+            raise _timeout_expired(command, 0, ctx, True)
+        return 0.0, True
+    return min(timeout, remaining), remaining <= timeout
 
 
 async def _run_shell_process(
@@ -723,27 +599,10 @@ async def _run_shell_process(
     ctx: ToolContext,
     output_limit: int = SHELL_OUTPUT_MAX_BYTES,
 ) -> subprocess.CompletedProcess[str]:
-    # Keep the complete result file-backed while reading pipes incrementally so
-    # long-running commands can report bounded progress before they exit.
-    timeout = float(timeout_s)
-    hard_limited = False
-    if ctx.hard_deadline is not None:
-        remaining = ctx.hard_deadline - time.monotonic()
-        if remaining <= 0:
-            timeout_error = subprocess.TimeoutExpired(command, 0)
-            timeout_error.hard_deadline = True
-            raise timeout_error
-        hard_limited = remaining <= timeout
-        timeout = min(timeout, remaining)
+    timeout, hard_limited = _cap_timeout(command, float(timeout_s), ctx, raise_immediately=True)
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-        if ctx.hard_deadline is not None:
-            remaining = ctx.hard_deadline - time.monotonic()
-            if remaining <= 0:
-                timeout_error = subprocess.TimeoutExpired(command, 0)
-                timeout_error.hard_deadline = True
-                raise timeout_error
-            hard_limited = hard_limited or remaining <= timeout
-            timeout = min(timeout, remaining)
+        timeout, capped = _cap_timeout(command, timeout, ctx, raise_immediately=True)
+        hard_limited = hard_limited or capped
         process = await asyncio.create_subprocess_exec(
             *command,
             cwd=cwd,
@@ -753,22 +612,17 @@ async def _run_shell_process(
             start_new_session=True,
             limit=_PROCESS_CAPTURE_BYTES,
         )
-        stdout_task = asyncio.create_task(
-            _capture_process_stream(process.stdout, stdout, "stdout", ctx.progress)
+        completion = asyncio.gather(
+            asyncio.create_task(process.wait()),
+            asyncio.create_task(
+                _capture_process_stream(process.stdout, stdout, "stdout", ctx.progress)
+            ),
+            asyncio.create_task(
+                _capture_process_stream(process.stderr, stderr, "stderr", ctx.progress)
+            ),
         )
-        stderr_task = asyncio.create_task(
-            _capture_process_stream(process.stderr, stderr, "stderr", ctx.progress)
-        )
-        wait_task = asyncio.create_task(process.wait())
-        completion = asyncio.gather(wait_task, stdout_task, stderr_task)
-        if ctx.hard_deadline is not None:
-            remaining = ctx.hard_deadline - time.monotonic()
-            if remaining <= 0:
-                hard_limited = True
-                timeout = 0.0
-            elif remaining < timeout:
-                hard_limited = True
-                timeout = remaining
+        timeout, capped = _cap_timeout(command, timeout, ctx, raise_immediately=False)
+        hard_limited = hard_limited or capped
         try:
             await asyncio.wait_for(asyncio.shield(completion), timeout)
         except (TimeoutError, asyncio.CancelledError) as exc:
@@ -779,50 +633,28 @@ async def _run_shell_process(
             await _bounded_process_drain(completion)
             stdout.flush()
             stderr.flush()
-            output, output_ref, output_sha256, output_bytes = _shell_output(
-                stdout, stderr, ctx, output_limit
-            )
+            output, *meta = _shell_output(stdout, stderr, ctx, output_limit)
             if isinstance(exc, asyncio.CancelledError):
                 raise
-            timeout_error = subprocess.TimeoutExpired(command, timeout, output=output)
-            timeout_error.output_ref = output_ref
-            timeout_error.output_sha256 = output_sha256
-            timeout_error.output_bytes = output_bytes
-            timeout_error.hard_deadline = hard_limited or (
-                ctx.hard_deadline is not None and time.monotonic() >= ctx.hard_deadline
-            )
-            raise timeout_error from exc
+            raise _timeout_expired(  # type: ignore[arg-type]
+                command, timeout, ctx, hard_limited, output, tuple(meta)
+            ) from exc
 
         stdout.flush()
         stderr.flush()
-        output, output_ref, output_sha256, output_bytes = _shell_output(
-            stdout, stderr, ctx, output_limit
-        )
-        returncode = process.returncode
-        if returncode is None:  # the process has exited; None would mean still running
-            timeout_error = subprocess.TimeoutExpired(command, timeout, output=output)
-            timeout_error.output_ref = output_ref
-            timeout_error.output_sha256 = output_sha256
-            timeout_error.output_bytes = output_bytes
-            timeout_error.hard_deadline = hard_limited or (
-                ctx.hard_deadline is not None and time.monotonic() >= ctx.hard_deadline
-            )
-            raise timeout_error
-        completed = subprocess.CompletedProcess(command, returncode, output, "")
-        completed.output_ref = output_ref
-        completed.output_sha256 = output_sha256
-        completed.output_bytes = output_bytes
-        completed.stderr_bytes = os.fstat(stderr.fileno()).st_size
+        output, *meta = _shell_output(stdout, stderr, ctx, output_limit)
+        if process.returncode is None:
+            raise _timeout_expired(command, timeout, ctx, hard_limited, output, tuple(meta))  # type: ignore[arg-type]
+        completed = subprocess.CompletedProcess(command, process.returncode, output, "")
+        completed.output_ref, completed.output_sha256, completed.output_bytes = meta  # type: ignore[attr-defined]
+        completed.stderr_bytes = os.fstat(stderr.fileno()).st_size  # type: ignore[attr-defined]
         return completed
 
 
 async def _capture_process_stream(
-    stream: Any, target: Any, stream_name: str, progress: ToolProgressSink | None
+    stream: Any, target: Any, stream_name: str, progress: ToolProgressSink | None,
 ) -> None:
-    while True:
-        chunk = await stream.read(_PROCESS_READ_CHUNK_BYTES)
-        if not chunk:
-            return
+    while chunk := await stream.read(_PROCESS_READ_CHUNK_BYTES):
         target.write(chunk)
         await _notify_progress(progress, stream_name, chunk)
 
@@ -835,13 +667,18 @@ async def _bounded_process_drain(completion: asyncio.Future[Any]) -> None:
         await asyncio.gather(completion, return_exceptions=True)
 
 
-def _git_schema_ops() -> frozenset[str]:
-    schema = next(schema for schema in TOOL_SCHEMAS if schema["name"] == "git_op")
-    values = schema["parameters"]["properties"]["op"]["enum"]
-    return frozenset(value for value in values if isinstance(value, str))
+def _process_artifacts(source: Any) -> dict[str, Any]:
+    return {
+        "output_ref": getattr(source, "output_ref", None),
+        "output_sha256": getattr(source, "output_sha256", None),
+        "output_bytes": getattr(source, "output_bytes", None),
+    }
 
 
-GIT_OPS = _git_schema_ops()
+GIT_OPS: frozenset[str] = frozenset(
+    v for v in _SCHEMA_BY_NAME["git_op"]["parameters"]["properties"]["op"]["enum"]
+    if isinstance(v, str)
+)
 
 
 def _normalize_git_op_tokens(op: str, raw_args: str, cwd: Path) -> list[str]:
@@ -856,224 +693,150 @@ def _normalize_git_op_tokens(op: str, raw_args: str, cwd: Path) -> list[str]:
     return tokens
 
 
-async def _git_op(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
+def _build_git_command(op: str, argument_tokens: list[str]) -> tuple[list[str], list[str]]:
+    options = (
+        argument_tokens[: argument_tokens.index("--")]
+        if "--" in argument_tokens
+        else argument_tokens
+    )
+    if op not in {"status", "diff", "log"}:
+        return ["git", op, *argument_tokens], options
+    forbidden = {"--output", "--ext-diff", "--textconv", "--show-signature"}
+    for token in options:
+        flag = token.partition("=")[0]
+        callback_abbrev = (
+            op == "diff"
+            and flag.startswith("--")
+            and flag != "--text"
+            and any(opt.startswith(flag) for opt in ("--ext-diff", "--textconv"))
+        )
+        if flag in forbidden or callback_abbrev:
+            raise _ToolFailure(f"git inspection does not permit {flag}")
+    flags = ["--no-ext-diff", "--no-textconv"] if op in {"diff", "log"} else []
+    if op == "log":
+        flags.append("--no-show-signature")
+    cmd = ["git", "--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false", op, *flags]
+    return [*cmd, *argument_tokens], options
+
+
+async def _git_op(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     op = args["op"]
     if op not in GIT_OPS:
         raise _ToolFailure(f"git operation is not allowlisted: {op!r}")
     cwd = Path(ctx.cwd)
-    argument_tokens = _normalize_git_op_tokens(op, args.get("args", ""), cwd)
-
-    command = ["git", op, *argument_tokens]
-    if op in {"status", "diff", "log"}:
-        # Inspection authority does not authorize redirected writes or commands
-        # selected by repository config, attributes, or the caller's options.
-        options = (
-            argument_tokens[: argument_tokens.index("--")]
-            if "--" in argument_tokens
-            else argument_tokens
-        )
-        forbidden = {"--output", "--ext-diff", "--textconv", "--show-signature"}
-        for token in options:
-            flag = token.partition("=")[0]
-            # diff --no-index uses Git's abbreviation-aware option parser.
-            # --text is itself a supported option, not a textconv abbreviation.
-            callback_abbreviation = (
-                op == "diff"
-                and flag.startswith("--")
-                and flag != "--text"
-                and any(option.startswith(flag) for option in ("--ext-diff", "--textconv"))
-            )
-            if flag in forbidden or callback_abbreviation:
-                raise _ToolFailure(f"git inspection does not permit {flag}")
-        inspection_flags = []
-        if op in {"diff", "log"}:
-            inspection_flags = ["--no-ext-diff", "--no-textconv"]
-        if op == "log":
-            inspection_flags.append("--no-show-signature")
-        command = [
-            "git",
-            "--no-pager",
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            op,
-            *inspection_flags,
-            *argument_tokens,
-        ]
-
+    tokens = _normalize_git_op_tokens(op, args.get("args", ""), cwd)
+    command, options = _build_git_command(op, tokens)
     try:
-        result = await _run_shell_process(
-            command, Path(ctx.cwd), GIT_TIMEOUT_S, ctx, MAX_OUTPUT_BYTES
-        )
+        result = await _run_shell_process(command, cwd, GIT_TIMEOUT_S, ctx, MAX_OUTPUT_BYTES)
     except subprocess.TimeoutExpired as exc:
         output = _truncate_text(
             _process_output(exc.stdout, exc.stderr), MAX_OUTPUT_BYTES, OUTPUT_TRUNCATION_MARKER
         )
-        return _Outcome(
-            False,
-            output,
-            (
-                "git operation exceeded the task hard wall deadline"
-                if getattr(exc, "hard_deadline", False)
-                else f"git {op} timed out after {GIT_TIMEOUT_S}s"
-            ),
-            output_ref=getattr(exc, "output_ref", None),
-            output_sha256=getattr(exc, "output_sha256", None),
-            output_bytes=getattr(exc, "output_bytes", None),
+        reason = (
+            "git operation exceeded the task hard wall deadline"
+            if getattr(exc, "hard_deadline", False)
+            else f"git {op} timed out after {GIT_TIMEOUT_S}s"
         )
+        return ToolResult(False, output, reason, **_process_artifacts(exc))
     except OSError as exc:
         raise _ToolFailure(f"could not run git {op}: {exc}") from exc
 
     output = _truncate_text(
         _process_output(result.stdout, result.stderr), MAX_OUTPUT_BYTES, OUTPUT_TRUNCATION_MARKER
     )
-    artifact = {
-        "output_ref": getattr(result, "output_ref", None),
-        "output_sha256": getattr(result, "output_sha256", None),
-        "output_bytes": getattr(result, "output_bytes", None),
-    }
+    artifacts = _process_artifacts(result)
     if (
         op == "diff"
         and result.returncode == 1
         and "--no-index" in options
         and getattr(result, "stderr_bytes", None) == 0
         and not any(
-            token.startswith("--")
-            and any(flag.startswith(token.partition("=")[0]) for flag in ("--quiet", "--exit-code"))
-            for token in options
+            t.startswith("--")
+            and any(f.startswith(t.partition("=")[0]) for f in ("--quiet", "--exit-code"))
+            for t in options
         )
     ):
-        # --no-index implies exit-code semantics even for ordinary inspection.
-        # Keep explicit predicates and stderr diagnostics on the failure path.
         output = _truncate_text(
             "git diff found differences (exit status 1)\n" + output,
             MAX_OUTPUT_BYTES,
             OUTPUT_TRUNCATION_MARKER,
         )
-        return _Outcome(True, output, **artifact)
+        return ToolResult(True, output, **artifacts)
     if result.returncode != 0:
-        return _Outcome(
-            False, output, f"git {op} exited with status {result.returncode}", **artifact
+        return ToolResult(
+            False, output, f"git {op} exited with status {result.returncode}", **artifacts
         )
-    return _Outcome(True, output, **artifact)
+    return ToolResult(True, output, **artifacts)
 
 
-async def _run_shell(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
+async def _run_shell(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     command = args["cmd"]
     if not command:
         raise _ToolFailure("run_shell command must contain at least one token")
     timeout_s = args.get("timeout_s", 120)
     if timeout_s <= 0:
         raise _ToolFailure("run_shell timeout_s must be greater than zero")
-
     try:
         result = await _run_shell_process(command, Path(ctx.cwd), timeout_s, ctx)
     except subprocess.TimeoutExpired as exc:
         output = (
             exc.output if isinstance(exc.output, str) else _process_output(exc.stdout, exc.stderr)
         )
-        return _Outcome(
-            False,
-            output,
-            (
-                "run_shell exceeded the task hard wall deadline"
-                if getattr(exc, "hard_deadline", False)
-                else f"run_shell timed out after {timeout_s}s"
-            ),
-            output_ref=getattr(exc, "output_ref", None),
-            output_sha256=getattr(exc, "output_sha256", None),
-            output_bytes=getattr(exc, "output_bytes", None),
+        reason = (
+            "run_shell exceeded the task hard wall deadline"
+            if getattr(exc, "hard_deadline", False)
+            else f"run_shell timed out after {timeout_s}s"
         )
+        return ToolResult(False, output, reason, **_process_artifacts(exc))
     except FileNotFoundError as exc:
         raise _ToolFailure(f"command not found: {command[0]!r}") from exc
     except OSError as exc:
         raise _ToolFailure(f"could not run command {command[0]!r}: {exc}") from exc
 
-    output = result.stdout
-    artifact = {
-        "output_ref": getattr(result, "output_ref", None),
-        "output_sha256": getattr(result, "output_sha256", None),
-        "output_bytes": getattr(result, "output_bytes", None),
-    }
+    artifacts = _process_artifacts(result)
     if result.returncode != 0:
-        return _Outcome(
-            False,
-            output,
-            f"run_shell exited with status {result.returncode}",
-            **artifact,
+        return ToolResult(
+            False, result.stdout, f"run_shell exited with status {result.returncode}", **artifacts
         )
-    return _Outcome(True, output, **artifact)
-
-
-def _executable_name(raw: str) -> str:
-    """Return a platform-neutral basename for one argv executable token."""
-    name = Path(raw).name.lower()
-    return name.removesuffix(".exe")
+    return ToolResult(True, result.stdout, **artifacts)
 
 
 def _python_executable(name: str) -> bool:
     if name in {"python", "python3", "pypy", "pypy3"}:
         return True
-    if not name.startswith("python"):
-        return False
-    suffix = name.removeprefix("python")
-    return bool(suffix) and all(character.isdigit() or character == "." for character in suffix)
+    suffix = name.removeprefix("python") if name.startswith("python") else ""
+    return bool(suffix) and all(ch.isdigit() or ch == "." for ch in suffix)
 
 
 def _python_parallel_check(arguments: tuple[str, ...]) -> bool:
-    if len(arguments) < 2 or arguments[0] != "-m":
+    if len(arguments) < 2 or arguments[0] != "-m" or arguments[1] not in _PARALLEL_CHECK_MODULES:
         return False
-    module = arguments[1]
-    if module not in _PARALLEL_CHECK_MODULES:
-        return False
-    if module == "ruff":
-        return len(arguments) >= 3 and arguments[2] == "check"
-    return True
+    return arguments[1] != "ruff" or (len(arguments) >= 3 and arguments[2] == "check")
 
 
 def is_parallel_shell_command(command: object) -> bool:
-    """Return whether ``command`` has a known local check/test shape.
-
-    This is an allowlist, not a promise that a test has no side effects.  It
-    excludes command interpreters, package managers, mutating flags, and
-    arbitrary executable names.  Unknown shapes remain serial.
-    """
+    """Return whether ``command`` has a known local check/test shape."""
     if not isinstance(command, Sequence) or isinstance(command, str | bytes | bytearray):
         return False
     tokens = tuple(command)
-    if not tokens or any(not isinstance(token, str) or not token for token in tokens):
-        return False
-    if any(token in _PARALLEL_CONTROL_TOKENS for token in tokens):
+    if not tokens or any(not isinstance(t, str) or not t for t in tokens):
         return False
     if any(
-        token in _PARALLEL_MUTATION_FLAGS
-        or any(token.startswith(f"{flag}=") for flag in _PARALLEL_MUTATION_FLAGS)
-        for token in tokens
+        t in _PARALLEL_CONTROL_TOKENS
+        or t in _PARALLEL_MUTATION_FLAGS
+        or t.startswith("--cov")
+        or any(t.startswith(f"{flag}=") for flag in _PARALLEL_MUTATION_FLAGS)
+        for t in tokens
     ):
         return False
-    if any(token.startswith("--cov") for token in tokens):
-        # Coverage output is shared by default and can race across siblings.
-        return False
-
-    executable = _executable_name(tokens[0])
+    executable = Path(tokens[0]).name.lower().removesuffix(".exe")
     arguments = tokens[1:]
     if _python_executable(executable):
         return _python_parallel_check(arguments)
     if executable not in _PARALLEL_CHECK_EXECUTABLES:
         return False
-    if executable == "git":
-        return len(arguments) >= 2 and arguments[0] == "diff" and "--check" in arguments
-    if executable == "go":
-        return bool(arguments) and arguments[0] == "test"
-    if executable == "cargo":
-        return bool(arguments) and arguments[0] in {"test", "check", "clippy"}
-    if executable == "ruff":
-        return bool(arguments) and arguments[0] == "check"
-    if executable == "black":
-        return "--check" in arguments
-    if executable == "isort":
-        return any(argument in {"--check", "--check-only"} for argument in arguments)
-    return True
+    rule = _PARALLEL_EXECUTABLE_RULES.get(executable)
+    return rule(arguments) if rule is not None else True
 
 
 def is_parallel_shell_check(arguments: Mapping[str, Any] | object) -> bool:
@@ -1103,15 +866,9 @@ def is_parallel_shell_call(call: Mapping[str, Any]) -> bool:
 
 
 async def run_shell_batch(
-    calls: Sequence[Mapping[str, Any]], ctx: ToolContext
+    calls: Sequence[Mapping[str, Any]], ctx: ToolContext,
 ) -> tuple[ToolResult, ...]:
-    """Execute an explicitly eligible shell-check batch concurrently.
-
-    The returned tuple follows input order.  Each process uses the existing
-    process-group timeout and cancellation cleanup in ``_run_shell_process``.
-    Callers must perform their durable start barrier before invoking this
-    helper; this function owns execution only.
-    """
+    """Execute an explicitly eligible shell-check batch concurrently."""
     batch = tuple(calls)
     if not batch:
         return ()
@@ -1120,23 +877,23 @@ async def run_shell_batch(
 
     async def _run(call: Mapping[str, Any]) -> ToolResult:
         arguments = dict(cast(Mapping[str, Any], _shell_batch_arguments(call)))
-        # ``parallel`` is a scheduling hint, not a run_shell process argument.
         arguments.pop("parallel", None)
         return await run_tool("run_shell", arguments, ctx)
 
     gathered = await asyncio.gather(*(_run(call) for call in batch), return_exceptions=True)
     results: list[ToolResult] = []
-    for result in gathered:
-        if isinstance(result, asyncio.CancelledError):
-            raise result
-        if isinstance(result, Exception):
-            results.append(ToolResult(ok=False, error=f"run_shell failed: {result}"))
-        else:
-            results.append(cast(ToolResult, result))
+    for item in gathered:
+        if isinstance(item, asyncio.CancelledError):
+            raise item
+        results.append(
+            ToolResult(ok=False, error=f"run_shell failed: {item}")
+            if isinstance(item, Exception)
+            else cast(ToolResult, item)
+        )
     return tuple(results)
 
 
-async def _read_batch(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
+async def _read_batch(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     requested_paths = args["paths"]
     paths = requested_paths[:READ_BATCH_MAX_FILES]
     if not paths:
@@ -1144,20 +901,18 @@ async def _read_batch(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
     semaphore = asyncio.Semaphore(BATCH_READ_MAX_CONCURRENCY)
     window_args = {key: args[key] for key in ("offset", "limit") if key in args}
 
-    async def _bounded_read(path: str) -> _Outcome:
+    async def _bounded_read(path: str) -> ToolResult:
         async with semaphore:
-            read_args = {"path": path, **window_args}
             try:
-                return await _read_file(read_args, ctx)
+                return await _read_file({"path": path, **window_args}, ctx)
             except _ToolFailure as exc:
-                return _Outcome(ok=False, error=str(exc))
+                return ToolResult(ok=False, error=str(exc))
             except Exception as exc:
-                return _Outcome(ok=False, error=f"read_batch failed: {exc}")
+                return ToolResult(ok=False, error=f"read_batch failed: {exc}")
 
     results = await asyncio.gather(*(_bounded_read(path) for path in paths))
     parts: list[str] = []
-    omitted = len(requested_paths) - len(paths)
-    if omitted:
+    if omitted := len(requested_paths) - len(paths):
         parts.append(
             f"[read_batch capped at {READ_BATCH_MAX_FILES} files; {omitted} file(s) omitted]"
         )
@@ -1165,55 +920,49 @@ async def _read_batch(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
     for path, result in zip(paths, results, strict=True):
         body = result.output if result.ok else (result.error or "read failed")
         parts.append(f"--- {path} ---\n{body}")
-        if not result.ok:
-            ok = False
-    output = _truncate_text("\n\n".join(parts), MAX_OUTPUT_BYTES, OUTPUT_TRUNCATION_MARKER)
-    return _Outcome(ok=ok, output=output)
+        ok = ok and result.ok
+    return ToolResult(
+        ok=ok,
+        output=_truncate_text("\n\n".join(parts), MAX_OUTPUT_BYTES, OUTPUT_TRUNCATION_MARKER),
+    )
 
 
-async def _repo_query(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
+async def _repo_query(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     from .code_index import query_repository
 
     output = await asyncio.to_thread(query_repository, ctx.cwd, args)
-    return _Outcome(True, _truncate_text(output, 16 * 1024, OUTPUT_TRUNCATION_MARKER))
+    return ToolResult(True, _truncate_text(output, 16 * 1024, OUTPUT_TRUNCATION_MARKER))
 
 
-async def _branch_history(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
+async def _branch_history(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     from .branch_history import query_branch_history
 
     session_dir = os.environ.get("CAMBIUM_SESSION_ID")
     if not session_dir:
         raise _ToolFailure("branch history requires a supervised session")
-    output = await asyncio.to_thread(query_branch_history, session_dir, args)
-    return _Outcome(True, output)
+    return ToolResult(True, await asyncio.to_thread(query_branch_history, session_dir, args))
 
 
-async def _inspect_state(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
+async def _inspect_state(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     from .state_view import state_text
 
     session_dir = os.environ.get("CAMBIUM_SESSION_ID")
     if not session_dir:
         raise _ToolFailure("state inspection requires a supervised session")
     task_id = args.get("task_id") or os.environ.get("CAMBIUM_TASK_ID")
-    output = await asyncio.to_thread(state_text, session_dir, task_id)
-    return _Outcome(True, output)
+    return ToolResult(True, await asyncio.to_thread(state_text, session_dir, task_id))
 
 
-async def _delegate(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
-    """Validate and register one child proposal for supervisor admission.
-
-    The tool never touches the worktree. The worker emits the proposal after
-    this call succeeds; the supervisor independently validates identity,
-    task-tree bounds, policy, authority, and budgets before durable admission
-    and spawn.
-    """
+async def _delegate(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    """Validate and register one child proposal for supervisor admission."""
     child_task_id = args["child_task_id"]
     kind = args.get("kind", "feature")
     if kind not in _ALLOWED_TASK_KINDS:
-        return _Outcome(
+        return ToolResult(
             ok=False,
             error=(
-                f"validation failed: unknown task kind {kind} (allowed: {_ALLOWED_TASK_KINDS_TEXT})"
+                f"validation failed: unknown task kind {kind} "
+                f"(allowed: {_ALLOWED_TASK_KINDS_TEXT})"
             ),
         )
     from .child_policy import complete_child_policy
@@ -1221,10 +970,9 @@ async def _delegate(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
     try:
         complete_child_policy(args["spec"], read_only=kind == "investigation")
     except ChildPolicyError as exc:
-        return _Outcome(ok=False, error=f"validation failed: {exc}")
-    return _Outcome(
-        ok=True,
-        output=f"child {child_task_id} proposed; supervisor admission pending",
+        return ToolResult(ok=False, error=f"validation failed: {exc}")
+    return ToolResult(
+        ok=True, output=f"child {child_task_id} proposed; supervisor admission pending"
     )
 
 
@@ -1245,21 +993,16 @@ _TOOL_PERMISSION_REQUIREMENTS = {"run_shell": "shell"}
 async def run_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     """Validate and execute one named worker tool."""
     started_ns = time.monotonic_ns()
-    schema_by_name = {schema["name"]: schema for schema in TOOL_SCHEMAS}
-    schema = schema_by_name.get(name) if isinstance(name, str) else None
+    schema = _SCHEMA_BY_NAME.get(name) if isinstance(name, str) else None
     if schema is None:
         return ToolResult(
-            ok=False,
-            error=f"unknown tool: {name!r}",
-            duration_ms=_duration_ms(started_ns),
+            ok=False, error=f"unknown tool: {name!r}", duration_ms=_duration_ms(started_ns)
         )
 
     validation_errors = validate_tool_call(schema, {"name": name, "arguments": args})
     if validation_errors:
         return ToolResult(
-            ok=False,
-            error="\n".join(validation_errors),
-            duration_ms=_duration_ms(started_ns),
+            ok=False, error="\n".join(validation_errors), duration_ms=_duration_ms(started_ns)
         )
 
     required_permission = _TOOL_PERMISSION_REQUIREMENTS.get(name)
@@ -1274,30 +1017,15 @@ async def run_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> ToolRes
             duration_ms=_duration_ms(started_ns),
         )
 
-    implementation = TOOL_DISPATCH[name]
     try:
-        outcome = await implementation(args, ctx)
+        result = await TOOL_DISPATCH[name](args, ctx)
     except _ToolFailure as exc:
-        return ToolResult(
-            ok=False,
-            error=str(exc),
-            duration_ms=_duration_ms(started_ns),
-        )
+        return ToolResult(ok=False, error=str(exc), duration_ms=_duration_ms(started_ns))
     except Exception as exc:
         return ToolResult(
-            ok=False,
-            error=f"{name} failed: {exc}",
-            duration_ms=_duration_ms(started_ns),
+            ok=False, error=f"{name} failed: {exc}", duration_ms=_duration_ms(started_ns)
         )
-    return ToolResult(
-        ok=outcome.ok,
-        output=outcome.output,
-        error=outcome.error,
-        duration_ms=_duration_ms(started_ns),
-        output_ref=outcome.output_ref,
-        output_sha256=outcome.output_sha256,
-        output_bytes=outcome.output_bytes,
-    )
+    return replace(result, duration_ms=_duration_ms(started_ns))
 
 
 __all__ = [

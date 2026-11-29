@@ -63,7 +63,15 @@ CONFLICT_EVIDENCE_MAX_BYTES = 4 * 1024
 # exist" — an empty/zero expected_old would silently CREATE refs/heads/main.
 ZERO_SHA = "0" * 40
 
-# Index status pairs that porcelain v1 reports for unmerged (conflicted) paths.
+_IN_PROGRESS_GIT_PATH_ARGS = (
+    "--git-path", "rebase-merge",
+    "--git-path", "rebase-apply",
+    "--git-path", "MERGE_HEAD",
+    "--git-path", "CHERRY_PICK_HEAD",
+    "--git-path", "REVERT_HEAD",
+    "--git-path", "BISECT_LOG",
+    "--git-path", "sequencer",
+)
 _UNMERGED_PAIRS = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
 _QUARANTINE_ENV = "GIT_QUARANTINE_PATH"
 
@@ -323,20 +331,14 @@ class MergeSequencer:
         return total
 
     def _in_progress(self, worktree_path: Path) -> bool:
-        markers = (
-            "rebase-merge",
-            "rebase-apply",
-            "MERGE_HEAD",
-            "CHERRY_PICK_HEAD",
-            "REVERT_HEAD",
-            "BISECT_LOG",
-            "sequencer",
+        result = self._run(worktree_path, "rev-parse", *_IN_PROGRESS_GIT_PATH_ARGS, check=False)
+        if result.returncode != 0:
+            return False
+        return any(
+            Path(worktree_path, line.strip()).exists()
+            for line in result.stdout.splitlines()
+            if line.strip()
         )
-        for marker in markers:
-            result = self._run(worktree_path, "rev-parse", "--git-path", marker, check=False)
-            if result.returncode == 0 and Path(result.stdout.strip()).exists():
-                return True
-        return False
 
     def _dirty_reasons(self, worktree_path: Path) -> list[str]:
         status_result = self._run(
@@ -454,52 +456,39 @@ class MergeSequencer:
             raise StagingCleanupError("newest quarantine artifact exceeds the byte cap")
 
         expired = sorted(
-            (
-                entry
-                for entry in entries
-                if now - measured[entry][0] >= self._quarantine_retention_ns
-            ),
-            key=lambda entry: measured[entry][0],
+            (e for e in entries if now - measured[e][0] >= self._quarantine_retention_ns),
+            key=lambda e: measured[e][0],
         )
-        oldest = sorted(
-            (entry for entry in entries if entry not in expired),
-            key=lambda entry: measured[entry][0],
-        )
+        oldest = sorted((e for e in entries if e not in expired), key=lambda e: measured[e][0])
         for entry in [*expired, *oldest]:
             current_entries = [item for item in entries if item.exists()]
-            aggregate = sum(measured[item][1] for item in current_entries)
-            free = shutil.disk_usage(root).free
-            is_expired = entry in expired
             over = (
                 len(current_entries) > self._quarantine_max_entries
-                or aggregate > self._quarantine_max_bytes
-                or free < self._quarantine_min_free_bytes
+                or sum(measured[item][1] for item in current_entries) > self._quarantine_max_bytes
+                or shutil.disk_usage(root).free < self._quarantine_min_free_bytes
             )
-            if not is_expired and not over:
+            if entry not in expired and not over:
                 break
             if newest_entry is not None and entry == newest_entry:
                 continue
-            size = measured[entry][1]
-            relative_id = Path("merge") / entry.relative_to(root)
             prune_payload = {
                 "task": (
                     self._task_id
                     if entry.parent.name.removeprefix("task-") == self._task_key
                     else None
                 ),
-                "quarantine_id": relative_id.as_posix(),
+                "quarantine_id": (Path("merge") / entry.relative_to(root)).as_posix(),
                 "entries": 1,
-                "allocated_bytes": size,
+                "allocated_bytes": measured[entry][1],
             }
             self._event("merge_staging_pruned", **prune_payload)
             if self._durable_event is not None:
                 self._durable_event("merge_staging_pruned", dict(prune_payload))
             self._delete_quarantine_entry(entry)
         remaining = [item for item in entries if item.exists()]
-        remaining_bytes = sum(measured[item][1] for item in remaining)
         if (
             len(remaining) > self._quarantine_max_entries
-            or remaining_bytes > self._quarantine_max_bytes
+            or sum(measured[item][1] for item in remaining) > self._quarantine_max_bytes
             or shutil.disk_usage(root).free < self._quarantine_min_free_bytes
         ):
             raise StagingCleanupError("quarantine bounds cannot be satisfied")
@@ -838,25 +827,15 @@ class MergeSequencer:
                 self._drop_staging_refs(repo)
             self._clear_staging_state()
 
-        if not self._is_registered_worktree(repo, worktree_path):
-            # Fresh throwaway worktree on a new staging branch at the worker tip.
-            # The worker branch itself stays checked out in the worker's own
-            # worktree (finding F18: it cannot be rebased in place).
-            self._run(repo, "update-ref", staging_ref, worker_tip, check=True)
-            try:
-                self._run(
-                    repo,
-                    "worktree",
-                    "add",
-                    "-B",
-                    staging_branch,
-                    str(worktree_path),
-                    worker_tip,
-                    check=True,
-                )
-            except GitError:
-                self._run(repo, "update-ref", "-d", staging_ref, check=False)
-                raise
+        # Fresh throwaway worktree on a new staging branch at the worker tip.
+        self._run(repo, "update-ref", staging_ref, worker_tip, check=True)
+        try:
+            self._run(
+                repo, "worktree", "add", "-B", staging_branch, str(worktree_path), worker_tip
+            )
+        except GitError:
+            self._run(repo, "update-ref", "-d", staging_ref, check=False)
+            raise
 
         self._worktree_path = worktree_path
         self._staging_branch = staging_branch
@@ -1112,6 +1091,17 @@ class MergeSequencer:
             if (restored.st_dev, restored.st_ino) != (device, inode):
                 raise StagingCleanupError("restored quarantine path has changed identity")
 
+    def _recovery_payload(
+        self, current: str, repo: Path, staging_ref: str | None, reason: str
+    ) -> dict[str, Any]:
+        return {
+            "task": self._task_id,
+            "new": current,
+            "repo": str(repo),
+            "staging_ref": staging_ref,
+            "reason": reason,
+        }
+
     def reconcile(
         self,
         repo: Path,
@@ -1120,12 +1110,7 @@ class MergeSequencer:
         scan_quarantine: bool = True,
         quarantine_events: list[dict[str, Any]] | None = None,
     ) -> str | None:
-        """Return the current ``refs/heads/main`` SHA, or None if absent.
-
-        Recovery hook: the caller compares the returned SHA to its last durable
-        ``merge_committed`` event and appends a ``merge_reconciled`` event when
-        the ref advanced without one (architecture §7.8 crash gap).
-        """
+        """Return the current ``refs/heads/main`` SHA, or None if absent."""
         repo = Path(repo)
         reconciled_tip: str | None = None
         reconciled_ref: str | None = None
@@ -1169,44 +1154,29 @@ class MergeSequencer:
                         )
                     self._durable_event(
                         "merge_committed",
-                        {
-                            "task": self._task_id,
-                            "new": current,
-                            "repo": str(repo),
-                            "staging_ref": staging_ref,
-                            "reason": "recovered-ref-advance",
-                        },
+                        self._recovery_payload(current, repo, staging_ref, "recovered-ref-advance"),
                     )
                 self._quarantine_staging(repo, worktree_path, reasons)
                 if staging_tip == current:
                     self._event(
                         "merge_reconciled",
-                        task=self._task_id,
-                        new=current,
-                        repo=str(repo),
-                        staging_ref=staging_ref,
-                        reason="ref-advanced-before-event",
+                        **self._recovery_payload(
+                            current, repo, staging_ref, "ref-advanced-before-event"
+                        ),
                     )
-            else:
-                if self._staging_ref is not None:
-                    reconciled_ref = self._staging_ref
-                    reconciled_tip = self._rev_parse(repo, reconciled_ref)
+            elif self._staging_ref is not None:
+                reconciled_ref = self._staging_ref
+                reconciled_tip = self._rev_parse(repo, reconciled_ref)
         if reconciled_tip == current:
             self._event(
                 "merge_committed",
-                task=self._task_id,
-                new=current,
-                repo=str(repo),
-                staging_ref=reconciled_ref,
-                reason="recovered-ref-advance",
+                **self._recovery_payload(current, repo, reconciled_ref, "recovered-ref-advance"),
             )
             self._event(
                 "merge_reconciled",
-                task=self._task_id,
-                new=current,
-                repo=str(repo),
-                staging_ref=reconciled_ref,
-                reason="ref-advanced-before-event",
+                **self._recovery_payload(
+                    current, repo, reconciled_ref, "ref-advanced-before-event"
+                ),
             )
         elif self._worktree_path is not None:
             self.cleanup_staging(repo)
