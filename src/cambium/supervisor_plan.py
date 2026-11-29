@@ -81,19 +81,6 @@ _ROUTING_REQUIREMENT_KEYS = frozenset(
 
 
 @dataclass(frozen=True, slots=True)
-class SliceResult:
-    """Outcome of one supervised worker run."""
-
-    status: str  # "succeeded" | "failed"
-    exit_code: int  # supervisor exit code: 0 only when everything succeeded
-    worker_exit_code: int | None = None
-    worker_status: str | None = None  # from the result_envelope (advisory)
-    merge_sha: str | None = None
-    timed_out: bool = False
-    timeout_phase: str | None = None  # ready | wall | heartbeat | pong | stdin | terminal
-
-
-@dataclass(frozen=True, slots=True)
 class TaskResult:
     """Outcome of one planned task."""
 
@@ -571,19 +558,6 @@ def slice_to_plan_task(spec: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("run_session requires a non-empty task")
     plan_task.setdefault("max_restarts", 0)
     return plan_task
-
-
-def task_result_to_slice_result(result: TaskResult) -> SliceResult:
-    """Map one :class:`TaskResult` back to the historical slice shape."""
-    return SliceResult(
-        status=result.status,
-        exit_code=result.exit_code,
-        worker_exit_code=None,
-        worker_status=None,
-        merge_sha=result.merge_sha,
-        timed_out=result.timeout_phase is not None,
-        timeout_phase=result.timeout_phase,
-    )
 
 
 def reject_reused_session(session_dir: str | Path) -> None:

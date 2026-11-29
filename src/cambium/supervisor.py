@@ -20,9 +20,8 @@ Workers additionally emit one ``usage_event`` per provider call
 (``invalid_usage_event_fields``) and persists the record through the same
 EventStore path, so provider usage/quota evidence is durable.
 
-``run_plan`` drives a multi-task plan and returns a ``PlanResult``;
-``run_session`` is a one-task adapter that keeps the historical
-``SliceResult`` return shape. ``cambium.store`` and ``cambium.merge`` are
+``run_plan`` drives a multi-task plan and returns a ``PlanResult``.
+``cambium.store`` and ``cambium.merge`` are
 hard runtime dependency contracts: import failure fails at load.
 
 Dynamic child admission (implementation-plan step 2): a worker may propose a
@@ -36,7 +35,7 @@ or over-width revision is durably rejected with a ``child_rejected`` event
 ``child_admitted`` through the existing EventStore path and then
 spawned as a new session task through the same ``supervise_task`` machinery,
 with context limited to its own spec plus the parent's strict-key envelope
-(the ``tasktree.upward_result`` key set). The child's upward envelope uses
+(the ``tasktree.ENVELOPE_KEYS`` key set). The child's upward envelope uses
 that same strict key set and reaches only its parent. Top-level flat fan-out
 is unchanged; plan tasks without an explicit ``kind`` default to the session
 kind for tree validation only.
@@ -159,7 +158,6 @@ from .supervisor_plan import (
     NoCredentialFeasibleProvidersError,
     PlanResult,
     SessionAdmission,
-    SliceResult,
     TaskResult,
     WorktreeRecoveryError,
     build_child_spec,
@@ -176,7 +174,6 @@ from .supervisor_plan import (
     slice_to_plan_task,
     strict_parent_envelope,
     strip_sensitive_env,
-    task_result_to_slice_result,
     validate_plan_task,
     validate_provider_environment,
     validate_task_repositories,
@@ -345,24 +342,6 @@ async def _write_json(
     except (BrokenPipeError, ConnectionResetError, OSError, TimeoutError):
         await _kill_worker(proc)
         return False
-
-
-async def run_session(
-    session_dir: str | Path,
-    task_spec: dict[str, Any],
-    on_event: EventSink | None = None,
-) -> SliceResult:
-    """Run one worker end to end and return the slice outcome.
-
-    Thin one-task adapter over :func:`run_plan`. The caller's slice-shaped
-    spec (``scratch_repo`` / ``spec`` / ``wall_budget_s``) is mapped to a
-    canonical one-task plan (``repo`` / ``task`` / ``max_wall_s``) with
-    ``max_restarts=0``; the resulting :class:`TaskResult` is mapped back to
-    :class:`SliceResult` to keep the public return shape.
-    """
-    plan_task = slice_to_plan_task(dict(task_spec))
-    plan_result = await run_plan(session_dir, {"tasks": [plan_task]}, on_event=on_event)
-    return task_result_to_slice_result(plan_result.results[0])
 
 
 # =====================================================================
@@ -915,6 +894,7 @@ class _Runtime:
 
     def plan_result(self) -> PlanResult:
         results: list[TaskResult] = []
+        planned = {spec["task_id"] for spec in self._session_tasks}
         for task_id, result in self._results.items():
             salvage_ref = self._salvage_refs.get(task_id)
             if salvage_ref is not None and result.salvage_ref != salvage_ref:
@@ -963,14 +943,8 @@ class _Runtime:
                             else result.fell_back_from
                         ),
                     )
-            results.append(replace(result, is_dynamic_child=task_id in self._dynamic_task_ids))
+            results.append(replace(result, is_dynamic_child=task_id not in planned))
         return PlanResult(results=tuple(results))
-
-    @property
-    def _dynamic_task_ids(self) -> frozenset[str]:
-        """Task ids supervised on behalf of a parent (delegated children, resolvers)."""
-        planned = {spec["task_id"] for spec in self._session_tasks}
-        return frozenset(task_id for task_id in self._results if task_id not in planned)
 
     # -- git plumbing (off the loop) -----------------------------------------
 

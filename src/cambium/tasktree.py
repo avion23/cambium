@@ -61,7 +61,6 @@ ENVELOPE_KEYS = (
     "files_changed",
     "status",
 )
-_ENVELOPE_KEYS = ENVELOPE_KEYS
 
 
 class TaskKind(Enum):
@@ -403,48 +402,6 @@ def ready_tasks(tree: TaskTree, finished: set[str]) -> list[TaskNode]:
     ]
     result.sort(key=lambda node: (node.depth, node.width_idx, node.task_id))
     return result
-
-
-def upward_result(node: TaskNode) -> dict[str, Any]:
-    """The upward result envelope for a finished node (arch §3.4, §3.7 I2.7).
-
-    Returns **exactly** the current normative envelope key set:
-    ``parent_task_id``, ``unified_diff``, ``diff_truncated``, ``summary``,
-    ``metric_score``, ``metric_breakdown``, ``commits``, ``files_changed``,
-    ``status``. The child's result fields are read from ``node.spec`` (empty
-    containers, ``""``, ``False``, or ``None`` when the node has no data);
-    ``status`` comes from the node's :class:`NodeStatus`. There is no
-    scratchpad/reasoning/trajectory field to send, so a parent can never
-    receive one — structural info hiding, enforced by the key set itself
-    (:data:`ENVELOPE_KEYS` drives the returned dict).
-    """
-    spec = node.spec
-    unified_diff = spec.get("unified_diff", "")
-    if not isinstance(unified_diff, str):
-        raise TaskTreeError("upward result unified_diff must be a string")
-    summary = spec.get("summary", "")
-    if not isinstance(summary, str):
-        raise TaskTreeError("upward result summary must be a string")
-    commits = spec.get("commits", [])
-    if not isinstance(commits, list) or not all(isinstance(commit, str) for commit in commits):
-        raise TaskTreeError("upward result commits must be a list of strings")
-    files_changed = spec.get("files_changed", [])
-    if not isinstance(files_changed, list) or not all(
-        isinstance(path, str) for path in files_changed
-    ):
-        raise TaskTreeError("upward result files_changed must be a list of strings")
-    values = {
-        "parent_task_id": node.parent_task_id,
-        "unified_diff": unified_diff,
-        "diff_truncated": spec.get("diff_truncated", False),
-        "summary": summary,
-        "metric_score": spec.get("metric_score", None),
-        "metric_breakdown": spec.get("metric_breakdown", {}),
-        "commits": commits,
-        "files_changed": files_changed,
-        "status": node.status,
-    }
-    return {key: copy.deepcopy(values[key]) for key in ENVELOPE_KEYS}
 
 
 def _build_cli_parser() -> argparse.ArgumentParser:
