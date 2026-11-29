@@ -12,7 +12,8 @@ context forks, child joins, Git publication, cancellation, and recovery.
 
 - **Durable execution:** line-based supervisor/worker protocol, generation
   fencing, restart budget, immutable checkpoints, worktree salvage, and
-  ref-only Git publication (`supervisor.py`, `worker.py`, `store.py`).
+  ref-only Git publication (`supervisor.py`, `worker.py`, `checkpoints.py`,
+  `store.py`).
 - **CAST context:** stable system/tool head, append-only semantic trunk,
   bounded raw tail, deterministic K0 rollover, and exact versus semantic cache
   lineage (`summary_trunk.py`, `context_policy.py`).
@@ -87,13 +88,21 @@ uv run cambium tui --repo .
 ```
 
 With no `--provider` or `--model`, Cambium uses the credential-ready provider
-pool and its normal routing/resource state; no separate automatic-routing flag
-is needed.
+pool and its normal routing/resource state. Use `--model MODEL` or
+`--model PROVIDER/MODEL` to pin a model; `--provider PROVIDER[:MODEL]` also
+selects a route.
 
 Continue the latest interactive branch:
 
 ```bash
 uv run cambium tui --repo . --continue
+```
+
+Run a single prompt with a machine-readable result (status, accepted commit,
+summary, session path and metrics):
+
+```bash
+uv run cambium run --repo . --json 'Review the current changes'
 ```
 
 Run a static plan:
@@ -112,10 +121,11 @@ uv run cambium inspect-state /path/to/session
 uv run cambium inspect-run /path/to/session --turns
 ```
 
-Evaluate, compare, and optimize offline prompts:
+Evaluate the bundled 16-case suite, compare runs, and optimize prompts (actual
+rollouts use configured providers; `eval --dry-run` previews selection):
 
 ```bash
-uv run cambium eval --repeats 3 --tag baseline
+uv run cambium eval --repeats 3 --concurrency 2 --tag baseline
 uv run cambium compare baseline.json candidate.json
 uv run cambium optimize prompts --optimizer gepa --dry-run
 ```
@@ -123,7 +133,7 @@ uv run cambium optimize prompts --optimizer gepa --dry-run
 ## Verification
 
 ```bash
-uv run ruff check src tests
+uv run ruff check src tests scripts
 uv run pytest -q
 uv run pytest -m "slow and not acceptance" -q
 ```

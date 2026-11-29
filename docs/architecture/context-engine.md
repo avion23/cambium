@@ -1,6 +1,6 @@
 # CAST: Cache-Aligned Semantic Trunking
 
-**Status:** current context model and implementation (`worker.py`, `summary_trunk.py`, `context_policy.py`).
+**Status:** current context model and implementation (`worker_context.py`, `checkpoints.py`, `summary_trunk.py`, `context_policy.py`).
 
 ## Working-set shape and invariants
 
@@ -107,4 +107,4 @@ where `I` is input tokens, `O` is output tokens, and `R` is provider-reported ca
 
 ## Implementation anchors
 
-`worker._bound_context_continuation`, `worker._write_epoch_checkpoint`, `summary_trunk.partition_summary_trunk`, `append_summary_entry`, `compile_k0_projection`, `rollover_summary_trunk`, and `context_policy.CastPolicy`.
+`worker_context.bound_context_continuation`, `checkpoints.write_epoch_checkpoint`, `summary_trunk.partition_summary_trunk`, `append_summary_entry`, `compile_k0_projection`, `rollover_summary_trunk`, and `context_policy.CastPolicy`.

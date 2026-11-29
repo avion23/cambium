@@ -94,10 +94,13 @@ or evidence worth its context and coordination cost.
 
 ## Source and tests
 
-- [Supervisor admission and joins](../../src/cambium/supervisor.py),
+- [Supervisor orchestration](../../src/cambium/supervisor.py),
+  [plan/admission](../../src/cambium/supervisor_plan.py),
+  [wire validation](../../src/cambium/supervisor_wire.py),
+  [worktrees](../../src/cambium/supervisor_worktree.py),
   [task tree](../../src/cambium/tasktree.py),
   [merge owner](../../src/cambium/merge.py)
-- [Worker actions/results](../../src/cambium/worker.py),
+- [Worker actions](../../src/cambium/worker_actions.py),
   [delegate schema](../../src/cambium/schemas.py)
 - [History scenarios](../../tests/scenarios/test_branch_history.py),
   [real coding publication](../../tests/acceptance/test_live_coding_gate.py),

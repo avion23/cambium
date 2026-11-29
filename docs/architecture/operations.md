@@ -37,7 +37,9 @@ agent.
 Unpinned CLI/interactive runs use all enabled providers with usable stored
 credentials. Admission filters hard constraints first, then applies provider
 capacity/quota/debt preferences. Pin `--provider` or `--model` only when the
-operator wants to override the normal pool.
+operator wants to override the normal pool. Both `run` and `tui` accept
+`--model MODEL` or `--model PROVIDER/MODEL` (`--provider PROVIDER[:MODEL]`
+also works). Use `cambium run --json PROMPT` for a structured one-shot result.
 
 An explicit empty provider allowlist is deny-all. Missing credential-feasible
 providers fail before useful worker execution where possible. Provider
@@ -106,7 +108,7 @@ Use focused checks for the changed owner, then broader runtime tests when the
 change crosses process/context/publication boundaries:
 
 ```sh
-ruff check src tests
+ruff check src tests scripts
 python -m pytest -o addopts='' tests/scenarios/<focused>.py -q
 python -m pytest -o addopts='' -n 2 -m 'not acceptance' -q
 ```
