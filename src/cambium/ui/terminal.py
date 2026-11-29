@@ -138,27 +138,6 @@ def terminal_color_depth(stream: Any) -> int:
     return terminal_capabilities(stream).color_depth
 
 
-def supports_synchronized_output(stream: Any) -> bool:
-    """Return whether DECSET 2026 is safe for the terminal stream."""
-    return terminal_capabilities(stream).synchronized_output
-
-
-@contextmanager
-def synchronized_update(stream: Any, *, enabled: bool | None = None) -> Iterator[None]:
-    """Batch one terminal update with DECSET 2026 when the capability is known."""
-    use_sync = supports_synchronized_output(stream) if enabled is None else enabled
-    if not use_sync:
-        yield
-        return
-
-    stream.write(SYNCHRONIZED_UPDATE_BEGIN)
-    try:
-        yield
-    finally:
-        stream.write(SYNCHRONIZED_UPDATE_END)
-        stream.flush()
-
-
 class SynchronizedOutput:
     """Text stream proxy that brackets explicitly marked frame updates."""
 
@@ -214,9 +193,7 @@ __all__ = [
     "SYNCHRONIZED_UPDATE_END",
     "TerminalCapabilities",
     "is_tty",
-    "synchronized_update",
     "supports_cursor_controls",
-    "supports_synchronized_output",
     "terminal_capabilities",
     "terminal_color_depth",
 ]

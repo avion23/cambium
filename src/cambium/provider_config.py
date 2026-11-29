@@ -783,16 +783,6 @@ def _validate_api_key_env(value: object, location: str, provider: str) -> str:
         raise _error(location, "must be the derived CAMBIUM provider environment name") from exc
 
 
-def _validate_api_key(value: object, location: str) -> str:
-    return _require_string(value, location)
-
-
-def _diffundo_types() -> tuple[type[ProviderConfig], type[ProviderTier]]:
-    from .diffundo import ProviderConfig, ProviderTier
-
-    return ProviderConfig, ProviderTier
-
-
 def _parse_auth_mode(raw: dict[str, object], location: str) -> AuthMode:
     """Parse the optional ``auth`` tag; an explicit malformed value fails closed.
 
@@ -980,7 +970,7 @@ def _validate_provider_identity_and_transport(
         raise _error(f"{location}.tier", f"invalid tier {tier_value!r}; expected {choices}")
 
     auth = _parse_auth_mode(raw, location)
-    api_key = _validate_api_key(raw["api_key"], f"{location}.api_key") if "api_key" in raw else None
+    api_key = _require_string(raw["api_key"], f"{location}.api_key") if "api_key" in raw else None
     protocol = _parse_protocol(raw, location)
     if protocol is Protocol.CODEX_RESPONSES and auth is not AuthMode.CODEX_CHATGPT:
         raise _error(
@@ -1386,7 +1376,8 @@ def validate_provider_specs(raw: object) -> tuple[ProviderEnvSpec, ...]:
 
 
 def _provider_from_values(values: _ProviderMapping, index: int) -> ProviderConfig:
-    ProviderConfigType, ProviderTier = _diffundo_types()
+    from .diffundo import ProviderConfig, ProviderTier
+
     location = f"providers[{index}]"
     tier_value = values["tier"]
     try:
@@ -1432,7 +1423,7 @@ def _provider_from_values(values: _ProviderMapping, index: int) -> ProviderConfi
         "allow_model_substitution": values["allow_model_substitution"],
     }
     price = values["price"]
-    provider_fields = {field.name for field in fields(ProviderConfigType)}
+    provider_fields = {field.name for field in fields(ProviderConfig)}
     if {"price_per_1m_in", "price_per_1m_out"} <= provider_fields:
         config_values["price_per_1m_in"] = values["price_per_1m_in"]
         config_values["price_per_1m_out"] = values["price_per_1m_out"]
@@ -1441,7 +1432,7 @@ def _provider_from_values(values: _ProviderMapping, index: int) -> ProviderConfi
     else:
         raise RuntimeError("ProviderConfig has no supported price field")
 
-    provider_constructor = cast(Callable[..., "ProviderConfig"], ProviderConfigType)
+    provider_constructor = cast(Callable[..., "ProviderConfig"], ProviderConfig)
     return provider_constructor(**config_values)
 
 
@@ -1565,17 +1556,6 @@ def select_provider(
     return candidates[0]
 
 
-def env_report(
-    providers: Sequence[ProviderConfig | ProviderEnvSpec],
-) -> dict[str, bool]:
-    """Return whether each provider's file-backed key is usable.
-
-    The report contains only provider names and booleans. It never returns an
-    environment-variable name or credential value.
-    """
-    return {provider.name: bool(provider.api_key) for provider in providers}
-
-
 __all__ = [
     "AuthMode",
     "CODEX_CHATGPT_PROFILE",
@@ -1585,7 +1565,6 @@ __all__ = [
     "ProviderEnvSpec",
     "ProviderSelectionError",
     "all_providers_quarantined_path",
-    "env_report",
     "is_loopback_host",
     "load_provider_specs",
     "load_providers",

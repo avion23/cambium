@@ -1142,14 +1142,17 @@ async def _read_batch(args: dict[str, Any], ctx: ToolContext) -> _Outcome:
     if not paths:
         raise _ToolFailure("read_batch requires at least one path")
     semaphore = asyncio.Semaphore(BATCH_READ_MAX_CONCURRENCY)
+    window_args = {key: args[key] for key in ("offset", "limit") if key in args}
 
-    async def _bounded_read(path: str) -> ToolResult:
+    async def _bounded_read(path: str) -> _Outcome:
         async with semaphore:
-            read_args: dict[str, Any] = {"path": path}
-            for key in ("offset", "limit"):
-                if key in args:
-                    read_args[key] = args[key]
-            return await _run_read_result(read_args, ctx)
+            read_args = {"path": path, **window_args}
+            try:
+                return await _read_file(read_args, ctx)
+            except _ToolFailure as exc:
+                return _Outcome(ok=False, error=str(exc))
+            except Exception as exc:
+                return _Outcome(ok=False, error=f"read_batch failed: {exc}")
 
     results = await asyncio.gather(*(_bounded_read(path) for path in paths))
     parts: list[str] = []
@@ -1237,60 +1240,6 @@ TOOL_DISPATCH: dict[str, ToolImplementation] = {
     "run_shell": _run_shell,
 }
 _TOOL_PERMISSION_REQUIREMENTS = {"run_shell": "shell"}
-
-
-async def _run_read_result(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    started_ns = time.monotonic_ns()
-    try:
-        outcome = await _read_file(args, ctx)
-    except _ToolFailure as exc:
-        return ToolResult(
-            ok=False,
-            error=str(exc),
-            duration_ms=_duration_ms(started_ns),
-        )
-    except Exception as exc:
-        return ToolResult(
-            ok=False,
-            error=f"read_batch failed: {exc}",
-            duration_ms=_duration_ms(started_ns),
-        )
-    return ToolResult(
-        ok=outcome.ok,
-        output=outcome.output,
-        error=outcome.error,
-        duration_ms=_duration_ms(started_ns),
-    )
-
-
-def _read_batch_arguments(call: dict[str, Any]) -> dict[str, Any]:
-    if "arguments" in call:
-        return call["arguments"]
-    if "name" in call:
-        return {key: value for key, value in call.items() if key != "name"}
-    return call
-
-
-def _batch_failure_results(batch_size: int, reason: str) -> tuple[ToolResult, ...]:
-    return tuple(ToolResult(ok=False, error=reason) for _ in range(batch_size))
-
-
-async def _emit_read_batch_event(
-    ctx: ToolContext, batch_index: int, batch_size: int, result: ToolResult
-) -> None:
-    if ctx.emit is None:
-        return
-    event = {
-        "type": "tool_event",
-        "tool": "read_batch",
-        "batch_index": batch_index,
-        "batch_size": batch_size,
-        "ok": result.ok,
-        "duration_ms": result.duration_ms,
-    }
-    emitted = ctx.emit(event)
-    if isawaitable(emitted):
-        await emitted
 
 
 async def run_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> ToolResult:

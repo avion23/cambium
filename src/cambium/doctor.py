@@ -428,12 +428,6 @@ def _scan_cache_report(
     )
 
 
-def check_cache_report(session_dir: Path) -> tuple[Status, str]:
-    """Return the overall status for a provider cache report."""
-    status, detail, _providers = _scan_cache_report(Path(session_dir))
-    return status, detail
-
-
 def _provider_config_path(cwd: Path) -> tuple[Path, bool]:
     configured = os.environ.get("CAMBIUM_PROVIDERS")
     if configured:
@@ -943,25 +937,24 @@ def check_oauth_live(
 
 def run_checks(session_dir: Path | None, cwd: Path, *, oauth_live: bool = False) -> list[Check]:
     checks = [
-        (1, "Python version", check_python()),
-        (2, "uv", check_uv()),
-        (3, "git", check_git()),
-        (4, "Worktree hygiene", check_worktrees(cwd)),
-        (5, "Event store integrity", check_event_store(session_dir)),
-        (6, "Secrets hygiene", check_secrets()),
-        (7, "Provider env", check_provider_env(cwd)),
-        (8, "Auth metadata", check_auth_metadata()),
-        (9, "Auth schema", check_auth_schema()),
-        (10, "Auth coverage", check_auth_coverage(cwd)),
-        (11, "Provider runnable", check_provider_runnable(cwd)),
-        (12, "Conversation store", check_conversation_store(session_dir)),
-        (13, "System health", check_system_health(cwd)),
+        ("Python version", check_python()),
+        ("uv", check_uv()),
+        ("git", check_git()),
+        ("Worktree hygiene", check_worktrees(cwd)),
+        ("Event store integrity", check_event_store(session_dir)),
+        ("Secrets hygiene", check_secrets()),
+        ("Provider env", check_provider_env(cwd)),
+        ("Auth metadata", check_auth_metadata()),
+        ("Auth schema", check_auth_schema()),
+        ("Auth coverage", check_auth_coverage(cwd)),
+        ("Provider runnable", check_provider_runnable(cwd)),
+        ("Conversation store", check_conversation_store(session_dir)),
+        ("System health", check_system_health(cwd)),
     ]
     if oauth_live:
-        checks.append((14, "OAuth live", check_oauth_live(cwd)))
+        checks.append(("OAuth live", check_oauth_live(cwd)))
     return [
-        Check(number=number, name=name, status=status, detail=detail)
-        for number, name, (status, detail) in checks
+        Check(number, name, *result) for number, (name, result) in enumerate(checks, start=1)
     ]
 
 
@@ -994,10 +987,8 @@ def format_cache_report(
     checks = [Check(1, "Cache report", status, detail)]
     checks.extend(
         Check(
-            number=index,
-            name=f"Provider cache ({provider})",
-            status=cache_provider_status(stats),
-            detail=format_cache_provider_detail(stats),
+            index, f"Provider cache ({provider})",
+            cache_provider_status(stats), format_cache_provider_detail(stats),
         )
         for index, (provider, stats) in enumerate(sorted(providers.items()), start=2)
     )
