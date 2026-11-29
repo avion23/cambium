@@ -1495,18 +1495,7 @@ class Transcript:
             found.context = list(context)
             self._refresh_failure_entry(found)
 
-    def observe_event(
-        self, record: Mapping[str, Any], *, suppress_assistant_stream: bool = False
-    ) -> None:
-        """Promote only operator-relevant runtime events into the transcript."""
-        kind = record.get("kind")
-        if not isinstance(kind, str):
-            return
-        data = _event_data(record)
-        task_id = _task_id(record, data)
-        turn = _event_turn(data)
-        self._remember_turn(task_id, turn)
-        self._last_event_task_id = task_id
+    def _update_event_metadata(self, data: Mapping[str, Any]) -> None:
         metadata = _event_metadata(data)
         for name, keys in (
             ("provider", ("provider", "assigned_provider")),
@@ -1528,6 +1517,15 @@ class Transcript:
             else:
                 self._last_event_metadata.pop(name, None)
 
+    def _apply_stream_event(
+        self,
+        kind: str,
+        record: Mapping[str, Any],
+        data: Mapping[str, Any],
+        task_id: str | None,
+        *,
+        suppress_assistant_stream: bool,
+    ) -> bool:
         if kind == "tool_event" and self._stream_role == "tool":
             owner = task_id or "?"
             tool_name = self._event_tool(data) or ""
@@ -1545,60 +1543,70 @@ class Transcript:
                     text,
                     stream_key=_response_stream_key(record),
                 )
-            return
+            return True
         if suppress_assistant_stream and update is not None and update[0] == "assistant":
-            update = None
-        if update is not None:
-            role, text, append, message_id = update
-            if role == "assistant":
-                message_id = _response_stream_key(record) or message_id
-            tool_key: str | None = None
-            if role == "tool":
-                # One stream identity per task/tool operation: concurrent
-                # children running the same tool must never share one tail.
-                owner = task_id or "?"
-                tool_name = self._event_tool(data) or ""
-                tool_id = self._event_tool_id(data) or ""
-                if kind == "tool_event":
-                    tool_key = f"{owner}:end:{tool_name}:{tool_id}"
-                else:
-                    tool_key = f"{owner}:run:{tool_name}:{tool_id}"
-            self._update_stream(
-                role,
-                text,
-                append=append,
-                message_id=message_id,
-                tool_key=tool_key,
-                owner_task_id=task_id if role == "tool" else None,
-                tool_name=self._event_tool(data) if role == "tool" else None,
+            return False
+        if update is None:
+            return False
+        role, text, append, message_id = update
+        if role == "assistant":
+            message_id = _response_stream_key(record) or message_id
+        tool_key: str | None = None
+        if role == "tool":
+            # One stream identity per task/tool operation: concurrent
+            # children running the same tool must never share one tail.
+            owner = task_id or "?"
+            tool_name = self._event_tool(data) or ""
+            tool_id = self._event_tool_id(data) or ""
+            phase = "end" if kind == "tool_event" else "run"
+            tool_key = f"{owner}:{phase}:{tool_name}:{tool_id}"
+        self._update_stream(
+            role,
+            text,
+            append=append,
+            message_id=message_id,
+            tool_key=tool_key,
+            owner_task_id=task_id if role == "tool" else None,
+            tool_name=self._event_tool(data) if role == "tool" else None,
+        )
+        return False
+
+    def _observe_tool_event(
+        self, kind: str, data: Mapping[str, Any], task_id: str | None, turn: int | None
+    ) -> None:
+        tool = self._event_tool(data)
+        ok = _tool_status(data)
+        duration = _duration_ms(data.get("duration_ms"))
+        self._remember_tool_activity(tool, duration)
+        if ok is not None and not ok:
+            context_line = _failure_context_line(kind, data)
+            if context_line is not None:
+                self._remember_failure_context(task_id, turn, context_line)
+            self._remember_tool_failure(task_id, turn, tool)
+            return
+        if not tool:
+            return
+        text = _sanitize(_tool_entry_text(data, tool, ok, duration)).strip("\n")
+        if text:
+            self._entries.append(
+                TranscriptEntry(
+                    role="tool",
+                    text=text,
+                    tool_name=tool,
+                    tool_ok=ok,
+                    duration_ms=duration,
+                    owner_task_id=task_id,
+                )
             )
 
-        if kind == "tool_event":
-            tool = self._event_tool(data)
-            ok = _tool_status(data)
-            duration = _duration_ms(data.get("duration_ms"))
-            self._remember_tool_activity(tool, duration)
-            if ok is not None and not ok:
-                context_line = _failure_context_line(kind, data)
-                if context_line is not None:
-                    self._remember_failure_context(task_id, turn, context_line)
-                self._remember_tool_failure(task_id, turn, tool)
-                return
-            if tool:
-                text = _sanitize(_tool_entry_text(data, tool, ok, duration)).strip("\n")
-                if text:
-                    self._entries.append(
-                        TranscriptEntry(
-                            role="tool",
-                            text=text,
-                            tool_name=tool,
-                            tool_ok=ok,
-                            duration_ms=duration,
-                            owner_task_id=task_id,
-                        )
-                    )
-            return
-
+    def _observe_child_event(
+        self,
+        kind: str,
+        record: Mapping[str, Any],
+        data: Mapping[str, Any],
+        task_id: str | None,
+        turn: int | None,
+    ) -> bool:
         if kind in {"child_admitted", "child_rejected"}:
             message = f"{kind.replace('_', ' ')}: {_child_descriptor(record, data)}"
             reason = _event_field(data, "reason", limit=96)
@@ -1608,17 +1616,14 @@ class Transcript:
             if detail:
                 message += f" · {detail}"
             self.system(_clip(message, 320))
-            return
-
+            return True
         if kind in CHILD_START_KINDS and (
             data.get("child_task_id") is not None
             or data.get("parent_task_id") is not None
             or kind.startswith("child")
         ):
-            message = f"child task started: {_child_descriptor(record, data)}"
-            self.system(_clip(message, 320))
-            return
-
+            self.system(_clip(f"child task started: {_child_descriptor(record, data)}", 320))
+            return True
         if kind in CHILD_RESULT_KINDS:
             status = _event_field(data, "status") or "done"
             message = f"child {_child_id(record, data)}: {status}"
@@ -1626,8 +1631,7 @@ class Transcript:
             if summary:
                 message += f" · {summary}"
             self.system(_clip(message, 320))
-            return
-
+            return True
         if kind == "child_failed":
             reason = _event_field(data, "reason", "failure_reason", limit=160)
             message = f"child {_child_id(record, data)} failed"
@@ -1635,8 +1639,12 @@ class Transcript:
                 message += f" · {reason}"
             self.system(_clip(message, 320))
             self._remember_failure_context(task_id, turn, _sanitize(message))
-            return
+            return True
+        return False
 
+    def _observe_parent_or_context_event(
+        self, kind: str, data: Mapping[str, Any], task_id: str | None
+    ) -> bool:
         if kind in PARENT_WAIT_KINDS or (
             kind == "result" and (_event_field(data, "status") or "").casefold() == "suspended"
         ):
@@ -1647,8 +1655,7 @@ class Transcript:
             if child_count:
                 message += f" · children={child_count}"
             self.system(_clip(message, 240))
-            return
-
+            return True
         if kind in PARENT_RESUME_KINDS:
             child_count = _event_field(data, "child_count")
             message = "parent resumed"
@@ -1660,8 +1667,7 @@ class Transcript:
             if epoch:
                 message += f" · epoch={epoch}"
             self.system(_clip(message, 240))
-            return
-
+            return True
         if kind in {"context_epoch_advanced", "context_checkpoint"}:
             epoch = data.get("epoch")
             segments = data.get("summary_segments")
@@ -1669,6 +1675,38 @@ class Transcript:
             if isinstance(segments, int):
                 message += f" · summaries={segments}"
             self.system(message)
+            return True
+        return False
+
+    def observe_event(
+        self, record: Mapping[str, Any], *, suppress_assistant_stream: bool = False
+    ) -> None:
+        """Promote only operator-relevant runtime events into the transcript."""
+        kind = record.get("kind")
+        if not isinstance(kind, str):
+            return
+        data = _event_data(record)
+        task_id = _task_id(record, data)
+        turn = _event_turn(data)
+        self._remember_turn(task_id, turn)
+        self._last_event_task_id = task_id
+        self._update_event_metadata(data)
+
+        if self._apply_stream_event(
+            kind,
+            record,
+            data,
+            task_id,
+            suppress_assistant_stream=suppress_assistant_stream,
+        ):
+            return
+
+        if kind == "tool_event":
+            self._observe_tool_event(kind, data, task_id, turn)
+            return
+        if self._observe_child_event(kind, record, data, task_id, turn):
+            return
+        if self._observe_parent_or_context_event(kind, data, task_id):
             return
 
         context_line = _failure_context_line(kind, data)
@@ -2072,6 +2110,62 @@ class ActivityState:
         elif kind in _FIRST_TOKEN_KINDS:
             self._state = "STREAMING"
 
+    def _render_tool_row(
+        self, current: float, quiet_for: float, spinner: str, turn_elapsed: float
+    ) -> str | None:
+        if len(self._tools) >= 2:
+            label = self._render_multiple_tools(current, quiet_for)
+            return f"{spinner} {label} · turn {_fmt_secs(turn_elapsed)}"
+        tool = self._heartbeat_tool or next(
+            (self._tools[key] for key in reversed(self._tools)),
+            None,
+        )
+        if tool is None:
+            return None
+        tool_name, tool_started_at = tool
+        tool_elapsed = _fmt_secs(max(0.0, current - tool_started_at))
+        label = f"TOOL · {_sanitize(tool_name)} {tool_elapsed}"
+        if quiet_for >= _STALL_AFTER_S:
+            label += f" · no output {_fmt_secs(quiet_for)}"
+        return f"{spinner} {label} · turn {_fmt_secs(turn_elapsed)}"
+
+    def _render_phase_row(
+        self,
+        provider: str,
+        owner: str,
+        cache: str,
+        turn_elapsed: float,
+        quiet_for: float,
+    ) -> str | None:
+        if self._heartbeat_phase == "waiting":
+            detail = self._heartbeat_tail
+            if detail == "selecting provider":
+                label = f"ROUTING · {_fmt_secs(turn_elapsed)}"
+            else:
+                label = f"PROVIDER{owner} · waiting {_fmt_secs(turn_elapsed)}"
+                if detail and provider and detail.startswith(provider + " · "):
+                    label += " · " + detail[len(provider) + 3 :]
+            if quiet_for >= _STALL_AFTER_S:
+                label += f" · silent {_fmt_secs(quiet_for)}"
+            return f"{_ACTIVITY_PHASE_GLYPHS['waiting']} {label}{cache}"
+        if self._heartbeat_phase == "thinking":
+            label = f"THINKING{owner} · {_fmt_secs(turn_elapsed)}"
+            if quiet_for >= _STALL_AFTER_S:
+                label += f" · stalled {_fmt_secs(quiet_for)}"
+            return f"{_ACTIVITY_PHASE_GLYPHS['thinking']} {label}{cache}"
+        if self._heartbeat_phase == "streaming" or self._state == "STREAMING" or self._responding:
+            elapsed = max(0.001, turn_elapsed)
+            rate = self._stream_rate or self._stream_tokens / elapsed
+            label = f"STREAMING{owner} · {_fmt_secs(turn_elapsed)}"
+            if rate >= 0.1:
+                label += f" · {rate:5.1f} tok/s"
+            if quiet_for >= _STALL_AFTER_S:
+                label += f" · stalled {_fmt_secs(quiet_for)}"
+            if self._heartbeat_tail:
+                label += f" · {self._heartbeat_tail}"
+            return f"{_ACTIVITY_PHASE_GLYPHS['streaming']} {label}{cache}"
+        return None
+
     def render(self, *, now: float | None = None, advance: bool = False) -> str:
         """Render the concrete resource currently blocking or producing progress."""
         if not self._active:
@@ -2083,21 +2177,9 @@ class ActivityState:
         quiet_for = max(0.0, current - self._last_progress_at)
         spinner = _SPINNER_FRAMES[self._spinner_index]
 
-        if len(self._tools) >= 2:
-            label = self._render_multiple_tools(current, quiet_for)
-            return f"{spinner} {label} · turn {_fmt_secs(turn_elapsed)}"
-
-        tool = self._heartbeat_tool or next(
-            (self._tools[key] for key in reversed(self._tools)),
-            None,
-        )
-        if tool is not None:
-            tool_name, tool_started_at = tool
-            tool_elapsed = _fmt_secs(max(0.0, current - tool_started_at))
-            label = f"TOOL · {_sanitize(tool_name)} {tool_elapsed}"
-            if quiet_for >= _STALL_AFTER_S:
-                label += f" · no output {_fmt_secs(quiet_for)}"
-            return f"{spinner} {label} · turn {_fmt_secs(turn_elapsed)}"
+        tool_row = self._render_tool_row(current, quiet_for, spinner, turn_elapsed)
+        if tool_row is not None:
+            return tool_row
 
         if self._cooldown is not None:
             provider, retry_after = self._cooldown
@@ -2114,36 +2196,9 @@ class ActivityState:
             else ""
         )
         owner = f" · {provider}" if provider else ""
-
-        if self._heartbeat_phase == "waiting":
-            detail = self._heartbeat_tail
-            if detail == "selecting provider":
-                label = f"ROUTING · {_fmt_secs(turn_elapsed)}"
-            else:
-                label = f"PROVIDER{owner} · waiting {_fmt_secs(turn_elapsed)}"
-                if detail and provider and detail.startswith(provider + " · "):
-                    label += " · " + detail[len(provider) + 3 :]
-            if quiet_for >= _STALL_AFTER_S:
-                label += f" · silent {_fmt_secs(quiet_for)}"
-            return f"{_ACTIVITY_PHASE_GLYPHS['waiting']} {label}{cache}"
-
-        if self._heartbeat_phase == "thinking":
-            label = f"THINKING{owner} · {_fmt_secs(turn_elapsed)}"
-            if quiet_for >= _STALL_AFTER_S:
-                label += f" · stalled {_fmt_secs(quiet_for)}"
-            return f"{_ACTIVITY_PHASE_GLYPHS['thinking']} {label}{cache}"
-
-        if self._heartbeat_phase == "streaming" or self._state == "STREAMING" or self._responding:
-            elapsed = max(0.001, turn_elapsed)
-            rate = self._stream_rate or self._stream_tokens / elapsed
-            label = f"STREAMING{owner} · {_fmt_secs(turn_elapsed)}"
-            if rate >= 0.1:
-                label += f" · {rate:5.1f} tok/s"
-            if quiet_for >= _STALL_AFTER_S:
-                label += f" · stalled {_fmt_secs(quiet_for)}"
-            if self._heartbeat_tail:
-                label += f" · {self._heartbeat_tail}"
-            return f"{_ACTIVITY_PHASE_GLYPHS['streaming']} {label}{cache}"
+        phase_row = self._render_phase_row(provider, owner, cache, turn_elapsed, quiet_for)
+        if phase_row is not None:
+            return phase_row
 
         if self._state == "DONE":
             return "✓ DONE"
@@ -2772,17 +2827,8 @@ def _active_agent(snapshot: Any, task_id: str | None = None) -> Any | None:
     )
 
 
-def _status_fields(
-    snapshot: Any,
-    *,
-    session_description: str,
-    branch_line: str,
-    cumulative_line: str,
-    transcript: Transcript | None = None,
-) -> dict[str, str]:
-    """Collect bounded status facts from snapshots and safe event metadata."""
-    fields: dict[str, str] = {}
-    for source in (session_description, branch_line, cumulative_line):
+def _merge_status_text_fields(fields: dict[str, str], sources: tuple[str, ...]) -> None:
+    for source in sources:
         clean = _sanitize(source).replace("\n", " ")
         if _is_private_runtime_text(clean):
             continue
@@ -2793,37 +2839,52 @@ def _status_fields(
                 if candidate:
                     fields.setdefault(key, candidate)
 
+
+def _merge_lane_status_fields(fields: dict[str, str], snapshot: Any, lane: Any) -> None:
+    task = _safe_bounded_text(getattr(lane, "task_id", ""), 72)
+    if task:
+        fields["owner"] = task
+    for name, key in (("provider", "provider"), ("model", "model"), ("tool", "tool")):
+        clean = _safe_bounded_text(getattr(lane, key, None), 96)
+        if clean:
+            fields[name] = clean
+    turn = getattr(lane, "turn", None)
+    if type(turn) is int and turn >= 0:
+        fields["turn"] = str(turn)
+    fields.setdefault(
+        "tokens",
+        format_human_count(
+            _usage_int(getattr(lane, "total_tokens", getattr(snapshot, "total_tokens", 0)))
+        ),
+    )
+    fields.setdefault(
+        "calls", str(_usage_int(getattr(lane, "calls", getattr(snapshot, "calls", 0))))
+    )
+    rate = getattr(lane, "output_tokens_per_s", None)
+    if isinstance(rate, int | float) and math.isfinite(float(rate)):
+        fields["out/s"] = f"{float(rate):.1f}"
+
+
+def _status_fields(
+    snapshot: Any,
+    *,
+    session_description: str,
+    branch_line: str,
+    cumulative_line: str,
+    transcript: Transcript | None = None,
+) -> dict[str, str]:
+    """Collect bounded status facts from snapshots and safe event metadata."""
+    fields: dict[str, str] = {}
+    _merge_status_text_fields(fields, (session_description, branch_line, cumulative_line))
+
     task_id = transcript.status_task_id if transcript is not None else None
     lane = _active_agent(snapshot, task_id)
     if lane is not None:
-        task = _safe_bounded_text(getattr(lane, "task_id", ""), 72)
-        if task:
-            fields["owner"] = task
-        for name, key in (("provider", "provider"), ("model", "model"), ("tool", "tool")):
-            value = getattr(lane, key, None)
-            clean = _safe_bounded_text(value, 96)
-            if clean:
-                fields[name] = clean
-        turn = getattr(lane, "turn", None)
-        if type(turn) is int and turn >= 0:
-            fields["turn"] = str(turn)
-        fields.setdefault(
-            "tokens",
-            format_human_count(
-                _usage_int(getattr(lane, "total_tokens", getattr(snapshot, "total_tokens", 0)))
-            ),
-        )
-        fields.setdefault(
-            "calls", str(_usage_int(getattr(lane, "calls", getattr(snapshot, "calls", 0))))
-        )
-        rate = getattr(lane, "output_tokens_per_s", None)
-        if isinstance(rate, int | float) and math.isfinite(float(rate)):
-            fields["out/s"] = f"{float(rate):.1f}"
+        _merge_lane_status_fields(fields, snapshot, lane)
     context = getattr(snapshot, "context", None)
     if context is not None:
         fields["epoch"] = str(_usage_int(getattr(context, "epoch", 0)))
-        checkpoint = getattr(context, "checkpoint_ref", None)
-        clean = _safe_bounded_text(checkpoint, 96)
+        clean = _safe_bounded_text(getattr(context, "checkpoint_ref", None), 96)
         if clean:
             fields.setdefault("checkpoint", clean)
     fields.setdefault(
@@ -2908,6 +2969,60 @@ def _status_seconds(value: Any) -> str | None:
     return f"{seconds:.1f}".rstrip("0").rstrip(".") + "s"
 
 
+def _append_status_detail_parts(
+    parts: list[str], snapshot: Any, fields: Mapping[str, str], *, color: bool | int
+) -> None:
+    signal = getattr(snapshot, "missed_parallelism", None)
+    if getattr(signal, "value", signal) == "likely":
+        parts.append(_status_paint("parallel=likely", "yellow", color))
+    timings = getattr(snapshot, "phase_timings", None)
+    if timings is not None:
+        detail_timings: list[tuple[str, Any]] = []
+        if _usage_int(getattr(timings, "provider_time_samples", 0)):
+            detail_timings.append(("llm", getattr(timings, "provider_time_s", None)))
+        if _usage_int(getattr(timings, "summary_time_samples", 0)):
+            detail_timings.append(("sum", getattr(timings, "summary_time_s", None)))
+        detail_timings.extend(
+            (
+                ("startup", getattr(timings, "child_admission_to_ready_s", None)),
+                ("child", getattr(timings, "child_runtime_s", None)),
+                ("join", getattr(timings, "join_resume_s", None)),
+            )
+        )
+        for label, value in detail_timings:
+            rendered = _status_seconds(value)
+            if rendered is not None:
+                parts.append(f"{label}={rendered}")
+    agent_count = len(getattr(snapshot, "agents", ()))
+    active_count = _usage_int(getattr(snapshot, "active_agents", 0))
+    if agent_count:
+        parts.append(f"agents={active_count}/{agent_count}")
+    if epoch := fields.get("epoch"):
+        parts.append(f"ctx=e{_side_clean(epoch)}")
+    for key, label in (("checkpoint", "ckpt"), ("cost", "cost")):
+        value = fields.get(key)
+        if value:
+            rendered = _compact_checkpoint(value) if key == "checkpoint" else _side_clean(value)
+            parts.append(f"{label}={rendered}")
+
+
+def _fit_status_parts(parts: list[str], *, width: int, prefix: bool) -> str:
+    width = max(1, width)
+    prefix_text = "Cambium · " if prefix else ""
+    visible_parts: list[str] = []
+    for part in parts:
+        candidate = " · ".join((*visible_parts, part))
+        if _display_width(prefix_text + candidate) <= width:
+            visible_parts.append(part)
+            continue
+        if visible_parts:
+            # Skip one oversized optional field and keep trying later compact
+            # facts rather than hiding the remainder of the status row.
+            continue
+        visible_parts.append(part)
+    return _clip(prefix_text + " · ".join(visible_parts), width)
+
+
 def _status_line(
     snapshot: Any,
     transcript: Transcript | None,
@@ -2929,16 +3044,15 @@ def _status_line(
         transcript=transcript,
     )
     activity_source = _activity_status(snapshot, activity_line)
-    activity = _status_activity(activity_source, color)
-    parts = [activity]
+    parts = [_status_activity(activity_source, color)]
     provider = _side_clean(fields.get("provider", ""))
     model = _side_clean(fields.get("model", ""))
-    provider_label = f"{provider or '?'}/{_short_model(model or '?')}"
     activity_plain = _side_clean(activity_source)
     activity_has_provider = bool(
         provider and model and provider in activity_plain and _side_clean(model) in activity_plain
     )
     if (provider or model) and not activity_has_provider:
+        provider_label = f"{provider or '?'}/{_short_model(model or '?')}"
         parts.append(_status_paint(provider_label, "cyan", color))
     if transcript is not None and transcript.current_tool_error_count:
         parts.append(f"err{transcript.current_tool_error_count}")
@@ -2951,61 +3065,13 @@ def _status_line(
     if tool := fields.get("tool"):
         parts.append(f"tool={_side_clean(tool)}")
     for key, label in (("cmd", "cmd"), ("path", "path"), ("elapsed", "elapsed"), ("rate", "rate")):
-        value = fields.get(key)
-        if value:
+        if value := fields.get(key):
             parts.append(f"{label}={_side_clean(value)}")
-    calls = _usage_int(fields.get("calls"))
-    if calls:
+    if calls := _usage_int(fields.get("calls")):
         parts.append(f"{calls} calls")
     if show_detail:
-        signal = getattr(snapshot, "missed_parallelism", None)
-        signal_value = getattr(signal, "value", signal)
-        if signal_value == "likely":
-            parts.append(_status_paint("parallel=likely", "yellow", color))
-        timings = getattr(snapshot, "phase_timings", None)
-        if timings is not None:
-            detail_timings: list[tuple[str, Any]] = []
-            if _usage_int(getattr(timings, "provider_time_samples", 0)):
-                detail_timings.append(("llm", getattr(timings, "provider_time_s", None)))
-            if _usage_int(getattr(timings, "summary_time_samples", 0)):
-                detail_timings.append(("sum", getattr(timings, "summary_time_s", None)))
-            detail_timings.extend(
-                (
-                    ("startup", getattr(timings, "child_admission_to_ready_s", None)),
-                    ("child", getattr(timings, "child_runtime_s", None)),
-                    ("join", getattr(timings, "join_resume_s", None)),
-                )
-            )
-            for label, value in detail_timings:
-                rendered = _status_seconds(value)
-                if rendered is not None:
-                    parts.append(f"{label}={rendered}")
-        agent_count = len(getattr(snapshot, "agents", ()))
-        active_count = _usage_int(getattr(snapshot, "active_agents", 0))
-        if agent_count:
-            parts.append(f"agents={active_count}/{agent_count}")
-        epoch = fields.get("epoch")
-        if epoch:
-            parts.append(f"ctx=e{_side_clean(epoch)}")
-        for key, label in (("checkpoint", "ckpt"), ("cost", "cost")):
-            value = fields.get(key)
-            if value:
-                rendered = _compact_checkpoint(value) if key == "checkpoint" else _side_clean(value)
-                parts.append(f"{label}={rendered}")
-    width = max(1, width)
-    prefix_text = "Cambium · " if prefix else ""
-    visible_parts: list[str] = []
-    for part in parts:
-        candidate = " · ".join((*visible_parts, part))
-        if _display_width(prefix_text + candidate) <= width:
-            visible_parts.append(part)
-            continue
-        if visible_parts:
-            # Skip one oversized optional field and keep trying later compact
-            # facts rather than hiding the remainder of the status row.
-            continue
-        visible_parts.append(part)
-    return _clip(prefix_text + " · ".join(visible_parts), width)
+        _append_status_detail_parts(parts, snapshot, fields, color=color)
+    return _fit_status_parts(parts, width=width, prefix=prefix)
 
 
 def _suffix_prefix_overlap(previous: str, current: str) -> int:
@@ -3396,6 +3462,67 @@ class LinearTimeline:
         finally:
             self._draw_in_flight = False
 
+    def _deduplicate_committed_stream(
+        self,
+        history_new: tuple[str, ...],
+        current_entries: tuple[TranscriptEntry, ...],
+        previous_stream_emitted: str,
+        width: int,
+    ) -> tuple[str, ...]:
+        role = self._last_stream_role
+        if role is None:
+            return history_new
+        emitted_text = previous_stream_emitted.rstrip("\n")
+        streamed_entry = next(
+            (
+                entry
+                for entry in reversed(current_entries)
+                if entry.role == role
+                and (
+                    entry.text.startswith(self._last_stream_text)
+                    or self._last_stream_text.startswith(entry.text)
+                    or _stream_entry_content(entry).startswith(emitted_text)
+                    or emitted_text.startswith(_stream_entry_content(entry))
+                )
+            ),
+            None,
+        )
+        if streamed_entry is None:
+            return history_new
+        rendered_stream = tuple(_entry_lines(streamed_entry, width, color=self.color))
+        block_size = len(rendered_stream)
+        for index in range(len(history_new) - block_size + 1):
+            if history_new[index : index + block_size] != rendered_stream:
+                continue
+            committed_text = _stream_entry_content(streamed_entry)
+            if committed_text.startswith(emitted_text):
+                suffix = committed_text[len(emitted_text) :].lstrip("\n")
+                replacement_rows = (
+                    tuple(
+                        _entry_lines(
+                            TranscriptEntry(
+                                role=role,
+                                text=suffix,
+                                owner_task_id=streamed_entry.owner_task_id,
+                            ),
+                            width,
+                            color=self.color,
+                        )
+                    )
+                    if suffix
+                    else ()
+                )
+            elif emitted_text.startswith(committed_text):
+                replacement_rows = ()
+            else:
+                continue
+            return (
+                *history_new[:index],
+                *replacement_rows,
+                *history_new[index + block_size :],
+            )
+        return history_new
+
     def _draw_now(self, request: LinearTimeline._Request, *, force: bool = False) -> None:
         (
             snapshot,
@@ -3447,61 +3574,9 @@ class LinearTimeline:
         # finish_stream() promotes streamed text into history.  It was already
         # emitted line-by-line, so append only a genuine suffix of the commit.
         if history_new and previous_stream_emitted and stream_ended_or_switched:
-            role = self._last_stream_role
-            if role is not None:
-                streamed_entry = next(
-                    (
-                        entry
-                        for entry in reversed(current_entries)
-                        if entry.role == role
-                        and (
-                            entry.text.startswith(self._last_stream_text)
-                            or self._last_stream_text.startswith(entry.text)
-                            or _stream_entry_content(entry).startswith(
-                                self._stream_emitted_text.rstrip("\n")
-                            )
-                            or self._stream_emitted_text.rstrip("\n").startswith(
-                                _stream_entry_content(entry)
-                            )
-                        )
-                    ),
-                    None,
-                )
-                if streamed_entry is not None:
-                    rendered_stream = tuple(_entry_lines(streamed_entry, width, color=self.color))
-                    block_size = len(rendered_stream)
-                    for index in range(len(history_new) - block_size + 1):
-                        if history_new[index : index + block_size] != rendered_stream:
-                            continue
-                        committed_text = _stream_entry_content(streamed_entry)
-                        emitted_text = previous_stream_emitted.rstrip("\n")
-                        if committed_text.startswith(emitted_text):
-                            suffix = committed_text[len(emitted_text) :].lstrip("\n")
-                            replacement_rows = (
-                                tuple(
-                                    _entry_lines(
-                                        TranscriptEntry(
-                                            role=role,
-                                            text=suffix,
-                                            owner_task_id=streamed_entry.owner_task_id,
-                                        ),
-                                        width,
-                                        color=self.color,
-                                    )
-                                )
-                                if suffix
-                                else ()
-                            )
-                        elif emitted_text.startswith(committed_text):
-                            replacement_rows = ()
-                        else:
-                            continue
-                        history_new = (
-                            *history_new[:index],
-                            *replacement_rows,
-                            *history_new[index + block_size :],
-                        )
-                        break
+            history_new = self._deduplicate_committed_stream(
+                history_new, current_entries, previous_stream_emitted, width
+            )
 
         status = _status_line(
             snapshot,

@@ -22,8 +22,9 @@ import re
 import shutil
 import sqlite3
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass, replace
+from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import Any
 
@@ -396,6 +397,367 @@ def _durable_mtime(root: Path) -> int:
     return newest
 
 
+def _read_interactive_manifest(path: Path, expected_repo: Path) -> Mapping[str, Any]:
+    try:
+        raw = path.read_bytes()
+        if len(raw) > 1024 * 1024:
+            raise InteractiveSessionError("interactive manifest exceeds the size cap")
+        document = json.loads(raw)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise InteractiveSessionError("interactive manifest is unreadable") from exc
+    if not isinstance(document, Mapping) or document.get("schema") != _INTERACTIVE_SCHEMA:
+        raise InteractiveSessionError("interactive manifest schema is invalid")
+    if document.get("repo") != str(expected_repo):
+        raise InteractiveSessionError("interactive manifest belongs to another repository")
+    return document
+
+
+def _parse_manifest_counters(
+    document: Mapping[str, Any], max_listed_turn: int
+) -> tuple[int, int, int]:
+    turn = document.get("turn")
+    generation = document.get("branch_generation", 1)
+    branch_start = document.get("branch_start_turn", 0)
+    if type(turn) is not int or turn < 0:
+        raise InteractiveSessionError("interactive manifest turn is invalid")
+    if turn > max_listed_turn + _MANIFEST_TURN_MARGIN:
+        raise InteractiveSessionError(
+            "interactive manifest turn is implausibly ahead of durable turn directories"
+        )
+    if type(generation) is not int or generation < 1:
+        raise InteractiveSessionError("interactive manifest generation is invalid")
+    if type(branch_start) is not int or not 0 <= branch_start <= turn:
+        raise InteractiveSessionError("interactive manifest branch start is invalid")
+    return turn, generation, branch_start
+
+
+def _parse_optional_preference(value: Any, error_message: str) -> str | None:
+    if value is not None and (not isinstance(value, str) or not value.strip()):
+        raise InteractiveSessionError(error_message)
+    return value
+
+
+def _parse_manifest_model_preferences(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, Mapping):
+        raise InteractiveSessionError("interactive model preferences are invalid")
+    parsed: dict[str, str] = {}
+    for provider, model in raw.items():
+        if (
+            not isinstance(provider, str)
+            or not provider.strip()
+            or not isinstance(model, str)
+            or not model.strip()
+        ):
+            raise InteractiveSessionError("interactive model preferences are invalid")
+        parsed[provider] = model
+    return parsed
+
+
+def _parse_manifest_seed(seed: Any) -> ContextSeed | None:
+    if seed is None:
+        return None
+    if not isinstance(seed, Mapping):
+        raise InteractiveSessionError("interactive manifest seed is invalid")
+    source = seed.get("source_session")
+    checkpoint_ref = seed.get("checkpoint_ref")
+    descriptor = seed.get("descriptor")
+    epoch = seed.get("epoch", 0)
+    if not isinstance(source, str) or not source:
+        raise InteractiveSessionError("interactive seed source is invalid")
+    if not isinstance(checkpoint_ref, str) or not checkpoint_ref:
+        raise InteractiveSessionError("interactive seed checkpoint_ref is invalid")
+    if not isinstance(descriptor, Mapping):
+        raise InteractiveSessionError("interactive seed descriptor is invalid")
+    if type(epoch) is not int or epoch < 0:
+        raise InteractiveSessionError("interactive seed epoch is invalid")
+    source_session = Path(source).expanduser().resolve()
+    checkpoint = _checkpoint_path(source_session, checkpoint_ref)
+    if not checkpoint.is_file():
+        raise InteractiveSessionError("interactive seed checkpoint is missing")
+    provider = seed.get("provider")
+    model = seed.get("model")
+    return ContextSeed(
+        source_session=source_session,
+        checkpoint_ref=checkpoint_ref,
+        descriptor=copy.deepcopy(dict(descriptor)),
+        provider=provider if isinstance(provider, str) and provider else None,
+        model=model if isinstance(model, str) and model else None,
+        epoch=epoch,
+    )
+
+
+def _validate_corroborating_result(result_path: Path, turn_dir: Path) -> bool:
+    if not result_path.exists():
+        return True
+    document = _read_manifest_document(result_path)
+    if document is None or set(document) != set(ROOT_RESULT_KEYS):
+        return False
+    try:
+        result = Result(**document)
+    except (TypeError, ValueError):
+        return False
+    expected_session = str(turn_dir.resolve())
+    expected_event_log = f"sqlite:{turn_dir.resolve() / '.cambium' / 'events.db'}"
+    return not (
+        result.status != "done"
+        or result.exit_code != 0
+        or result.session_id != expected_session
+        or result.event_log_ref != expected_event_log
+        or result.parent_task_id is not None
+        or result.failure_reason is not None
+    )
+
+
+def _validate_turn_repo_binding(
+    task: Mapping[str, Any], turn_dir: Path, expected_repo: Path | None
+) -> bool:
+    if expected_repo is None:
+        return True
+    try:
+        if Path(task["repo"]).resolve() != expected_repo.resolve():
+            return False
+        if Path(task["worktree_path"]).resolve() != (turn_dir / "wt").resolve():
+            return False
+        if task["branch"] != oneshot._default_branch(turn_dir):
+            return False
+    except (OSError, TypeError, ValueError):
+        return False
+    return True
+
+
+@dataclass
+class _TurnEvidenceTracker:
+    turn_dir: Path
+    task: Mapping[str, Any]
+    allow_post_terminal_context: bool
+    assigned_seq: int | None = None
+    successful_result: tuple[int, int] | None = None
+    clean_exit: tuple[int, int] | None = None
+    session_success_seq: int | None = None
+    session_ended_seen: bool = False
+    latest_context: ContextSeed | None = None
+    latest_context_generation: int | None = None
+    latest_context_seq: int | None = None
+    failed_generations: set[int] = dataclass_field(default_factory=set)
+    result_generations: set[int] = dataclass_field(default_factory=set)
+    exit_generations: set[int] = dataclass_field(default_factory=set)
+    context_tainted: bool = False
+
+    def _clear_latest_context(self, *, taint: bool = False) -> None:
+        self.latest_context = None
+        self.latest_context_generation = None
+        self.latest_context_seq = None
+        if taint:
+            self.context_tainted = True
+
+    def clear_provisional(self, failed_generation: int | None = None) -> None:
+        self.successful_result = None
+        self.clean_exit = None
+        self.session_success_seq = None
+        if failed_generation is None:
+            self._clear_latest_context(taint=True)
+            return
+        self.failed_generations.add(failed_generation)
+        if self.latest_context_generation == failed_generation:
+            self._clear_latest_context()
+
+    def _observe_context(self, seq: int, event: Mapping[str, Any]) -> None:
+        if self.session_ended_seen and not self.allow_post_terminal_context:
+            self._clear_latest_context(taint=True)
+            return
+        generation = event.get("generation")
+        if type(generation) is not int or generation <= 0:
+            self._clear_latest_context(taint=True)
+            return
+        payload_task_id = _payload(event).get("task_id")
+        if payload_task_id is not None and payload_task_id != _INTERACTIVE_TASK_ID:
+            self._clear_latest_context(taint=True)
+            return
+        if generation in self.failed_generations:
+            return
+        candidate = InteractiveSession._context_seed_from_event(
+            self.turn_dir, event, strict=True
+        )
+        self.latest_context = candidate
+        self.latest_context_generation = generation if candidate is not None else None
+        self.latest_context_seq = seq if candidate is not None else None
+        self.context_tainted = candidate is None
+
+    def _observe_task_assigned(self, seq: int, event: Mapping[str, Any]) -> bool:
+        if not InteractiveSession._assignment_matches_plan(self.task, event):
+            return event.get("task_id") != _INTERACTIVE_TASK_ID
+        if self.assigned_seq is not None:
+            return False
+        self.assigned_seq = seq
+        return True
+
+    @staticmethod
+    def _validated_target_generation(
+        event: Mapping[str, Any], payload: Mapping[str, Any], seen: set[int]
+    ) -> int | None:
+        payload_task_id = payload.get("task_id")
+        if payload_task_id is not None and payload_task_id != _INTERACTIVE_TASK_ID:
+            return None
+        generation = event.get("generation")
+        if type(generation) is not int or generation <= 0:
+            return None
+        payload_generation = payload.get("generation")
+        if payload_generation is not None and payload_generation != generation:
+            return None
+        if generation in seen:
+            return None
+        seen.add(generation)
+        return generation
+
+    def _observe_result(self, seq: int, event: Mapping[str, Any]) -> bool:
+        payload = _payload(event)
+        generation = self._validated_target_generation(event, payload, self.result_generations)
+        if generation is None or self.session_ended_seen:
+            return False
+        status = payload.get("status", event.get("status"))
+        response_valid = payload.get("response_valid", event.get("response_valid"))
+        if status == "succeeded" and (response_valid is None or response_valid is True):
+            self.successful_result = (seq, generation)
+            self.clean_exit = None
+            self.session_success_seq = None
+        else:
+            self.clear_provisional(generation)
+        return True
+
+    def _observe_exit(self, seq: int, event: Mapping[str, Any]) -> bool:
+        payload = _payload(event)
+        generation = self._validated_target_generation(event, payload, self.exit_generations)
+        if generation is None:
+            return False
+        reason = payload.get("reason", event.get("reason"))
+        if (
+            reason in _SUCCESS_EXIT_REASONS
+            and self.successful_result is not None
+            and generation == self.successful_result[1]
+            and seq > self.successful_result[0]
+        ):
+            self.clean_exit = (seq, generation)
+        else:
+            self.clear_provisional(generation)
+        return True
+
+    def _observe_failure(self, kind: str, event: Mapping[str, Any]) -> bool:
+        # A recoverable merge diagnostic is followed by an explicit resolver
+        # success and is not a terminal failure for the root turn.
+        payload = _payload(event)
+        payload_task_id = payload.get("task_id")
+        if payload_task_id is not None and payload_task_id != _INTERACTIVE_TASK_ID:
+            return False
+        recoverable_merge = (
+            kind == "merge_failed"
+            and payload.get("internal") is True
+            and payload.get("recoverable") is True
+        )
+        if not recoverable_merge:
+            generation = event.get("generation")
+            self.clear_provisional(generation if type(generation) is int else None)
+        return True
+
+    def _observe_session_ended(self, seq: int, event: Mapping[str, Any]) -> bool:
+        if event.get("task_id") is not None or self.session_ended_seen:
+            return False
+        self.session_ended_seen = True
+        payload = _payload(event)
+        statuses = payload.get("results")
+        successful_session = (
+            payload.get("session_status") == "ended"
+            and isinstance(statuses, Mapping)
+            and statuses.get(_INTERACTIVE_TASK_ID) == "succeeded"
+        )
+        ordered = (
+            self.successful_result is not None
+            and self.clean_exit is not None
+            and self.assigned_seq is not None
+            and self.assigned_seq < self.successful_result[0] < self.clean_exit[0] < seq
+        )
+        if successful_session and ordered:
+            self.session_success_seq = seq
+        else:
+            self.clear_provisional()
+        return True
+
+    def observe(self, event: Any) -> bool:
+        if not isinstance(event, Mapping):
+            return False
+        seq = event.get("seq")
+        if type(seq) is not int or seq <= 0:
+            return False
+        kind = event.get("kind")
+        if not isinstance(kind, str) or not kind:
+            return False
+        target = event.get("task_id") == _INTERACTIVE_TASK_ID
+        if kind in _CONTEXT_KINDS and target:
+            self._observe_context(seq, event)
+            return True
+        if kind == "task_assigned":
+            return self._observe_task_assigned(seq, event)
+        if kind == "result" and target:
+            return self._observe_result(seq, event)
+        if kind == "exit" and target:
+            return self._observe_exit(seq, event)
+        if kind in _FAILURE_EVENT_KINDS and target:
+            return self._observe_failure(kind, event)
+        if kind == "session_ended":
+            return self._observe_session_ended(seq, event)
+        return True
+
+    def is_valid(self, *, context_required: bool) -> bool:
+        return not (
+            self.assigned_seq is None
+            or self.successful_result is None
+            or self.clean_exit is None
+            or self.session_success_seq is None
+            or self.context_tainted
+            or (
+                self.latest_context is not None
+                and self.latest_context_generation != self.successful_result[1]
+            )
+            or (
+                self.latest_context is not None
+                and self.assigned_seq is not None
+                and (
+                    self.latest_context_seq is None
+                    or self.latest_context_seq <= self.assigned_seq
+                )
+            )
+            or (context_required and self.latest_context is None)
+        )
+
+
+def _advance_manifest_anchor(
+    manifest_seed: ContextSeed,
+    manifest_anchor: ContextSeed | None,
+    manifest_anchor_seen: bool,
+    event: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    candidate: ContextSeed,
+) -> tuple[ContextSeed | None, bool]:
+    if not manifest_anchor_seen:
+        matches_seed = (
+            candidate.checkpoint_ref == manifest_seed.checkpoint_ref
+            and candidate.epoch == manifest_seed.epoch
+            and candidate.descriptor == manifest_seed.descriptor
+            and candidate.provider == manifest_seed.provider
+            and candidate.model == manifest_seed.model
+        )
+        if matches_seed:
+            return candidate, True
+        return manifest_anchor, False
+    if (
+        event.get("kind") == "context_epoch_advanced"
+        and manifest_anchor is not None
+        and payload.get("folded_from_epoch") == manifest_anchor.epoch
+        and candidate.epoch == manifest_anchor.epoch + 1
+    ):
+        return candidate, True
+    return manifest_anchor, True
+
+
 class InteractiveSession:
     """Single-writer semantic branch spanning many one-shot supervisor leaves."""
 
@@ -705,100 +1067,32 @@ class InteractiveSession:
     def _load_manifest(self) -> None:
         if not self._manifest_path.is_file():
             return
-        try:
-            raw = self._manifest_path.read_bytes()
-            if len(raw) > 1024 * 1024:
-                raise InteractiveSessionError("interactive manifest exceeds the size cap")
-            document = json.loads(raw)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise InteractiveSessionError("interactive manifest is unreadable") from exc
-        if not isinstance(document, Mapping) or document.get("schema") != _INTERACTIVE_SCHEMA:
-            raise InteractiveSessionError("interactive manifest schema is invalid")
-        if document.get("repo") != str(self.repo):
-            raise InteractiveSessionError("interactive manifest belongs to another repository")
-        turn = document.get("turn")
-        generation = document.get("branch_generation", 1)
-        branch_start = document.get("branch_start_turn", 0)
-        if type(turn) is not int or turn < 0:
-            raise InteractiveSessionError("interactive manifest turn is invalid")
+        document = _read_interactive_manifest(self._manifest_path, self.repo)
         max_listed_turn = max(
             (number for number, _turn_dir in self._listed_turn_dirs(self.root)),
             default=0,
         )
-        if turn > max_listed_turn + _MANIFEST_TURN_MARGIN:
-            raise InteractiveSessionError(
-                "interactive manifest turn is implausibly ahead of durable turn directories"
-            )
-        if type(generation) is not int or generation < 1:
-            raise InteractiveSessionError("interactive manifest generation is invalid")
-        if type(branch_start) is not int or not 0 <= branch_start <= turn:
-            raise InteractiveSessionError("interactive manifest branch start is invalid")
-        self._turn = turn
-        self._branch_generation = generation
-        self._branch_start_turn = branch_start
+        self._turn, self._branch_generation, self._branch_start_turn = _parse_manifest_counters(
+            document, max_listed_turn
+        )
         if "prompt_policy" in document:
             from .prompts import validate_policy
 
             self._base_config = replace(
                 self._base_config, prompt_policy=validate_policy(document["prompt_policy"])
             )
-        provider_preference = document.get("provider_preference")
-        if provider_preference is not None and (
-            not isinstance(provider_preference, str) or not provider_preference.strip()
-        ):
-            raise InteractiveSessionError("interactive provider preference is invalid")
-        self._provider_preference = provider_preference
-        model_preference = document.get("model_preference")
-        if model_preference is not None and (
-            not isinstance(model_preference, str) or not model_preference.strip()
-        ):
-            raise InteractiveSessionError("interactive model preference is invalid")
-        self._model_preference = model_preference
-        model_preferences = document.get("model_preferences", {})
-        if not isinstance(model_preferences, Mapping):
-            raise InteractiveSessionError("interactive model preferences are invalid")
-        parsed_model_preferences: dict[str, str] = {}
-        for provider, model in model_preferences.items():
-            if (
-                not isinstance(provider, str)
-                or not provider.strip()
-                or not isinstance(model, str)
-                or not model.strip()
-            ):
-                raise InteractiveSessionError("interactive model preferences are invalid")
-            parsed_model_preferences[provider] = model
-        self._model_preferences = parsed_model_preferences
-        seed = document.get("seed")
-        if seed is None:
-            return
-        if not isinstance(seed, Mapping):
-            raise InteractiveSessionError("interactive manifest seed is invalid")
-        source = seed.get("source_session")
-        checkpoint_ref = seed.get("checkpoint_ref")
-        descriptor = seed.get("descriptor")
-        epoch = seed.get("epoch", 0)
-        if not isinstance(source, str) or not source:
-            raise InteractiveSessionError("interactive seed source is invalid")
-        if not isinstance(checkpoint_ref, str) or not checkpoint_ref:
-            raise InteractiveSessionError("interactive seed checkpoint_ref is invalid")
-        if not isinstance(descriptor, Mapping):
-            raise InteractiveSessionError("interactive seed descriptor is invalid")
-        if type(epoch) is not int or epoch < 0:
-            raise InteractiveSessionError("interactive seed epoch is invalid")
-        source_session = Path(source).expanduser().resolve()
-        checkpoint = _checkpoint_path(source_session, checkpoint_ref)
-        if not checkpoint.is_file():
-            raise InteractiveSessionError("interactive seed checkpoint is missing")
-        provider = seed.get("provider")
-        model = seed.get("model")
-        self._seed = ContextSeed(
-            source_session=source_session,
-            checkpoint_ref=checkpoint_ref,
-            descriptor=copy.deepcopy(dict(descriptor)),
-            provider=provider if isinstance(provider, str) and provider else None,
-            model=model if isinstance(model, str) and model else None,
-            epoch=epoch,
+        self._provider_preference = _parse_optional_preference(
+            document.get("provider_preference"), "interactive provider preference is invalid"
         )
+        self._model_preference = _parse_optional_preference(
+            document.get("model_preference"), "interactive model preference is invalid"
+        )
+        self._model_preferences = _parse_manifest_model_preferences(
+            document.get("model_preferences", {})
+        )
+        seed = _parse_manifest_seed(document.get("seed"))
+        if seed is not None:
+            self._seed = seed
 
     @staticmethod
     def _context_seed_from_event(
@@ -984,251 +1278,30 @@ class InteractiveSession:
         if parsed_plan is None:
             return False, None
         task, plan_requires_context = parsed_plan
-        context_required = require_context or plan_requires_context
-        if expected_repo is not None:
-            try:
-                if Path(task["repo"]).resolve() != expected_repo.resolve():
-                    return False, None
-                if Path(task["worktree_path"]).resolve() != (turn_dir / "wt").resolve():
-                    return False, None
-                if task["branch"] != oneshot._default_branch(turn_dir):
-                    return False, None
-            except (OSError, TypeError, ValueError):
-                return False, None
+        if not _validate_turn_repo_binding(task, turn_dir, expected_repo):
+            return False, None
+        if not _validate_corroborating_result(result_path, turn_dir):
+            return False, None
 
-        # ``result.json`` is useful corroboration, but events remain the
-        # authority.  If a result exists, reject malformed or contradictory
-        # data instead of allowing it to override the event stream.
-        if result_path.exists():
-            document = _read_manifest_document(result_path)
-            if document is None or set(document) != set(ROOT_RESULT_KEYS):
-                return False, None
-            try:
-                result = Result(**document)
-            except (TypeError, ValueError):
-                return False, None
-            expected_session = str(turn_dir.resolve())
-            expected_event_log = f"sqlite:{turn_dir.resolve() / '.cambium' / 'events.db'}"
-            if (
-                result.status != "done"
-                or result.exit_code != 0
-                or result.session_id != expected_session
-                or result.event_log_ref != expected_event_log
-                or result.parent_task_id is not None
-                or result.failure_reason is not None
-            ):
-                return False, None
-
-        assigned_seq: int | None = None
-        successful_result: tuple[int, int] | None = None
-        clean_exit: tuple[int, int] | None = None
-        session_success_seq: int | None = None
-        session_ended_seen = False
-        latest_context: ContextSeed | None = None
-        latest_context_generation: int | None = None
-        latest_context_seq: int | None = None
-        failed_generations: set[int] = set()
-        result_generations: set[int] = set()
-        exit_generations: set[int] = set()
-        context_tainted = False
-
-        def clear_provisional(failed_generation: int | None = None) -> None:
-            nonlocal successful_result, clean_exit, session_success_seq
-            nonlocal latest_context, latest_context_generation, latest_context_seq, context_tainted
-            successful_result = None
-            clean_exit = None
-            session_success_seq = None
-            if failed_generation is None:
-                latest_context = None
-                latest_context_generation = None
-                latest_context_seq = None
-                context_tainted = True
-                return
-            failed_generations.add(failed_generation)
-            if latest_context_generation == failed_generation:
-                latest_context = None
-                latest_context_generation = None
-                latest_context_seq = None
-
+        tracker = _TurnEvidenceTracker(
+            turn_dir=turn_dir,
+            task=task,
+            allow_post_terminal_context=allow_post_terminal_context,
+        )
         try:
-            pages = iter_event_pages(event_db)
-            for page in pages:
+            for page in iter_event_pages(event_db):
                 if not isinstance(page, list):
                     return False, None
                 for event in page:
-                    if not isinstance(event, Mapping):
+                    if not tracker.observe(event):
                         return False, None
-                    seq = event.get("seq")
-                    if type(seq) is not int or seq <= 0:
-                        return False, None
-                    kind = event.get("kind")
-                    if not isinstance(kind, str) or not kind:
-                        return False, None
-
-                    if kind in _CONTEXT_KINDS and event.get("task_id") == _INTERACTIVE_TASK_ID:
-                        if session_ended_seen and not allow_post_terminal_context:
-                            context_tainted = True
-                            latest_context = None
-                            latest_context_generation = None
-                            latest_context_seq = None
-                            continue
-                        generation = event.get("generation")
-                        if type(generation) is not int or generation <= 0:
-                            context_tainted = True
-                            latest_context = None
-                            latest_context_generation = None
-                            latest_context_seq = None
-                            continue
-                        payload_task_id = _payload(event).get("task_id")
-                        if payload_task_id is not None and payload_task_id != _INTERACTIVE_TASK_ID:
-                            context_tainted = True
-                            latest_context = None
-                            latest_context_generation = None
-                            latest_context_seq = None
-                            continue
-                        if generation in failed_generations:
-                            continue
-                        candidate = InteractiveSession._context_seed_from_event(
-                            turn_dir,
-                            event,
-                            strict=True,
-                        )
-                        latest_context = candidate
-                        latest_context_generation = generation if candidate is not None else None
-                        latest_context_seq = seq if candidate is not None else None
-                        context_tainted = candidate is None
-                        continue
-
-                    if kind == "task_assigned":
-                        if not InteractiveSession._assignment_matches_plan(task, event):
-                            if event.get("task_id") == _INTERACTIVE_TASK_ID:
-                                return False, None
-                            continue
-                        if assigned_seq is not None:
-                            return False, None
-                        assigned_seq = seq
-                        continue
-
-                    target = event.get("task_id") == _INTERACTIVE_TASK_ID
-                    if kind == "result" and target:
-                        payload = _payload(event)
-                        payload_task_id = payload.get("task_id")
-                        payload_generation = payload.get("generation")
-                        if payload_task_id is not None and payload_task_id != _INTERACTIVE_TASK_ID:
-                            return False, None
-                        status = payload.get("status", event.get("status"))
-                        generation = event.get("generation")
-                        if type(generation) is not int or generation <= 0:
-                            return False, None
-                        if payload_generation is not None and payload_generation != generation:
-                            return False, None
-                        if generation in result_generations:
-                            return False, None
-                        result_generations.add(generation)
-                        if session_ended_seen:
-                            return False, None
-                        response_valid = payload.get("response_valid", event.get("response_valid"))
-                        if status == "succeeded" and (
-                            response_valid is None or response_valid is True
-                        ):
-                            successful_result = (seq, generation)
-                            clean_exit = None
-                            session_success_seq = None
-                        else:
-                            clear_provisional(generation)
-                        continue
-
-                    if kind == "exit" and target:
-                        payload = _payload(event)
-                        payload_task_id = payload.get("task_id")
-                        payload_generation = payload.get("generation")
-                        if payload_task_id is not None and payload_task_id != _INTERACTIVE_TASK_ID:
-                            return False, None
-                        reason = payload.get("reason", event.get("reason"))
-                        generation = event.get("generation")
-                        if type(generation) is not int or generation <= 0:
-                            return False, None
-                        if payload_generation is not None and payload_generation != generation:
-                            return False, None
-                        if generation in exit_generations:
-                            return False, None
-                        exit_generations.add(generation)
-                        if (
-                            reason in _SUCCESS_EXIT_REASONS
-                            and successful_result is not None
-                            and generation == successful_result[1]
-                            and seq > successful_result[0]
-                        ):
-                            clean_exit = (seq, generation)
-                        else:
-                            clear_provisional(generation)
-                        continue
-
-                    if kind in _FAILURE_EVENT_KINDS and target:
-                        # A recoverable merge diagnostic is followed by an
-                        # explicit resolver success and is not a terminal
-                        # failure for the root turn.
-                        payload = _payload(event)
-                        payload_task_id = payload.get("task_id")
-                        if payload_task_id is not None and payload_task_id != _INTERACTIVE_TASK_ID:
-                            return False, None
-                        recoverable_merge = (
-                            kind == "merge_failed"
-                            and payload.get("internal") is True
-                            and payload.get("recoverable") is True
-                        )
-                        if not recoverable_merge:
-                            generation = event.get("generation")
-                            clear_provisional(generation if type(generation) is int else None)
-                        continue
-
-                    if kind != "session_ended":
-                        continue
-                    if event.get("task_id") is not None:
-                        return False, None
-                    if session_ended_seen:
-                        return False, None
-                    session_ended_seen = True
-                    payload = _payload(event)
-                    statuses = payload.get("results")
-                    successful_session = (
-                        payload.get("session_status") == "ended"
-                        and isinstance(statuses, Mapping)
-                        and statuses.get(_INTERACTIVE_TASK_ID) == "succeeded"
-                    )
-                    if successful_session:
-                        if (
-                            successful_result is None
-                            or clean_exit is None
-                            or not (
-                                assigned_seq is not None
-                                and assigned_seq < successful_result[0] < clean_exit[0] < seq
-                            )
-                        ):
-                            clear_provisional()
-                            continue
-                        session_success_seq = seq
-                    else:
-                        clear_provisional()
         except (OSError, StoreError, ValueError, sqlite3.Error, TypeError, RecursionError):
             return False, None
 
-        if (
-            assigned_seq is None
-            or successful_result is None
-            or clean_exit is None
-            or session_success_seq is None
-            or context_tainted
-            or (latest_context is not None and latest_context_generation != successful_result[1])
-            or (
-                latest_context is not None
-                and assigned_seq is not None
-                and (latest_context_seq is None or latest_context_seq <= assigned_seq)
-            )
-            or (context_required and latest_context is None)
-        ):
+        context_required = require_context or plan_requires_context
+        if not tracker.is_valid(context_required=context_required):
             return False, None
-        return True, latest_context
+        return True, tracker.latest_context
 
     @staticmethod
     def _successful_orphan_seed(
@@ -1272,6 +1345,37 @@ class InteractiveSession:
             self._reconnected = True
             self._write_manifest()
 
+    def _iter_durable_context_seeds(
+        self, turn_dir: Path
+    ) -> Iterator[tuple[Mapping[str, Any], Mapping[str, Any], ContextSeed]]:
+        event_db = turn_dir / ".cambium" / "events.db"
+        if not event_db.is_file() or event_db.is_symlink():
+            return
+        try:
+            for page in iter_event_pages(event_db):
+                for event in page:
+                    if (
+                        event.get("kind") not in _CONTEXT_KINDS
+                        or event.get("task_id") != _INTERACTIVE_TASK_ID
+                    ):
+                        continue
+                    payload = _payload(event)
+                    payload_task_id = payload.get("task_id")
+                    if payload_task_id is not None and payload_task_id != _INTERACTIVE_TASK_ID:
+                        continue
+                    generation = event.get("generation")
+                    if (
+                        isinstance(generation, bool)
+                        or not isinstance(generation, int)
+                        or generation <= 0
+                    ):
+                        continue
+                    candidate = self._context_seed_from_event(turn_dir, event, strict=True)
+                    if candidate is not None:
+                        yield event, payload, candidate
+        except (OSError, StoreError, ValueError, sqlite3.Error, TypeError, RecursionError):
+            return
+
     def _load_durable_head(self) -> None:
         """Recover a continuation head only from corroborated durable context events."""
         manifest_seed = self._seed
@@ -1295,65 +1399,24 @@ class InteractiveSession:
         manifest_anchor: ContextSeed | None = None
         manifest_anchor_seen = manifest_seed is None
         for turn_dir in turn_dirs:
-            event_db = turn_dir / ".cambium" / "events.db"
-            if not event_db.is_file() or event_db.is_symlink():
-                continue
-            try:
-                pages = iter_event_pages(event_db)
-            except (OSError, StoreError, ValueError, sqlite3.Error):
-                continue
             source_matches_manifest = (
                 manifest_seed is not None and turn_dir.resolve() == source_resolved
             )
-            try:
-                for page in pages:
-                    for event in page:
-                        if (
-                            event.get("kind") not in _CONTEXT_KINDS
-                            or event.get("task_id") != _INTERACTIVE_TASK_ID
-                        ):
-                            continue
-                        payload = _payload(event)
-                        payload_task_id = payload.get("task_id")
-                        if payload_task_id is not None and payload_task_id != _INTERACTIVE_TASK_ID:
-                            continue
-                        generation = event.get("generation")
-                        if (
-                            isinstance(generation, bool)
-                            or not isinstance(generation, int)
-                            or generation <= 0
-                        ):
-                            continue
-                        candidate = self._context_seed_from_event(turn_dir, event, strict=True)
-                        if candidate is None:
-                            continue
-                        match = _TURN_DIR_RE.fullmatch(turn_dir.name)
-                        turn_number = int(match.group(1)) if match is not None else -1
-                        order = (turn_number, int(event["seq"]))
-                        if latest is None or order > latest[0]:
-                            latest = (order, candidate)
-                        if not source_matches_manifest or manifest_seed is None:
-                            continue
-                        if not manifest_anchor_seen:
-                            if (
-                                candidate.checkpoint_ref == manifest_seed.checkpoint_ref
-                                and candidate.epoch == manifest_seed.epoch
-                                and candidate.descriptor == manifest_seed.descriptor
-                                and candidate.provider == manifest_seed.provider
-                                and candidate.model == manifest_seed.model
-                            ):
-                                manifest_anchor = candidate
-                                manifest_anchor_seen = True
-                            continue
-                        if (
-                            event.get("kind") == "context_epoch_advanced"
-                            and manifest_anchor is not None
-                            and payload.get("folded_from_epoch") == manifest_anchor.epoch
-                            and candidate.epoch == manifest_anchor.epoch + 1
-                        ):
-                            manifest_anchor = candidate
-            except (OSError, StoreError, ValueError, sqlite3.Error, TypeError, RecursionError):
-                continue
+            match = _TURN_DIR_RE.fullmatch(turn_dir.name)
+            turn_number = int(match.group(1)) if match is not None else -1
+            for event, payload, candidate in self._iter_durable_context_seeds(turn_dir):
+                order = (turn_number, int(event["seq"]))
+                if latest is None or order > latest[0]:
+                    latest = (order, candidate)
+                if source_matches_manifest and manifest_seed is not None:
+                    manifest_anchor, manifest_anchor_seen = _advance_manifest_anchor(
+                        manifest_seed,
+                        manifest_anchor,
+                        manifest_anchor_seen,
+                        event,
+                        payload,
+                        candidate,
+                    )
 
         if manifest_seed is not None:
             self._seed = manifest_anchor
