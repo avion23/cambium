@@ -21,7 +21,7 @@ import asyncio
 import json
 import logging
 import uuid
-from typing import Any, Protocol, cast
+from typing import Any, Protocol
 
 logger = logging.getLogger(__name__)
 
@@ -42,10 +42,6 @@ class MessageTooLong(ValueError):
 
 class _FrameWriter(Protocol):
     def write(self, frame: bytes, /) -> None: ...
-
-
-class _ReaderWithLimit(Protocol):
-    _limit: int
 
 
 def make_request_id(prefix: str = "req") -> str:
@@ -86,48 +82,47 @@ def write_message(writer: _FrameWriter, msg: dict[str, Any]) -> None:
     write_frame(writer, content + b"\n")
 
 
-async def _discard_to_newline(reader: asyncio.StreamReader) -> None:
-    """Consume bytes up to and including the next newline (or EOF), discarding.
-
-    Reads one byte at a time so bytes past the newline (the next line) are
-    never consumed.
-    """
-    while True:
-        byte = await reader.read(1)
-        if not byte or byte == b"\n":
-            return
-
-
 async def _read_line(reader: asyncio.StreamReader, limit: int) -> bytes | None:
-    """Read exactly one newline-terminated line, bounded by ``limit`` bytes.
+    """Read a newline-terminated frame without changing the reader's limit.
 
-    Returns the line bytes including its trailing newline, or ``None`` when
-    EOF is reached. ``readuntil`` preserves bytes after the first newline and
-    avoids one coroutine step per byte. A reader constructed with a smaller
-    limit is temporarily raised for this call and restored afterwards.
-    Oversized input is resynchronized to the next newline before
-    ``MessageTooLong`` is raised.
-
-    The temporary reader limit preserves the public ``limit`` argument even
-    for in-memory readers created with asyncio's smaller default.
+    A StreamReader limit overrun identifies bytes before the next newline,
+    not necessarily a protocol violation. Accumulate those bytes only while
+    within the wire cap; after crossing it, discard in bounded chunks until
+    the newline or EOF. Never consume bytes belonging to the next frame.
     """
-    reader_with_limit = cast(_ReaderWithLimit, reader)
-    original_limit = reader_with_limit._limit
-    reader_with_limit._limit = limit
-    try:
+    prefix = bytearray()
+    rejected_length: int | None = None
+    while True:
         try:
-            line = await reader.readuntil(b"\n")
-            if len(line) > limit:
-                raise MessageTooLong(len(line))
-            return line
-        except asyncio.IncompleteReadError as exc:
-            return exc.partial or None
+            tail = await reader.readuntil(b"\n")
         except asyncio.LimitOverrunError as exc:
-            await reader.read(exc.consumed)
-            await _discard_to_newline(reader)
-            raise MessageTooLong(exc.consumed) from exc
-    finally:
-        reader_with_limit._limit = original_limit
+            remaining = exc.consumed
+            if rejected_length is None and len(prefix) + remaining > limit:
+                rejected_length = len(prefix) + remaining
+                prefix.clear()
+            while remaining:
+                chunk = await reader.readexactly(min(remaining, 64 * 1024))
+                remaining -= len(chunk)
+                if rejected_length is None:
+                    prefix.extend(chunk)
+            continue
+        except asyncio.IncompleteReadError as exc:
+            if rejected_length is not None:
+                raise MessageTooLong(rejected_length) from exc
+            length = len(prefix) + len(exc.partial)
+            if length > limit:
+                raise MessageTooLong(length) from exc
+            return None
+
+        if rejected_length is not None:
+            raise MessageTooLong(rejected_length)
+        length = len(prefix) + len(tail)
+        if length > limit:
+            # Keep the prior diagnostic convention: an overrun before the
+            # delimiter reports content bytes; a delimiter at the cap
+            # reports the full (one-byte-too-long) frame.
+            raise MessageTooLong(length - 1 if length > limit + 1 else length)
+        return bytes(prefix) + tail if prefix else tail
 
 
 async def read_message(
@@ -144,9 +139,6 @@ async def read_message(
     while True:
         line = await _read_line(reader, limit)
         if line is None:
-            return None
-        if not line.endswith(b"\n"):
-            # Partial line at EOF: discard (draft §1.3).
             return None
         content = line[:-1]
         if not content.strip():

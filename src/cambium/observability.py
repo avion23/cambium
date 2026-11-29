@@ -878,8 +878,9 @@ class ObservabilityState:
             child.assigned_model = assignment_model
             child.model = assignment_model
 
-    @staticmethod
+    @classmethod
     def _apply_agent_lifecycle(
+        cls,
         agent: _Agent,
         *,
         kind: str,
@@ -923,7 +924,7 @@ class ObservabilityState:
             else:
                 _set_state(agent, "failed")
         else:
-            ObservabilityState._apply_agent_terminal_lifecycle(
+            cls._apply_agent_terminal_lifecycle(
                 agent, kind=kind, payload=payload, task_id=task_id, child_id=child_id,
                 generation=generation,
             )
