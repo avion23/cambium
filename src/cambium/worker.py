@@ -1,107 +1,9 @@
-"""Worker runtime (Opifex seed) — ``python -m cambium.worker``.
+"""Provider-backed worker entry point (python -m cambium.worker).
 
-Speaks the Nuntius JSON-Lines wire protocol over stdio
-(`docs/architecture/architecture.md` §5). By default
-one worker executes one task and then exits; when the init carries
-``worker_reuse: true`` the worker stays alive after the task and waits for a
-rebind init on stdin (eval-3 ADOPT warm pool):
-
-    init                        ->  ready (echoes the init request_id and the
-                                    generation fencing token)
-    run_task                    ->  heartbeat(s) every ~1s while working
-                                ->  response_chunk(s) when finish returns a
-                                    user-facing response -> result_envelope
-                                    (echoes the run_task request_id, task_id,
-                                    and generation) ->
-                                    exit_message (connection level; carries
-                                    NO request_id)
-                                ->  with ``worker_reuse``: result_envelope
-                                    then reuse_ready (keeps the process alive)
-    init (rebind, reuse only)   ->  clears ALL per-task state (agent loop,
-                                    transcript, tool state, LM clients), chdir
-                                    to the new worktree, then ready; the
-                                    single-init exit behavior is unchanged
-                                    when ``worker_reuse`` is absent
-    check_health                ->  ok (echoes the request_id, generation)
-    steer                       ->  {"action": "cancel"} aborts the current
-                                    task (status cancelled); anything else is
-                                    logged and ignored (v2.1 hook)
-    propose_child (outbound)    ->  after the task body, one message per
-                                    entry in the run payload's
-                                    ``proposed_children`` list, or during the
-                                    agent loop, one message per successful
-                                    ``delegate`` tool call; both shapes are
-                                    {request_id, parent_task_id,
-                                    child_task_id, kind, spec}. The
-                                    supervisor validates the revision and
-                                    replies with durable ``child_admitted`` /
-                                    ``child_rejected`` events (no wire ack)
-    cancel                      ->  ok (ack) then abort the current task with
-                                    status "cancelled"
-    shutdown                    ->  ok (ack), abort the current task, then
-                                    exit_message (reason "shutdown") + exit 0
-
-A reuse-enabled worker exits cleanly (code 0) when stdin closes while it is
-idle between tasks.
-
-Defensive timeouts (worker self-protection if the supervisor dies):
-    - init deadline: no init message within ``INIT_TIMEOUT_S`` (default 30 s,
-      env ``CAMBIUM_INIT_TIMEOUT_S``) -> ``fatal_error`` + exit 1.
-    - idle deadline: no message from the supervisor within ``IDLE_TIMEOUT_S``
-      (default 300 s, env ``CAMBIUM_IDLE_TIMEOUT_S``) after ``ready`` -> the
-      worker aborts any current task and exits gracefully (``exit_message``
-      reason "idle", exit 0). No ``result_envelope`` is emitted for the
-      aborted task — the supervisor is presumed gone.
-
-Task spec (the ``run_task`` body) carries the task and worktree context:
-
-    task_id         stable task id (echoed everywhere)
-    scratch_repo    git repo the throwaway worktree is branched from
-    worktree_path   where the throwaway worktree is created (must stay under
-                    the scratch repo's parent — path safety)
-    branch          name of the throwaway branch
-
-The worker runs the provider-backed agent loop: it loads the provider file
-named by the worker's absolute
-``CAMBIUM_PROVIDERS`` environment variable and iterates bounded
-``Diffundo.call`` turns, each accepting exactly one JSON action:
-
-    {"type": "tool_call", "calls": [{"name": <schema name>, "arguments": {...}}, ...]}
-    {"type": "finish", "summary": <non-empty summary>, "objective_met": <boolean>}
-
-Legacy tool actions with top-level ``name``/``arguments`` remain accepted and
-are normalized to a one-call batch.
-
-The agent acts directly through tool calls and finishes when the objective is
-met. With durable context reuse,
-completed raw tails become strict immutable semantic deltas. A typed CAST policy
-rolls an overgrown delta sequence into a deterministic K0 materialized view while
-retaining an immutable rollover manifest outside the active prompt. Without
-context reuse, the legacy bounded transcript projection remains available.
-
-Tool calls use the worktree as cwd (with shell/git permissions from
-``init.permissions``); file-tool paths may be absolute anywhere on the system
-and relative paths resolve against cwd. They emit ``tool_event`` messages and persist
-``checkpoint`` state under ``$CAMBIUM_SESSION_ID/.cambium/checkpoints/``.
-Every router call also emits one ``usage_event`` (implementation
-plan step 3): provider/model/turn, token fields, estimated cost, latency,
-Retry-After, request-rate status, account-quota owner, stable prompt-prefix
-bytes, provider-reported cache-hit, and failure reason; fields the provider
-did not report are omitted, never an error. Every tool result, including lint
-feedback from ``write_file``, is appended to the transcript so the agent sees
-success or failure.
-The worker owns at most one fenced commit of the resulting changes; a
-successful provider loop that leaves no non-``.cambium`` changes owns none.
-A true no-op succeeds only when ``requires_commit`` is false and the worktree
-HEAD still resolves to the base commit; it writes no final transcript
-checkpoint. An advanced HEAD is reported as a failure so no unfenced commit
-is ever merged.
-
-Malformed wire input is fatal: the worker emits ``fatal_error``, then
-``exit_message`` (reason "fatal"), and exits nonzero (let-it-crash). The
-process exit code is 0 when the worker delivered a terminal result envelope
-(the task outcome lives in the envelope ``status``) or when the exit is a
-graceful supervisor- or worker-initiated close (shutdown, idle).
+The bounded agent loop owns action execution, budget accounting and delegation.
+Wire lifecycle, reuse and fenced commit finalization live in worker_wire;
+context checkpoints and CAST folding live in worker_context. See
+docs/architecture/architecture.md for the protocol and ownership boundaries.
 """
 
 from __future__ import annotations
@@ -188,10 +90,8 @@ from cambium.worker_actions import (
     child_result_lines,
     cumulative_provider_metadata,
     exposed_tool_schemas,
-    failure_usage_event,
     final_synthesis_message,
     fork_prompt,
-    invalid_usage_fields,
     is_evidence_read_call,
     native_tool_action,
     normalize_tool_calls,
@@ -205,6 +105,7 @@ from cambium.worker_actions import (
     success_usage_event,
     summarize_transcript,
     tool_observation,
+    usage_error,
     usage_prompt_tokens,
     usage_total,
 )
@@ -269,7 +170,6 @@ from cambium.worker_context import (
     ContinuationState,
     WallPause,
     account_usage,
-    append_context_message,
     append_resume_situation_events,
     append_situation_event,
     arm_finalization,
@@ -278,7 +178,6 @@ from cambium.worker_context import (
     bound_context_continuation,
     call_provider,
     context_state_message,
-    drop_finalization_directive,
     emit_checkpoint,
     emit_context_checkpoint,
     emit_provider_boundary_degraded,
@@ -293,7 +192,6 @@ from cambium.worker_context import (
     situation_frame_provenance,
     situation_git_identity,
     situation_message,
-    sync_context_transcript,
     worker_situation_state,
     write_checkpoint_file,
 )
@@ -310,6 +208,7 @@ from cambium.worker_wire import (
     run_task,
     run_tool_with_lifecycle,
     run_wire,
+    send_task_event,
     terminal_action_record,
     tool_progress_callback,
 )
@@ -459,7 +358,6 @@ class _AgentLoopRunner:
             "latency_s": 0.0,
             "transcript": [],
             "commits_so_far": [],
-            "no_progress_actions": 0,
         }
         wall_now_epoch = time.time()
         wall_now_monotonic = time.monotonic()
@@ -499,7 +397,6 @@ class _AgentLoopRunner:
         self.lint_diag = LintDiag()
         self.budget_usd = fanout_budget_usd(config.fanout_config)
         self.progress_detector = ProgressDetector(config.progress_window)
-        self.no_progress_actions = 0
         self.verified_after_change = False
         self.verification_failed = False
         self.code_changed = False
@@ -530,18 +427,8 @@ class _AgentLoopRunner:
             "turn": max(0, int(turn)),
             "usage": dict(self.state.cumulative_usage),
             "transcript": self.state.transcript,
+            "no_progress_actions": self.progress_detector.no_progress_actions,
         }
-
-    def _observe_progress(
-        self,
-        content: str | None = None,
-        *,
-        action: Mapping[str, Any] | None = None,
-        tool_results: Sequence[tuple[Mapping[str, Any], bool, str]] | None = None,
-    ) -> None:
-        self.progress_detector.observe(content, action, tool_results)
-        self.no_progress_actions = self.progress_detector.no_progress_actions
-        self.outcome["no_progress_actions"] = self.no_progress_actions
 
     async def _persist_turn_checkpoint(
         self,
@@ -562,7 +449,7 @@ class _AgentLoopRunner:
             consecutive_compaction_deferrals=self.state.consecutive_compaction_deferrals,
             suspension_reason=suspension_reason,
             code_changed=self.code_changed,
-            no_progress_actions=self.no_progress_actions,
+            no_progress_actions=self.progress_detector.no_progress_actions,
             budget_new_tokens=self.state.budget_new_tokens,
             previous_prompt_tokens=self.state.previous_prompt_tokens,
             previous_usage_source=self.state.previous_usage_source,
@@ -600,15 +487,10 @@ class _AgentLoopRunner:
             path.resolve().relative_to(self.config.checkpoint_root.resolve()).as_posix()
         )
         return {
-            **self.outcome,
-            "status": TaskStatus.SUSPENDED.value,
-            "failure_reason": None,
+            **self._result(TaskStatus.SUSPENDED.value, None, completed_turn),
             "suspension_reason": reason,
             "checkpoint_ref": checkpoint_ref,
             "epoch": completed_turn,
-            "turn": completed_turn,
-            "usage": self.state.cumulative_usage,
-            "transcript": self.state.transcript,
         }
 
     async def _pause_or_fail_budget(
@@ -681,7 +563,7 @@ class _AgentLoopRunner:
             wall_deadline=self.wall_deadline,
             inherited_redacted=self.inherited_redacted,
             usage_fork_of=self.usage_fork_of,
-            no_progress_actions=self.no_progress_actions,
+            no_progress_actions=self.progress_detector.no_progress_actions,
             code_changed=self.code_changed,
             verified_after_change=self.verified_after_change,
             verification_failed=self.verification_failed,
@@ -701,12 +583,8 @@ class _AgentLoopRunner:
     ) -> None:
         checkpoint_budget_window = turn_checkpoint.get("budget_window")
         if self.config.fresh_budget_window or standalone_resume:
-            # A budget-suspension resume gets a fresh window: cumulative
-            # usage stays reported, but this invocation restarts its
-            # new-token accounting from zero.
-            self.state.budget_new_tokens = 0
-            self.state.previous_prompt_tokens = 0
-            self.state.previous_usage_source = None
+            # Cumulative usage is retained across fresh budget windows.
+            self.state.reset_budget()
             if self.config.max_turns > 0 and self.config.budget_window is None:
                 # Standalone resumes have no supervisor allocation id or
                 # absolute ceiling, so this invocation opens its own turn window.
@@ -714,19 +592,17 @@ class _AgentLoopRunner:
                     self.config, max_turns=self.config.max_turns + turn_checkpoint["turn"]
                 )
             return
-        if self.config.budget_window is not None:
-            if (
-                checkpoint_budget_window is not None
-                and checkpoint_budget_window["id"] == self.config.budget_window["id"]
-            ):
-                self._apply_checkpoint_budget_window(checkpoint_budget_window)
-            else:
-                self.state.budget_new_tokens = 0
-                self.state.previous_prompt_tokens = 0
-                self.state.previous_usage_source = None
+        window = self.config.budget_window
+        if checkpoint_budget_window is not None and (
+            window is None or checkpoint_budget_window["id"] == window["id"]
+        ):
+            self.state.budget_new_tokens = checkpoint_budget_window["new_tokens"]
+            self.state.previous_prompt_tokens = checkpoint_budget_window["previous_prompt_tokens"]
+            source = checkpoint_budget_window["usage_source"]
+            self.state.previous_usage_source = tuple(source) if source is not None else None
             return
-        if checkpoint_budget_window is not None:
-            self._apply_checkpoint_budget_window(checkpoint_budget_window)
+        if window is not None:
+            self.state.reset_budget()
             return
         if turn_checkpoint.get("suspension_reason") in (
             "compaction",
@@ -735,26 +611,14 @@ class _AgentLoopRunner:
             "wall_clock",
         ):
             # Historical checkpoints do not carry active-window usage.
-            self.state.budget_new_tokens = 0
-            self.state.previous_prompt_tokens = 0
-            self.state.previous_usage_source = None
+            self.state.reset_budget()
             return
-        restored_total = usage_total(self.state.cumulative_usage)
-        self.state.budget_new_tokens = restored_total if restored_total is not None else 0
-        restored_prompt = usage_prompt_tokens(self.state.cumulative_usage)
-        self.state.previous_prompt_tokens = restored_prompt if restored_prompt is not None else 0
-
-    def _apply_checkpoint_budget_window(self, checkpoint_budget_window: dict[str, Any]) -> None:
-        self.state.budget_new_tokens = checkpoint_budget_window["new_tokens"]
-        self.state.previous_prompt_tokens = checkpoint_budget_window["previous_prompt_tokens"]
-        source = checkpoint_budget_window["usage_source"]
-        self.state.previous_usage_source = tuple(source) if source is not None else None
+        self.state.budget_new_tokens = usage_total(self.state.cumulative_usage) or 0
+        self.state.previous_prompt_tokens = usage_prompt_tokens(self.state.cumulative_usage) or 0
 
     def _load_progress(self, messages: list[dict[str, Any]], no_progress_actions: int) -> None:
         self.progress_detector.restore(messages)
-        self.no_progress_actions = no_progress_actions
         self.progress_detector.no_progress_actions = no_progress_actions
-        self.outcome["no_progress_actions"] = no_progress_actions
 
     def _restore_from_turn_checkpoint(
         self, resume: dict[str, Any], standalone_resume: bool
@@ -859,11 +723,8 @@ class _AgentLoopRunner:
         self._load_progress(resume_checkpoint.full_messages, resume_checkpoint.no_progress_actions)
         self._restore_epoch_budget_accounting(resume_checkpoint, standalone_resume)
         self.first_turn = resume_checkpoint.turn + 1
-        self.state.epoch_count = resume_checkpoint.epoch
-        self.state.usage_epoch = resume_checkpoint.epoch
-        self.state.transcript = sync_context_transcript(
-            self.state.base_messages, self.state.context_continuation, self.state.transcript
-        )
+        self.state.adopt_epoch(resume_checkpoint.epoch)
+        self.state.sync_transcript()
         append_resume_situation_events(
             self.situation_events,
             self.config,
@@ -944,15 +805,12 @@ class _AgentLoopRunner:
 
     async def _emit_context_fork_skipped(self, reason: str) -> None:
         if self.writer is not None:
-            await send(
+            await send_task_event(
                 self.writer,
-                {
-                    "type": "context_fork_skipped",
-                    "request_id": self.run_request_id,
-                    "task_id": self.config.task_id,
-                    "generation": self.config.generation,
-                    "reason": reason,
-                },
+                self.config,
+                "context_fork_skipped",
+                request_id=self.run_request_id,
+                reason=reason,
             )
 
     async def _apply_context_fork(self) -> dict[str, Any] | None:
@@ -972,12 +830,9 @@ class _AgentLoopRunner:
                 self.state.current_epoch_checkpoint = fork_checkpoint
                 self.state.base_messages = tuple(copy.deepcopy(fork_checkpoint.full_messages))
                 self.state.context_continuation = [copy.deepcopy(fork_messages[-1])]
-                self.state.epoch_count = fork_checkpoint.epoch
-                self.state.usage_epoch = fork_checkpoint.epoch
+                self.state.adopt_epoch(fork_checkpoint.epoch)
                 self.usage_fork_of = fork_checkpoint.checkpoint_ref
-                self.state.transcript = sync_context_transcript(
-                    self.state.base_messages, self.state.context_continuation, self.state.transcript
-                )
+                self.state.sync_transcript()
         if required_context_mode == "trunk" and fork_skip is not None:
             return self._result(
                 "failed", f"required context_mode=trunk unavailable: {fork_skip}", 0
@@ -1014,12 +869,9 @@ class _AgentLoopRunner:
             semantic_trunk, semantic_tail = partition_summary_trunk(semantic_prompt["messages"])
             self.state.base_messages = tuple(copy.deepcopy(semantic_trunk))
             self.state.context_continuation = copy.deepcopy(semantic_tail)
-            self.state.epoch_count = semantic_checkpoint.epoch
-            self.state.usage_epoch = semantic_checkpoint.epoch
+            self.state.adopt_epoch(semantic_checkpoint.epoch)
             self.usage_fork_of = self.config.summary_trunk_ref
-            self.state.transcript = sync_context_transcript(
-                self.state.base_messages, self.state.context_continuation, self.state.transcript
-            )
+            self.state.sync_transcript()
         except (ContextForkError, SummaryTrunkError) as exc:
             if required_context_mode == "semantic":
                 return self._result(
@@ -1094,9 +946,7 @@ class _AgentLoopRunner:
             initial_trunk, initial_tail = partition_summary_trunk(initial_prompt["messages"])
             self.state.base_messages = tuple(copy.deepcopy(initial_trunk))
             self.state.context_continuation = copy.deepcopy(initial_tail)
-            self.state.transcript = sync_context_transcript(
-                self.state.base_messages, self.state.context_continuation, self.state.transcript
-            )
+            self.state.sync_transcript()
 
         # A deferred turn checkpoint owns the whole raw range. Restore it before
         # the first call, rather than truncating it through the legacy prompt path.
@@ -1144,9 +994,7 @@ class _AgentLoopRunner:
             self.state.transcript = bounded_transcript
             return None
         if self.state.finalized:
-            self.state.context_continuation, self.state.transcript = drop_finalization_directive(
-                self.state.context_continuation, self.state.transcript, self.state.base_messages
-            )
+            self.state.drop_finalization()
         # The tuple is immutable and every message is deep-copied at the prompt
         # boundary. No later turn can rewrite the epoch prefix in place.
         if self.config.context_reuse:
@@ -1185,13 +1033,7 @@ class _AgentLoopRunner:
             message.get("content") == FINAL_SYNTHESIS_DIRECTIVE
             for message in self.state.context_continuation
         ):
-            self.state.context_continuation, self.state.transcript = append_context_message(
-                final_synthesis_message(),
-                self.state.base_messages,
-                self.state.context_continuation,
-                self.state.transcript,
-                self.config,
-            )
+            self.state.append_message(final_synthesis_message(), self.config)
         return None
 
     def _state_message(self, turn: int, situation_frame: str | None = None) -> dict[str, Any]:
@@ -1199,7 +1041,7 @@ class _AgentLoopRunner:
             code_changed=self.code_changed,
             verified_after_change=self.verified_after_change,
             verification_failed=self.verification_failed,
-            no_progress_actions=self.no_progress_actions,
+            no_progress_actions=self.progress_detector.no_progress_actions,
             budget_new_tokens=self.state.budget_new_tokens,
             previous_prompt_tokens=self.state.previous_prompt_tokens,
             turn=turn,
@@ -1248,13 +1090,7 @@ class _AgentLoopRunner:
         # Keep everything already sent until the raw range is folded.
         # Removing the old frame breaks Codex growing-prefix caching even
         # when the messages preceding that frame remain byte-identical.
-        self.state.context_continuation, self.state.transcript = append_context_message(
-            state_message,
-            self.state.base_messages,
-            self.state.context_continuation,
-            self.state.transcript,
-            self.config,
-        )
+        self.state.append_message(state_message, self.config)
         self.final_synthesis_call = self.state.finalized
         # Keep the object handed to the router immutable for checkpointing.
         # A provider adapter is allowed to normalize its local request, but
@@ -1276,19 +1112,9 @@ class _AgentLoopRunner:
             prompt=sent_prompt,
             call_kind="agent",
             situation_provenance=situation_provenance,
+            exc=exc,
+            model=self.model,
         )
-        if not failure_events:
-            failure_events = [
-                failure_usage_event(
-                    exc,
-                    turn=turn,
-                    model=self.model,
-                    router=self.router,
-                    prompt=sent_prompt,
-                    call_kind="agent",
-                    situation_provenance=situation_provenance,
-                )
-            ]
         budget_failure = (
             self.soft_cap is not None
             and self.final_synthesis_call
@@ -1319,13 +1145,7 @@ class _AgentLoopRunner:
             )
         if self.stop.is_set():
             return self._result("cancelled", None, turn - 1)
-        if wall_failure:
-            return self._result(
-                "failed",
-                phase_failure(failure_reason, final_synthesis=self.final_synthesis_call),
-                turn - 1,
-            )
-        if time.monotonic() >= self.admission_deadline:
+        if not wall_failure and time.monotonic() >= self.admission_deadline:
             return await self._pause_or_fail_budget(
                 "wall_clock",
                 turn - 1,
@@ -1418,30 +1238,13 @@ class _AgentLoopRunner:
                     MAX_OBSERVATION_BYTES,
                 ),
             }
+            self.state.append_message(correction, self.config)
             if self.state.base_messages is None:
-                self.state.transcript.append(correction)
                 post_call_messages.append(copy.deepcopy(correction))
-            else:
-                self.state.context_continuation.append(correction)
-                self.state.transcript = sync_context_transcript(
-                    self.state.base_messages, self.state.context_continuation, self.state.transcript
-                )
-        if invalid_usage_fields(result.usage):
+        if (error := usage_error(result.usage)) is not None:
             return self._result(
                 "failed",
-                phase_failure(
-                    "provider usage contains invalid token counts",
-                    final_synthesis=self.final_synthesis_call,
-                ),
-                turn - 1,
-            )
-        if usage_total(result.usage) is None:
-            return self._result(
-                "failed",
-                phase_failure(
-                    "provider usage missing usable token counts",
-                    final_synthesis=self.final_synthesis_call,
-                ),
+                phase_failure(f"provider {error}", final_synthesis=self.final_synthesis_call),
                 turn - 1,
             )
         await self._emit_and_account_usage(
@@ -1552,33 +1355,24 @@ class _AgentLoopRunner:
         if phase in {"commentary", "final_answer"}:
             invalid_messages[0]["phase"] = phase
         for invalid_message in invalid_messages:
-            self.state.context_continuation, self.state.transcript = append_context_message(
-                invalid_message,
-                self.state.base_messages,
-                self.state.context_continuation,
-                self.state.transcript,
-                self.config,
-            )
+            self.state.append_message(invalid_message, self.config)
         await self._restore_turn_context()
         self._arm_finalization(turn)
         self.consecutive_invalid_actions += 1
-        self._observe_progress(response_content)
+        self.progress_detector.observe(response_content)
         if self.writer is not None:
             # Preserve the failed response and repair feedback too, not
             # only the last valid tool call. This is existing history,
             # not a new trace store or another model request.
             await self._persist_turn_checkpoint(turn)
             self.last_turn_checkpoint = turn
-            await send(
+            await send_task_event(
                 self.writer,
-                {
-                    "type": "invalid_action",
-                    "task_id": self.config.task_id,
-                    "generation": self.config.generation,
-                    "turn": turn,
-                    "error": cap_utf8(str(exc), MAX_ENVELOPE_FIELD_CHARS),
-                    "consecutive_invalid_actions": self.consecutive_invalid_actions,
-                },
+                self.config,
+                "invalid_action",
+                turn=turn,
+                error=cap_utf8(str(exc), MAX_ENVELOPE_FIELD_CHARS),
+                consecutive_invalid_actions=self.consecutive_invalid_actions,
             )
         if self.consecutive_invalid_actions >= MAX_CONSECUTIVE_INVALID_ACTIONS:
             return self._result(
@@ -1599,13 +1393,7 @@ class _AgentLoopRunner:
         sent_prompt: dict[str, Any],
         post_call_messages: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        if self.state.base_messages is None:
-            self.state.transcript.append(action_message)
-        else:
-            self.state.context_continuation.append(action_message)
-            self.state.transcript = sync_context_transcript(
-                self.state.base_messages, self.state.context_continuation, self.state.transcript
-            )
+        self._append_batch_messages([action_message])
         await self._restore_turn_context()
         response_text = action["summary"]
         summary_text = user_summary(response_text)
@@ -1625,9 +1413,7 @@ class _AgentLoopRunner:
         # Tool exit status is evidence, not a proof of task correctness.
         # Keep it in the transcript; do not require a ritual shell call.
         if self.state.finalized:
-            self.state.context_continuation, self.state.transcript = drop_finalization_directive(
-                self.state.context_continuation, self.state.transcript, self.state.base_messages
-            )
+            self.state.drop_finalization()
         # Finishing saves an exact checkpoint, not another paid summary.
         # The next consumer folds only if its working set needs it.
         terminal_provider = result.provider
@@ -1636,16 +1422,12 @@ class _AgentLoopRunner:
                 turn, result, action_message, sent_prompt, post_call_messages
             )
         return {
-            **self.outcome,
-            "status": "succeeded",
+            **self._result("succeeded", None, turn),
             "summary": summary_text,
             "response": response_text,
             "terminal_action": terminal_action_record(action),
-            "turn": turn,
-            "usage": self.state.cumulative_usage,
             "provider": terminal_provider,
             "latency_s": max(0.0, float(result.latency_s)),
-            "transcript": self.state.transcript,
             "compaction_deferred": self.state.compaction_deferred,
             "consecutive_compaction_deferrals": self.state.consecutive_compaction_deferrals,
         }
@@ -1705,7 +1487,7 @@ class _AgentLoopRunner:
             "code_changed": self.code_changed,
             "verified_after_change": self.verified_after_change,
             "verification_failed": self.verification_failed,
-            "no_progress_actions": self.no_progress_actions,
+            "no_progress_actions": self.progress_detector.no_progress_actions,
             "budget_new_tokens": self.state.budget_new_tokens,
             "previous_prompt_tokens": self.state.previous_prompt_tokens,
             "cumulative_usage": self.state.cumulative_usage,
@@ -1743,7 +1525,7 @@ class _AgentLoopRunner:
             )
         self._append_batch_messages(batch_messages)
         if any(not is_evidence_read_call(call) for call in tool_calls):
-            self._observe_progress(
+            self.progress_detector.observe(
                 action=action,
                 tool_results=[
                     (call, False, denial or "not executed: batch contained a denied action")
@@ -1760,10 +1542,9 @@ class _AgentLoopRunner:
             batch_cancelled=False,
             batch_deadline_exceeded=time.monotonic() >= self.wall_deadline,
         )
-        if early is not None:
-            return early
-        self.progress.tool = None
-        return None
+        if early is None:
+            self.progress.tool = None
+        return early
 
     def _tool_context(self, *, progress_sink: Any = None) -> ToolContext:
         return ToolContext(
@@ -1847,22 +1628,15 @@ class _AgentLoopRunner:
                 successful_delegate = arguments
                 if self.writer is not None:
                     await emit_child_proposal(self.writer, self.config.task_id, arguments)
-            self._update_verification_flags(name, tool_result.ok)
-            batch_results.append((name, arguments, tool_result))
-        return batch_results, successful_delegate, False, False
-
-    def _update_verification_flags(self, name: str, ok: bool) -> None:
-        if ok:
-            if name in ("write_file", "edit_file"):
+            if name in ("write_file", "edit_file") and tool_result.ok:
                 self.code_changed = True
                 self.verified_after_change = False
                 self.verification_failed = False
             elif name == "run_shell":
-                self.verified_after_change = True
-                self.verification_failed = False
-        elif name == "run_shell":
-            self.verification_failed = True
-            self.verified_after_change = False
+                self.verified_after_change = tool_result.ok
+                self.verification_failed = not tool_result.ok
+            batch_results.append((name, arguments, tool_result))
+        return batch_results, successful_delegate, False, False
 
     async def _execute_concurrent_tool_batch(
         self, tool_calls: list[dict[str, Any]]
@@ -1961,16 +1735,14 @@ class _AgentLoopRunner:
             *copy.deepcopy(batch_messages),
         ]
         self._append_batch_messages(batch_messages)
-        self._observe_progress(action=action, tool_results=progress_tool_results)
+        self.progress_detector.observe(action=action, tool_results=progress_tool_results)
 
     def _append_batch_messages(self, batch_messages: list[dict[str, Any]]) -> None:
         if self.state.base_messages is None:
             self.state.transcript.extend(batch_messages)
         else:
             self.state.context_continuation.extend(copy.deepcopy(batch_messages))
-            self.state.transcript = sync_context_transcript(
-                self.state.base_messages, self.state.context_continuation, self.state.transcript
-            )
+            self.state.sync_transcript()
 
     async def _check_post_batch_budgets(
         self,
@@ -2119,13 +1891,9 @@ class _AgentLoopRunner:
                 self.writer, self.config, batch_checkpoint, request_id=self.run_request_id
             )
         return {
-            **self.outcome,
-            "status": TaskStatus.SUSPENDED.value,
-            "turn": turn,
-            "usage": self.state.cumulative_usage,
+            **self._result(TaskStatus.SUSPENDED.value, None, turn),
             "provider": batch_checkpoint.cache_key.provider or result.provider,
             "latency_s": max(0.0, float(result.latency_s)),
-            "transcript": self.state.transcript,
             "epoch": batch_checkpoint.epoch,
             "checkpoint_ref": batch_checkpoint.checkpoint_ref,
             "compaction_deferred": self.state.compaction_deferred,
@@ -2183,13 +1951,7 @@ class _AgentLoopRunner:
                 )
                 else REPEATED_EVIDENCE_DIRECTIVE
             )
-            self.state.context_continuation, self.state.transcript = append_context_message(
-                {"role": "user", "content": repeat_directive},
-                self.state.base_messages,
-                self.state.context_continuation,
-                self.state.transcript,
-                self.config,
-            )
+            self.state.append_message({"role": "user", "content": repeat_directive}, self.config)
             self.progress_detector.mark_repeat_warning_sent()
         self._arm_finalization(turn)
         batch_deadline_exceeded = await self._emit_batch_events_and_checkpoint(
@@ -2258,7 +2020,7 @@ class _AgentLoopRunner:
         # loop and wall/token limits still own termination.
         tool_calls = action["calls"] if action["type"] == "tool_call" else []
         if action["type"] != "tool_call":
-            self._observe_progress(action=action)
+            self.progress_detector.observe(action=action)
         if action["type"] == "finish":
             return await self._handle_finish_action(
                 turn, result, action, action_message, sent_prompt, post_call_messages
@@ -2277,15 +2039,10 @@ class _AgentLoopRunner:
                 suspension_reason="turn_limit",
             )
             return {
-                **self.outcome,
-                "status": TaskStatus.SUSPENDED.value,
-                "failure_reason": None,
+                **self._result(TaskStatus.SUSPENDED.value, None, last_turn),
                 "suspension_reason": "turn_limit",
                 "checkpoint_ref": f"{safe_task_id(self.config.task_id)}/turn-{last_turn:03d}.json",
                 "epoch": last_turn,
-                "turn": last_turn,
-                "usage": self.state.cumulative_usage,
-                "transcript": self.state.transcript,
             }
         return self._result(
             "failed",

@@ -48,7 +48,7 @@ from cambium.diffundo import (
     ProviderOutcome,
     ProviderTier,
 )
-from cambium.ipc import MAX_LINE_BYTES, make_request_id, write_message
+from cambium.ipc import MAX_LINE_BYTES, make_request_id
 from cambium.situation import (
     SECTION_ORDER,
     SITUATION_PROJECTION_VERSION,
@@ -82,9 +82,7 @@ from cambium.worker_actions import (
     build_agent_prompt,
     canonical_message_list_bytes,
     correct_summary_contract_prompt,
-    failure_usage_event,
     final_synthesis_message,
-    invalid_usage_fields,
     is_content_flagged,
     normalize_tool_calls,
     omit_verbatim_evidence_item,
@@ -95,7 +93,7 @@ from cambium.worker_actions import (
     summarize_transcript,
     transcript_chars,
     usage_budget_charge,
-    usage_total,
+    usage_error,
 )
 from cambium.worker_config import (
     MAX_CONSECUTIVE_COMPACTION_DEFERRALS,
@@ -104,13 +102,11 @@ from cambium.worker_config import (
     bounded_text,
     git,
 )
+from cambium.worker_wire import send, send_task_event
+
+send_wire = send
 
 SITUATION_FRAME_LIMITS = SituationFrameLimits()
-
-
-async def send_wire(writer: asyncio.StreamWriter, msg: dict[str, Any]) -> None:
-    """Write one Nuntius wire message synchronously without inline drain backpressure."""
-    write_message(writer, msg)
 
 
 # ---------------------------------------------------------------------------
@@ -781,17 +777,12 @@ async def emit_usage_event(
     epoch: int | None = None,
     fork_of: str | None = None,
 ) -> None:
-    payload: dict[str, Any] = {
-        "type": "usage_event",
-        "task_id": config.task_id,
-        "generation": config.generation,
-        **event,
-    }
+    payload = dict(event)
     if epoch is not None:
         payload["epoch"] = epoch
     if fork_of is not None:
         payload["fork_of"] = fork_of
-    await send_wire(writer, payload)
+    await send_task_event(writer, config, "usage_event", **payload)
 
 
 def write_checkpoint_file(
@@ -893,16 +884,13 @@ async def emit_checkpoint(
     state_ref: Path,
     commits_so_far: list[str],
 ) -> None:
-    await send_wire(
+    await send_task_event(
         writer,
-        {
-            "type": "checkpoint",
-            "task_id": config.task_id,
-            "generation": config.generation,
-            "turn": turn,
-            "state_ref": str(state_ref),
-            "commits_so_far": commits_so_far,
-        },
+        config,
+        "checkpoint",
+        turn=turn,
+        state_ref=str(state_ref),
+        commits_so_far=commits_so_far,
     )
 
 
@@ -996,20 +984,17 @@ async def emit_context_checkpoint(
     checkpoint: ContextCheckpoint,
     request_id: str | None = None,
 ) -> None:
-    await send_wire(
+    await send_task_event(
         writer,
-        {
-            "type": "context_checkpoint",
-            "request_id": request_id,
-            **_checkpoint_event_fields(config, checkpoint),
-        },
+        config,
+        "context_checkpoint",
+        request_id=request_id,
+        **_checkpoint_event_fields(checkpoint),
     )
 
 
-def _checkpoint_event_fields(config: AgentConfig, checkpoint: ContextCheckpoint) -> dict[str, Any]:
+def _checkpoint_event_fields(checkpoint: ContextCheckpoint) -> dict[str, Any]:
     return {
-        "task_id": config.task_id,
-        "generation": config.generation,
         "epoch": checkpoint.epoch,
         "turn": checkpoint.turn,
         "checkpoint_ref": checkpoint.checkpoint_ref,
@@ -1026,15 +1011,14 @@ async def emit_context_epoch_advanced(
     folded_from_epoch: int,
     reason: str | None,
 ) -> None:
-    await send_wire(
+    await send_task_event(
         writer,
-        {
-            "type": "context_epoch_advanced",
-            "request_id": request_id,
-            **_checkpoint_event_fields(config, checkpoint),
-            "folded_from_epoch": folded_from_epoch,
-            "reason": reason,
-        },
+        config,
+        "context_epoch_advanced",
+        request_id=request_id,
+        **_checkpoint_event_fields(checkpoint),
+        folded_from_epoch=folded_from_epoch,
+        reason=reason,
     )
 
 
@@ -1047,16 +1031,13 @@ async def _emit_compaction_event(
     epoch: int,
     reason: str,
 ) -> None:
-    await send_wire(
+    await send_task_event(
         writer,
-        {
-            "type": event_type,
-            "request_id": request_id,
-            "task_id": config.task_id,
-            "generation": config.generation,
-            "epoch": epoch,
-            "reason": cap_utf8(reason, MAX_ENVELOPE_FIELD_CHARS),
-        },
+        config,
+        event_type,
+        request_id=request_id,
+        epoch=epoch,
+        reason=cap_utf8(reason, MAX_ENVELOPE_FIELD_CHARS),
     )
 
 
@@ -1066,15 +1047,12 @@ async def emit_provider_boundary_degraded(
     run: Mapping[str, Any],
     exc: BaseException,
 ) -> None:
-    await send_wire(
+    await send_task_event(
         writer,
-        {
-            "type": "provider_boundary_degraded",
-            "request_id": run.get("request_id"),
-            "task_id": config.task_id,
-            "generation": config.generation,
-            "error_type": exc.__class__.__name__,
-        },
+        config,
+        "provider_boundary_degraded",
+        request_id=run.get("request_id"),
+        error_type=exc.__class__.__name__,
     )
 
 
@@ -1168,13 +1146,7 @@ def arm_finalization(
         not turn_limit or config.max_turns == 0 or turn < config.max_turns - 1
     ):
         return
-    state.context_continuation, state.transcript = append_context_message(
-        final_synthesis_message(),
-        state.base_messages,
-        state.context_continuation,
-        state.transcript,
-        config,
-    )
+    state.append_message(final_synthesis_message(), config)
     state.finalized = True
 
 
@@ -1221,6 +1193,29 @@ class ContinuationState:
     consecutive_compaction_deferrals: int = 0
     finalized: bool = False
     transcript: list[dict[str, Any]] = field(default_factory=list)
+
+    def sync_transcript(self) -> None:
+        self.transcript = sync_context_transcript(
+            self.base_messages, self.context_continuation, self.transcript
+        )
+
+    def append_message(self, message: dict[str, Any], config: AgentConfig) -> None:
+        self.context_continuation, self.transcript = append_context_message(
+            message, self.base_messages, self.context_continuation, self.transcript, config
+        )
+
+    def drop_finalization(self) -> None:
+        self.context_continuation, self.transcript = drop_finalization_directive(
+            self.context_continuation, self.transcript, self.base_messages
+        )
+
+    def reset_budget(self) -> None:
+        self.budget_new_tokens = 0
+        self.previous_prompt_tokens = 0
+        self.previous_usage_source = None
+
+    def adopt_epoch(self, epoch: int) -> None:
+        self.epoch_count = self.usage_epoch = epoch
 
 
 def account_usage(state: ContinuationState, result: CallResult) -> None:
@@ -1285,18 +1280,9 @@ async def _emit_summary_failure_events(
         router=router,
         prompt=prompt,
         call_kind="summary",
+        exc=exc,
+        model=model,
     )
-    if exc is not None and not failure_events:
-        failure_events = [
-            failure_usage_event(
-                exc,
-                turn=turn,
-                model=model,
-                router=router,
-                prompt=prompt,
-                call_kind="summary",
-            )
-        ]
     for failure_event in failure_events:
         await emit_usage_event(
             writer,
@@ -1349,15 +1335,7 @@ async def _repair_invalid_verbatim_evidence(
                 + "; reason=not present in raw tail",
                 256,
             )
-            await send_wire(
-                writer,
-                {
-                    "type": "log",
-                    "task_id": config.task_id,
-                    "generation": config.generation,
-                    "message": safe_omission,
-                },
-            )
+            await send_task_event(writer, config, "log", message=safe_omission)
         return entry, evidence_error
     return None, evidence_error
 
@@ -1381,10 +1359,8 @@ async def _record_summary_usage_and_parse(
     # A served call was paid for even when its content is about to be rejected:
     # validate, emit, and accumulate usage before parsing so retried attempts
     # are never dropped from accounting (conservation of provider calls).
-    if invalid_usage_fields(summary_result.usage):
-        raise ContextForkError("summary usage contains invalid token counts")
-    if usage_total(summary_result.usage) is None:
-        raise ContextForkError("summary usage missing usable token counts")
+    if (error := usage_error(summary_result.usage)) is not None:
+        raise ContextForkError(f"summary {error}")
     if writer is not None:
         await emit_usage_event(
             writer,
@@ -1440,15 +1416,11 @@ async def _handle_summary_contract_error(
     reason = summary_contract_reason(exc)
     safe_reason = bounded_text(reason, 256)
     if writer is not None:
-        await send_wire(
+        await send_task_event(
             writer,
-            {
-                "type": "log",
-                "task_id": config.task_id,
-                "generation": config.generation,
-                "message": f"summary_contract_failure: attempt={summary_attempt + 1}; "
-                f"{safe_reason}",
-            },
+            config,
+            "log",
+            message=f"summary_contract_failure: attempt={summary_attempt + 1}; {safe_reason}",
         )
     if time.monotonic() >= wall_deadline:
         raise ContextForkError("wall hard deadline exceeded during summary flush") from exc
@@ -1483,13 +1455,12 @@ async def _run_summary_attempts(
     for summary_attempt in range(2):
         sent_summary_prompt = summary_prompt
         provider_errors: list[ProviderError] = []
-        if time.monotonic() >= wall_deadline:
-            raise ContextForkError("wall hard deadline exceeded during summary flush")
-        if time.monotonic() >= admission_deadline:
-            return None, None, WallPause(turn)
-        remaining_wall_s = wall_deadline - time.monotonic()
+        now = time.monotonic()
+        remaining_wall_s = wall_deadline - now
         if remaining_wall_s <= 0:
             raise ContextForkError("wall hard deadline exceeded during summary flush")
+        if now >= admission_deadline:
+            return None, None, WallPause(turn)
         summary_result: CallResult | None = None
         call_error: Exception | None = None
         try:
@@ -1717,9 +1688,7 @@ def _check_compaction_gate(
             if bounded == state.context_continuation:
                 return False, False
             state.context_continuation = bounded
-            state.transcript = sync_context_transcript(
-                state.base_messages, state.context_continuation, state.transcript
-            )
+            state.sync_transcript()
             return False, True
         raw_size = transcript_chars(raw_tail)
         if not (
@@ -1771,27 +1740,20 @@ def _select_fold_range(
         ),
         None,
     )
-    if last_assistant_idx is None:
-        fold_tail: list[dict[str, Any]] = []
-        kept_tail = raw_tail
-    else:
-        fold_tail = raw_tail[:last_assistant_idx]
-        kept_tail = raw_tail[last_assistant_idx:]
+    split = last_assistant_idx if last_assistant_idx is not None else 0
+    fold_tail, kept_tail = raw_tail[:split], raw_tail[split:]
 
     at_hard_ceiling = (
         trunk_len + len(raw_tail) >= max_context_messages
         or transcript_chars(raw_tail) > max_transcript_chars
     )
-    if not at_hard_ceiling:
-        return fold_tail, kept_tail
-    kept_fits_ceiling = (
-        bool(_strip_loop_state_messages(fold_tail))
+    if at_hard_ceiling and not (
+        _strip_loop_state_messages(fold_tail)
         and trunk_len + 1 + len(kept_tail) < max_context_messages
         and transcript_chars(kept_tail) <= max_transcript_chars
-    )
-    if kept_fits_ceiling:
-        return fold_tail, kept_tail
-    return raw_tail, []
+    ):
+        return raw_tail, []
+    return fold_tail, kept_tail
 
 
 def _fold_tail_ready(
@@ -2012,13 +1974,10 @@ async def bound_context_continuation(
     state.base_messages = tuple(copy.deepcopy(new_trunk))
     state.context_continuation = copy.deepcopy(kept_tail)
     state.current_epoch_checkpoint = checkpoint
-    state.epoch_count = checkpoint.epoch
-    state.usage_epoch = checkpoint.epoch
+    state.adopt_epoch(checkpoint.epoch)
     state.compaction_deferred = False
     state.consecutive_compaction_deferrals = 0
-    state.transcript = sync_context_transcript(
-        state.base_messages, state.context_continuation, state.transcript
-    )
+    state.sync_transcript()
     if writer is not None:
         if local_checkpoint:
             await emit_context_epoch_advanced(

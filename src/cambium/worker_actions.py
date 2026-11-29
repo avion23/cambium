@@ -222,10 +222,9 @@ def normalize_git_op_arguments(arguments: Mapping[str, Any]) -> dict[str, Any]:
             tokens = shlex.split(raw_args)
         except ValueError:
             return normalized
-        if len(tokens) >= 2 and tokens[0] == "git" and tokens[1] in INSPECTION_GIT_OPS:
-            normalized["op"] = tokens[1]
-            normalized["args"] = shlex.join(tokens[2:])
-        elif tokens and tokens[0] in INSPECTION_GIT_OPS:
+        if tokens and tokens[0] == "git":
+            tokens = tokens[1:]
+        if tokens and tokens[0] in INSPECTION_GIT_OPS:
             normalized["op"] = tokens[0]
             normalized["args"] = shlex.join(tokens[1:])
     return normalized
@@ -311,16 +310,12 @@ def _complete_delegates(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _has_only_call_keys(raw_call: Mapping[str, Any]) -> bool:
     """Allow required name/arguments plus harmless provider metadata (type/id)."""
     keys = set(raw_call)
-    if not {"name", "arguments"}.issubset(keys):
-        return False
-    extra = keys - {"name", "arguments"}
-    if not extra <= {"type", "id"}:
-        return False
-    if "type" in extra and raw_call["type"] not in {"tool_call", "function"}:
-        return False
-    if "id" in extra and not isinstance(raw_call["id"], str):
-        return False
-    return True
+    required = {"name", "arguments"}
+    return (
+        required <= keys <= required | {"type", "id"}
+        and ("type" not in keys or raw_call["type"] in {"tool_call", "function"})
+        and ("id" not in keys or isinstance(raw_call["id"], str))
+    )
 
 
 def _coerce_flat_read_call(raw_call: dict[str, Any]) -> dict[str, Any] | None:
@@ -440,9 +435,7 @@ def _decode_single_action_object(content: str) -> dict[str, Any]:
         parsed, end = _decode_action_json(text)
     except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
         raise ValueError(f"action is not valid JSON: {exc}") from None
-    if isinstance(parsed, list):
-        if len(parsed) != 1 or not isinstance(parsed[0], dict):
-            raise ValueError("agent action must be exactly one JSON object")
+    if isinstance(parsed, list) and len(parsed) == 1:
         parsed = parsed[0]
     if not isinstance(parsed, dict):
         raise ValueError("agent action must be exactly one JSON object")
@@ -473,26 +466,10 @@ def _parse_finish_action(parsed: dict[str, Any]) -> dict[str, Any]:
 
 
 def parse_agent_action(content: str) -> dict[str, Any]:
-    """Strictly parse ONE agent action; the response must be exactly one
-    top-level JSON object, or one top-level array containing exactly one
-    action object.  Any prose, trailing JSON, or concatenated actions are
-    rejected (the owner overrode trailing-prose tolerance).
-    Raises ``ValueError`` on any deviation.
+    """Parse one action object or singleton array, optionally fenced.
 
-    Exactly one well-formed markdown fence wrapping the action is unwrapped
-    first (```` ```json ... ``` ```` or a bare ```` ``` ... ``` ```` fence);
-    the body must still be exactly one JSON object or one singleton array of
-    one action object.  Anything that does not match that full fenced shape
-    (prose outside the fence, two fences, an unclosed fence) is rejected
-    unchanged.
-
-    Accepted shapes (each may optionally carry a ``thought`` field for
-    reasoning; the action fields themselves must be exact):
-        {"type": "tool_call", "calls": [{"name": <schema name>, "arguments": {...}}, ...]}
-        {"type": "finish", "summary": <non-empty str>, "objective_met": <boolean>}
-
-    The legacy tool-call shape with top-level ``name``/``arguments`` is also
-    accepted and normalized to one entry in ``calls``.
+    Reject prose and trailing actions. Normalize legacy name/arguments calls
+    to batches; allow an optional thought but no ambiguous action fields.
     """
     parsed = _decode_single_action_object(content)
     # The tool schema already identifies name/arguments; a redundant type tag
@@ -782,6 +759,14 @@ def usage_cached_tokens(usage: dict[str, Any] | None) -> int | None:
     return _first_usage_count(usage, "cached_tokens")
 
 
+def usage_error(usage: dict[str, Any] | None) -> str | None:
+    if invalid_usage_fields(usage):
+        return "usage contains invalid token counts"
+    if usage_total(usage) is None:
+        return "usage missing usable token counts"
+    return None
+
+
 def usage_total(usage: dict[str, Any] | None) -> int | None:
     """Return one completion's usable token total, or ``None`` (fail closed)."""
     if not isinstance(usage, dict):
@@ -1000,9 +985,11 @@ def attempt_failure_usage_events(
     prompt: dict[str, Any],
     call_kind: str,
     situation_provenance: Mapping[str, Any] | None = None,
+    exc: BaseException | None = None,
+    model: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Durable provider failures observed during one router call."""
-    return [
+    """Durable failed attempts, or the terminal failure if none were reported."""
+    events = [
         failure_usage_event(
             failure,
             turn=turn,
@@ -1015,6 +1002,19 @@ def attempt_failure_usage_events(
         for failure in failures
         if not failure.probe_already_in_flight
     ]
+    if exc is not None and not events:
+        events.append(
+            failure_usage_event(
+                exc,
+                turn=turn,
+                model=model,
+                router=router,
+                prompt=prompt,
+                call_kind=call_kind,
+                situation_provenance=situation_provenance,
+            )
+        )
+    return events
 
 
 def cumulative_provider_metadata(loop_outcome: dict[str, Any]) -> dict[str, Any] | None:
@@ -1333,10 +1333,8 @@ def fork_prompt(
     tools: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build each forked-session turn from an immutable base message list."""
-    messages = list(copy.deepcopy(base_messages))
-    messages.extend(copy.deepcopy(continuation))
-    if not messages or messages[-1].get("role") != "user":
-        messages.append({"role": "user", "content": "Continue."})
+    messages = [*copy.deepcopy(base_messages), *copy.deepcopy(continuation)]
+    _ensure_user_tail(messages)
     prompt: dict[str, Any] = {"messages": messages}
     if tools is not None:
         prompt["tools"] = tools
@@ -1466,14 +1464,14 @@ def build_agent_prompt(
     if parent_envelope:
         messages.append(parent_envelope_message(parent_envelope))
     messages.extend(transcript)
-    if messages[-1].get("role") != "user":
-        # Some providers (e.g. ZAI/GLM) reject payloads whose last message is
-        # not a user message: an assistant action leaves the transcript ending
-        # with an assistant message (1214 on the next turn). A neutral user
-        # message keeps every payload valid without changing the static system
-        # prefix (plan step 3 caching).
-        messages.append({"role": "user", "content": "Continue."})
+    _ensure_user_tail(messages)
     return {"messages": messages, "tools": tools}
+
+
+def _ensure_user_tail(messages: list[dict[str, Any]]) -> None:
+    # Some providers require a final user message. Never rewrite the prefix.
+    if not messages or messages[-1].get("role") != "user":
+        messages.append({"role": "user", "content": "Continue."})
 
 
 # ---------------------------------------------------------------------------
@@ -1551,23 +1549,15 @@ def _progress_inspect_fields(
     evidence_names: frozenset[str],
 ) -> tuple[str, str, str, str, bool]:
     """Return volatile state values and whether they describe a read."""
-    current_tool = "unknown"
-    last_delta = "unknown"
-    lifecycle = "unknown"
-    last_event = "unknown"
-    for line in content.splitlines():
-        scalar_match = _SITUATION_SCALAR_RE.fullmatch(line)
-        if scalar_match is None:
-            continue
-        _indent, label, value = scalar_match.groups()
-        if label == "current_tool":
-            current_tool = value
-        elif label == "last_meaningful_delta":
-            last_delta = value
-        elif label == "lifecycle":
-            lifecycle = value
-        elif label == "last_event":
-            last_event = value
+    fields = {
+        match.group(2): match.group(3)
+        for line in content.splitlines()
+        if (match := _SITUATION_SCALAR_RE.fullmatch(line)) is not None
+    }
+    current_tool = fields.get("current_tool", "unknown")
+    last_delta = fields.get("last_meaningful_delta", "unknown")
+    lifecycle = fields.get("lifecycle", "unknown")
+    last_event = fields.get("last_event", "unknown")
     delta_match = re.fullmatch(r"tool\s+([^:]+):.*", last_delta)
     delta_tool = delta_match.group(1) if delta_match is not None else None
     is_evidence = current_tool in evidence_names or delta_tool in evidence_names
@@ -1868,9 +1858,7 @@ class ProgressDetector:
         self._bookkeeping_read_count += sum(
             1 for call in calls if call.get("name") in {"branch_history", "inspect_state"}
         )
-        encoded = normalized.encode("utf-8")
-        bounded = encoded[:MAX_PROGRESS_CONTENT_BYTES]
-        return hashlib.sha256(len(encoded).to_bytes(8, "big") + bounded).hexdigest()
+        return _exact_progress_content_hash(normalized)
 
     @staticmethod
     def _read_batch_sections(
@@ -1888,16 +1876,10 @@ class ProgressDetector:
         sections: list[tuple[str, str]] = []
         cursor = 0
         for index, path in enumerate(paths):
-            header = f"--- {path} ---\n"
-            if index:
-                separator = f"\n\n{header}"
-                if not result_content.startswith(separator, cursor):
-                    return None
-                cursor += len(separator)
-            elif not result_content.startswith(header):
+            header = ("\n\n" if index else "") + f"--- {path} ---\n"
+            if not result_content.startswith(header, cursor):
                 return None
-            else:
-                cursor = len(header)
+            cursor += len(header)
 
             if index + 1 < len(paths):
                 next_header = f"\n\n--- {paths[index + 1]} ---\n"
@@ -2004,9 +1986,8 @@ class ProgressDetector:
         call: Mapping[str, Any],
         result_content: str,
         *,
-        prior_pairs: list[tuple[str, str]],
-        seen_pairs: set[tuple[str, str]],
-        staged_pairs: list[tuple[str, str]],
+        prior_pairs: set[tuple[str, str]],
+        staged_pairs: dict[tuple[str, str], None],
         branch_before: dict[str, Any],
         inspect_before: dict[str, tuple[str, str, str, str]],
         bookkeeping_before: int,
@@ -2020,16 +2001,14 @@ class ProgressDetector:
         novel_read = False
         repeated_flag: bool | None = None
         for pair in identities:
-            pair_is_new = pair not in prior_pairs and pair not in seen_pairs
+            pair_is_new = pair not in prior_pairs and pair not in staged_pairs
             if pair_is_new:
                 novel_read = True
                 repeated_flag = False
                 self._repeat_warning_sent = False
             elif not self._repeat_warning_sent:
                 repeated_flag = True
-            if pair not in seen_pairs:
-                staged_pairs.append(pair)
-            seen_pairs.add(pair)
+            staged_pairs[pair] = None
         self._capture_bookkeeping_update(call, identities, branch_updates, inspect_updates)
         return novel_read, repeated_flag
 
@@ -2058,12 +2037,10 @@ class ProgressDetector:
         self, tool_results: Sequence[tuple[Mapping[str, Any], bool, str]]
     ) -> tuple[bool, bool]:
         """Apply one completed batch against a stable pre-batch evidence snapshot."""
-        prior_pairs = list(self._recent_read_pairs)
-        seen_pairs: set[tuple[str, str]] = set()
-        staged_pairs: list[tuple[str, str]] = []
-        prior_non_read = list(self._recent_non_read_signatures)
-        seen_non_read: set[str] = set()
-        staged_non_read: list[str] = []
+        prior_pairs = set(self._recent_read_pairs)
+        staged_pairs: dict[tuple[str, str], None] = {}
+        prior_non_read = set(self._recent_non_read_signatures)
+        staged_non_read: dict[str, None] = {}
         novel_read = False
         novel_non_read = False
         repeated_evidence = False
@@ -2078,7 +2055,6 @@ class ProgressDetector:
             if call.get("name") in EDIT_TOOL_NAMES and ok:
                 self._invalidate_read_identities()
                 prior_pairs.clear()
-                seen_pairs.clear()
                 staged_pairs.clear()
                 novel_read = False
                 repeated_evidence = False
@@ -2089,7 +2065,6 @@ class ProgressDetector:
                         call,
                         result_content,
                         prior_pairs=prior_pairs,
-                        seen_pairs=seen_pairs,
                         staged_pairs=staged_pairs,
                         branch_before=branch_before,
                         inspect_before=inspect_before,
@@ -2104,11 +2079,9 @@ class ProgressDetector:
                 continue
 
             signature = progress_signature(None, {"type": "tool_call", "calls": [call]})
-            if signature not in prior_non_read and signature not in seen_non_read:
+            if signature not in prior_non_read and signature not in staged_non_read:
                 novel_non_read = True
-            if signature not in seen_non_read:
-                staged_non_read.append(signature)
-            seen_non_read.add(signature)
+            staged_non_read[signature] = None
 
         self._branch_snapshots = _merge_bounded_snapshots(
             branch_before, branch_updates, self._progress_history_limit
@@ -2123,10 +2096,10 @@ class ProgressDetector:
         )
         self._bookkeeping_read_count = bookkeeping_before + bookkeeping_calls
         self._recent_read_pairs = _append_bounded_unique(
-            self._recent_read_pairs, staged_pairs, self._progress_history_limit
+            self._recent_read_pairs, list(staged_pairs), self._progress_history_limit
         )
         self._recent_non_read_signatures = _append_bounded_unique(
-            self._recent_non_read_signatures, staged_non_read, self._progress_history_limit
+            self._recent_non_read_signatures, list(staged_non_read), self._progress_history_limit
         )
         return novel_read or novel_non_read, repeated_evidence
 
