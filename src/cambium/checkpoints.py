@@ -214,11 +214,6 @@ class ContextCheckpoint:
     wall_deadline: float
 
     @property
-    def system_message(self) -> dict[str, Any]:
-        """First-pass compatibility view of the provider message list."""
-        return self.provider_messages[0]
-
-    @property
     def transcript(self) -> list[dict[str, Any]]:
         """First-pass compatibility view without the continuation suffix."""
         return self.provider_messages[1:]
@@ -593,9 +588,11 @@ def _validate_checkpoint_ref_parts(checkpoint_ref: str) -> tuple[str, str]:
     if type(checkpoint_ref) is not str or not checkpoint_ref:
         raise ContextForkError("invalid checkpoint_ref")
     relative = Path(checkpoint_ref)
-    if relative.is_absolute() or any(part in {"", ".", ".."} for part in relative.parts):
-        raise ContextForkError("invalid checkpoint_ref path")
-    if len(relative.parts) != 2:
+    if (
+        relative.is_absolute()
+        or len(relative.parts) != 2
+        or any(part in {"", ".", ".."} for part in relative.parts)
+    ):
         raise ContextForkError("invalid checkpoint_ref path")
     task_component, filename = relative.parts
     if task_component != safe_task_id(task_component):

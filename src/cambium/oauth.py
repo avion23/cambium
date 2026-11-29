@@ -386,8 +386,6 @@ def parse_document(data: bytes) -> OAuthDocument:
                 lambda _value: OAuthSchemaError("oauth store contains an invalid JSON constant")
             ),
         )
-    except OAuthSchemaError:
-        raise
     except json.JSONDecodeError as exc:
         raise OAuthSchemaError("oauth store contains invalid JSON") from exc
     return _validate_raw_document(raw)
@@ -1470,17 +1468,6 @@ class TokenManager:
             if latest.disabled:
                 raise InvalidGrantError(f"provider {self._provider!r} is disabled until re-login")
             return latest.doc.access_token, latest.doc.account_id
-        finally:
-            self._release_lock(lock_fd)
-
-    def mark_invalid_grant(self) -> None:
-        """Disable the provider under the same lock until a re-login replaces it."""
-        lock_fd = self._acquire_lock()
-        try:
-            current = self._store.read_provider(self._provider)
-            if current is None:
-                raise OAuthMissingError(f"provider {self._provider!r} has no oauth credentials")
-            self._store._mark_disabled_if_current(current)
         finally:
             self._release_lock(lock_fd)
 

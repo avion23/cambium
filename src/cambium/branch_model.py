@@ -418,14 +418,6 @@ class BranchState:
         return self.usage.total_tokens
 
     @property
-    def tool_event_count(self) -> int:
-        return len(self.tool_events)
-
-    @property
-    def unknown_event_count(self) -> int:
-        return self.unknown_events
-
-    @property
     def last_tool(self) -> ToolObservation | None:
         return self.tool_events[-1] if self.tool_events else None
 
@@ -830,10 +822,6 @@ def _cache_to_dict(value: CacheDescriptor) -> dict[str, Any]:
     }
 
 
-def _cache_from_dict(value: Mapping[str, Any]) -> CacheDescriptor:
-    return cache_from_value(value) or CacheDescriptor()
-
-
 def _context_to_dict(value: Context) -> dict[str, Any]:
     return {
         "epoch": value.epoch,
@@ -855,7 +843,7 @@ def _context_from_dict(value: Mapping[str, Any]) -> Context:
         epoch=_optional_nonnegative_int(value.get("epoch")),
         checkpoint_ref=optional_string(value.get("checkpoint_ref")),
         lineage=_known_or_unknown_string(value.get("lineage"), "unknown"),
-        cache_key=_cache_from_dict(_object(cache_key)) if cache_key is not None else None,
+        cache_key=cache_from_value(_object(cache_key)) if cache_key is not None else None,
         folded_from_epoch=_optional_nonnegative_int(value.get("folded_from_epoch")),
         summary_segments=_optional_nonnegative_int(value.get("summary_segments")),
         raw_tail_tokens=_optional_nonnegative_int(value.get("raw_tail_tokens")),

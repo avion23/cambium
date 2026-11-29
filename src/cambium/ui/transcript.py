@@ -293,17 +293,11 @@ def tool_line(
     owner = safe_bounded_text(entry.owner_task_id, 72)
     if owner:
         name = f"{owner}/{name}"
-    if count > 1:
-        duration = _format_duration(last_duration_ms) if usage_float(last_duration_ms) > 0 else ""
-        prefix = f"{duration:>7} " if duration else ""
-        line = f"{prefix}{glyph} {name} ×{count}"
-    else:
-        duration = (
-            _format_duration(entry.duration_ms) if usage_float(entry.duration_ms) > 0 else ""
-        )
-        prefix = f"{duration:>7} " if duration else ""
-        line = f"{prefix}{glyph} {name}"
-    return line
+    duration_ms = last_duration_ms if count > 1 else entry.duration_ms
+    duration = _format_duration(duration_ms) if usage_float(duration_ms) > 0 else ""
+    prefix = f"{duration:>7} " if duration else ""
+    suffix = f" ×{count}" if count > 1 else ""
+    return f"{prefix}{glyph} {name}{suffix}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -545,7 +539,6 @@ class Transcript:
         self._tool_failure_count = 0
         self._tool_error_total = 0
         self._tool_count = 0
-        self._turn_tool_count = 0
         self._last_tool_name: str | None = None
         self._last_tool_duration_ms: int | float | None = None
         self._tool_details_expanded = False
@@ -581,7 +574,6 @@ class Transcript:
         self._tool_failure_count = 0
         self._tool_error_total = 0
         self._tool_count = 0
-        self._turn_tool_count = 0
         self._last_tool_name = None
         self._last_tool_duration_ms = None
         self._last_event_task_id = None
@@ -609,7 +601,6 @@ class Transcript:
         self._turn_by_task.clear()
         self._tool_failure_key = None
         self._tool_failure_count = 0
-        self._turn_tool_count = 0
         self._last_tool_name = None
         self._last_tool_duration_ms = None
         self._last_event_task_id = None
@@ -662,11 +653,6 @@ class Transcript:
     def tool_count(self) -> int:
         """Return tool calls observed during this session."""
         return self._tool_count
-
-    @property
-    def current_tool_count(self) -> int:
-        """Return tool calls observed in the current turn."""
-        return self._turn_tool_count
 
     @property
     def last_tool_name(self) -> str | None:
@@ -944,7 +930,6 @@ class Transcript:
 
     def _remember_tool_activity(self, tool: Any, duration: int | float | None) -> None:
         self._tool_count += 1
-        self._turn_tool_count += 1
         self._last_tool_name = safe_bounded_text(tool, 72) or "tool"
         self._last_tool_duration_ms = duration
 
