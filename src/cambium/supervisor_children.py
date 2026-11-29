@@ -108,19 +108,11 @@ def strict_envelope(spec: dict[str, Any], msg: dict[str, Any]) -> dict[str, Any]
     one. Used both for the parent envelope admitted into a child's
     context and for a dynamic child's own upward result.
     """
-    values = bounded_strict_envelope(
-        {
-            "parent_task_id": spec.get("parent_task_id"),
-            "unified_diff": msg.get("diff", ""),
-            "diff_truncated": msg.get("diff_truncated", False),
-            "summary": msg.get("summary", ""),
-            "metric_score": msg.get("metric_score"),
-            "metric_breakdown": msg.get("metric_breakdown", {}),
-            "commits": msg.get("commits", []),
-            "files_changed": msg.get("files_changed", []),
-            "status": msg.get("status", "failed"),
-        }
-    )
+    values = bounded_strict_envelope({
+        **msg,
+        "parent_task_id": spec.get("parent_task_id"),
+        "unified_diff": msg.get("diff", ""),
+    })
     return {key: values[key] for key in ENVELOPE_KEYS}
 
 
@@ -463,17 +455,10 @@ def child_results_for_resume(
             workspace_changed = True
         envelope = host.child_result_by_task.get(child_id)
         if envelope is None:
-            result = host.results.get(child_id)
             summary = result.reason if result is not None else "child result missing"
             envelope = {
                 "parent_task_id": parent_task_id,
-                "unified_diff": "",
-                "diff_truncated": False,
                 "summary": cap_utf8(cast(str, summary), MAX_ENVELOPE_FIELD_CHARS),
-                "metric_score": None,
-                "metric_breakdown": {},
-                "commits": [],
-                "files_changed": [],
                 "status": (
                     "cancelled"
                     if result is not None and result.reason == "cancelled"
@@ -1040,25 +1025,7 @@ async def await_reacquire_lane(
     host: ChildAdmissionHost, spec: dict[str, Any], deadline: float
 ) -> None:
     """Reacquire a lane released by a suspended parent without exceeding capacity."""
-    while True:
-        host.lane_changed.clear()
-        try:
-            reserve_assigned_lane(host, spec)
-            return
-        except LaneCapacityExhausted as exc:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("provider capacity wait exceeded task wall budget") from exc
-            delay = remaining
-            if exc.retry_at is not None:
-                delay = min(delay, max(0.001, exc.retry_at - time.time()))
-            try:
-                await asyncio.wait_for(host.lane_changed.wait(), timeout=delay)
-            except TimeoutError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(
-                        "provider capacity wait exceeded task wall budget"
-                    ) from exc
+    await _await_lane(host, spec, deadline, reserve_assigned_lane, announce_queue=False)
 
 
 def resolve_assignment(host: ChildAdmissionHost, spec: dict[str, Any]) -> None:
@@ -1089,19 +1056,29 @@ def resolve_assignment(host: ChildAdmissionHost, spec: dict[str, Any]) -> None:
 
 async def await_assignment(host: ChildAdmissionHost, spec: dict[str, Any], deadline: float) -> None:
     """Queue on actual capacity; wake on release, usage, or a known reset."""
-    queued = False
+    await _await_lane(host, spec, deadline, resolve_assignment, announce_queue=True)
+
+
+async def _await_lane(
+    host: ChildAdmissionHost,
+    spec: dict[str, Any],
+    deadline: float,
+    reserve: Callable[[ChildAdmissionHost, dict[str, Any]], None],
+    *,
+    announce_queue: bool,
+) -> None:
     while True:
         host.lane_changed.clear()
         try:
-            resolve_assignment(host, spec)
+            reserve(host, spec)
             return
         except LaneCapacityExhausted as exc:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("provider capacity wait exceeded task wall budget") from exc
-            if not queued:
+            if announce_queue:
                 await host.emit("task_queued", task_id=spec["task_id"], reason=str(exc))
-                queued = True
+                announce_queue = False
             delay = remaining
             if exc.retry_at is not None:
                 delay = min(delay, max(0.001, exc.retry_at - time.time()))
@@ -1200,19 +1177,11 @@ def synthetic_child_result(
     else:
         status = "failed" if result.status != "succeeded" else "succeeded"
         reason = result.reason or "child failed"
-    return bounded_strict_envelope(
-        {
-            "parent_task_id": parent_task_id,
-            "unified_diff": "",
-            "diff_truncated": False,
-            "summary": reason,
-            "metric_score": None,
-            "metric_breakdown": {},
-            "commits": [],
-            "files_changed": [],
-            "status": status,
-        }
-    )
+    return bounded_strict_envelope({
+        "parent_task_id": parent_task_id,
+        "summary": reason,
+        "status": status,
+    })
 
 
 async def publish_child_result(

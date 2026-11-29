@@ -66,15 +66,7 @@ def touch_stream_activity() -> None:
 
 
 def read_provider_response(response: Any, provider: str) -> bytes:
-    try:
-        body = response.read(MAX_PROVIDER_RESPONSE_BYTES + 1)
-    except http.client.IncompleteRead as exc:
-        raise ProviderError(
-            provider,
-            ProviderOutcome.ERROR,
-            "incomplete provider response",
-            exc,
-        ) from exc
+    body = _read_response_chunk(response.read, provider, MAX_PROVIDER_RESPONSE_BYTES + 1)
     if len(body) > MAX_PROVIDER_RESPONSE_BYTES:
         raise ProviderError(
             provider,
@@ -110,6 +102,14 @@ def notify_provider_error(
         pass
 
 
+def _decode_sse_object(data: str | bytes) -> dict[str, Any] | None:
+    try:
+        value = json.loads(data)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
 class _SSEEventScan:
     """Incremental ``data:`` line scanner for one bounded SSE body."""
 
@@ -134,21 +134,17 @@ class _SSEEventScan:
         if self.saw_done:
             self.saw_post_done_data = True
             return
-        try:
-            value = json.loads(data)
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            self.saw_invalid_event = True
-            return
-        if not isinstance(value, dict):
+        value = _decode_sse_object(data)
+        if value is None:
             self.saw_invalid_event = True
             return
         self.events.append(value)
         notify_observer(self._on_event, value)
 
 
-def _read_sse_chunk(reader: Callable[[int], Any], provider: str, received: int) -> bytes:
+def _read_response_chunk(reader: Callable[[int], Any], provider: str, size: int) -> bytes:
     try:
-        return cast(bytes, reader(min(16 * 1024, MAX_PROVIDER_RESPONSE_BYTES + 1 - received)))
+        return cast(bytes, reader(size))
     except http.client.IncompleteRead as exc:
         raise ProviderError(
             provider,
@@ -171,7 +167,9 @@ def read_provider_sse(
     if not callable(reader):
         reader = response.read
     while True:
-        chunk = _read_sse_chunk(reader, provider, len(body))
+        chunk = _read_response_chunk(
+            reader, provider, min(16 * 1024, MAX_PROVIDER_RESPONSE_BYTES + 1 - len(body))
+        )
         if not chunk:
             break
         touch_stream_activity()
@@ -189,17 +187,13 @@ def read_provider_sse(
             del pending[: index + 1]
     if pending:
         scan.observe(bytes(pending).rstrip(b"\r"))
-    if scan.saw_post_done_data:
-        raise ProviderError(
-            provider,
-            ProviderOutcome.ERROR,
-            "malformed response: chat SSE stream contains data after terminal [DONE] event",
+    if scan.saw_post_done_data or scan.saw_invalid_event:
+        detail = (
+            "data after terminal [DONE] event" if scan.saw_post_done_data else "invalid event data"
         )
-    if scan.saw_invalid_event:
         raise ProviderError(
-            provider,
-            ProviderOutcome.ERROR,
-            "malformed response: chat SSE stream contains invalid event data",
+            provider, ProviderOutcome.ERROR,
+            f"malformed response: chat SSE stream contains {detail}",
         )
     return bytes(body), tuple(scan.events)
 
@@ -286,29 +280,49 @@ class RawResponse:
             model = self.payload.get("model") or provider.model
             if not isinstance(model, str):
                 raise TypeError("model must be a string")
-            return CallResult(
-                provider=provider.name,
-                model=model,
-                tier=provider.tier,
-                content=content,
-                latency_s=self.latency_s,
-                usage=usage,
-                estimated_cost_usd=estimate_cost(provider, usage),
-                tool_calls=tool_calls,
-                retry_after_s=retry_after_s,
-                account_quota_owner=account_quota_owner,
-                prompt_prefix_bytes=prompt_prefix_bytes(prompt),
-                prompt_prefix_tokens_estimate=prompt_prefix_estimate_tokens(prompt),
-                provider_cache_hit=provider_cache_hit(usage),
+            return self._result(
+                provider, prompt, model, content, usage, tool_calls,
+                retry_after_s, account_quota_owner,
             )
-        except ProviderError:
-            raise
         except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
             raise ProviderError(
                 provider.name,
                 ProviderOutcome.ERROR,
                 "malformed response: invalid response fields",
             ) from exc
+
+
+    def _result(
+        self,
+        provider: ProviderConfig,
+        prompt: dict[str, Any],
+        model: str,
+        content: str,
+        usage: dict[str, Any] | None,
+        tool_calls: tuple[dict[str, Any], ...] | None,
+        retry_after_s: float | None,
+        account_quota_owner: str | None,
+        *,
+        assistant_phase: str | None = None,
+        assistant_messages: tuple[dict[str, str], ...] = (),
+    ) -> CallResult:
+        return CallResult(
+            provider=provider.name,
+            model=model,
+            tier=provider.tier,
+            content=content,
+            latency_s=self.latency_s,
+            usage=usage,
+            estimated_cost_usd=estimate_cost(provider, usage),
+            tool_calls=tool_calls,
+            retry_after_s=retry_after_s,
+            account_quota_owner=account_quota_owner,
+            prompt_prefix_bytes=prompt_prefix_bytes(prompt),
+            prompt_prefix_tokens_estimate=prompt_prefix_estimate_tokens(prompt),
+            provider_cache_hit=provider_cache_hit(usage),
+            assistant_phase=assistant_phase,
+            assistant_messages=assistant_messages,
+        )
 
 
 class CodexRawResponse(RawResponse):
@@ -365,25 +379,12 @@ class CodexRawResponse(RawResponse):
             model = provider.model
             if isinstance(response, dict) and isinstance(response.get("model"), str):
                 model = response["model"]
-            return CallResult(
-                provider=provider.name,
-                model=model,
-                tier=provider.tier,
-                content=self.text,
+            return self._result(
+                provider, prompt, model, self.text, usage, calls or None,
+                retry_after_s, account_quota_owner,
                 assistant_phase=phase if phase in {"commentary", "final_answer"} else None,
                 assistant_messages=messages,
-                tool_calls=calls or None,
-                latency_s=self.latency_s,
-                usage=usage,
-                estimated_cost_usd=estimate_cost(provider, usage),
-                retry_after_s=retry_after_s,
-                account_quota_owner=account_quota_owner,
-                prompt_prefix_bytes=prompt_prefix_bytes(prompt),
-                prompt_prefix_tokens_estimate=prompt_prefix_estimate_tokens(prompt),
-                provider_cache_hit=provider_cache_hit(usage),
             )
-        except ProviderError:
-            raise
         except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
             raise ProviderError(
                 provider.name,
@@ -904,11 +905,8 @@ def _codex_sse_events(stream: str) -> Iterator[dict[str, Any]]:
         data = line[len("data:") :].strip()
         if not data or data == "[DONE]":
             continue
-        try:
-            event = json.loads(data)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(event, dict):
+        event = _decode_sse_object(data)
+        if event is not None:
             yield event
 
 

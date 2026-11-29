@@ -132,11 +132,10 @@ class PlanResult:
             return EXIT_CODES["failed"]
         if any(result.timeout_phase is not None for result in results):
             return EXIT_CODES["timeout"]
-        if all(r.status in {"succeeded", "suspended"} for r in results) and any(
-            r.status == "suspended" for r in results
-        ):
-            return EXIT_CODES["suspended"]
-        return EXIT_CODES["done"] if all(r.status == "succeeded" for r in results) else 1
+        # All remaining results are succeeded or suspended, without timeouts.
+        return EXIT_CODES[
+            "suspended" if any(r.status == "suspended" for r in results) else "done"
+        ]
 
 
 class DuplicateTaskIDError(ValueError):
@@ -690,19 +689,14 @@ def _validate_task_identity_and_paths(
 def _validate_task_provider_fields(
     task_id: str, spec: dict[str, Any], raw_task: dict[str, Any]
 ) -> None:
-    provider_keys = spec.get("provider_env_keys", ())
-    if isinstance(provider_keys, str | bytes) or not isinstance(provider_keys, list | tuple):
-        raise ValueError(f"task {task_id} provider_env_keys must be a list of names")
-    spec["provider_env_keys"] = list(provider_keys)
-
-    authorized_providers = spec.get("authorized_providers", ())
-    if (
-        isinstance(authorized_providers, str | bytes)
-        or not isinstance(authorized_providers, list | tuple)
-        or not all(isinstance(name, str) and name for name in authorized_providers)
-    ):
-        raise ValueError(f"task {task_id} authorized_providers must be a list of names")
-    spec["authorized_providers"] = list(authorized_providers)
+    for key in ("provider_env_keys", "authorized_providers"):
+        names = spec.get(key, ())
+        if not isinstance(names, list | tuple) or (
+            key == "authorized_providers"
+            and not all(isinstance(name, str) and name for name in names)
+        ):
+            raise ValueError(f"task {task_id} {key} must be a list of names")
+        spec[key] = list(names)
     spec["authorized_providers_explicit"] = bool(
         spec.get("authorized_providers_explicit", "authorized_providers" in raw_task)
     )
@@ -724,12 +718,9 @@ def _validate_task_runtime_flags(task_id: str, spec: dict[str, Any]) -> None:
     spec.setdefault("base_commit", None)
     spec["_lane_reserved"] = False
     spec.setdefault("write_marker", True)
-    if not isinstance(spec["write_marker"], bool):
-        raise ValueError(f"task {task_id} write_marker must be a boolean")
-    if "resolver_child_enabled" in spec and type(spec["resolver_child_enabled"]) is not bool:
-        raise ValueError(f"task {task_id} resolver_child_enabled must be a boolean")
-    if "_provider_pinned" in spec and type(spec["_provider_pinned"]) is not bool:
-        raise ValueError(f"task {task_id} _provider_pinned must be a boolean")
+    for key in ("write_marker", "resolver_child_enabled", "_provider_pinned"):
+        if key in spec and type(spec[key]) is not bool:
+            raise ValueError(f"task {task_id} {key} must be a boolean")
     spec.setdefault("_provider_pinned", False)
     if spec["_provider_pinned"] and not isinstance(spec.get("assigned_provider"), str):
         raise ValueError(f"task {task_id} provider pin requires assigned_provider")
@@ -1613,15 +1604,10 @@ def _aggregate_session_status(
         failure_reason = None if status == "done" else task_result.reason
         return status, failure_reason, last_envelope, task_result, task_result.progress
 
-    canonical = [task_canonical_status(result) for result in results]
-    if any(item == "failed" for item in canonical):
-        status = "failed"
-    elif any(item == "timeout" for item in canonical):
-        status = "timeout"
-    elif any(item == "suspended" for item in canonical):
-        status = "suspended"
-    else:
-        status = "done"
+    canonical = {task_canonical_status(result) for result in results}
+    status = next(
+        (item for item in ("failed", "timeout", "suspended") if item in canonical), "done"
+    )
     failure_reason = None if status == "done" else aggregate_reason(results)
     task_result = None
     task_progress: Mapping[str, Any] | None = None
