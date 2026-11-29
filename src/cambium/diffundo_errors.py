@@ -201,23 +201,15 @@ _INVALID_PROMPT_POLICY_MARKERS = frozenset(
     }
 )
 _STRUCTURED_POLICY_FLAG_CODES = frozenset({"content_policy_violation", "content_filter_violation"})
+_CODEX_CONFIG_CODES = frozenset({
+    "model_not_found", "unsupported_model", "invalid_parameter", "unsupported_parameter",
+})
 _STRUCTURED_CODEX_OUTCOMES = {
-    "model_not_found": ProviderOutcome.CONFIG_ERROR,
-    "unsupported_model": ProviderOutcome.CONFIG_ERROR,
-    "invalid_parameter": ProviderOutcome.CONFIG_ERROR,
-    "unsupported_parameter": ProviderOutcome.CONFIG_ERROR,
+    **dict.fromkeys(_CODEX_CONFIG_CODES, ProviderOutcome.CONFIG_ERROR),
     "service_unavailable_error": ProviderOutcome.ERROR,
     "server_is_overloaded": ProviderOutcome.ERROR,
     "server_error": ProviderOutcome.ERROR,
 }
-_CODEX_CONFIG_CODES = frozenset(
-    {
-        "model_not_found",
-        "unsupported_model",
-        "invalid_parameter",
-        "unsupported_parameter",
-    }
-)
 _CODEX_CONFIG_FIELD_MARKERS = frozenset({"unsupported", "parameter", "not_found"})
 _STRUCTURED_HTTP_OUTCOMES = {
     "invalid_api_key": ProviderOutcome.AUTH_ERROR,
@@ -351,23 +343,17 @@ def sandbox_restriction_detected(
     tokens = _error_tokens(body)
     if tokens is not None and _SANDBOX_RESTRICTION_TOKENS.intersection(tokens):
         return True
-    seen: set[int] = set()
-    while cause is not None and id(cause) not in seen:
-        seen.add(id(cause))
-        if getattr(cause, "errno", None) in (errno.EACCES, errno.EPERM):
+    for item in _cause_chain(cause):
+        if getattr(item, "errno", None) in (errno.EACCES, errno.EPERM):
             return True
         if any(
-            type(getattr(cause, field_name, None)) is int
-            and getattr(cause, field_name) in (126, 127)
+            type(getattr(item, field_name, None)) is int
+            and getattr(item, field_name) in (126, 127)
             for field_name in ("returncode", "exit_code")
         ):
             return True
-        if _SANDBOX_RESTRICTION_RE.search(str(cause)):
+        if _SANDBOX_RESTRICTION_RE.search(str(item)):
             return True
-        if isinstance(cause, urllib.error.URLError) and isinstance(cause.reason, BaseException):
-            cause = cause.reason
-        else:
-            cause = cause.__cause__
     return False
 
 
@@ -682,12 +668,7 @@ def _parse_http_date_delay(value: str) -> float | None:
         retry_at = parsedate_to_datetime(value)
     except (IndexError, OverflowError, TypeError, ValueError):
         return None
-    if retry_at.tzinfo is None:
-        retry_at = retry_at.replace(tzinfo=UTC)
-    delay = retry_at.timestamp() - time.time()
-    if not math.isfinite(delay):
-        return None
-    return max(0.0, delay)
+    return _timestamp_delay(retry_at)
 
 
 def _parse_iso_timestamp_delay(value: str) -> float | None:
@@ -698,12 +679,14 @@ def _parse_iso_timestamp_delay(value: str) -> float | None:
         parsed = datetime.fromisoformat(normalized)
     except ValueError:
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    delay = parsed.timestamp() - time.time()
-    if not math.isfinite(delay):
-        return None
-    return max(0.0, delay)
+    return _timestamp_delay(parsed)
+
+
+def _timestamp_delay(value: datetime) -> float | None:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    delay = value.timestamp() - time.time()
+    return max(0.0, delay) if math.isfinite(delay) else None
 
 
 def _parse_duration_seconds(value: str) -> float | None:
@@ -738,23 +721,18 @@ def _epoch_to_delay(raw_epoch: float, *, allow_relative: bool) -> float | None:
 def _parse_reset_value(candidate: Any, *, allow_relative: bool = False) -> float | None:
     if isinstance(candidate, bool):
         return None
-    if isinstance(candidate, int | float):
+    if isinstance(candidate, str):
+        candidate = candidate.strip()
+    if isinstance(candidate, int | float) or (
+        isinstance(candidate, str) and _NUMERIC_DELAY_RE.match(candidate)
+    ):
         parsed = _finite_nonnegative_float(candidate)
-        if parsed is None:
-            return None
-        if not allow_relative and parsed == 0:
-            return None
-        return _epoch_to_delay(parsed, allow_relative=allow_relative)
-    if not isinstance(candidate, str):
-        return None
-    stripped = candidate.strip()
-    if not stripped:
-        return None
-    if _NUMERIC_DELAY_RE.match(stripped):
-        parsed = _finite_nonnegative_float(stripped)
         if parsed is None or (not allow_relative and parsed == 0):
             return None
         return _epoch_to_delay(parsed, allow_relative=allow_relative)
+    if not isinstance(candidate, str) or not candidate:
+        return None
+    stripped = candidate
     if allow_relative:
         duration = _parse_duration_seconds(stripped)
         if duration is not None:
@@ -774,18 +752,11 @@ def _header_single(headers: Any, name: str) -> str | None:
 
 
 def _header_zero_remaining(headers: Any, name: str) -> bool:
-    raw = _header_single(headers, name)
-    if raw is None:
-        return False
-    parsed = _finite_nonnegative_float(raw)
-    return parsed is not None and parsed == 0.0
+    return _finite_nonnegative_float(_header_single(headers, name)) == 0.0
 
 
 def _header_full_used(headers: Any, name: str) -> bool:
-    raw = _header_single(headers, name)
-    if raw is None:
-        return False
-    parsed = _finite_nonnegative_float(raw)
+    parsed = _finite_nonnegative_float(_header_single(headers, name))
     return parsed is not None and parsed >= 100.0
 
 
@@ -804,11 +775,7 @@ def _codex_reset_delay(headers: Any) -> float | None:
             reported.append(delay)
             if _header_full_used(headers, f"x-codex-{scope}-used-percent"):
                 exhausted.append(delay)
-    if exhausted:
-        return max(exhausted)
-    if reported:
-        return max(reported)
-    return None
+    return max(exhausted or reported, default=None)
 
 
 _ANTHROPIC_RESET_HEADERS: tuple[tuple[str, str | None], ...] = (
@@ -843,11 +810,7 @@ def _paired_reset_delay(
         reported.append(delay)
         if remaining_header is not None and _header_zero_remaining(headers, remaining_header):
             exhausted.append(delay)
-    if exhausted:
-        return max(exhausted)
-    if reported:
-        return max(reported)
-    return None
+    return max(exhausted or reported, default=None)
 
 
 def parse_rate_limit_headers(headers: Any) -> float | None:
@@ -1233,132 +1196,56 @@ def classify_http(
     """
     display = message[:_ERROR_DISPLAY_MAX_CHARS]
     structured = structured_error_outcome(
-        message,
-        policy_outcome=ProviderOutcome.CONTENT_FLAGGED,
-        strict_prompt_flag=True,
+        message, policy_outcome=ProviderOutcome.CONTENT_FLAGGED, strict_prompt_flag=True
     )
     structured_http = structured_http_outcome(message)
     content_flagged = structured is ProviderOutcome.CONTENT_FLAGGED
     if structured is ProviderOutcome.SANDBOX_RESTRICTED:
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.SANDBOX_RESTRICTED,
-            f"HTTP {status} sandbox restriction: {display}",
-            cause,
-            http_status=status,
+        outcome, label = ProviderOutcome.SANDBOX_RESTRICTED, " sandbox restriction"
+    elif status in (301, 302, 303, 307, 308):
+        # A redirect could replay Authorization elsewhere: disable fail-closed.
+        outcome, label = ProviderOutcome.AUTH_ERROR, " redirect"
+        display = "provider completion endpoints must not redirect"
+    elif status in (401, 429) and content_flagged:
+        outcome, label = ProviderOutcome.CONTENT_FLAGGED, " policy/content flag"
+    elif status == 402:
+        outcome, label = ProviderOutcome.QUOTA, " quota/billing"
+    elif status in (404, 410):
+        outcome, label = ProviderOutcome.CONFIG_ERROR, ""
+    elif status in (413, 422):
+        outcome, label = (
+            (ProviderOutcome.CONTENT_FLAGGED, " prompt/content flag")
+            if content_flagged else (ProviderOutcome.REFUSAL, "")
         )
-    if status in (301, 302, 303, 307, 308):
-        # Reached only via NoRedirectHandler: a completion endpoint that
-        # redirects is a contract violation that could replay the
-        # Authorization header elsewhere; disable the provider fail-closed.
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.AUTH_ERROR,
-            f"HTTP {status} redirect: provider completion endpoints must not redirect",
-            cause,
-            http_status=status,
-        )
-    if status in (401, 429) and content_flagged:
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.CONTENT_FLAGGED,
-            f"HTTP {status} policy/content flag: {display}",
-            cause,
-            http_status=status,
-        )
-    if status == 402:
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.QUOTA,
-            f"HTTP 402 quota/billing: {display}",
-            cause,
-            retry_after_s=_retry_hint(retry_after_s, message),
-            account_quota_owner=account_quota_owner,
-            http_status=402,
-        )
-    if status in (404, 410):
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.CONFIG_ERROR,
-            f"HTTP {status}: {display}",
-            cause,
-            http_status=status,
-        )
-    if status in (413, 422):
-        if content_flagged:
-            return ProviderError(
-                provider.name,
-                ProviderOutcome.CONTENT_FLAGGED,
-                f"HTTP {status} prompt/content flag: {display}",
-                cause,
-                http_status=status,
-            )
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.REFUSAL,
-            f"HTTP {status}: {display}",
-            cause,
-            http_status=status,
-        )
-    if status == 429:
+    elif status == 429:
         return _classify_http_429(
-            provider,
-            message,
-            cause=cause,
-            retry_after_s=retry_after_s,
-            quota_owner=account_quota_owner,
-            structured_http=structured_http,
+            provider, message, cause=cause, retry_after_s=retry_after_s,
+            quota_owner=account_quota_owner, structured_http=structured_http,
         )
-    if status == 403:
+    elif status == 403:
         return _classify_http_403(
-            provider,
-            message,
-            cause=cause,
-            retry_after_s=retry_after_s,
-            account_quota_owner=account_quota_owner,
-            structured_http=structured_http,
+            provider, message, cause=cause, retry_after_s=retry_after_s,
+            account_quota_owner=account_quota_owner, structured_http=structured_http,
             content_flagged=content_flagged,
         )
-    if status == 401:
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.AUTH_ERROR,
-            f"HTTP {status}: {display}",
-            cause,
-            http_status=401,
-        )
-    if status == 400:
+    elif status == 401:
+        outcome, label = ProviderOutcome.AUTH_ERROR, ""
+    elif status == 400:
         return _classify_http_400(
-            provider,
-            message,
-            cause=cause,
-            retry_after_s=retry_after_s,
-            quota_owner=account_quota_owner,
-            structured_http=structured_http,
-            content_flagged=content_flagged,
-            transport_outcome=transport_outcome,
+            provider, message, cause=cause, retry_after_s=retry_after_s,
+            quota_owner=account_quota_owner, structured_http=structured_http,
+            content_flagged=content_flagged, transport_outcome=transport_outcome,
         )
-    if content_flagged:
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.CONTENT_FLAGGED,
-            f"HTTP {status} prompt/content flag: {display}",
-            cause,
-            http_status=status,
-        )
-    if status in (503, 529):
-        return ProviderError(
-            provider.name,
-            ProviderOutcome.ERROR,
-            f"HTTP {status}: {display}",
-            cause,
-            retry_after_s=_retry_hint(retry_after_s, message),
-            http_status=status,
-        )
+    elif content_flagged:
+        outcome, label = ProviderOutcome.CONTENT_FLAGGED, " prompt/content flag"
+    else:
+        outcome, label = ProviderOutcome.ERROR, ""
     return ProviderError(
-        provider.name,
-        ProviderOutcome.ERROR,
-        f"HTTP {status}: {display}",
-        cause,
+        provider.name, outcome, f"HTTP {status}{label}: {display}", cause,
+        retry_after_s=_retry_hint(retry_after_s, message) if (
+            outcome is ProviderOutcome.QUOTA
+            or (outcome is ProviderOutcome.ERROR and status in (503, 529))
+        ) else None,
+        account_quota_owner=account_quota_owner if outcome is ProviderOutcome.QUOTA else None,
         http_status=status,
     )

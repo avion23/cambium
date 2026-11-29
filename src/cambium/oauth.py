@@ -33,7 +33,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -397,7 +398,7 @@ def _read_fd(fd: int) -> bytes:
     remaining = MAX_OAUTH_DOC_BYTES + 1
     while remaining:
         try:
-            chunk = os.read(fd, min(1024 * 1024, remaining))
+            chunk = os.read(fd, remaining)
         except OSError as exc:
             raise OAuthStoreError("could not read the oauth store file") from exc
         if not chunk:
@@ -412,7 +413,7 @@ def _read_fd(fd: int) -> bytes:
 def _new_temp_file(dir_fd: int) -> tuple[int, str]:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
     for _ in range(10):
-        name = f".oauth.json.tmp-{secrets.token_hex(16)}"
+        name = f"{_TEMP_NAME_PREFIX}{secrets.token_hex(16)}"
         try:
             fd = os.open(name, flags, AUTH_FILE_MODE, dir_fd=dir_fd)
         except FileExistsError:
@@ -426,7 +427,6 @@ def _new_temp_file(dir_fd: int) -> tuple[int, str]:
 def _atomic_write(dir_fd: int, name: str, data: bytes) -> None:
     if len(data) > MAX_OAUTH_DOC_BYTES:
         raise OAuthSchemaError("oauth store exceeds the maximum document size")
-    fd: int | None = None
     temp_name: str | None = None
     try:
         fd, temp_name = _new_temp_file(dir_fd)
@@ -437,7 +437,6 @@ def _atomic_write(dir_fd: int, name: str, data: bytes) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
-            fd = None
 
         os.replace(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         temp_name = None
@@ -451,13 +450,32 @@ def _atomic_write(dir_fd: int, name: str, data: bytes) -> None:
     except OSError as exc:
         raise OAuthStoreError("could not atomically update the oauth store") from exc
     finally:
-        if fd is not None:
-            os.close(fd)
         if temp_name is not None:
             try:
                 os.unlink(temp_name, dir_fd=dir_fd)
-            except (FileNotFoundError, OSError):
+            except OSError:
                 pass
+
+
+def _validate_record_fields(
+    doc: OAuthDoc, disabled: bool, expected: OAuthRecord | None = None,
+) -> None:
+    if not isinstance(doc, OAuthDoc):
+        raise OAuthSchemaError("oauth store document is invalid")
+    if expected is not None and (
+        not isinstance(expected, OAuthRecord) or expected.doc.provider != doc.provider
+    ):
+        raise OAuthSchemaError("oauth store compare-and-swap record is invalid")
+    if not isinstance(disabled, bool):
+        raise OAuthSchemaError("oauth store disabled flag is invalid")
+
+
+def _unlock_and_close(fd: int) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    os.close(fd)
 
 
 class OAuthStore:
@@ -504,13 +522,17 @@ class OAuthStore:
         try:
             verify_directory_path(self._path.parent, directory_fd)
         except AuthStoreError as exc:
-            try:
-                fcntl.flock(directory_fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            os.close(directory_fd)
+            _unlock_and_close(directory_fd)
             raise OAuthStoreError(str(exc)) from exc
         return directory_fd
+
+    @contextmanager
+    def _locked_directory(self, *, create: bool) -> Iterator[int]:
+        fd = self._open_directory_locked(create=create)
+        try:
+            yield fd
+        finally:
+            _unlock_and_close(fd)
 
     def _save_records(self, directory_fd: int, records: dict[str, OAuthRecord]) -> None:
         """Write ``records`` while the caller owns the directory lock."""
@@ -555,8 +577,7 @@ class OAuthStore:
         a missing session (``OAuthMissingError``) from a corrupt store
         (``OAuthSchemaError``/``OAuthStoreError``) with one local read.
         """
-        provider = _validate_provider_id(provider)
-        record = self.read().by_provider(provider)
+        record = self.read_provider(provider)
         if record is None:
             raise OAuthMissingError(f"provider {provider!r} has no oauth credentials")
         return record.doc
@@ -566,22 +587,8 @@ class OAuthStore:
 
     def save_provider(self, doc: OAuthDoc, *, disabled: bool = False) -> None:
         """Atomically upsert one provider record under the directory lock."""
-        if not isinstance(doc, OAuthDoc):
-            raise OAuthSchemaError("oauth store document is invalid")
-        if not isinstance(disabled, bool):
-            raise OAuthSchemaError("oauth store disabled flag is invalid")
-        directory_fd = self._open_directory_locked(create=True)
-        try:
-            current = self._read_locked_directory(directory_fd)
-            records = {record.doc.provider: record for record in current.records}
-            records[doc.provider] = OAuthRecord(doc=doc, disabled=disabled)
-            self._save_records(directory_fd, records)
-        finally:
-            try:
-                fcntl.flock(directory_fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            os.close(directory_fd)
+        _validate_record_fields(doc, disabled)
+        self._upsert(doc, disabled, expected=None)
 
     def _save_provider_if_current(
         self,
@@ -591,62 +598,40 @@ class OAuthStore:
         disabled: bool = False,
     ) -> bool:
         """Save ``doc`` only when ``expected`` is still the stored record."""
-        if not isinstance(doc, OAuthDoc):
-            raise OAuthSchemaError("oauth store document is invalid")
-        if not isinstance(expected, OAuthRecord) or expected.doc.provider != doc.provider:
+        if expected is None:
             raise OAuthSchemaError("oauth store compare-and-swap record is invalid")
-        if not isinstance(disabled, bool):
-            raise OAuthSchemaError("oauth store disabled flag is invalid")
-        if not self._path.parent.is_dir():
+        _validate_record_fields(doc, disabled, expected)
+        return self._upsert(doc, disabled, expected=expected)
+
+    def _upsert(
+        self, doc: OAuthDoc, disabled: bool, *, expected: OAuthRecord | None,
+    ) -> bool:
+        if expected is not None and not self._path.parent.is_dir():
             return False
-        directory_fd = self._open_directory_locked(create=False)
-        try:
+        with self._locked_directory(create=expected is None) as directory_fd:
             current = self._read_locked_directory(directory_fd)
-            if current.by_provider(doc.provider) != expected:
-                return False
+            if expected is not None:
+                if current.by_provider(doc.provider) != expected:
+                    return False
+                if expected.doc == doc and expected.disabled and disabled:
+                    return True
             records = {record.doc.provider: record for record in current.records}
             records[doc.provider] = OAuthRecord(doc=doc, disabled=disabled)
             self._save_records(directory_fd, records)
             return True
-        finally:
-            try:
-                fcntl.flock(directory_fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            os.close(directory_fd)
 
     def _mark_disabled_if_current(self, expected: OAuthRecord) -> bool:
         """Disable ``expected`` only while it remains the stored record."""
         if not isinstance(expected, OAuthRecord):
             raise OAuthSchemaError("oauth store compare-and-swap record is invalid")
-        provider = expected.doc.provider
-        if not self._path.parent.is_dir():
-            return False
-        directory_fd = self._open_directory_locked(create=False)
-        try:
-            current = self._read_locked_directory(directory_fd)
-            if current.by_provider(provider) != expected:
-                return False
-            if expected.disabled:
-                return True
-            records = {record.doc.provider: record for record in current.records}
-            records[provider] = OAuthRecord(doc=expected.doc, disabled=True)
-            self._save_records(directory_fd, records)
-            return True
-        finally:
-            try:
-                fcntl.flock(directory_fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            os.close(directory_fd)
+        return self._save_provider_if_current(expected.doc, expected, disabled=True)
 
     def mark_disabled(self, provider: str) -> None:
         """Durably disable a provider record; raises when no record exists."""
         provider = _validate_provider_id(provider)
         if not self._path.parent.is_dir():
             raise OAuthMissingError(f"provider {provider!r} has no oauth credentials to disable")
-        directory_fd = self._open_directory_locked(create=False)
-        try:
+        with self._locked_directory(create=False) as directory_fd:
             current = self._read_locked_directory(directory_fd)
             record = current.by_provider(provider)
             if record is None:
@@ -658,31 +643,18 @@ class OAuthStore:
             records = {r.doc.provider: r for r in current.records}
             records[provider] = OAuthRecord(doc=record.doc, disabled=True)
             self._save_records(directory_fd, records)
-        finally:
-            try:
-                fcntl.flock(directory_fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            os.close(directory_fd)
 
     def remove_provider(self, provider: str) -> bool:
         provider = _validate_provider_id(provider)
         if not self._path.parent.is_dir():
             return False
-        directory_fd = self._open_directory_locked(create=False)
-        try:
+        with self._locked_directory(create=False) as directory_fd:
             current = self._read_locked_directory(directory_fd)
             if current.by_provider(provider) is None:
                 return False
             records = {r.doc.provider: r for r in current.records if r.doc.provider != provider}
             self._save_records(directory_fd, records)
             return True
-        finally:
-            try:
-                fcntl.flock(directory_fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            os.close(directory_fd)
 
     def repair(self) -> None:
         """The only corruption recovery: quarantine a bad file, then write an empty store.
@@ -692,8 +664,7 @@ class OAuthStore:
         the bytes — and replaced with a valid empty document. A missing file
         is already an empty store and is a no-op. Repair never runs implicitly.
         """
-        directory_fd = self._open_directory_locked(create=True)
-        try:
+        with self._locked_directory(create=True) as directory_fd:
             try:
                 fd = open_secure_file(directory_fd, self._path.name)
             except FileNotFoundError:
@@ -722,12 +693,6 @@ class OAuthStore:
             except OSError as exc:
                 raise OAuthStoreError("could not quarantine the corrupt oauth store") from exc
             _atomic_write(directory_fd, self._path.name, serialize_document(OAuthDocument.empty()))
-        finally:
-            try:
-                fcntl.flock(directory_fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            os.close(directory_fd)
 
 
 # --------------------------------------------------------------------------- #
@@ -888,13 +853,18 @@ _REFRESH_RETRY_BASE_DELAY_S = 0.5
 _REFRESH_RETRY_MAX_DELAY_S = 5.0
 
 
+def _response_account_id(payload: Mapping[str, Any]) -> str | None:
+    account_id = _account_id_from_id_token(payload.get("id_token"))
+    if account_id is not None:
+        return account_id
+    value = payload.get("account_id")
+    return value if isinstance(value, str) and value else None
+
+
 def _parse_refreshed_tokens(body: bytes) -> RefreshedTokens:
     payload = _parse_json_object(body)
     access_token = _validate_token(payload.get("access_token"), "access token")
-    account_id = _account_id_from_id_token(payload.get("id_token"))
-    if account_id is None:
-        value = payload.get("account_id")
-        account_id = value if isinstance(value, str) and value else None
+    account_id = _response_account_id(payload)
     refresh_token_out = payload.get("refresh_token")
     if refresh_token_out is not None:
         refresh_token_out = _validate_token(refresh_token_out, "refresh token")
@@ -989,6 +959,16 @@ def _error_code(body: bytes) -> str | None:
 # --------------------------------------------------------------------------- #
 
 
+@contextmanager
+def _device_errors(message: str) -> Iterator[None]:
+    try:
+        yield
+    except DeviceFlowError:
+        raise
+    except OAuthError as exc:
+        raise DeviceFlowError(message) from exc
+
+
 def request_user_code(
     issuer: str,
     client_id: str,
@@ -997,7 +977,7 @@ def request_user_code(
     """Request a device user code from the issuer."""
     if not isinstance(client_id, str) or not client_id:
         raise OAuthError("a client id is required for the device flow")
-    try:
+    with _device_errors("device code request failed"):
         status, body = _request(
             validate_issuer(issuer),
             _USERCODE_ENDPOINT,
@@ -1008,15 +988,9 @@ def request_user_code(
         if status != 200:
             raise DeviceFlowError(f"device code request failed with HTTP {status}")
         payload = _parse_json_object(body)
-        device_auth_id = payload.get("device_auth_id")
-        user_code = payload.get("user_code")
-        device_auth_id = _validate_token(device_auth_id, "device auth id")
-        user_code = _validate_token(user_code, "user code")
+        device_auth_id = _validate_token(payload.get("device_auth_id"), "device auth id")
+        user_code = _validate_token(payload.get("user_code"), "user code")
         interval = _parse_float(payload.get("interval"), 5.0)
-    except DeviceFlowError:
-        raise
-    except OAuthError as exc:
-        raise DeviceFlowError("device code request failed") from exc
     return UserCode(
         verification_url=f"{issuer.rstrip('/')}{VERIFICATION_PATH}",
         user_code=user_code,
@@ -1032,7 +1006,7 @@ def poll_device_token(
     timeout_s: float = DEFAULT_HTTP_TIMEOUT_S,
 ) -> AuthorizationCode | None:
     """Poll once; ``None`` means pending (403/404), a code means approved."""
-    try:
+    with _device_errors("device auth request failed"):
         status, body = _request(
             validate_issuer(issuer),
             _DEVICE_TOKEN_ENDPOINT,
@@ -1042,18 +1016,12 @@ def poll_device_token(
         )
         if status == 200:
             payload = _parse_json_object(body)
-            code = payload.get("authorization_code")
-            code_verifier = payload.get("code_verifier")
-            code = _validate_token(code, "authorization code")
-            code_verifier = _validate_token(code_verifier, "code verifier")
+            code = _validate_token(payload.get("authorization_code"), "authorization code")
+            code_verifier = _validate_token(payload.get("code_verifier"), "code verifier")
             return AuthorizationCode(code=code, code_verifier=code_verifier)
         if status in (403, 404):
             return None
         raise DeviceFlowError(f"device auth failed with HTTP {status}")
-    except DeviceFlowError:
-        raise
-    except OAuthError as exc:
-        raise DeviceFlowError("device auth request failed") from exc
 
 
 def exchange_code_for_tokens(
@@ -1064,7 +1032,7 @@ def exchange_code_for_tokens(
     timeout_s: float = DEFAULT_HTTP_TIMEOUT_S,
 ) -> tuple[str, str, float, str | None]:
     """Exchange an authorization code; returns access, refresh, expires_in, account id."""
-    try:
+    with _device_errors("token exchange failed"):
         status, body = _request(
             validate_issuer(issuer),
             _REFRESH_ENDPOINT,
@@ -1081,18 +1049,9 @@ def exchange_code_for_tokens(
         if status != 200:
             raise DeviceFlowError(f"token exchange failed with HTTP {status}")
         payload = _parse_json_object(body)
-        access_token = payload.get("access_token")
-        refresh_token = payload.get("refresh_token")
-        access_token = _validate_token(access_token, "access token")
-        refresh_token = _validate_token(refresh_token, "refresh token")
-        account_id = _account_id_from_id_token(payload.get("id_token"))
-        if account_id is None:
-            value = payload.get("account_id")
-            account_id = value if isinstance(value, str) and value else None
-    except DeviceFlowError:
-        raise
-    except OAuthError as exc:
-        raise DeviceFlowError("token exchange failed") from exc
+        access_token = _validate_token(payload.get("access_token"), "access token")
+        refresh_token = _validate_token(payload.get("refresh_token"), "refresh token")
+        account_id = _response_account_id(payload)
     return (
         access_token,
         refresh_token,
@@ -1138,12 +1097,10 @@ class DeviceFlow:
                 self._issuer, code.device_auth_id, code.user_code, self._http_timeout_s
             )
             remaining = deadline - time.monotonic()
-            if approved is not None:
-                if remaining <= 0:
-                    raise DeviceFlowExpired("device code expired before approval")
-                return approved
             if remaining <= 0:
                 raise DeviceFlowExpired("device code expired before approval")
+            if approved is not None:
+                return approved
             time.sleep(min(code.interval, remaining))
 
     def exchange(self, approved: AuthorizationCode) -> OAuthDoc:
@@ -1398,11 +1355,15 @@ class TokenManager:
                 time.sleep(0.05)
 
     def _release_lock(self, lock_fd: int) -> None:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        os.close(lock_fd)
+        _unlock_and_close(lock_fd)
+
+    def _active_record(self) -> OAuthRecord:
+        record = self._store.read_provider(self._provider)
+        if record is None:
+            raise OAuthMissingError(f"provider {self._provider!r} has no oauth credentials")
+        if record.disabled:
+            raise InvalidGrantError(f"provider {self._provider!r} is disabled until re-login")
+        return record
 
     def ensure_fresh(self, rejected: str | None = None) -> tuple[str, str | None]:
         """Return ``(access_token, account_id)``, refreshing under the provider lock.
@@ -1411,11 +1372,7 @@ class TokenManager:
         stored access token that differs from it is a concurrent rotation and
         is used without a refresh.
         """
-        fast = self._store.read_provider(self._provider)
-        if fast is None:
-            raise OAuthMissingError(f"provider {self._provider!r} has no oauth credentials")
-        if fast.disabled:
-            raise InvalidGrantError(f"provider {self._provider!r} is disabled until re-login")
+        fast = self._active_record()
         if _is_fresh(fast.doc, now=self._clock(), margin_s=DEFAULT_REFRESH_MARGIN_S) and (
             rejected is None or rejected != fast.doc.access_token
         ):
@@ -1423,11 +1380,7 @@ class TokenManager:
 
         lock_fd = self._acquire_lock()
         try:
-            current = self._store.read_provider(self._provider)
-            if current is None:
-                raise OAuthMissingError(f"provider {self._provider!r} has no oauth credentials")
-            if current.disabled:
-                raise InvalidGrantError(f"provider {self._provider!r} is disabled until re-login")
+            current = self._active_record()
             if rejected is not None and current.doc.access_token != rejected:
                 return current.doc.access_token, current.doc.account_id
             if rejected is None and _is_fresh(
@@ -1462,11 +1415,7 @@ class TokenManager:
             )
             if self._store._save_provider_if_current(updated, current):
                 return updated.access_token, updated.account_id
-            latest = self._store.read_provider(self._provider)
-            if latest is None:
-                raise OAuthMissingError(f"provider {self._provider!r} has no oauth credentials")
-            if latest.disabled:
-                raise InvalidGrantError(f"provider {self._provider!r} is disabled until re-login")
+            latest = self._active_record()
             return latest.doc.access_token, latest.doc.account_id
         finally:
             self._release_lock(lock_fd)

@@ -1,35 +1,15 @@
-"""Diffundo runtime — the router's lower-layer state and admission primitives.
+"""Diffundo runtime — admission, retry state and provider selection.
 
-``Diffundo`` (``diffundo.py``) owns orchestration: the provider cascade, the
-task's provider association and HTTP/SSE dispatch. This module owns the state
-it orchestrates and the rules over that state:
+The router orchestrates ProviderRuntime, AttemptState, CascadeState,
+loop-local tier pauses, shared SQLite cooldown/quota evidence, and lane filters.
+Health transitions: UNKNOWN/HEALTHY -> COOLDOWN on retryable failure,
+COOLDOWN/HALF_OPEN probe failure -> OPEN, elapsed OPEN -> HALF_OPEN, and
+successful probes -> HEALTHY. A full sliding failure window is a secondary
+OPEN trip. Non-retryable auth/config failures disable; a changed credential
+releases only an auth quarantine. Request-level outcomes never alter health.
 
-- **State carriers.** ``ProviderRuntime`` (health, timers, token bucket, probe
-  guard, sliding failure window), ``AttemptState`` and ``CascadeState``.
-- **D8f — token bucket + pause-on-exhaustion.** ``TokenBucket`` refills at
-  ``rpm`` tokens/minute; ``TierPauses`` parks a dispatch on a loop-local
-  ``asyncio.Event`` until a matching provider recovers or the window ends.
-- **Cooldown and quota coordination.** ``SharedQuota`` reads and publishes
-  cross-process cooldowns and reserves/reconciles subscription quota windows
-  in the shared SQLite WAL ``QuotaLedger``.
-- **Candidate ordering and filtering.** ``LanePins`` plus the pure lane
-  filters decide which providers a pinned, leased or fallen-back router may
-  dispatch to; ``order_by_quality`` refines config priority by measured debt.
-
-Provider health transitions: UNKNOWN -> HEALTHY on first success;
-UNKNOWN/HEALTHY -> COOLDOWN on retryable failure; COOLDOWN (probe) -> OPEN on
-probe failure; OPEN -> HALF_OPEN after the open interval; HALF_OPEN -> HEALTHY
-on probe success / OPEN on probe failure; any state -> DISABLED on a
-non-retryable auth/config error, first call included. Refusals, content flags,
-and sandbox restrictions (``REQUEST_LEVEL_OUTCOMES``) are request-level
-fall-throughs that never drive health transitions. The **probe path is the
-primary OPEN trip** (a failed probe after a cooldown or on a half-open probe);
-the sliding-window failure-rate escalation is a secondary safety net that only
-fires once the window is full.
-
-Imports flow one way: this module depends on ``diffundo_types`` and
-``diffundo_errors`` (plus the provider scheduler and selection helpers) and
-never on ``diffundo``, ``lm``, the supervisor, the worker or the UI.
+Imports flow from runtime to diffundo_types/diffundo_errors and provider
+scheduler/selection helpers, never back into Diffundo or its callers.
 """
 
 from __future__ import annotations
@@ -379,7 +359,7 @@ class TokenBucket:
 
     def __init__(self, rpm: int) -> None:
         self.capacity = max(int(rpm), 1)
-        self._tokens_per_s = max(int(rpm), 1) / 60.0
+        self._tokens_per_s = self.capacity / 60.0
         self._tokens = float(self.capacity)
         self._last_refill = time.monotonic()
 
@@ -396,8 +376,6 @@ class TokenBucket:
 
     def seconds_until_token(self) -> float:
         self._refill()
-        if self._tokens >= 1.0:
-            return 0.0
         return max(0.0, (1.0 - self._tokens) / self._tokens_per_s)
 
     def try_take(self) -> bool:
@@ -568,21 +546,12 @@ class ProviderRuntime:
     ) -> None:
         self.outcomes.append(False)
         now = time.monotonic()
+        failed_probe = self.probing
         if self.health in (HealthState.UNKNOWN, HealthState.HEALTHY):
             self.health = HealthState.COOLDOWN
             self.cooldown_until = now + cooldown_s
-        elif self.probing:
-            # PRIMARY OPEN trip: a failed probe. A provider in COOLDOWN is only
-            # ever dispatched as one probe once its cooldown elapsed; HALF_OPEN
-            # is itself a probe state. A failure here means persistence -> OPEN.
-            self.health = HealthState.OPEN
-            self.open_until = now + cooldown_s * open_backoff_base
-        # SECONDARY safety net (cascade-design `2.3): the sliding-window failure
-        # rate can escalate COOLDOWN -> OPEN before the probe fires. It is almost
-        # unreachable in practice — a full window of failures implies probes that
-        # already tripped OPEN via the branch above — but it bounds the case
-        # where probes never get admitted.
-        if (
+        # Failed probes trip OPEN; a full failure window is the secondary safety net.
+        if failed_probe or (
             self.health is HealthState.COOLDOWN
             and len(self.outcomes) == self.outcomes.maxlen
             and sum(not ok for ok in self.outcomes) / len(self.outcomes) >= breaker_threshold
@@ -941,12 +910,8 @@ class SharedQuota:
         try:
             await asyncio.shield(reconcile_task)
         except asyncio.CancelledError:
-            try:
-                await asyncio.shield(reconcile_task)
-            except BaseException as exc:
-                # Accounting failure is more important than reporting a clean
-                # cancellation with an unreconciled shared reservation.
-                raise exc
+            # Accounting failure takes precedence over cancellation.
+            await asyncio.shield(reconcile_task)
             raise
 
     async def _release(
