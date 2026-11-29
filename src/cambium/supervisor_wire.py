@@ -266,11 +266,9 @@ def make_sequenced_request_id(seq: int) -> str:
 
 def invalid_propose_child_fields(msg: dict[str, Any]) -> list[str]:
     """Return propose_child fields whose values cannot be admitted."""
-    invalid: list[str] = []
-    for field_name in ("request_id", "parent_task_id", "child_task_id", "kind"):
-        value = msg.get(field_name)
-        if not isinstance(value, str) or not value:
-            invalid.append(field_name)
+    invalid = _invalid_fields(
+        msg, ("request_id", "parent_task_id", "child_task_id", "kind"), _nonempty_string
+    )
     if not isinstance(msg.get("spec"), dict):
         invalid.append("spec")
     return invalid
@@ -289,11 +287,12 @@ def batch_rejection_feedback(
     """
     if proposal_count < 1 or admitted_count > 0:
         return None
-    distinct: list[str] = []
-    for reason, message in rejections:
-        entry = f"{reason} ({message[:_MAX_REJECTION_FEEDBACK_MESSAGE_CHARS]})"
-        if entry not in distinct:
-            distinct.append(entry)
+    distinct = list(
+        dict.fromkeys(
+            f"{reason} ({message[:_MAX_REJECTION_FEEDBACK_MESSAGE_CHARS]})"
+            for reason, message in rejections
+        )
+    )
     reasons = "; ".join(distinct[:_MAX_REJECTION_FEEDBACK_REASONS])
     omitted = len(distinct) - _MAX_REJECTION_FEEDBACK_REASONS
     if omitted > 0:
@@ -363,9 +362,9 @@ def prepare_child_budget(
         for field_name in ("max_turns", "max_wall_s")
         if field_name in raw_spec
     }
-    prepared = {**proposal, "_parent_budget": None}
+    prepared = dict(proposal)
+    prepared.pop("_parent_budget", None)
     if not requested:
-        prepared.pop("_parent_budget", None)
         return prepared, None
 
     limits = parent_budget_limits(parent_spec, proposal)
@@ -383,7 +382,6 @@ def prepare_child_budget(
             clamped.append(field_name)
         admitted[field_name] = effective
     prepared["spec"] = {**raw_spec, **admitted}
-    prepared.pop("_parent_budget", None)
     return prepared, {
         "requested": requested,
         "admitted": admitted,
@@ -495,6 +493,10 @@ def _nonempty_string(value: Any) -> bool:
     return isinstance(value, str) and bool(value)
 
 
+def _string_list(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
 def _finite_nonnegative_number(value: Any) -> bool:
     return type(value) in (int, float) and value >= 0 and math.isfinite(value)
 
@@ -523,16 +525,8 @@ def invalid_context_epoch_advanced_fields(msg: dict[str, Any]) -> list[str]:
     unknown = sorted(set(msg) - _CONTEXT_EPOCH_ADVANCED_FIELDS, key=str)
     if unknown:
         return unknown
-    checkpoint = {
-        "type": "context_checkpoint",
-        "request_id": msg.get("request_id"),
-        "task_id": msg.get("task_id"),
-        "generation": msg.get("generation"),
-        "epoch": msg.get("epoch"),
-        "turn": msg.get("turn"),
-        "checkpoint_ref": msg.get("checkpoint_ref"),
-        "cache_key": msg.get("cache_key"),
-    }
+    checkpoint = {key: msg.get(key) for key in _CONTEXT_CHECKPOINT_FIELDS}
+    checkpoint["type"] = "context_checkpoint"
     invalid = invalid_context_checkpoint_fields(checkpoint)
     if msg.get("type") != "context_epoch_advanced":
         invalid.append("type")
@@ -542,9 +536,7 @@ def invalid_context_epoch_advanced_fields(msg: dict[str, Any]) -> list[str]:
     invalid.extend(
         _invalid_fields(msg, ("generation", "epoch", "turn", "folded_from_epoch"), _positive_int)
     )
-    if "reason" not in msg:
-        invalid.append("reason")
-    elif msg["reason"] is not None and not isinstance(msg["reason"], str):
+    if "reason" not in msg or (msg["reason"] is not None and not isinstance(msg["reason"], str)):
         invalid.append("reason")
     return invalid
 
@@ -743,12 +735,8 @@ def _invalid_result_suspension_meta(msg: Mapping[str, Any]) -> list[str]:
         not in {"compaction", "turn_limit", "token_budget", "wall_clock"}
     ):
         invalid.append("suspension_reason")
-    checkpoint_ref = msg.get("checkpoint_ref")
-    if "checkpoint_ref" in msg and (not isinstance(checkpoint_ref, str) or not checkpoint_ref):
-        invalid.append("checkpoint_ref")
-    epoch = msg.get("epoch")
-    if "epoch" in msg and (type(epoch) is not int or epoch < 0):
-        invalid.append("epoch")
+    invalid.extend(_invalid_fields(msg, ("checkpoint_ref",), _nonempty_string, optional=True))
+    invalid.extend(_invalid_fields(msg, ("epoch",), _nonnegative_int, optional=True))
     return invalid
 
 
@@ -762,23 +750,28 @@ def invalid_result_envelope_fields(msg: Mapping[str, Any]) -> list[str]:
     invalid: list[str] = []
     if msg.get("status") not in _RESULT_TERMINAL_STATUSES:
         invalid.append("status")
-    for field_name in ("summary", "diff", "unified_diff"):
-        if field_name in msg and not isinstance(msg[field_name], str):
-            invalid.append(field_name)
+    invalid.extend(
+        _invalid_fields(
+            msg,
+            ("summary", "diff", "unified_diff"),
+            lambda value: isinstance(value, str),
+            optional=True,
+        )
+    )
     invalid.extend(_invalid_result_response_meta(msg))
     if "failure_reason" in msg and not (
         msg["failure_reason"] is None or isinstance(msg["failure_reason"], str)
     ):
         invalid.append("failure_reason")
-    for field_name in ("diff_truncated", "requires_commit"):
-        if field_name in msg and type(msg[field_name]) is not bool:
-            invalid.append(field_name)
-    for field_name in ("commits", "files_changed"):
-        value = msg.get(field_name)
-        if field_name in msg and (
-            not isinstance(value, list) or not all(isinstance(item, str) for item in value)
-        ):
-            invalid.append(field_name)
+    invalid.extend(
+        _invalid_fields(
+            msg,
+            ("diff_truncated", "requires_commit"),
+            lambda value: type(value) is bool,
+            optional=True,
+        )
+    )
+    invalid.extend(_invalid_fields(msg, ("commits", "files_changed"), _string_list, optional=True))
     invalid.extend(_invalid_result_suspension_meta(msg))
     return sorted(set(invalid))
 
@@ -940,8 +933,7 @@ class _ResponseReplayState:
                 self.blocked = True
             return
         if envelope_present:
-            for key in _RESULT_IDENTITY_FIELDS:
-                candidate[key] = event[key]
+            candidate.update({key: event[key] for key in _RESULT_IDENTITY_FIELDS})
         if self.terminal_status is not None or self.blocked:
             if self.terminal_status is not None and envelope_matches:
                 parsed = response_chunk_values(
@@ -994,11 +986,8 @@ class _ResponseReplayState:
                 self.lifecycle_blocked = True
 
     def _on_result(self, event: Mapping[str, Any]) -> None:
-        if (
-            event.get("task_id") != self.task_id
-            or type(event.get("generation")) is not int
-            or event.get("generation") != self.generation
-            or event.get("request_id") != self.request_id
+        if not response_chunk_identity_matches(
+            event, self.task_id, self.generation, self.request_id
         ):
             return
         payload = event.get("payload")
@@ -1011,10 +1000,7 @@ class _ResponseReplayState:
         signature, malformed = _result_replay_signature(data)
         if self.terminal_status is not None:
             is_duplicate = (
-                not self.blocked
-                and not malformed
-                and self.terminal_signature is not None
-                and signature == self.terminal_signature
+                not self.blocked and not malformed and signature == self.terminal_signature
             )
             if not is_duplicate:
                 self.blocked = True
@@ -1057,11 +1043,9 @@ class _ResponseReplayState:
         if complete and self.chunks:
             complete = (
                 self.final_index == self.expected_index - 1
-                and self.expected_count is not None
                 and self.expected_count == self.expected_index
-                and self.expected_bytes is not None
                 and self.expected_bytes == self.total_bytes
-                and self.expected_bytes > 0
+                and self.total_bytes > 0
             )
         elif complete and (self.expected_count is not None or self.expected_bytes is not None):
             complete = self.expected_count == 0 and self.expected_bytes == self.total_bytes == 0
@@ -1202,20 +1186,17 @@ def invalid_tool_lifecycle_fields(msg: dict[str, Any]) -> list[str]:
     invalid = sorted(set(msg) - expected)
     if not isinstance(msg.get("type"), str) or msg.get("type") not in TOOL_LIFECYCLE_KINDS:
         invalid.append("type")
-    for field_name in ("task_id", "tool", "tool_id", "batch_id"):
-        value = msg.get(field_name)
-        if not isinstance(value, str) or not value:
-            invalid.append(field_name)
-    for field_name in ("tool_id", "batch_id"):
-        value = msg.get(field_name)
-        if not isinstance(value, str) or _TOOL_LIFECYCLE_TOOL_ID_RE.fullmatch(value) is None:
-            invalid.append(field_name)
-    for field_name in ("generation", "turn", "batch_index", "batch_size"):
-        value = msg.get(field_name)
-        if type(value) is not int or value < 0 or (field_name == "generation" and value <= 0):
-            invalid.append(field_name)
-    if type(msg.get("batch_size")) is int and msg["batch_size"] < 1:
-        invalid.append("batch_size")
+    invalid.extend(_invalid_fields(msg, ("task_id", "tool"), _nonempty_string))
+    invalid.extend(
+        _invalid_fields(
+            msg,
+            ("tool_id", "batch_id"),
+            lambda value: isinstance(value, str)
+            and _TOOL_LIFECYCLE_TOOL_ID_RE.fullmatch(value) is not None,
+        )
+    )
+    invalid.extend(_invalid_fields(msg, ("generation", "batch_size"), _positive_int))
+    invalid.extend(_invalid_fields(msg, ("turn", "batch_index"), _nonnegative_int))
     if type(msg.get("batch_index")) is int and type(msg.get("batch_size")) is int:
         if msg["batch_index"] >= msg["batch_size"]:
             invalid.append("batch_index")
@@ -1248,9 +1229,7 @@ def invalid_tool_output_delta_fields(msg: dict[str, Any]) -> list[str]:
     }
     invalid = sorted(set(msg) - allowed)
     invalid.extend(_invalid_fields(msg, ("turn", "monotonic_ms"), _nonnegative_int, optional=True))
-    tool = msg.get("tool")
-    if not isinstance(tool, str) or not tool:
-        invalid.append("tool")
+    invalid.extend(_invalid_fields(msg, ("tool",), _nonempty_string))
     if msg.get("stream") not in _TOOL_OUTPUT_STREAMS:
         invalid.append("stream")
     delta = msg.get("delta")
@@ -1494,18 +1473,10 @@ def bounded_metric_breakdown(value: Any) -> dict[str, Any]:
             continue
         bounded = candidate
         truncated = truncated or item_truncated or key != raw_key
-    if not truncated:
-        return bounded
-    bounded["_truncated"] = True
-    while len(bounded) > 1:
-        encoded_size = _encoded_json_size(bounded)
-        if encoded_size is not None and encoded_size <= MAX_ENVELOPE_FIELD_CHARS:
-            break
-        removable = next((key for key in reversed(list(bounded)) if key != "_truncated"), None)
-        if removable is None:
-            break
-        del bounded[removable]
-    return bounded if len(bounded) > 1 else {"_truncated": True}
+    # Each admitted candidate was already measured with the marker included.
+    if truncated:
+        bounded["_truncated"] = True
+    return bounded
 
 
 def bounded_strict_envelope(envelope: Mapping[str, Any]) -> dict[str, Any]:
@@ -1555,10 +1526,8 @@ def success_invariant_violation(
     files_changed = envelope.get("files_changed", [])
     unified_diff = envelope.get("diff", envelope.get("unified_diff", ""))
     if (
-        not isinstance(commits, list)
-        or not all(isinstance(commit, str) for commit in commits)
-        or not isinstance(files_changed, list)
-        or not all(isinstance(path, str) for path in files_changed)
+        not _string_list(commits)
+        or not _string_list(files_changed)
         or not isinstance(unified_diff, str)
     ):
         return True
@@ -1625,10 +1594,8 @@ def tool_lifecycle_recovery_reason(events: Sequence[Mapping[str, Any]], task_id:
                 return "ambiguous_effectful_tool_lifecycle"
     for state in lifecycle.values():
         finished_seq = state["finished_seq"]
-        if finished_seq is None:
-            return "ambiguous_effectful_tool_lifecycle"
         turn = state.get("finished_turn", state["turn"])
-        if not any(
+        if finished_seq is None or not any(
             seq > finished_seq and checkpoint_turn >= turn for seq, checkpoint_turn in checkpoints
         ):
             return "ambiguous_effectful_tool_lifecycle"

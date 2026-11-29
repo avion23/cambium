@@ -205,19 +205,18 @@ from .supervisor_wire import (
 from .supervisor_worktree import (
     WorktreeHost,
     ensure_worktree,
+    git_commit,
+    git_status,
     git_sync,
     kill_worker,
     kill_worktree_process_groups,
     prune_worktree,
     reclaim_orphaned_worktrees,
     recover_worktree,
-    resync_primary_worktree,
     reuse_worktree,
     salvage_worktree,
-    snapshot_primary_worktree,
     status_line_is_fence,
     verify_worktree_identity,
-    worktree_history_guard,
 )
 from .tasktree import (
     TaskKind,
@@ -578,10 +577,6 @@ class _Runtime:
             git=self._git,
             git_stdout=self._git_stdout,
             worker_success_integrity=self._worker_success_integrity,
-            worktree_history_guard=self._worktree_history_guard,
-            snapshot_primary_worktree=self._snapshot_primary_worktree,
-            resync_primary_worktree=self._resync_primary_worktree,
-            prune_worktree=self._prune_worktree,
             supervise_task=self.supervise_task,
         )
 
@@ -594,9 +589,6 @@ class _Runtime:
         owner_pid = self._orphan_owner_pid
         self._orphan_owner_pid = None
         await reclaim_orphaned_worktrees(self._worktree_host(), specs, owner_pid)
-
-    async def start(self) -> None:
-        return
 
     async def _terminate_live_workers(self) -> None:
         alive = [
@@ -746,67 +738,14 @@ class _Runtime:
 
     # -- git plumbing (off the loop) -----------------------------------------
 
-    def _git_sync(
-        self, path: Path, args: tuple[str, ...], check: bool
-    ) -> subprocess.CompletedProcess[str]:
-        return git_sync(path, args, check)
-
     async def _git(
         self, path: Path, *args: str, check: bool = True
     ) -> subprocess.CompletedProcess[str]:
-        return await asyncio.to_thread(self._git_sync, path, args, check)
+        return await asyncio.to_thread(git_sync, path, args, check)
 
     async def _git_stdout(self, path: Path, *args: str, check: bool = True) -> str | None:
         result = await self._git(path, *args, check=check)
         return result.stdout.strip() or None
-
-    async def _verify_worktree_identity(self, spec: Mapping[str, Any]) -> None:
-        await verify_worktree_identity(self._worktree_host(), spec)
-
-    async def _worktree_history_guard(
-        self,
-        repo: Path,
-        worktree: Path,
-        branch: str,
-        base_commit: str,
-        *,
-        allow_missing_branch: bool = False,
-        base_is_published: bool = True,
-    ) -> str | None:
-        return await worktree_history_guard(
-            self._worktree_host(),
-            repo,
-            worktree,
-            branch,
-            base_commit,
-            allow_missing_branch=allow_missing_branch,
-            base_is_published=base_is_published,
-        )
-
-    async def _snapshot_primary_worktree(self, repo: Path) -> dict[str, Any] | None:
-        return await snapshot_primary_worktree(self._worktree_host(), repo)
-
-    async def _resync_primary_worktree(
-        self,
-        repo: Path,
-        old_ref: str,
-        new_ref: str,
-        *,
-        snapshot: dict[str, Any] | None,
-        task_id: str,
-        generation: int,
-        deferred_observers: list[tuple[dict[str, Any], bool]],
-    ) -> None:
-        await resync_primary_worktree(
-            self._worktree_host(),
-            repo,
-            old_ref,
-            new_ref,
-            snapshot=snapshot,
-            task_id=task_id,
-            generation=generation,
-            deferred_observers=deferred_observers,
-        )
 
     def _retain_salvage_ref(self, task_id: str, salvage_ref: str) -> None:
         self._salvage_refs[task_id] = salvage_ref
@@ -823,22 +762,6 @@ class _Runtime:
             if self._last_envelope is None:
                 self._last_envelope = envelope
         envelope["salvage_ref"] = salvage_ref
-
-    async def _salvage_worktree(
-        self,
-        spec: dict[str, Any],
-        *,
-        generation: int | None = None,
-        deferred_observers: list[tuple[dict[str, Any], bool]] | None = None,
-        include_empty: bool = False,
-    ) -> str | None:
-        return await salvage_worktree(
-            self._worktree_host(),
-            spec,
-            generation=generation,
-            deferred_observers=deferred_observers,
-            include_empty=include_empty,
-        )
 
     def _latest_turn_checkpoint(self, spec: Mapping[str, Any]) -> tuple[str, dict[str, Any]] | None:
         """Return the newest usable ordinary turn checkpoint for a task."""
@@ -965,12 +888,7 @@ class _Runtime:
             if reason is None:
                 continue
             await self.emit("worker_failed", task_id=task_id, reason=reason)
-            self._results[task_id] = TaskResult(
-                task_id=task_id,
-                status="failed",
-                exit_code=1,
-                reason=reason,
-            )
+            self._record_failure(task_id, reason)
 
     async def _checkpoint_resume_payload(
         self,
@@ -1019,9 +937,6 @@ class _Runtime:
             "workspace_changed": False,
             "rejection_feedback": None,
         }
-
-    async def _reuse_worktree(self, spec: dict[str, Any], generation: int) -> int:
-        return await reuse_worktree(self._worktree_host(), spec, generation)
 
     async def _ensure_worktree(self, spec: dict[str, Any]) -> int:
         return await ensure_worktree(self._worktree_host(), spec)
@@ -1198,38 +1113,25 @@ class _Runtime:
                 return
             try:
                 await self._supervise(spec)
-            except NoCredentialFeasibleProvidersError:
-                reason = "no credential-feasible providers"
+            except (
+                NoCredentialFeasibleProvidersError,
+                InvalidBaseCommitError,
+                WorktreeRecoveryError,
+            ) as exc:
+                if isinstance(exc, NoCredentialFeasibleProvidersError):
+                    reason = "no credential-feasible providers"
+                elif isinstance(exc, InvalidBaseCommitError):
+                    reason = "invalid_base_commit"
+                else:
+                    reason = "worktree_recovery_failed"
                 await emit_provider_infeasible(self._child_host(), spec)
                 await self.emit("worker_failed", task_id=task_id, reason=reason)
-                self._results[task_id] = TaskResult(
-                    task_id=task_id, status="failed", exit_code=1, reason=reason
-                )
-            except InvalidBaseCommitError:
-                reason = "invalid_base_commit"
-                await emit_provider_infeasible(self._child_host(), spec)
-                await self.emit("worker_failed", task_id=task_id, reason=reason)
-                self._results[task_id] = TaskResult(
-                    task_id=task_id, status="failed", exit_code=1, reason=reason
-                )
-            except WorktreeRecoveryError:
-                reason = "worktree_recovery_failed"
-                await emit_provider_infeasible(self._child_host(), spec)
-                await self.emit("worker_failed", task_id=task_id, reason=reason)
-                self._results[task_id] = TaskResult(
-                    task_id=task_id, status="failed", exit_code=1, reason=reason
-                )
+                self._record_failure(task_id, reason)
             except TimeoutError as exc:
                 reason = str(exc).strip().replace("\n", " ")[:512] or "wall admission timed out"
                 await self.emit("timeout", task_id=task_id, phase="wall", detail=reason)
                 await self.emit("worker_failed", task_id=task_id, reason=reason)
-                self._results[task_id] = TaskResult(
-                    task_id=task_id,
-                    status="failed",
-                    exit_code=EXIT_CODES["timeout"],
-                    reason=reason,
-                    timeout_phase="wall",
-                )
+                self._record_failure(task_id, reason, timeout_phase="wall")
             except Exception as exc:
                 # Configuration, provider-routing, worktree, and spawn errors
                 # belong to this task. Never let one malformed task escape its
@@ -1238,9 +1140,7 @@ class _Runtime:
                 reason = f"{exc.__class__.__name__}: {detail}" if detail else exc.__class__.__name__
                 await emit_provider_infeasible(self._child_host(), spec)
                 await self.emit("worker_failed", task_id=task_id, reason=reason, internal=True)
-                self._results[task_id] = TaskResult(
-                    task_id=task_id, status="failed", exit_code=1, reason=reason
-                )
+                self._record_failure(task_id, reason)
         except asyncio.CancelledError:
             cancelled = True
             self._cancelled_tasks.add(task_id)
@@ -1491,7 +1391,7 @@ class _Runtime:
             raise WorktreeRecoveryError(
                 f"durable pause checkpoint failed validation; worktree retained at {worktree}"
             )
-        await self._verify_worktree_identity(spec)
+        await verify_worktree_identity(self._worktree_host(), spec)
         if await asyncio.to_thread(read_generation, worktree) != generation_at_pause:
             raise WorktreeRecoveryError(
                 f"durable pause generation mismatch; worktree retained at {worktree}"
@@ -1519,7 +1419,7 @@ class _Runtime:
                 configured_turns + validated_checkpoint["turn"] if configured_turns > 0 else 0
             ),
         }
-        generation = await self._reuse_worktree(spec, generation_at_pause + 1)
+        generation = await reuse_worktree(self._worktree_host(), spec, generation_at_pause + 1)
         spec.pop("_retain_worktree", None)
         return generation
 
@@ -1545,6 +1445,25 @@ class _Runtime:
             assigned_payload["requirements"] = spec["requirements"]
         await self.emit("task_assigned", **assigned_payload)
 
+    def _record_failure(
+        self,
+        task_id: str,
+        reason: str | None,
+        restarts: int = 0,
+        summary: str | None = None,
+        *,
+        timeout_phase: str | None = None,
+    ) -> None:
+        self._results[task_id] = TaskResult(
+            task_id=task_id,
+            status="failed",
+            exit_code=EXIT_CODES["timeout" if timeout_phase is not None else "failed"],
+            reason=reason,
+            restarts=restarts,
+            summary=summary,
+            timeout_phase=timeout_phase,
+        )
+
     async def _finish_wall_timeout(
         self,
         spec: dict[str, Any],
@@ -1566,7 +1485,7 @@ class _Runtime:
                 detail=detail,
             )
         spec["_retain_worktree"] = True
-        salvage_ref = await self._salvage_worktree(spec, generation=generation)
+        salvage_ref = await salvage_worktree(self._worktree_host(), spec, generation=generation)
         self._results[task_id] = TaskResult(
             task_id=task_id,
             status="failed",
@@ -1664,15 +1583,13 @@ class _Runtime:
             spec, envelope, generation=generation, suspension_reason=suspension_reason
         )
         if validation_error is not None or checkpoint_payload is None or checkpoint_ref is None:
-            await self._salvage_worktree(spec, generation=generation)
-            self._results[task_id] = TaskResult(
-                task_id=task_id,
-                status="failed",
-                exit_code=1,
-                reason=f"unsafe {suspension_reason} pause ({validation_error}); "
+            await salvage_worktree(self._worktree_host(), spec, generation=generation)
+            self._record_failure(
+                task_id,
+                f"unsafe {suspension_reason} pause ({validation_error}); "
                 f"worktree retained at {worktree}",
-                restarts=restarts,
-                summary=worker_summary,
+                restarts,
+                worker_summary,
             )
             return
 
@@ -1686,28 +1603,25 @@ class _Runtime:
         if not isinstance(raw_commits, list) or not all(
             isinstance(commit, str) and commit for commit in raw_commits
         ):
-            await self._salvage_worktree(spec, generation=generation)
-            self._results[task_id] = TaskResult(
-                task_id=task_id,
-                status="failed",
-                exit_code=1,
-                reason=f"invalid {suspension_reason} checkpoint commits; "
-                f"worktree retained at {worktree}",
-                restarts=restarts,
-                summary=worker_summary,
+            await salvage_worktree(self._worktree_host(), spec, generation=generation)
+            self._record_failure(
+                task_id,
+                f"invalid {suspension_reason} checkpoint commits; worktree retained at {worktree}",
+                restarts,
+                worker_summary,
             )
             return
         commits_so_far = [cap_utf8(commit, 80) for commit in raw_commits[-MAX_ENVELOPE_ITEMS:]]
-        salvage_ref = await self._salvage_worktree(spec, generation=generation, include_empty=True)
+        salvage_ref = await salvage_worktree(
+            self._worktree_host(), spec, generation=generation, include_empty=True
+        )
         if not isinstance(salvage_ref, str):
-            self._results[task_id] = TaskResult(
-                task_id=task_id,
-                status="failed",
-                exit_code=1,
-                reason=f"{suspension_reason} salvage could not be retained; "
+            self._record_failure(
+                task_id,
+                f"{suspension_reason} salvage could not be retained; "
                 f"worktree retained at {worktree}",
-                restarts=restarts,
-                summary=worker_summary,
+                restarts,
+                worker_summary,
             )
             return
         await reject_child_proposals(
@@ -1811,14 +1725,7 @@ class _Runtime:
                 reason="ParentSnapshotFailed",
                 message="parent suspension snapshot failed integrity checks",
             )
-            self._results[task_id] = TaskResult(
-                task_id=task_id,
-                status="failed",
-                exit_code=1,
-                reason=reason,
-                restarts=restarts,
-                summary=worker_summary,
-            )
+            self._record_failure(task_id, reason, restarts, worker_summary)
             return False
         assigned_provider = spec.get("assigned_provider")
         leased_lane = (
@@ -1871,14 +1778,7 @@ class _Runtime:
                 reason="ParentJoinInvariantFailed",
                 message="parent worktree was not at the accepted child integration head",
             )
-            self._results[task_id] = TaskResult(
-                task_id=task_id,
-                status="failed",
-                exit_code=1,
-                reason="join_invariant_failed",
-                restarts=restarts,
-                summary=worker_summary,
-            )
+            self._record_failure(task_id, "join_invariant_failed", restarts, worker_summary)
             return False
         envelope = cast(dict[str, Any], outcome.envelope)
         resume_payload = self._child_results_for_resume(
@@ -1923,9 +1823,7 @@ class _Runtime:
         head: str | None = None
         integrity = await self._worker_success_integrity(spec, worktree)
         if integrity is None or integrity == "worker_tree_dirty":
-            head = await self._git_stdout(
-                worktree, "rev-parse", "--verify", "HEAD^{commit}", check=False
-            )
+            head = await git_commit(self._git_stdout, worktree)
             if head is None:
                 integrity = "worker_head_failed"
         envelope = cast(dict[str, Any], outcome.envelope)
@@ -1947,14 +1845,7 @@ class _Runtime:
                 reason="ParentIntegrityFailed",
                 message="parent success was rejected by supervisor integrity checks",
             )
-            self._results[task_id] = TaskResult(
-                task_id=task_id,
-                status="failed",
-                exit_code=1,
-                reason=integrity,
-                restarts=restarts,
-                summary=worker_summary,
-            )
+            self._record_failure(task_id, integrity, restarts, worker_summary)
             return
         if spec.get("_resolver_child"):
             # The parent task owns publication ordering for a resolver. Keep
@@ -1972,63 +1863,45 @@ class _Runtime:
                 task_id=task_id,
                 status="succeeded",
                 exit_code=0,
-                reason=None,
-                merge_sha=None,
                 restarts=restarts,
                 summary=worker_summary,
             )
             return
-        if head == spec["base_commit"] and bool(spec.get("_base_is_published", True)):
-            await self._record_published_success(
-                spec,
-                outcome,
-                parent_envelope,
-                merge_sha=None,
-                generation=generation,
-                restarts=restarts,
-                worker_summary=worker_summary,
-            )
-            return
-        merged = await self._merge_task(spec, handle)
-        if merged is None:
-            conflict = self._merge_conflicts.get(task_id)
-            if conflict is not None:
-                merged = await resolve_merge_conflict(
-                    self._merge_host(),
-                    spec,
-                    handle,
-                    conflict,
-                    sanitized_envelope,
-                    sanitized_envelope,
+        merged = None
+        if head != spec["base_commit"] or not bool(spec.get("_base_is_published", True)):
+            merged = await merge_task(self._merge_host(), spec, handle)
+            if merged is None:
+                conflict = self._merge_conflicts.get(task_id)
+                if conflict is not None:
+                    merged = await resolve_merge_conflict(
+                        self._merge_host(),
+                        spec,
+                        handle,
+                        conflict,
+                        sanitized_envelope,
+                        sanitized_envelope,
+                    )
+            if merged is None:
+                await reject_child_proposals(
+                    self._child_host(),
+                    task_id,
+                    outcome.proposals,
+                    reason="ParentMergeFailed",
+                    message="parent success was not accepted by the merge sequencer",
                 )
-        if merged is not None:
+                failure_reason = self._resolver_failures.get(task_id, "merge_failed")
+                self._record_failure(task_id, failure_reason, restarts, worker_summary)
+                return
             spec["base_commit"] = merged
             spec["_base_is_published"] = True
-            await self._record_published_success(
-                spec,
-                outcome,
-                parent_envelope,
-                merge_sha=merged,
-                generation=generation,
-                restarts=restarts,
-                worker_summary=worker_summary,
-            )
-            return
-        await reject_child_proposals(
-            self._child_host(),
-            task_id,
-            outcome.proposals,
-            reason="ParentMergeFailed",
-            message="parent success was not accepted by the merge sequencer",
-        )
-        failure_reason = self._resolver_failures.get(task_id, "merge_failed")
-        self._results[task_id] = TaskResult(
-            task_id=task_id,
-            status="failed",
-            exit_code=1,
-            reason=failure_reason,
+        await self._record_published_success(
+            spec,
+            outcome,
+            parent_envelope,
+            merge_sha=merged,
+            generation=generation,
             restarts=restarts,
-            summary=worker_summary,
+            worker_summary=worker_summary,
         )
 
     async def _record_published_success(
@@ -2058,7 +1931,6 @@ class _Runtime:
             task_id=task_id,
             status="succeeded",
             exit_code=0,
-            reason=None,
             merge_sha=merge_sha,
             restarts=restarts,
             summary=worker_summary,
@@ -2149,14 +2021,7 @@ class _Runtime:
                     generation=generation,
                     reason=failure_reason,
                 )
-            self._results[task_id] = TaskResult(
-                task_id=task_id,
-                status="failed",
-                exit_code=1,
-                reason=failure_reason,
-                restarts=restarts,
-                summary=worker_summary,
-            )
+            self._record_failure(task_id, failure_reason, restarts, worker_summary)
             return False
         await self._publish_clean_success(
             spec,
@@ -2212,17 +2077,11 @@ class _Runtime:
                     generation=generation,
                     phase=outcome.timeout_phase,
                 )
-            self._results[task_id] = TaskResult(
-                task_id=task_id,
-                status="failed",
-                exit_code=(
-                    EXIT_CODES["timeout"]
-                    if outcome.timeout_phase is not None
-                    else EXIT_CODES["failed"]
-                ),
-                reason=generation_reason,
-                restarts=restarts,
-                summary=worker_summary,
+            self._record_failure(
+                task_id,
+                generation_reason,
+                restarts,
+                worker_summary,
                 timeout_phase=outcome.timeout_phase,
             )
             return False, generation, restarts
@@ -2267,17 +2126,11 @@ class _Runtime:
                 reason="ParentResultRejected",
                 message="parent generation exhausted its restart budget",
             )
-            self._results[task_id] = TaskResult(
-                task_id=task_id,
-                status="failed",
-                exit_code=(
-                    EXIT_CODES["timeout"]
-                    if outcome.timeout_phase is not None
-                    else EXIT_CODES["failed"]
-                ),
-                reason=f"max_restarts ({max_restarts}): {reason}",
-                restarts=restarts,
-                summary=worker_summary,
+            self._record_failure(
+                task_id,
+                f"max_restarts ({max_restarts}): {reason}",
+                restarts,
+                worker_summary,
                 timeout_phase=outcome.timeout_phase,
             )
             return False, generation, restarts
@@ -2322,14 +2175,7 @@ class _Runtime:
                 reason="EffectfulToolRecoveryBlocked",
                 message="automatic recovery refused after an uncheckpointed tool lifecycle",
             )
-            self._results[task_id] = TaskResult(
-                task_id=task_id,
-                status="failed",
-                exit_code=1,
-                reason=lifecycle_reason,
-                restarts=restarts,
-                summary=worker_summary,
-            )
+            self._record_failure(task_id, lifecycle_reason, restarts, worker_summary)
             return False, generation, restarts
         restarts += 1
         delay = random.uniform(0.0, min(RESTART_MAX_DELAY_S, RESTART_BASE_DELAY_S * 2**restarts))
@@ -2362,7 +2208,7 @@ class _Runtime:
         if resume_payload is not None:
             spec["resume"] = resume_payload
             spec["_turn_resume_ref"] = resume_payload["checkpoint_ref"]
-            generation = await self._reuse_worktree(spec, generation + 1)
+            generation = await reuse_worktree(self._worktree_host(), spec, generation + 1)
         else:
             turn_resume_ref = spec.pop("_turn_resume_ref", None)
             current_resume = spec.get("resume")
@@ -2396,7 +2242,8 @@ class _Runtime:
             await semaphore.acquire()
             acquired = True
         try:
-            return await self._drive_generation(
+            return await drive_generation(
+                self._generation_host(),
                 spec,
                 handle,
                 ready_timeout=ready_timeout,
@@ -2682,32 +2529,6 @@ class _Runtime:
             allow_pool=allow_pool,
         )
 
-    async def _drive_generation(
-        self,
-        spec: dict[str, Any],
-        handle: WorkerHandle,
-        *,
-        ready_timeout: float,
-        heartbeat_interval: float,
-        heartbeat_timeout: float,
-        wall_budget: float,
-        wall_deadline: float | None = None,
-        wall_admission_deadline: float | None = None,
-        allow_pool: bool = True,
-    ) -> GenerationOutcome:
-        return await drive_generation(
-            self._generation_host(),
-            spec,
-            handle,
-            ready_timeout=ready_timeout,
-            heartbeat_interval=heartbeat_interval,
-            heartbeat_timeout=heartbeat_timeout,
-            wall_budget=wall_budget,
-            wall_deadline=wall_deadline,
-            wall_admission_deadline=wall_admission_deadline,
-            allow_pool=allow_pool,
-        )
-
     # -- publish eligibility --------------------------------------------------
 
     async def _worker_success_integrity(self, spec: dict[str, Any], worktree: Path) -> str | None:
@@ -2725,13 +2546,7 @@ class _Runtime:
             return "worker_detached_head"
         if symbolic != f"refs/heads/{spec['branch']}":
             return "worker_wrong_branch"
-        status = await self._git(
-            worktree,
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-            check=False,
-        )
+        status = await git_status(self._git, worktree)
         if status.returncode != 0:
             return "worker_status_failed"
         if any(not status_line_is_fence(line) for line in status.stdout.splitlines()):
@@ -2743,10 +2558,6 @@ class _Runtime:
     async def reconcile(self, specs: list[dict[str, Any]]) -> None:
         """Reconcile staging moves and the git-ref/event publish gap on startup."""
         await reconcile(self._merge_host(), specs)
-
-    async def _merge_task(self, spec: dict[str, Any], handle: WorkerHandle) -> str | None:
-        """Stage and atomically publish the worker branch onto refs/heads/main."""
-        return await merge_task(self._merge_host(), spec, handle)
 
     # -- dispatch surface ----------------------------------------------------
 
@@ -2765,12 +2576,7 @@ class _Runtime:
 
     def record_dependency_failed(self, task_id: str, failed_dependency_id: str) -> None:
         """Fail a never-spawned task whose ancestor did not succeed."""
-        self._results[task_id] = TaskResult(
-            task_id=task_id,
-            status="failed",
-            exit_code=1,
-            reason=f"dependency_failed:{failed_dependency_id}",
-        )
+        self._record_failure(task_id, f"dependency_failed:{failed_dependency_id}")
 
     def preassign_plan_lanes(
         self,
@@ -2799,24 +2605,23 @@ async def _run_wave_bounded(
     queued ready nodes wait on a wave-local ``asyncio.Semaphore`` until a slot
     frees, and the semaphore is released when the wave completes.
     """
-    if width_limit is None or width_limit >= len(specs):
-        tg = asyncio.TaskGroup()
-        with runtime.task_group_scope(tg):
-            async with tg:
-                for spec in specs:
-                    tg.create_task(runtime.supervise_task(spec))
-        return
-    semaphore = asyncio.Semaphore(width_limit)
+    semaphore = (
+        asyncio.Semaphore(width_limit)
+        if width_limit is not None and width_limit < len(specs)
+        else None
+    )
 
-    async def bounded(spec: dict[str, Any]) -> None:
-        async with semaphore:
+    async def bounded(spec: dict[str, Any], slot: asyncio.Semaphore) -> None:
+        async with slot:
             await runtime.supervise_task(spec)
 
     tg = asyncio.TaskGroup()
     with runtime.task_group_scope(tg):
         async with tg:
             for spec in specs:
-                tg.create_task(bounded(spec))
+                tg.create_task(
+                    runtime.supervise_task(spec) if semaphore is None else bounded(spec, semaphore)
+                )
 
 
 async def _dispatch_static_waves(
@@ -3116,7 +2921,6 @@ async def run_plan(
             resolver_max_attempts=resolver_max_attempts,
             orphan_owner_pid=admission.previous_owner_pid,
         )
-        await runtime.start()
         if routing_state_load_error is not None:
             await runtime.emit(
                 "log",

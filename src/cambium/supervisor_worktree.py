@@ -290,40 +290,45 @@ def git_sync(path: Path, args: tuple[str, ...], check: bool) -> subprocess.Compl
 # ---------------------------------------------------------------------------
 
 
+async def git_status(
+    git: Callable[..., Awaitable[subprocess.CompletedProcess[str]]],
+    path: Path,
+    *,
+    ignored: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    args: tuple[str, ...] = ("status", "--porcelain=v1", "--untracked-files=all")
+    if ignored:
+        args += ("--ignored=matching",)
+    return await git(path, *args, check=False)
+
+
+async def git_commit(
+    git_stdout: Callable[..., Awaitable[str | None]], path: Path, ref: str = "HEAD"
+) -> str | None:
+    return await git_stdout(path, "rev-parse", "--verify", f"{ref}^{{commit}}", check=False)
+
+
 async def verify_worktree_identity(host: WorktreeHost, spec: Mapping[str, Any]) -> None:
     """Refuse to inspect or destroy a directory Git resolves to another worktree."""
     try:
         repo = Path(spec["repo"]).resolve()
         worktree = Path(spec["worktree_path"]).resolve()
-        top = await host.git(
-            worktree,
-            "rev-parse",
-            "--path-format=absolute",
-            "--show-toplevel",
-            check=False,
+        probes = [
+            await host.git(path, "rev-parse", "--path-format=absolute", flag, check=False)
+            for path, flag in (
+                (worktree, "--show-toplevel"),
+                (worktree, "--git-common-dir"),
+                (repo, "--git-common-dir"),
+            )
+        ]
+        top_path, worktree_common_path, repo_common_path = (
+            Path(probe.stdout.strip()).resolve() for probe in probes
         )
-        worktree_common = await host.git(
-            worktree,
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-common-dir",
-            check=False,
-        )
-        repo_common = await host.git(
-            repo,
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-common-dir",
-            check=False,
-        )
-        top_path = Path(top.stdout.strip()).resolve()
-        worktree_common_path = Path(worktree_common.stdout.strip()).resolve()
-        repo_common_path = Path(repo_common.stdout.strip()).resolve()
     except (OSError, RuntimeError, ValueError, UnicodeError, subprocess.SubprocessError):
         raise WorktreeRecoveryError(
             f"cannot establish Git identity for worktree directory: {spec['worktree_path']}"
         ) from None
-    if top.returncode != 0 or worktree_common.returncode != 0 or repo_common.returncode != 0:
+    if any(probe.returncode != 0 for probe in probes):
         raise WorktreeRecoveryError(
             f"cannot establish Git identity for worktree directory: {worktree}"
         )
@@ -345,14 +350,7 @@ async def probe_worktree_status(
     try:
         await verify_worktree_identity(host, spec)
         identity_verified = True
-        status = await host.git(
-            worktree,
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-            "--ignored=matching",
-            check=False,
-        )
+        status = await git_status(host.git, worktree, ignored=True)
         status_known = status.returncode == 0
         dirty = status_known and any(
             not status_line_is_fence(line) for line in status.stdout.splitlines()
@@ -618,13 +616,7 @@ async def snapshot_primary_worktree(host: WorktreeHost, repo: Path) -> dict[str,
     branch = await host.git_stdout(repo, "symbolic-ref", "--quiet", "--short", "HEAD", check=False)
     if branch != "main":
         return None
-    status = await host.git(
-        repo,
-        "status",
-        "--porcelain=v1",
-        "--untracked-files=all",
-        check=False,
-    )
+    status = await git_status(host.git, repo)
     if status.returncode != 0:
         return {"repo": str(repo), "error": "status_failed", "lines": []}
     lines = [line for line in status.stdout.splitlines() if line and not status_line_is_fence(line)]
@@ -645,13 +637,7 @@ async def _check_primary_worktree_clean(
         if result.returncode not in (0, 1):
             return "diff_failed", []
         if result.returncode == 1:
-            status = await host.git(
-                repo,
-                "status",
-                "--porcelain=v1",
-                "--untracked-files=all",
-                check=False,
-            )
+            status = await git_status(host.git, repo)
             lines = (
                 [
                     line
@@ -842,14 +828,7 @@ async def salvage_worktree(
     await verify_worktree_identity(host, spec)
     salvage_ref = default_salvage_ref(task_id, generation)
     directory = host.session_dir.resolve() / Path(salvage_ref).parent
-    status = await host.git(
-        worktree,
-        "status",
-        "--porcelain=v1",
-        "--untracked-files=all",
-        "--ignored=matching",
-        check=False,
-    )
+    status = await git_status(host.git, worktree, ignored=True)
     if status.returncode != 0:
         return None
     dirty = any(not status_line_is_fence(line) for line in status.stdout.splitlines())
@@ -1193,18 +1172,21 @@ async def recover_worktree_locked(
     base_is_published = bool(spec.get("_base_is_published", True))
     _identity, status_known, dirty = await probe_worktree_status(host, spec)
 
-    history_reason = await worktree_history_guard(
-        host,
-        repo,
-        worktree,
-        spec["branch"],
-        spec["base_commit"],
-        base_is_published=base_is_published,
-    )
-    if history_reason:
-        await _defer_recovery_error(
-            host, spec, worktree, salvage_generation, status_known, reason=history_reason
+    async def require_accepted_history(known: bool) -> None:
+        reason = await worktree_history_guard(
+            host,
+            repo,
+            worktree,
+            spec["branch"],
+            spec["base_commit"],
+            base_is_published=base_is_published,
         )
+        if reason:
+            await _defer_recovery_error(
+                host, spec, worktree, salvage_generation, known, reason=reason
+            )
+
+    await require_accepted_history(status_known)
     if not status_known or dirty:
         await _defer_recovery_error(host, spec, worktree, salvage_generation, status_known)
 
@@ -1218,23 +1200,7 @@ async def recover_worktree_locked(
         )
 
     quiescent = await _quiesce_worktree_writers(host, spec, worktree)
-    history_reason = await worktree_history_guard(
-        host,
-        repo,
-        worktree,
-        spec["branch"],
-        spec["base_commit"],
-        base_is_published=base_is_published,
-    )
-    if history_reason:
-        await _defer_recovery_error(
-            host,
-            spec,
-            worktree,
-            salvage_generation,
-            status_known and quiescent,
-            reason=history_reason,
-        )
+    await require_accepted_history(status_known and quiescent)
 
     _final_identity, final_status_known, final_dirty = await probe_worktree_status(host, spec)
     if not final_status_known or final_dirty or not quiescent:
@@ -1242,23 +1208,7 @@ async def recover_worktree_locked(
             host, spec, worktree, salvage_generation, final_status_known and quiescent
         )
 
-    history_reason = await worktree_history_guard(
-        host,
-        repo,
-        worktree,
-        spec["branch"],
-        spec["base_commit"],
-        base_is_published=base_is_published,
-    )
-    if history_reason:
-        await _defer_recovery_error(
-            host,
-            spec,
-            worktree,
-            salvage_generation,
-            final_status_known and quiescent,
-            reason=history_reason,
-        )
+    await require_accepted_history(final_status_known and quiescent)
 
     for args in (
         ("reset", "--hard", spec["base_commit"]),
@@ -1295,6 +1245,20 @@ def _branch_in_use_elsewhere(listing: str, worktree: Path, branch: str) -> bool:
     return False
 
 
+async def _emit_cleanup_deferred(
+    host: WorktreeHost,
+    task_id: str,
+    reason: str,
+    deferred: list[tuple[dict[str, Any], bool]],
+) -> None:
+    await host.emit(
+        "worktree_cleanup_deferred",
+        task_id=task_id,
+        reason=reason,
+        _deferred_observers=deferred,
+    )
+
+
 async def _invalidate_worktree_fence(
     host: WorktreeHost,
     task_id: str,
@@ -1305,12 +1269,7 @@ async def _invalidate_worktree_fence(
         await asyncio.to_thread(next_generation, worktree)
         return True
     except (OSError, RuntimeError, ValueError):
-        await host.emit(
-            "worktree_cleanup_deferred",
-            task_id=task_id,
-            reason="generation_invalidation_failed",
-            _deferred_observers=deferred,
-        )
+        await _emit_cleanup_deferred(host, task_id, "generation_invalidation_failed", deferred)
         return False
 
 
@@ -1343,21 +1302,15 @@ async def _handle_force_dirty_prune(
             host.session_dir, spec, salvage_ref, salvage_generation
         )
     except (OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError):
-        await host.emit(
-            "worktree_cleanup_deferred",
-            task_id=task_id,
-            path=spec["worktree_path"],
-            salvage_ref=expected_ref,
-            reason="salvage_failed",
-            _deferred_observers=deferred,
-        )
-        return
+        salvage_ref, reason = expected_ref, "salvage_failed"
+    else:
+        reason = "dirty"
     await host.emit(
         "worktree_cleanup_deferred",
         task_id=task_id,
         path=spec["worktree_path"],
         salvage_ref=salvage_ref,
-        reason="dirty",
+        reason=reason,
         _deferred_observers=deferred,
     )
 
@@ -1373,12 +1326,7 @@ async def _preflight_prune_registration(
     task_id = spec["task_id"]
     listing = await host.git(repo, "worktree", "list", "--porcelain", check=False)
     if listing.returncode != 0:
-        await host.emit(
-            "worktree_cleanup_deferred",
-            task_id=task_id,
-            reason="list_failed",
-            _deferred_observers=deferred,
-        )
+        await _emit_cleanup_deferred(host, task_id, "list_failed", deferred)
         return False
     registered = any(
         line.startswith("worktree ")
@@ -1389,22 +1337,13 @@ async def _preflight_prune_registration(
         return False
     await host.git(repo, "worktree", "prune", check=False)
     if worktree == repo:
-        await host.emit(
-            "worktree_cleanup_deferred",
-            task_id=task_id,
-            reason="repo_path",
-            _deferred_observers=deferred,
-        )
-        return False
-    if _branch_in_use_elsewhere(listing.stdout, worktree, branch):
-        await host.emit(
-            "worktree_cleanup_deferred",
-            task_id=task_id,
-            reason="branch_in_use",
-            _deferred_observers=deferred,
-        )
-        return False
-    return True
+        reason = "repo_path"
+    elif _branch_in_use_elsewhere(listing.stdout, worktree, branch):
+        reason = "branch_in_use"
+    else:
+        return True
+    await _emit_cleanup_deferred(host, task_id, reason, deferred)
+    return False
 
 
 async def _terminate_task_processes_for_prune(
@@ -1446,12 +1385,7 @@ async def _remove_worktree_and_branch(
     )
     removed = await host.git(repo, *remove_args, check=False)
     if removed.returncode != 0:
-        await host.emit(
-            "worktree_cleanup_deferred",
-            task_id=task_id,
-            reason="remove_failed",
-            _deferred_observers=deferred,
-        )
+        await _emit_cleanup_deferred(host, task_id, "remove_failed", deferred)
         return
     if branch != "main":
         history_reason = await worktree_history_guard(
@@ -1513,56 +1447,39 @@ async def _prune_worktree_locked(
     salvage_generation = cleanup_generation or 1
     base_is_published = bool(spec.get("_base_is_published", True))
 
-    if not force:
-        history_reason = await worktree_history_guard(
+    async def defer_unpublished_history() -> bool:
+        reason = await worktree_history_guard(
             host, repo, worktree, branch, spec["base_commit"], base_is_published=base_is_published
         )
-        if history_reason:
-            await defer_worktree_salvage(
-                host,
-                spec,
-                salvage_generation=salvage_generation,
-                reason=history_reason,
-                mark_defer_cleanup=True,
-                retain_ref=True,
-                deferred_observers=deferred,
-            )
+        if reason is None:
+            return False
+        await defer_worktree_salvage(
+            host,
+            spec,
+            salvage_generation=salvage_generation,
+            reason=reason,
+            mark_defer_cleanup=True,
+            retain_ref=True,
+            deferred_observers=deferred,
+        )
+        return True
+
+    if not force:
+        if await defer_unpublished_history():
             return
         await salvage_worktree(
             host, spec, generation=salvage_generation, deferred_observers=deferred
         )
-        history_reason = await worktree_history_guard(
-            host, repo, worktree, branch, spec["base_commit"], base_is_published=base_is_published
-        )
-        if history_reason:
-            await defer_worktree_salvage(
-                host,
-                spec,
-                salvage_generation=salvage_generation,
-                reason=history_reason,
-                mark_defer_cleanup=True,
-                retain_ref=True,
-                deferred_observers=deferred,
-            )
+        if await defer_unpublished_history():
             return
 
-    generation_invalidated = False
-    if force:
-        if not await _invalidate_worktree_fence(host, task_id, worktree, deferred):
-            return
-        generation_invalidated = True
+    if force and not await _invalidate_worktree_fence(host, task_id, worktree, deferred):
+        return
     await _terminate_task_processes_for_prune(host, task_id, worktree)
 
-    status = await host.git(
-        worktree, "status", "--porcelain=v1", "--untracked-files=all", check=False
-    )
+    status = await git_status(host.git, worktree)
     if status.returncode != 0:
-        await host.emit(
-            "worktree_cleanup_deferred",
-            task_id=task_id,
-            reason="status_failed",
-            _deferred_observers=deferred,
-        )
+        await _emit_cleanup_deferred(host, task_id, "status_failed", deferred)
         return
     status_lines = status.stdout.splitlines()
     dirty_paths = [line for line in status_lines if not status_line_is_fence(line)]
@@ -1570,30 +1487,11 @@ async def _prune_worktree_locked(
         await _handle_force_dirty_prune(host, spec, salvage_generation, deferred)
         return
     if not force and (spec.get("_defer_cleanup") is True or dirty_paths):
-        await host.emit(
-            "worktree_cleanup_deferred",
-            task_id=task_id,
-            reason="dirty",
-            _deferred_observers=deferred,
-        )
+        await _emit_cleanup_deferred(host, task_id, "dirty", deferred)
         return
-    history_reason = await worktree_history_guard(
-        host, repo, worktree, branch, spec["base_commit"], base_is_published=base_is_published
-    )
-    if history_reason:
-        await defer_worktree_salvage(
-            host,
-            spec,
-            salvage_generation=salvage_generation,
-            reason=history_reason,
-            mark_defer_cleanup=True,
-            retain_ref=True,
-            deferred_observers=deferred,
-        )
+    if await defer_unpublished_history():
         return
-    if not generation_invalidated and not await _invalidate_worktree_fence(
-        host, task_id, worktree, deferred
-    ):
+    if not force and not await _invalidate_worktree_fence(host, task_id, worktree, deferred):
         return
     await _remove_worktree_and_branch(
         host,
@@ -1643,43 +1541,33 @@ async def _cleanup_unregistered_orphan(
         )
         return
     base_is_published = bool(spec.get("_base_is_published", True))
-    history_reason = await worktree_history_guard(
-        host,
-        repo,
-        worktree,
-        spec["branch"],
-        spec["base_commit"],
-        base_is_published=base_is_published,
-    )
-    if history_reason:
+
+    async def defer_unpublished_history() -> bool:
+        reason = await worktree_history_guard(
+            host,
+            repo,
+            worktree,
+            spec["branch"],
+            spec["base_commit"],
+            base_is_published=base_is_published,
+        )
+        if reason is None:
+            return False
         await defer_worktree_salvage(
             host,
             spec,
             salvage_generation=salvage_generation,
-            reason=history_reason,
+            reason=reason,
             mark_defer_cleanup=True,
             retain_ref=True,
         )
+        return True
+
+    if await defer_unpublished_history():
         return
     shutil.rmtree(worktree, ignore_errors=True)
     await host.git(repo, "worktree", "prune", check=False)
-    history_reason = await worktree_history_guard(
-        host,
-        repo,
-        worktree,
-        spec["branch"],
-        spec["base_commit"],
-        base_is_published=base_is_published,
-    )
-    if history_reason:
-        await defer_worktree_salvage(
-            host,
-            spec,
-            salvage_generation=salvage_generation,
-            reason=history_reason,
-            mark_defer_cleanup=True,
-            retain_ref=True,
-        )
+    if await defer_unpublished_history():
         return
     await host.git(repo, "branch", "-D", spec["branch"], check=False)
 
