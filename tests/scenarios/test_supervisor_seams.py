@@ -322,6 +322,7 @@ _LAYERS = (
     "supervisor_worktree",
     "supervisor_children",
     "supervisor_merge",
+    "supervisor_generation",
     "supervisor",
 )
 
