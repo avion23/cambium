@@ -17,7 +17,7 @@ the final authority.
 | Terminal input, focus and timeline layout | [terminal interface](architecture/terminal-interface.md) |
 | Durable events | [events](architecture/events.md) |
 | Recovery and publication | [operations](architecture/operations.md) |
-| DSPy/GEPA prompt experiments | [optimization](architecture/optimization.md) |
+| Self-improvement, evaluation, and prompt optimization | [optimization](architecture/optimization.md) |
 | Design rationale | [agent operating model](architecture/agent-operating-model.md) |
 
 ## Exact interfaces
@@ -33,7 +33,7 @@ the final authority.
 - [Agent driving loop](how-to/agent-driving-loop.md)
 - [Delegation workflow](how-to/context-branches.md)
 - [Production deployment](how-to/production-deployment.md)
-- [Codex OAuth activation](research/codex-activation.md)
+- [Codex OAuth activation](how-to/codex-activation.md)
 
 `WorkLedger` and `ResultCapsule-v2` are proposals. Shared recorded inspection
 through `BranchState`/`SituationFrame` is implemented for the model, CLI and TUI.

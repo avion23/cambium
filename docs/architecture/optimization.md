@@ -1,10 +1,46 @@
-# Prompt experiments and automatic replacement
+# Self-improvement, evaluation, and prompt optimization
 
-**Status:** `cambium optimize prompts` runs real repository-task benchmarks and
-GEPA over coding or summary policy text. A better evaluated candidate replaces
-the prompt artifact automatically. Ordinary worker turns do not import DSPy.
+**Status:** Cambium provides first-class session inspection, repeatable benchmark evaluation, and statistical comparison (`eval_harness.py`) alongside DSPy/GEPA prompt optimization (`prompt_optimize.py`, `benchmark.py`). Ordinary worker turns never import DSPy.
 
-## One runtime, an offline optimizer
+## Self-improvement workflow (`inspect-run`, `eval`, `compare`)
+
+Before editing prompts or runtime policies, inspect real execution traces and measure paired repeats:
+
+```sh
+# 1. Inspect an individual session trace (per-turn tokens, cache hits, folds, tools)
+cambium inspect-run <session_dir> [--turns] [--json]
+
+# 2. Run a repeatable benchmark suite with paired repetitions
+cambium eval [--suite ...] [--provider ...] [--repeats N] [--tag ...]
+
+# 3. Statistically compare baseline vs. candidate evaluation artifacts
+cambium compare <baseline> <candidate> [--json]
+```
+
+- **`inspect-run`** reduces durable `events.db` and checkpoints into per-attempt and optional per-turn usage, call kinds (action vs. summary), CAST folds/rollovers, provider-reported cache hits (`UNKNOWN` when absent), tool failures, and terminal outcomes.
+- **`eval`** executes frozen benchmark suites across isolated worktrees (`--repeats N`) against pinned repository revisions and provider routes, saving structured run manifests for comparison.
+- **`compare`** diffs two `eval` outputs on pass rate, wall time, requests, and cache-adjusted token usage with medians and confidence intervals.
+
+## Statistical measurement rules
+
+Measured A/B pairs on identical source commits show a large **single-run driver noise floor**: **±35% median, ±46% max** in cache-adjusted usage (`n = 1`), plus ±5 HTTP requests driven purely by turn count, fold timing, and tool choices.
+
+Apply these rules to every runtime, CAST, or prompt hillclimb:
+
+1. **Cache-adjusted token metric:** measure total token work as:
+   ```text
+   D = I + O − 0.9 × R
+   ```
+   where `I` is input tokens, `O` is output tokens, and `R` is provider-reported cached read tokens (when absent, cache credit remains `UNKNOWN`, not inferred).
+2. **Minimum evidence bar for efficiency claims:** no single-run A/B (`n = 1`) resolves a cost change below roughly ±46%. Declare an efficiency win only with either:
+   - **`n >= 3` paired repeats** compared on **medians and confidence intervals**, or
+   - a **deterministic mechanism on an unchanged request set** (bytes provably removed from every request of a kind, e.g., stripping unused tool schemas from tool-less summary calls).
+3. **Symmetric skepticism:** apply the same statistical standard to cost wins, cost regressions, and stochastic single-run quality failures (use a single pre-registered confirmatory repeat rather than accepting/rejecting on one noisy run).
+4. **Per-attempt accounting with explicit unknowns:** timed-out or killed attempts may lack usage receipts; record them explicitly as unknown rather than fabricating totals.
+5. **Do not conflate stress configs with production defaults:** synthetic low-threshold stress runs exercise folds/K0 aggressively, while default thresholds (`120_000` chars, `16` segments) may fold zero times on short tasks—keep stress and default findings separate.
+6. **Freeze control variables:** pin repository SHA, provider pool, and runtime settings across baseline and candidate arms; distinguish assigned provider from actual serving provider (`usage_event.provider`) after fallback.
+
+## Offline prompt optimization (`optimize prompts`)
 
 `prompts.py` separates fixed action/summary protocol from two tunable strings:
 `coding` and `summary`. `prompt_optimize.py` presents an actual Cambium rollout
@@ -158,21 +194,15 @@ incorrect terse answer never beats correct work. This is an explicit heuristic,
 not a calibrated economic model.
 
 Keep train, validation and test cases disjoint. Do not repeatedly revise prompts
-against the final test cases and still call them held out. Repeat close
-comparisons and enlarge the corpus before treating small gains as general.
-The coding cases exercise continuation, corrections, semantic folding,
-compaction, strict finish output and parallel joins. The three summary cases
-exercise semantic transfer directly. Both corpora remain small development
-sets, not representative coding benchmarks.
+against the final test cases and still call them held out. Enlarge the corpus
+and apply the `n >= 3` paired comparison rules above (`cambium eval` /
+`cambium compare`) before treating small gains as general.
 Once a test case is used to repair the harness, it is a regression case, not
 independent evidence of generalization. Reserve fresh cases before making that
 claim after a GEPA search.
 
-Freeze repository revision, provider pool and runtime behavior during a prompt
-comparison. Provider failure and malformed model output remain failures in the
-report. Distinguish assigned provider from actual serving provider after
-fallback. Inspect traces before adding another prompt rule: often the defect
-is a missing integration or redundant protocol requirement instead.
+Inspect traces (`cambium inspect-run`) before adding another prompt rule: often
+the defect is a missing integration or redundant protocol requirement instead.
 
 ## Focused checks
 

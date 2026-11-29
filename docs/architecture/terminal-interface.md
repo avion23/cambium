@@ -200,11 +200,11 @@ unbounded. The same read-only path serves `cambium quota status`.
 
 Cell width, resize while editing, paste, F6, Ctrl-C and active `/cancel` need
 checks that exercise those exact interactions through a real terminal. Their
-standalone offline row/PTY portfolios were removed from the
-[minimal contract suite](../research/test-runtime.md); a green default run is
-not evidence for them. Opt-in provider-backed frontend checks exercise coding,
-historical retrieval and accepted Git artifacts. A scripted loopback provider
-is useful for deterministic contracts, not proof of autonomous coding quality.
+standalone offline row/PTY portfolios are not part of the minimal contract
+suite; a green default run is not evidence for them. Opt-in provider-backed
+frontend checks exercise coding, historical retrieval and accepted Git artifacts.
+A scripted loopback provider is useful for deterministic contracts, not proof of
+autonomous coding quality.
 
 The overhead profiler primes a long session through the production event
 projection and `LinearTimeline`/`Transcript` path. It then measures one durable

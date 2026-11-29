@@ -206,7 +206,7 @@ check proxy/redirect boundaries; the
 [worker contract](../../tests/scenarios/test_worker_provider.py) checks real
 worker publication against a scripted loopback provider. Resource projection,
 throughput scoring, quota-window replay and reservation-concurrency portfolios
-were deliberately removed; see [test scope](../research/test-runtime.md).
+are not in the minimal contract suite.
 Neither the minimal gate nor those historical scenarios establish a measured
 improvement in accepted tasks/hour. Real-provider behavior remains separate
 [opt-in acceptance](../../tests/acceptance/test_live_provider_matrix.py).

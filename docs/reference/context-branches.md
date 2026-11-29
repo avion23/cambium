@@ -211,5 +211,4 @@ Future state ideas are research topics, not additional wire contracts.
 [repository query](../../src/cambium/code_index.py),
 [history query](../../src/cambium/branch_history.py),
 [history retrieval check](../../tests/scenarios/test_branch_history.py).
-Broader navigation scenarios were removed from the
-[minimal test portfolio](../research/test-runtime.md).
+Broader navigation scenarios are not in the minimal contract suite.

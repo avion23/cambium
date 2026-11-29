@@ -13,8 +13,7 @@ metadata, not a choice of system prompt.
 
 The supervisor owns task admission, processes, worktrees, generations, child
 lifetime, and publication. The worker owns the model/tool loop and proposes
-children. Architectus can build a task tree, but does not replace the supervisor
-as the process or publication owner.
+children.
 
 A top-level flat plan can run independent roots. Recursive work additionally
 obeys the task tree's width/depth constraints. `--max-workers` is an explicit
@@ -37,11 +36,13 @@ needs that slot.
 5. A context-reusing parent can checkpoint and suspend. Child results return in
    deterministic admission order, not whichever completion happened first.
 
-The model-facing valid policies are `trunk+inherit`, `semantic+inherit`,
-`semantic+spread`, `fresh+inherit`, and `fresh+spread`. Explicit exact requests
-never silently downgrade. Internal harness-originated child specifications can
-still use automatic compatibility resolution; this is not the public model
-contract and should not be relied on in prompts.
+The model-facing valid policies along the two orthogonal axes
+(`context_mode` × `placement`) are `trunk+inherit`, `semantic+inherit`,
+`semantic+spread`, `fresh+inherit`, and `fresh+spread` (`trunk+spread` is
+rejected by construction; see [context branches](context-branches.md)). Explicit
+exact or semantic requests never silently downgrade. Internal harness-originated
+child specifications can still use automatic compatibility resolution; this is
+not the public model contract and should not be relied on in prompts.
 
 ## Two products, two acceptance decisions
 
@@ -74,9 +75,7 @@ rather than silently published or discarded.
 
 Task wall time, process slots, provider lanes, request rate, and token windows
 remain separate. Summary and retry calls are real resource consumption, even
-when a subscription makes their incremental cash price zero. Missing host
-measurements are not themselves a reason to block work; optional host-resource
-thresholds are applied only when configured.
+when a subscription makes their incremental cash price zero.
 
 These are practical correctness boundaries, not a reason to add model-facing
 approval steps around ordinary reads, edits, or every child result.

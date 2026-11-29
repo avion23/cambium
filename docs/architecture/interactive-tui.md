@@ -73,7 +73,7 @@ this frontend retains a checkpoint.
 - [Real coding, read-only continuation and history inspection](../../tests/acceptance/test_live_frontends.py),
   [PTY helpers used by acceptance](../../tests/scenarios/test_tui_live_pty.py)
 
-Standalone offline PTY input/resize/cancel and live usage-projection tests were
-removed from the [minimal contract suite](../research/test-runtime.md). The
-helper module is not an executable offline PTY test gate; frontend acceptance
-does not establish coverage of interactions it does not exercise.
+Standalone offline PTY input/resize/cancel and live usage-projection tests are
+not part of the minimal contract suite. The helper module is not an executable
+offline PTY test gate; frontend acceptance does not establish coverage of
+interactions it does not exercise.

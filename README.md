@@ -37,9 +37,10 @@ context forks, child joins, Git publication, cancellation, and recovery.
   `inspect-state` share the recorded `BranchState` reader (`state_view.py`).
   A bounded local SituationFrame supplies current worker context without an
   additional model call.
-- **Optimization path:** `cambium optimize prompts` runs real repository
-  benchmarks with GEPA or a zero baseline, evaluates baseline and candidate
-  symmetrically on validation and held-out `test` splits, and installs a
+- **Evaluation and optimization:** `cambium inspect-run`, `cambium eval`, and
+  `cambium compare` inspect session traces and run paired benchmark comparisons
+  with cache-adjusted token metrics (`eval_harness.py`). `cambium optimize prompts`
+  runs real repository benchmarks with GEPA or a zero baseline and installs a
   measurably better coding/summary policy automatically (`prompt_optimize.py`,
   `benchmark.py`).
 
@@ -50,14 +51,21 @@ CAST folds on working-set pressure or a semantic child's need for new context.
 ## Delegation model
 
 There is one worker implementation; a child is an ordinary worker task owned by
-its parent. The model decides to delegate inside its ordinary action call, and
-each delegate spec declares `context_mode` (`trunk`, `semantic`, `fresh`) and
-`placement` (`inherit`, `spread`), with deterministic defaults when omitted: a
-single child defaults to `trunk+inherit`, a multi-child batch to
-`semantic+spread`, and a read-only `investigation` delegate to `fresh+inherit`.
-`trunk+spread` is rejected. Children run in isolated
-worktrees; the supervisor integrates accepted child commits into the parent
-before the parent resumes.
+its parent. The model decides to delegate inside its ordinary action call along
+two orthogonal axes: `context_mode` (`trunk` | `semantic` | `fresh`) and
+`placement` (`inherit` | `spread`), yielding three canonical patterns when
+omitted:
+
+- **Shared-context blocking child (`trunk + inherit`):** default for 1
+  non-investigation child (local checkpoint, no paid fold).
+- **Parallel independent siblings (`semantic + spread`):** default for a
+  multi-child writable batch (one shared parent fold, spread across lanes).
+- **Isolated investigation (`fresh + inherit` for 1, `fresh + spread` for batch):**
+  default for `kind=investigation` (read-only, zero inherited trunk).
+
+`trunk + spread` is rejected by construction (an exact KV prefix cannot cross
+providers/models). Children run in isolated worktrees; the supervisor
+integrates accepted child commits into the parent before the parent resumes.
 
 ## Quick start
 
@@ -94,18 +102,21 @@ Run a static plan:
 uv run cambium supervisor --session-dir /tmp/cambium-session --plan plan.json
 ```
 
-Inspect provider and session state:
+Inspect provider, session, and evaluation state:
 
 ```bash
 uv run cambium doctor
 uv run cambium quota status
 uv run cambium monitor /path/to/session
 uv run cambium inspect-state /path/to/session
+uv run cambium inspect-run /path/to/session --turns
 ```
 
-Dry-run offline prompt optimization:
+Evaluate, compare, and optimize offline prompts:
 
 ```bash
+uv run cambium eval --repeats 3 --tag baseline
+uv run cambium compare baseline.json candidate.json
 uv run cambium optimize prompts --optimizer gepa --dry-run
 ```
 

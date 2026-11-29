@@ -3,6 +3,18 @@
 **Status:** current runtime map. Source and executable tests take precedence.
 Design rationale is in [agent operating model](agent-operating-model.md).
 
+## Five orthogonal domains
+
+Cambium separates five independent concerns; never conflate one with another:
+
+| Domain | Primary owners | Owns | Does NOT own |
+| --- | --- | --- | --- |
+| **LLM Context (CAST)** | `summary_trunk.py`, `context_policy.py`, `worker.py` | Prompt working set `H + M + S1..Sn + R`, deterministic K0 rollover, `trunk` / `semantic` / `fresh` fork projections | Git state, remote cache residency, task ownership |
+| **Git & Workspace** | `merge.py`, `supervisor.py` | Isolated worktree, base commit, candidate branch, serialized supervisor integration, accepted `main` | Model claims or summaries |
+| **Execution & Budgets** | `supervisor.py`, `worker.py`, `fencing.py`, `tasktree.py` | Root/child task ancestry, worker process & generation fence, budget allocation (`turns`, `tokens`, `wall D/H`) | Role hierarchy or context representation |
+| **Provider, Transport & Cache** | `provider_config.py`, `routing.py`, `selection.py`, `diffundo.py`, `provider_scheduler.py` | Route/model/auth, lease, lane concurrency, quota windows, retries/fallback, provider-reported cache hits | Local prefix hash equality or durable memory |
+| **Durable Evidence & Measurement** | `store.py`, `branch_history.py`, `branch_state.py`, `situation.py`, `state_view.py`, `eval_harness.py` | Append-only `events.db`, immutable checkpoints, read-only history retrieval, derived `BranchState`/`SituationFrame`, session inspection & hillclimb comparison | Live prompt rewriting or speculative predictions |
+
 ## Execution path
 
 ```text
@@ -26,19 +38,20 @@ The supervisor owns these transitions and their ordering.
 | --- | --- |
 | `cli.py` | Command parsing and frontend selection |
 | `oneshot.py`, `interactive.py` | One request or a persistent branch across operator turns |
-| `supervisor.py` | Task/process lifetime, admission, isolated worktrees, child joins, publication |
+| `supervisor.py`, `fencing.py`, `tasktree.py`, `merge.py` | Task/process lifetime, generation fencing, admission, isolated worktrees, child joins, publication |
 | `worker.py` | Model/action loop, context assembly, verification tracking, checkpoints and summaries |
 | `schemas.py`, `tools.py` | Model-facing tool contract and actual dispatch |
 | `diffundo.py` | Call-time transport, deadlines, retries, fallback and provider usage |
 | `provider_config.py`, `routing.py`, `selection.py` | Declared capabilities, task admission and candidate ordering |
 | `provider_scheduler.py` | Lease/cache values and quota reservations; not another task scheduler |
 | `store.py` | Durable execution records |
-| `summary_trunk.py` | Immutable summary entries and their content contract |
-| `branch_state.py`, `state_view.py` | Shared replay-derived state for model, CLI and TUI inspection |
+| `summary_trunk.py`, `context_policy.py` | Immutable summary entries, deterministic K0 rollover, and trunk bounds |
+| `branch_state.py`, `situation.py`, `state_view.py` | Shared replay-derived state and bounded `SituationFrame` for model, CLI and TUI inspection |
 | `branch_history.py` | Read-only historical tool/transcript retrieval |
 | `code_index.py`, `lsp_query.py` | Bounded source scans and optional configured LSP queries |
 | `observability.py`, `tui.py`, `tui_screen.py`, `terminal_input.py` | Incremental display, event-loop-owned POSIX input and rendering |
 | `prompts.py` | Versioned coding and summary instructions |
+| `eval_harness.py` | Session inspection, paired benchmark evaluation, and baseline/candidate comparison |
 | `prompt_optimize.py`, `benchmark.py` | Offline DSPy prompt experiments, real rollouts and automatic policy replacement |
 
 Paths in this table are relative to `src/cambium/`. Large ownership modules,
@@ -108,9 +121,6 @@ WorkLedger and versioned ResultCapsule remain proposals. Existing semantic
 entries, child results and Git joins own their data; there is no parallel state
 database.
 
-The proposed coordinator-scoped child-session head contract is in
-[session heads](session-heads.md); it is not implemented.
-
 The current source/tests for a feature must land before its status changes from
 proposed to implemented. Architecture diagrams and data types alone do not
 establish that a worker can use it.
@@ -133,9 +143,9 @@ establish that a worker can use it.
 
 Use focused tests for the owner being changed. The default minimal contract
 suite includes every retained offline check, including process checks; only live
-acceptance is excluded. Deep offline PTY/reconnect coverage was intentionally
-removed; see [test scope and measurements](../research/test-runtime.md).
-A green default run does not prove a real terminal or provider ran.
+acceptance is excluded. Deep offline PTY/reconnect coverage is not in the
+minimal contract suite; a green default run does not prove a real terminal or
+provider ran.
 
 ```sh
 python -m pytest -q
