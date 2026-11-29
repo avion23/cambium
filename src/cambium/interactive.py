@@ -16,24 +16,52 @@ No worker or renderer mutates the branch head directly.
 from __future__ import annotations
 
 import copy
-import json
 import os
-import re
-import shutil
-import sqlite3
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
-from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import oneshot, supervisor
-from .jsonutil import reject_duplicate_keys, reject_json_constant
+from . import oneshot
+from .interactive_state import (
+    BRANCH_GENERATION_FIELD,
+    BRANCH_START_TURN_FIELD,
+    CONTEXT_KINDS,
+    INTERACTIVE_SCHEMA,
+    INTERACTIVE_TASK_ID,
+    LOCK_NAME,
+    MANIFEST_NAME,
+    TURN_DIR_RE,
+    ContextSeed,
+    InteractiveSessionError,
+    InteractiveSessionLock,
+    advance_manifest_anchor,
+    atomic_json,
+    context_seed_from_event,
+    copy_seed,
+    durable_mtime,
+    durable_turn_evidence,
+    event_payload,
+    fork_descriptor,
+    has_durable_state,
+    interactive_plan_task,
+    is_reconnectable,
+    iter_durable_context_seeds,
+    listed_turn_dirs,
+    parse_manifest_counters,
+    parse_manifest_model_preferences,
+    parse_manifest_seed,
+    parse_optional_preference,
+    read_interactive_manifest,
+    read_manifest_document,
+)
+from .interactive_state import (
+    InteractiveSessionBusyError as InteractiveSessionBusyError,
+)
 from .oneshot import OneShotConfig, SessionMode
 from .provider_config import load_providers
-from .results import ROOT_RESULT_KEYS, Result
-from .store import EventStore, StoreError, iter_event_pages
+from .store import EventStore, StoreError
 from .summary_trunk import (
     SummaryTrunkError,
     is_k0_entry,
@@ -44,71 +72,6 @@ from .summary_trunk import (
 
 if TYPE_CHECKING:
     from .diffundo import ProviderConfig
-
-fcntl: Any
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - exercised on Windows
-    fcntl = None
-
-_INTERACTIVE_SCHEMA = 1
-_MANIFEST_NAME = "interactive.json"
-_LOCK_NAME = "session.lock"
-_TURN_DIR_RE = re.compile(r"^turn-(\d+)$")
-_MANIFEST_TURN_MARGIN = 1
-_CONTEXT_KINDS = frozenset({"context_checkpoint", "context_epoch_advanced"})
-_BRANCH_GENERATION_FIELD = "interactive_branch_generation"
-_BRANCH_START_TURN_FIELD = "interactive_branch_start_turn"
-_INTERACTIVE_TASK_ID = "interactive-main"
-_SUCCESS_EXIT_REASONS = frozenset({"done"})
-_FAILURE_EVENT_KINDS = frozenset(
-    {
-        "error",
-        "fatal_error",
-        "protocol",
-        "worker_failed",
-        "task_failed",
-        "worker_terminated",
-        "join_invariant_failed",
-        "merge_failed",
-        "resolver_failed",
-        "context_resume_failed",
-        "timeout",
-    }
-)
-_FORK_FIELDS = (
-    "provider",
-    "model",
-    "cache_identity",
-    "system_sha256",
-    "tools_sha256",
-    "prefix_sha256",
-    "suffix_sha256",
-    "full_sha256",
-    "prefix_bytes",
-    "provider_boundary",
-)
-
-
-class InteractiveSessionError(ValueError):
-    """An interactive branch manifest or checkpoint seed is invalid."""
-
-
-class InteractiveSessionBusyError(InteractiveSessionError):
-    """Another frontend currently owns the interactive session lock."""
-
-
-@dataclass(frozen=True, slots=True)
-class ContextSeed:
-    """One immutable context checkpoint that can seed the next prompt."""
-
-    source_session: Path
-    checkpoint_ref: str
-    descriptor: dict[str, Any]
-    provider: str | None
-    model: str | None
-    epoch: int
-
 
 @dataclass(frozen=True, slots=True)
 class BranchHead:
@@ -133,635 +96,6 @@ class InteractiveTurn:
     branch_generation: int
     branch_start_turn: int
 
-
-def _payload(event: Mapping[str, Any]) -> Mapping[str, Any]:
-    value = event.get("payload")
-    return value if isinstance(value, Mapping) else {}
-
-
-def _safe_relative(value: str) -> Path:
-    relative = Path(value)
-    if relative.is_absolute() or not relative.parts or ".." in relative.parts:
-        raise InteractiveSessionError("checkpoint_ref must be a confined relative path")
-    return relative
-
-
-def _checkpoint_path(session_dir: Path, checkpoint_ref: str) -> Path:
-    relative = _safe_relative(checkpoint_ref)
-    session_root = session_dir.resolve()
-    root = (session_root / ".cambium" / "checkpoints").resolve()
-    try:
-        root.relative_to(session_root)
-    except ValueError as exc:
-        raise InteractiveSessionError("checkpoint root escapes the session") from exc
-    candidate = root / relative
-    current = root
-    for component in relative.parts:
-        current /= component
-        if current.is_symlink():
-            raise InteractiveSessionError("checkpoint path is a symlink")
-    candidate = candidate.resolve()
-    try:
-        candidate.relative_to(root)
-    except ValueError as exc:
-        raise InteractiveSessionError("checkpoint_ref escapes the checkpoint root") from exc
-    return candidate
-
-
-def _fork_descriptor(checkpoint_ref: str, cache_key: Mapping[str, Any]) -> dict[str, Any] | None:
-    descriptor: dict[str, Any] = {"checkpoint_ref": checkpoint_ref}
-    for field in _FORK_FIELDS:
-        if field not in cache_key:
-            return None
-        descriptor[field] = copy.deepcopy(cache_key[field])
-    provider = descriptor.get("provider")
-    model = descriptor.get("model")
-    if not isinstance(provider, str) or not provider:
-        return None
-    if not isinstance(model, str) or not model:
-        return None
-    return descriptor
-
-
-def _atomic_json(path: Path, document: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    data = json.dumps(
-        document,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    )
-    try:
-        with open(temporary, "w", encoding="utf-8", newline="") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.chmod(temporary, 0o600)
-        os.replace(temporary, path)
-    finally:
-        try:
-            temporary.unlink()
-        except FileNotFoundError:
-            pass
-
-
-def _lock_document(path: Path) -> dict[str, Any] | None:
-    """Read lock metadata without treating an unreadable file as ownership."""
-    try:
-        raw = path.read_bytes()
-        if not raw or len(raw) > 4096:
-            return None
-        document = json.loads(raw)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
-        return None
-    return dict(document) if isinstance(document, Mapping) else None
-
-
-def _pid_alive(pid: Any) -> bool:
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
-
-
-class _InteractiveSessionLock:
-    """A flock-backed frontend lock whose metadata makes stale owners visible.
-
-    ``flock`` is the authority: the kernel releases it when a frontend is
-    killed, so a lock file left behind by a crash is safe to reclaim.  The
-    small metadata document is only diagnostic.  It lets operators distinguish
-    an active owner from a killed process and gives tests a deterministic way
-    to exercise stale-file recovery without relying on process timing.
-    """
-
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        self._fd: int | None = None
-        self._recovered_stale = False
-
-    @property
-    def recovered_stale(self) -> bool:
-        return self._recovered_stale
-
-    @staticmethod
-    def _metadata(*, released: bool) -> dict[str, Any]:
-        return {
-            "pid": os.getpid(),
-            "started_at": time.time(),
-            "released": released,
-        }
-
-    def _write_metadata(self, document: Mapping[str, Any]) -> None:
-        fd = self._fd
-        if fd is None:
-            return
-        encoded = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        os.lseek(fd, 0, os.SEEK_SET)
-        os.ftruncate(fd, 0)
-        remaining = memoryview(encoded)
-        while remaining:
-            written = os.write(fd, remaining)
-            if written <= 0:  # pragma: no cover - defensive for unusual filesystems
-                raise OSError("interactive session lock write made no progress")
-            remaining = remaining[written:]
-        os.fsync(fd)
-
-    def acquire(self) -> None:
-        if self._fd is not None:
-            return
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        try:
-            os.chmod(self.path.parent, 0o700)
-        except OSError:
-            pass
-        existed = self.path.is_file()
-        previous = _lock_document(self.path) if existed else None
-        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
-        flags |= getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(self.path, flags, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            if fcntl is not None:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError as exc:
-                    owner = previous.get("pid") if previous is not None else None
-                    os.close(fd)
-                    detail = f"session is already running: {self.path.parent.parent}"
-                    if isinstance(owner, int) and not _pid_alive(owner):
-                        detail += f" (stale owner pid={owner})"
-                    raise InteractiveSessionBusyError(detail) from exc
-            elif previous is not None and not previous.get("released"):
-                owner = previous.get("pid")
-                if _pid_alive(owner):
-                    os.close(fd)
-                    raise InteractiveSessionBusyError(
-                        f"session is already running: {self.path.parent.parent}"
-                    )
-            self._fd = fd
-            self._recovered_stale = existed and (
-                previous is None
-                or (not bool(previous.get("released")) and not _pid_alive(previous.get("pid")))
-            )
-            self._write_metadata(self._metadata(released=False))
-        except BaseException:
-            if self._fd is None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            raise
-
-    def release(self) -> None:
-        fd = self._fd
-        if fd is None:
-            return
-        self._fd = None
-        try:
-            self._fd = fd
-            try:
-                self._write_metadata(self._metadata(released=True))
-            except OSError:
-                pass
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            self._fd = None
-            os.close(fd)
-
-    def status(self) -> str:
-        """Return ``missing``, ``available``, ``active``, or ``stale``."""
-        if not self.path.exists():
-            return "missing"
-        metadata = _lock_document(self.path)
-        if fcntl is not None:
-            flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
-            flags |= getattr(os, "O_NOFOLLOW", 0)
-            try:
-                fd = os.open(self.path, flags)
-            except OSError:
-                return "available"
-            try:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    return "active"
-                finally:
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-                    except OSError:
-                        pass
-            finally:
-                os.close(fd)
-        if metadata is None or (
-            not bool(metadata.get("released")) and not _pid_alive(metadata.get("pid"))
-        ):
-            return "stale"
-        return "available"
-
-    def __enter__(self) -> _InteractiveSessionLock:
-        self.acquire()
-        return self
-
-    def __exit__(self, _exc_type: Any, _exc: Any, _traceback: Any) -> None:
-        self.release()
-
-
-def _read_manifest_document(path: Path) -> dict[str, Any] | None:
-    try:
-        raw = path.read_bytes()
-        if len(raw) > 1024 * 1024:
-            return None
-        document = json.loads(raw)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
-        return None
-    return dict(document) if isinstance(document, Mapping) else None
-
-
-def _durable_mtime(root: Path) -> int:
-    """Return a monotonic-ish activity key for reconnect candidate ordering."""
-    newest = 0
-    paths = [root / ".cambium" / _MANIFEST_NAME]
-    paths.extend(root.glob("turn-*/.cambium/events.db"))
-    paths.extend(root.glob("turn-*/.cambium/checkpoints/**/*"))
-    for path in paths:
-        try:
-            newest = max(newest, path.stat().st_mtime_ns)
-        except OSError:
-            continue
-    return newest
-
-
-def _read_interactive_manifest(path: Path, expected_repo: Path) -> Mapping[str, Any]:
-    try:
-        raw = path.read_bytes()
-        if len(raw) > 1024 * 1024:
-            raise InteractiveSessionError("interactive manifest exceeds the size cap")
-        document = json.loads(raw)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise InteractiveSessionError("interactive manifest is unreadable") from exc
-    if not isinstance(document, Mapping) or document.get("schema") != _INTERACTIVE_SCHEMA:
-        raise InteractiveSessionError("interactive manifest schema is invalid")
-    if document.get("repo") != str(expected_repo):
-        raise InteractiveSessionError("interactive manifest belongs to another repository")
-    return document
-
-
-def _parse_manifest_counters(
-    document: Mapping[str, Any], max_listed_turn: int
-) -> tuple[int, int, int]:
-    turn = document.get("turn")
-    generation = document.get("branch_generation", 1)
-    branch_start = document.get("branch_start_turn", 0)
-    if type(turn) is not int or turn < 0:
-        raise InteractiveSessionError("interactive manifest turn is invalid")
-    if turn > max_listed_turn + _MANIFEST_TURN_MARGIN:
-        raise InteractiveSessionError(
-            "interactive manifest turn is implausibly ahead of durable turn directories"
-        )
-    if type(generation) is not int or generation < 1:
-        raise InteractiveSessionError("interactive manifest generation is invalid")
-    if type(branch_start) is not int or not 0 <= branch_start <= turn:
-        raise InteractiveSessionError("interactive manifest branch start is invalid")
-    return turn, generation, branch_start
-
-
-def _parse_optional_preference(value: Any, error_message: str) -> str | None:
-    if value is not None and (not isinstance(value, str) or not value.strip()):
-        raise InteractiveSessionError(error_message)
-    return value
-
-
-def _parse_manifest_model_preferences(raw: Any) -> dict[str, str]:
-    if not isinstance(raw, Mapping):
-        raise InteractiveSessionError("interactive model preferences are invalid")
-    parsed: dict[str, str] = {}
-    for provider, model in raw.items():
-        if (
-            not isinstance(provider, str)
-            or not provider.strip()
-            or not isinstance(model, str)
-            or not model.strip()
-        ):
-            raise InteractiveSessionError("interactive model preferences are invalid")
-        parsed[provider] = model
-    return parsed
-
-
-def _parse_manifest_seed(seed: Any) -> ContextSeed | None:
-    if seed is None:
-        return None
-    if not isinstance(seed, Mapping):
-        raise InteractiveSessionError("interactive manifest seed is invalid")
-    source = seed.get("source_session")
-    checkpoint_ref = seed.get("checkpoint_ref")
-    descriptor = seed.get("descriptor")
-    epoch = seed.get("epoch", 0)
-    if not isinstance(source, str) or not source:
-        raise InteractiveSessionError("interactive seed source is invalid")
-    if not isinstance(checkpoint_ref, str) or not checkpoint_ref:
-        raise InteractiveSessionError("interactive seed checkpoint_ref is invalid")
-    if not isinstance(descriptor, Mapping):
-        raise InteractiveSessionError("interactive seed descriptor is invalid")
-    if type(epoch) is not int or epoch < 0:
-        raise InteractiveSessionError("interactive seed epoch is invalid")
-    source_session = Path(source).expanduser().resolve()
-    checkpoint = _checkpoint_path(source_session, checkpoint_ref)
-    if not checkpoint.is_file():
-        raise InteractiveSessionError("interactive seed checkpoint is missing")
-    provider = seed.get("provider")
-    model = seed.get("model")
-    return ContextSeed(
-        source_session=source_session,
-        checkpoint_ref=checkpoint_ref,
-        descriptor=copy.deepcopy(dict(descriptor)),
-        provider=provider if isinstance(provider, str) and provider else None,
-        model=model if isinstance(model, str) and model else None,
-        epoch=epoch,
-    )
-
-
-def _validate_corroborating_result(result_path: Path, turn_dir: Path) -> bool:
-    if not result_path.exists():
-        return True
-    document = _read_manifest_document(result_path)
-    if document is None or set(document) != set(ROOT_RESULT_KEYS):
-        return False
-    try:
-        result = Result(**document)
-    except (TypeError, ValueError):
-        return False
-    expected_session = str(turn_dir.resolve())
-    expected_event_log = f"sqlite:{turn_dir.resolve() / '.cambium' / 'events.db'}"
-    return not (
-        result.status != "done"
-        or result.exit_code != 0
-        or result.session_id != expected_session
-        or result.event_log_ref != expected_event_log
-        or result.parent_task_id is not None
-        or result.failure_reason is not None
-    )
-
-
-def _validate_turn_repo_binding(
-    task: Mapping[str, Any], turn_dir: Path, expected_repo: Path | None
-) -> bool:
-    if expected_repo is None:
-        return True
-    try:
-        if Path(task["repo"]).resolve() != expected_repo.resolve():
-            return False
-        if Path(task["worktree_path"]).resolve() != (turn_dir / "wt").resolve():
-            return False
-        if task["branch"] != oneshot.default_session_branch(turn_dir):
-            return False
-    except (OSError, TypeError, ValueError):
-        return False
-    return True
-
-
-@dataclass
-class _TurnEvidenceTracker:
-    turn_dir: Path
-    task: Mapping[str, Any]
-    allow_post_terminal_context: bool
-    assigned_seq: int | None = None
-    successful_result: tuple[int, int] | None = None
-    clean_exit: tuple[int, int] | None = None
-    session_success_seq: int | None = None
-    session_ended_seen: bool = False
-    latest_context: ContextSeed | None = None
-    latest_context_generation: int | None = None
-    latest_context_seq: int | None = None
-    failed_generations: set[int] = dataclass_field(default_factory=set)
-    result_generations: set[int] = dataclass_field(default_factory=set)
-    exit_generations: set[int] = dataclass_field(default_factory=set)
-    context_tainted: bool = False
-
-    def _clear_latest_context(self, *, taint: bool = False) -> None:
-        self.latest_context = None
-        self.latest_context_generation = None
-        self.latest_context_seq = None
-        if taint:
-            self.context_tainted = True
-
-    def clear_provisional(self, failed_generation: int | None = None) -> None:
-        self.successful_result = None
-        self.clean_exit = None
-        self.session_success_seq = None
-        if failed_generation is None:
-            self._clear_latest_context(taint=True)
-            return
-        self.failed_generations.add(failed_generation)
-        if self.latest_context_generation == failed_generation:
-            self._clear_latest_context()
-
-    def _observe_context(self, seq: int, event: Mapping[str, Any]) -> None:
-        if self.session_ended_seen and not self.allow_post_terminal_context:
-            self._clear_latest_context(taint=True)
-            return
-        generation = event.get("generation")
-        if type(generation) is not int or generation <= 0:
-            self._clear_latest_context(taint=True)
-            return
-        payload_task_id = _payload(event).get("task_id")
-        if payload_task_id is not None and payload_task_id != _INTERACTIVE_TASK_ID:
-            self._clear_latest_context(taint=True)
-            return
-        if generation in self.failed_generations:
-            return
-        candidate = InteractiveSession._context_seed_from_event(
-            self.turn_dir, event, strict=True
-        )
-        self.latest_context = candidate
-        self.latest_context_generation = generation if candidate is not None else None
-        self.latest_context_seq = seq if candidate is not None else None
-        self.context_tainted = candidate is None
-
-    def _observe_task_assigned(self, seq: int, event: Mapping[str, Any]) -> bool:
-        if not InteractiveSession._assignment_matches_plan(self.task, event):
-            return event.get("task_id") != _INTERACTIVE_TASK_ID
-        if self.assigned_seq is not None:
-            return False
-        self.assigned_seq = seq
-        return True
-
-    @staticmethod
-    def _validated_target_generation(
-        event: Mapping[str, Any], payload: Mapping[str, Any], seen: set[int]
-    ) -> int | None:
-        payload_task_id = payload.get("task_id")
-        if payload_task_id is not None and payload_task_id != _INTERACTIVE_TASK_ID:
-            return None
-        generation = event.get("generation")
-        if type(generation) is not int or generation <= 0:
-            return None
-        payload_generation = payload.get("generation")
-        if payload_generation is not None and payload_generation != generation:
-            return None
-        if generation in seen:
-            return None
-        seen.add(generation)
-        return generation
-
-    def _observe_result(self, seq: int, event: Mapping[str, Any]) -> bool:
-        payload = _payload(event)
-        generation = self._validated_target_generation(event, payload, self.result_generations)
-        if generation is None or self.session_ended_seen:
-            return False
-        status = payload.get("status", event.get("status"))
-        response_valid = payload.get("response_valid", event.get("response_valid"))
-        if status == "succeeded" and (response_valid is None or response_valid is True):
-            self.successful_result = (seq, generation)
-            self.clean_exit = None
-            self.session_success_seq = None
-        else:
-            self.clear_provisional(generation)
-        return True
-
-    def _observe_exit(self, seq: int, event: Mapping[str, Any]) -> bool:
-        payload = _payload(event)
-        generation = self._validated_target_generation(event, payload, self.exit_generations)
-        if generation is None:
-            return False
-        reason = payload.get("reason", event.get("reason"))
-        if (
-            reason in _SUCCESS_EXIT_REASONS
-            and self.successful_result is not None
-            and generation == self.successful_result[1]
-            and seq > self.successful_result[0]
-        ):
-            self.clean_exit = (seq, generation)
-        else:
-            self.clear_provisional(generation)
-        return True
-
-    def _observe_failure(self, kind: str, event: Mapping[str, Any]) -> bool:
-        # A recoverable merge diagnostic is followed by an explicit resolver
-        # success and is not a terminal failure for the root turn.
-        payload = _payload(event)
-        payload_task_id = payload.get("task_id")
-        if payload_task_id is not None and payload_task_id != _INTERACTIVE_TASK_ID:
-            return False
-        recoverable_merge = (
-            kind == "merge_failed"
-            and payload.get("internal") is True
-            and payload.get("recoverable") is True
-        )
-        if not recoverable_merge:
-            generation = event.get("generation")
-            self.clear_provisional(generation if type(generation) is int else None)
-        return True
-
-    def _observe_session_ended(self, seq: int, event: Mapping[str, Any]) -> bool:
-        if event.get("task_id") is not None or self.session_ended_seen:
-            return False
-        self.session_ended_seen = True
-        payload = _payload(event)
-        statuses = payload.get("results")
-        successful_session = (
-            payload.get("session_status") == "ended"
-            and isinstance(statuses, Mapping)
-            and statuses.get(_INTERACTIVE_TASK_ID) == "succeeded"
-        )
-        ordered = (
-            self.successful_result is not None
-            and self.clean_exit is not None
-            and self.assigned_seq is not None
-            and self.assigned_seq < self.successful_result[0] < self.clean_exit[0] < seq
-        )
-        if successful_session and ordered:
-            self.session_success_seq = seq
-        else:
-            self.clear_provisional()
-        return True
-
-    def observe(self, event: Any) -> bool:
-        if not isinstance(event, Mapping):
-            return False
-        seq = event.get("seq")
-        if type(seq) is not int or seq <= 0:
-            return False
-        kind = event.get("kind")
-        if not isinstance(kind, str) or not kind:
-            return False
-        target = event.get("task_id") == _INTERACTIVE_TASK_ID
-        if kind in _CONTEXT_KINDS and target:
-            self._observe_context(seq, event)
-            return True
-        if kind == "task_assigned":
-            return self._observe_task_assigned(seq, event)
-        if kind == "result" and target:
-            return self._observe_result(seq, event)
-        if kind == "exit" and target:
-            return self._observe_exit(seq, event)
-        if kind in _FAILURE_EVENT_KINDS and target:
-            return self._observe_failure(kind, event)
-        if kind == "session_ended":
-            return self._observe_session_ended(seq, event)
-        return True
-
-    def is_valid(self, *, context_required: bool) -> bool:
-        return not (
-            self.assigned_seq is None
-            or self.successful_result is None
-            or self.clean_exit is None
-            or self.session_success_seq is None
-            or self.context_tainted
-            or (
-                self.latest_context is not None
-                and self.latest_context_generation != self.successful_result[1]
-            )
-            or (
-                self.latest_context is not None
-                and self.assigned_seq is not None
-                and (
-                    self.latest_context_seq is None
-                    or self.latest_context_seq <= self.assigned_seq
-                )
-            )
-            or (context_required and self.latest_context is None)
-        )
-
-
-def _advance_manifest_anchor(
-    manifest_seed: ContextSeed,
-    manifest_anchor: ContextSeed | None,
-    manifest_anchor_seen: bool,
-    event: Mapping[str, Any],
-    payload: Mapping[str, Any],
-    candidate: ContextSeed,
-) -> tuple[ContextSeed | None, bool]:
-    if not manifest_anchor_seen:
-        matches_seed = (
-            candidate.checkpoint_ref == manifest_seed.checkpoint_ref
-            and candidate.epoch == manifest_seed.epoch
-            and candidate.descriptor == manifest_seed.descriptor
-            and candidate.provider == manifest_seed.provider
-            and candidate.model == manifest_seed.model
-        )
-        if matches_seed:
-            return candidate, True
-        return manifest_anchor, False
-    if (
-        event.get("kind") == "context_epoch_advanced"
-        and manifest_anchor is not None
-        and payload.get("folded_from_epoch") == manifest_anchor.epoch
-        and candidate.epoch == manifest_anchor.epoch + 1
-    ):
-        return candidate, True
-    return manifest_anchor, True
-
-
 class InteractiveSession:
     """Single-writer semantic branch spanning many one-shot supervisor leaves."""
 
@@ -784,10 +118,10 @@ class InteractiveSession:
                 os.chmod(self.root, 0o700)
             except OSError:
                 pass
-        self._manifest_path = self.root / ".cambium" / _MANIFEST_NAME
-        if self._manifest_path.is_file() and self._has_durable_state(self.root):
+        self._manifest_path = self.root / ".cambium" / MANIFEST_NAME
+        if self._manifest_path.is_file() and has_durable_state(self.root):
             self._reconnected = True
-        self._lock = _InteractiveSessionLock(self.root / ".cambium" / _LOCK_NAME)
+        self._lock = InteractiveSessionLock(self.root / ".cambium" / LOCK_NAME)
         self._turn = 0
         self._branch_generation = 1
         self._branch_start_turn = 0
@@ -824,13 +158,13 @@ class InteractiveSession:
             return None
         candidates: list[tuple[tuple[int, int, str], Path]] = []
         for child in sessions.iterdir():
-            if not cls._is_reconnectable(child, repo):
+            if not is_reconnectable(child, repo):
                 continue
-            document = _read_manifest_document(child / ".cambium" / _MANIFEST_NAME)
+            document = read_manifest_document(child / ".cambium" / MANIFEST_NAME)
             if document is None:
                 continue
             turn = document["turn"]
-            candidates.append(((_durable_mtime(child), turn, child.name), child.resolve()))
+            candidates.append(((durable_mtime(child), turn, child.name), child.resolve()))
         if not candidates:
             return None
         candidates.sort(key=lambda item: item[0])
@@ -884,59 +218,9 @@ class InteractiveSession:
             raise InteractiveSessionError(
                 "interactive session path must stay under the repository session root"
             ) from exc
-        if not cls._is_reconnectable(candidate, repo_path):
+        if not is_reconnectable(candidate, repo_path):
             raise InteractiveSessionError(f"no resumable interactive session found at {candidate}")
         return candidate
-
-    @classmethod
-    def _is_reconnectable(cls, root: Path, repo: Path) -> bool:
-        if not root.is_dir():
-            return False
-        sessions_root = oneshot.default_session_root(repo)
-        if sessions_root.parent.is_symlink() or sessions_root.is_symlink():
-            return False
-        sessions_root = sessions_root.resolve()
-        lexical = Path(os.path.abspath(os.fspath(root)))
-        try:
-            relative = lexical.relative_to(sessions_root)
-        except ValueError:
-            return False
-        current = sessions_root
-        for component in relative.parts:
-            current /= component
-            if current.is_symlink():
-                return False
-        try:
-            root = lexical.resolve()
-            root.relative_to(sessions_root)
-        except (OSError, ValueError):
-            return False
-        document = _read_manifest_document(root / ".cambium" / _MANIFEST_NAME)
-        if document is None or document.get("schema") != _INTERACTIVE_SCHEMA:
-            return False
-        if document.get("repo") != str(repo):
-            return False
-        turn = document.get("turn")
-        max_listed_turn = max(
-            (number for number, _turn_dir in cls._listed_turn_dirs(root)),
-            default=0,
-        )
-        return (
-            type(turn) is int
-            and 0 <= turn <= max_listed_turn + _MANIFEST_TURN_MARGIN
-            and cls._has_durable_state(root)
-        )
-
-    @classmethod
-    def _has_durable_state(cls, root: Path) -> bool:
-        for _number, turn_dir in cls._listed_turn_dirs(root):
-            state_dir = turn_dir / ".cambium"
-            if (state_dir / "events.db").is_file():
-                return True
-            checkpoints = state_dir / "checkpoints"
-            if checkpoints.is_dir() and any(path.is_file() for path in checkpoints.rglob("*")):
-                return True
-        return False
 
     def acquire(self) -> None:
         """Own the interactive root until :meth:`release` is called."""
@@ -958,10 +242,6 @@ class InteractiveSession:
     @property
     def lock_path(self) -> Path:
         return self._lock.path
-
-    @property
-    def lock_status(self) -> str:
-        return self._lock.status()
 
     @property
     def recovered_stale_lock(self) -> bool:
@@ -1006,7 +286,7 @@ class InteractiveSession:
         """Completed turn leaves belonging to the current semantic branch."""
         return tuple(
             turn_dir
-            for number, turn_dir in self._listed_turn_dirs(self.root)
+            for number, turn_dir in listed_turn_dirs(self.root)
             if self._branch_start_turn < number <= self._turn
         )
 
@@ -1034,7 +314,7 @@ class InteractiveSession:
                 "epoch": self._seed.epoch,
             }
         return {
-            "schema": _INTERACTIVE_SCHEMA,
+            "schema": INTERACTIVE_SCHEMA,
             "repo": str(self.repo),
             "turn": self._turn,
             "branch_generation": self._branch_generation,
@@ -1047,7 +327,7 @@ class InteractiveSession:
         }
 
     def _write_manifest(self) -> None:
-        _atomic_json(self._manifest_path, self._manifest_document())
+        atomic_json(self._manifest_path, self._manifest_document())
 
     def _reload_durable_state(self) -> None:
         """Refresh state after taking ownership of the frontend lock."""
@@ -1062,7 +342,7 @@ class InteractiveSession:
         self._model_preference = None
         self._model_preferences = {}
         self._serving_turn = None
-        self._reconnected = self._manifest_path.is_file() and self._has_durable_state(self.root)
+        self._reconnected = self._manifest_path.is_file() and has_durable_state(self.root)
         self._load_manifest()
         self._reconcile_successful_orphans()
         self._load_durable_head()
@@ -1071,12 +351,12 @@ class InteractiveSession:
     def _load_manifest(self) -> None:
         if not self._manifest_path.is_file():
             return
-        document = _read_interactive_manifest(self._manifest_path, self.repo)
+        document = read_interactive_manifest(self._manifest_path, self.repo)
         max_listed_turn = max(
-            (number for number, _turn_dir in self._listed_turn_dirs(self.root)),
+            (number for number, _turn_dir in listed_turn_dirs(self.root)),
             default=0,
         )
-        self._turn, self._branch_generation, self._branch_start_turn = _parse_manifest_counters(
+        self._turn, self._branch_generation, self._branch_start_turn = parse_manifest_counters(
             document, max_listed_turn
         )
         if "prompt_policy" in document:
@@ -1085,247 +365,18 @@ class InteractiveSession:
             self._base_config = replace(
                 self._base_config, prompt_policy=validate_policy(document["prompt_policy"])
             )
-        self._provider_preference = _parse_optional_preference(
+        self._provider_preference = parse_optional_preference(
             document.get("provider_preference"), "interactive provider preference is invalid"
         )
-        self._model_preference = _parse_optional_preference(
+        self._model_preference = parse_optional_preference(
             document.get("model_preference"), "interactive model preference is invalid"
         )
-        self._model_preferences = _parse_manifest_model_preferences(
+        self._model_preferences = parse_manifest_model_preferences(
             document.get("model_preferences", {})
         )
-        seed = _parse_manifest_seed(document.get("seed"))
+        seed = parse_manifest_seed(document.get("seed"))
         if seed is not None:
             self._seed = seed
-
-    @staticmethod
-    def _context_seed_from_event(
-        source_session: Path,
-        event: Mapping[str, Any],
-        *,
-        strict: bool = False,
-    ) -> ContextSeed | None:
-        """Build a reusable seed only from a complete durable context event."""
-        payload = _payload(event)
-        checkpoint_ref = payload.get("checkpoint_ref")
-        cache_key = payload.get("cache_key")
-        epoch = payload.get("epoch")
-        if (
-            not isinstance(checkpoint_ref, str)
-            or not checkpoint_ref
-            or not isinstance(cache_key, Mapping)
-            or type(epoch) is not int
-            or epoch < 0
-        ):
-            return None
-        try:
-            checkpoint = _checkpoint_path(source_session, checkpoint_ref)
-        except InteractiveSessionError:
-            return None
-        if not checkpoint.is_file() or checkpoint.is_symlink():
-            return None
-        descriptor_cache_key = cache_key
-        if strict:
-            try:
-                from .checkpoints import validate_epoch_checkpoint_data
-                from .ipc import MAX_LINE_BYTES
-
-                if checkpoint.stat().st_size > MAX_LINE_BYTES * 4:
-                    return None
-                checkpoint_data = json.loads(
-                    checkpoint.read_text(encoding="utf-8"),
-                    object_pairs_hook=reject_duplicate_keys(
-                        lambda _key: ValueError("checkpoint contains duplicate JSON fields")
-                    ),
-                    parse_constant=reject_json_constant(
-                        lambda value: ValueError(
-                            f"checkpoint contains non-standard JSON constant {value!r}"
-                        )
-                    ),
-                )
-                validated = validate_epoch_checkpoint_data(
-                    checkpoint_data,
-                    checkpoint_ref,
-                    expected_task_id=_INTERACTIVE_TASK_ID,
-                    expected_generation=event.get("generation"),
-                )
-                if payload.get("epoch") != validated.epoch:
-                    return None
-                for field in _FORK_FIELDS:
-                    if cache_key.get(field) != getattr(validated.cache_key, field):
-                        return None
-                descriptor_cache_key = {
-                    field: getattr(validated.cache_key, field) for field in _FORK_FIELDS
-                }
-            except (
-                OSError,
-                UnicodeDecodeError,
-                ValueError,
-                TypeError,
-                KeyError,
-                RecursionError,
-            ):
-                return None
-        descriptor = _fork_descriptor(checkpoint_ref, descriptor_cache_key)
-        provider = cache_key.get("provider")
-        model = cache_key.get("model")
-        return ContextSeed(
-            source_session=source_session.resolve(),
-            checkpoint_ref=checkpoint_ref,
-            descriptor={} if descriptor is None else descriptor,
-            provider=provider if isinstance(provider, str) and provider else None,
-            model=model if isinstance(model, str) and model else None,
-            epoch=epoch,
-        )
-
-    @staticmethod
-    def _interactive_plan_task(
-        plan_path: Path,
-        *,
-        branch_generation: int | None = None,
-        branch_start_turn: int | None = None,
-        turn: int | None = None,
-    ) -> tuple[dict[str, Any], bool] | None:
-        """Return the one interactive task and whether it needs context."""
-        plan = _read_manifest_document(plan_path)
-        tasks = plan.get("tasks") if isinstance(plan, Mapping) else None
-        if not isinstance(tasks, list) or len(tasks) != 1:
-            return None
-        task = tasks[0]
-        if not isinstance(task, Mapping) or task.get("task_id") != _INTERACTIVE_TASK_ID:
-            return None
-        generation = task.get(_BRANCH_GENERATION_FIELD)
-        start_turn = task.get(_BRANCH_START_TURN_FIELD)
-        if type(generation) is not int or generation < 1:
-            return None
-        if type(start_turn) is not int or start_turn < 0:
-            return None
-        if branch_generation is not None and generation != branch_generation:
-            return None
-        if branch_start_turn is not None and start_turn != branch_start_turn:
-            return None
-        if turn is not None and start_turn > turn:
-            return None
-        for field in ("repo", "worktree_path", "branch", "task"):
-            value = task.get(field)
-            if not isinstance(value, str) or not value.strip():
-                return None
-        context_fork = task.get("context_fork")
-        summary_ref = task.get("summary_trunk_ref")
-        if context_fork is not None and not isinstance(context_fork, Mapping):
-            return None
-        if summary_ref is not None and (not isinstance(summary_ref, str) or not summary_ref):
-            return None
-        context_reuse = task.get("context_reuse")
-        if type(context_reuse) is not bool:
-            return None
-        return dict(task), context_reuse
-
-    @staticmethod
-    def _assignment_matches_plan(task: Mapping[str, Any], event: Mapping[str, Any]) -> bool:
-        """Check the durable assignment against the persisted interactive task."""
-        envelope_task_id = event.get("task_id")
-        if envelope_task_id is not None and envelope_task_id != _INTERACTIVE_TASK_ID:
-            return False
-        payload = _payload(event)
-        payload_task_id = payload.get("task_id")
-        if payload_task_id is not None and payload_task_id != _INTERACTIVE_TASK_ID:
-            return False
-        if envelope_task_id is None and payload_task_id is None:
-            return False
-        for field in ("repo", "worktree_path", "branch", "task"):
-            expected = task.get(field)
-            actual = payload.get(field)
-            if expected is not None and actual != expected:
-                return False
-            if expected is None and actual is not None:
-                return False
-        parent_task_id = payload.get("parent_task_id")
-        return parent_task_id is None
-
-    @classmethod
-    def _durable_turn_evidence(
-        cls,
-        turn_dir: Path,
-        *,
-        branch_generation: int | None = None,
-        branch_start_turn: int | None = None,
-        turn: int | None = None,
-        require_context: bool = False,
-        expected_repo: Path | None = None,
-        allow_post_terminal_context: bool = False,
-    ) -> tuple[bool, ContextSeed | None]:
-        """Validate one turn from its durable plan, events, and checkpoints.
-
-        A result file is only a corroborating record.  Adoption requires the
-        event stream to prove assignment, a successful terminal result, a
-        clean exit, and a successful session end.  A later target failure
-        clears a provisional success, while a new generation may subsequently
-        prove success again.  A context checkpoint is usable only when it was
-        emitted by that successful generation; a failed generation's
-        checkpoint must never seed a continuation.
-        """
-        state_dir = turn_dir / ".cambium"
-        event_db = state_dir / "events.db"
-        result_path = state_dir / "result.json"
-        plan_path = turn_dir / "plan.json"
-        if any(path.is_symlink() for path in (state_dir, event_db, result_path, plan_path)):
-            return False, None
-        if not event_db.is_file() or not plan_path.is_file():
-            return False, None
-
-        parsed_plan = cls._interactive_plan_task(
-            plan_path,
-            branch_generation=branch_generation,
-            branch_start_turn=branch_start_turn,
-            turn=turn,
-        )
-        if parsed_plan is None:
-            return False, None
-        task, plan_requires_context = parsed_plan
-        if not _validate_turn_repo_binding(task, turn_dir, expected_repo):
-            return False, None
-        if not _validate_corroborating_result(result_path, turn_dir):
-            return False, None
-
-        tracker = _TurnEvidenceTracker(
-            turn_dir=turn_dir,
-            task=task,
-            allow_post_terminal_context=allow_post_terminal_context,
-        )
-        try:
-            for page in iter_event_pages(event_db):
-                if not isinstance(page, list):
-                    return False, None
-                for event in page:
-                    if not tracker.observe(event):
-                        return False, None
-        except (OSError, StoreError, ValueError, sqlite3.Error, TypeError, RecursionError):
-            return False, None
-
-        context_required = require_context or plan_requires_context
-        if not tracker.is_valid(context_required=context_required):
-            return False, None
-        return True, tracker.latest_context
-
-    @classmethod
-    def _successful_orphan_seed(
-        cls,
-        turn_dir: Path,
-        *,
-        branch_generation: int,
-        branch_start_turn: int,
-        require_context: bool = False,
-        expected_repo: Path | None = None,
-    ) -> tuple[bool, ContextSeed | None]:
-        """Validate one crashed-after-success turn using existing durable facts."""
-        return cls._durable_turn_evidence(
-            turn_dir,
-            branch_generation=branch_generation,
-            branch_start_turn=branch_start_turn,
-            require_context=require_context,
-            expected_repo=expected_repo,
-        )
 
     def _reconcile_successful_orphans(self) -> None:
         """Adopt only contiguous turns proven successful before frontend death."""
@@ -1334,7 +385,7 @@ class InteractiveSession:
             turn_dir = self._turn_dir(self._turn + 1)
             if not turn_dir.exists():
                 break
-            successful, seed = self._successful_orphan_seed(
+            successful, seed = durable_turn_evidence(
                 turn_dir,
                 branch_generation=self._branch_generation,
                 branch_start_turn=self._branch_start_turn,
@@ -1351,37 +402,6 @@ class InteractiveSession:
             self._reconnected = True
             self._write_manifest()
 
-    def _iter_durable_context_seeds(
-        self, turn_dir: Path
-    ) -> Iterator[tuple[Mapping[str, Any], Mapping[str, Any], ContextSeed]]:
-        event_db = turn_dir / ".cambium" / "events.db"
-        if not event_db.is_file() or event_db.is_symlink():
-            return
-        try:
-            for page in iter_event_pages(event_db):
-                for event in page:
-                    if (
-                        event.get("kind") not in _CONTEXT_KINDS
-                        or event.get("task_id") != _INTERACTIVE_TASK_ID
-                    ):
-                        continue
-                    payload = _payload(event)
-                    payload_task_id = payload.get("task_id")
-                    if payload_task_id is not None and payload_task_id != _INTERACTIVE_TASK_ID:
-                        continue
-                    generation = event.get("generation")
-                    if (
-                        isinstance(generation, bool)
-                        or not isinstance(generation, int)
-                        or generation <= 0
-                    ):
-                        continue
-                    candidate = self._context_seed_from_event(turn_dir, event, strict=True)
-                    if candidate is not None:
-                        yield event, payload, candidate
-        except (OSError, StoreError, ValueError, sqlite3.Error, TypeError, RecursionError):
-            return
-
     def _load_durable_head(self) -> None:
         """Recover a continuation head only from corroborated durable context events."""
         manifest_seed = self._seed
@@ -1391,7 +411,7 @@ class InteractiveSession:
 
         turn_dirs = list(self.active_turn_dirs())
         listed_sources = {
-            turn_dir.resolve() for _number, turn_dir in self._listed_turn_dirs(self.root)
+            turn_dir.resolve() for _number, turn_dir in listed_turn_dirs(self.root)
         }
         source_resolved = manifest_seed.source_session.resolve() if manifest_seed else None
         if manifest_seed is not None and source_resolved not in listed_sources:
@@ -1408,14 +428,14 @@ class InteractiveSession:
             source_matches_manifest = (
                 manifest_seed is not None and turn_dir.resolve() == source_resolved
             )
-            match = _TURN_DIR_RE.fullmatch(turn_dir.name)
+            match = TURN_DIR_RE.fullmatch(turn_dir.name)
             turn_number = int(match.group(1)) if match is not None else -1
-            for event, payload, candidate in self._iter_durable_context_seeds(turn_dir):
+            for event, payload, candidate in iter_durable_context_seeds(turn_dir):
                 order = (turn_number, int(event["seq"]))
                 if latest is None or order > latest[0]:
                     latest = (order, candidate)
                 if source_matches_manifest and manifest_seed is not None:
-                    manifest_anchor, manifest_anchor_seen = _advance_manifest_anchor(
+                    manifest_anchor, manifest_anchor_seen = advance_manifest_anchor(
                         manifest_seed,
                         manifest_anchor,
                         manifest_anchor_seen,
@@ -1473,18 +493,18 @@ class InteractiveSession:
     def branch_heads(self) -> tuple[BranchHead, ...]:
         """Return durable checkpoint heads for every completed branch turn."""
         heads: list[BranchHead] = []
-        for turn, turn_dir in self._listed_turn_dirs(self.root):
+        for turn, turn_dir in listed_turn_dirs(self.root):
             plan_path = turn_dir / "plan.json"
-            parsed_plan = self._interactive_plan_task(
+            parsed_plan = interactive_plan_task(
                 plan_path,
                 turn=turn,
             )
             if parsed_plan is None:
                 continue
             task, _requires_context = parsed_plan
-            generation = task[_BRANCH_GENERATION_FIELD]
-            branch_start = task[_BRANCH_START_TURN_FIELD]
-            valid, seed = self._durable_turn_evidence(
+            generation = task[BRANCH_GENERATION_FIELD]
+            branch_start = task[BRANCH_START_TURN_FIELD]
+            valid, seed = durable_turn_evidence(
                 turn_dir,
                 branch_generation=generation,
                 branch_start_turn=branch_start,
@@ -1852,7 +872,7 @@ class InteractiveSession:
             )
             if rolled is None:
                 return "compact: checkpoint root is unavailable"
-            descriptor = _fork_descriptor(rolled.checkpoint_ref, asdict(rolled.cache_key))
+            descriptor = fork_descriptor(rolled.checkpoint_ref, asdict(rolled.cache_key))
             new_seed = ContextSeed(
                 source_session=seed.source_session,
                 checkpoint_ref=rolled.checkpoint_ref,
@@ -1894,41 +914,6 @@ class InteractiveSession:
     def _turn_dir(self, number: int) -> Path:
         return self.root / f"turn-{number:04d}"
 
-    @staticmethod
-    def _listed_turn_dirs(root: Path) -> tuple[tuple[int, Path], ...]:
-        """List actual, strictly named turn directories without probing gaps."""
-        try:
-            children = tuple(root.iterdir())
-        except OSError:
-            return ()
-        listed: list[tuple[int, Path]] = []
-        for path in children:
-            if path.is_symlink() or not path.is_dir():
-                continue
-            match = _TURN_DIR_RE.fullmatch(path.name)
-            if match is None:
-                continue
-            try:
-                number = int(match.group(1))
-            except ValueError:
-                continue
-            if path.name != f"turn-{number:04d}":
-                continue
-            listed.append((number, path))
-        listed.sort(key=lambda item: (item[0], item[1].name))
-        return tuple(listed)
-
-    def _copy_seed(self, seed: ContextSeed, session_dir: Path) -> None:
-        source = _checkpoint_path(seed.source_session, seed.checkpoint_ref)
-        if not source.is_file() or source.is_symlink():
-            raise InteractiveSessionError("context seed checkpoint is unavailable")
-        destination = _checkpoint_path(session_dir, seed.checkpoint_ref)
-        destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if destination.exists():
-            raise InteractiveSessionError("turn checkpoint destination already exists")
-        shutil.copyfile(source, destination)
-        os.chmod(destination, 0o600)
-
     def prepare_turn(self, prompt: str) -> InteractiveTurn:
         """Allocate one new supervisor leaf and attach the latest context seed."""
         if not isinstance(prompt, str) or not prompt.strip():
@@ -1953,7 +938,7 @@ class InteractiveSession:
         context_fork: dict[str, Any] | None = None
         summary_trunk_ref: str | None = None
         if self._seed is not None:
-            self._copy_seed(self._seed, session_dir)
+            copy_seed(self._seed, session_dir)
             summary_trunk_ref = self._seed.checkpoint_ref
             if self._seed.descriptor:
                 context_fork = copy.deepcopy(self._seed.descriptor)
@@ -2026,38 +1011,32 @@ class InteractiveSession:
         oneshot.admit_session(turn.config, session_dir)
         resolved, provider_environment = oneshot.resolve_provider(turn.config, repo)
         task = oneshot.build_plan(resolved, repo, session_dir)["tasks"][0]
-        task[_BRANCH_GENERATION_FIELD] = turn.branch_generation
-        task[_BRANCH_START_TURN_FIELD] = turn.branch_start_turn
+        task[BRANCH_GENERATION_FIELD] = turn.branch_generation
+        task[BRANCH_START_TURN_FIELD] = turn.branch_start_turn
         task["context_reuse"] = resolved.context_reuse
         if turn.context_fork is not None:
             task["context_fork"] = copy.deepcopy(turn.context_fork)
         if turn.summary_trunk_ref is not None:
             task["summary_trunk_ref"] = turn.summary_trunk_ref
-        routing_state_path = (
-            resolved.routing_state_path
-            if resolved.routing_state_path is not None
-            else repo / ".cambium" / "routing-state.json"
+        result = await oneshot.run_resolved_plan(
+            resolved,
+            repo,
+            session_dir,
+            {"tasks": [task]},
+            provider_environment,
+            reject_reused_session=True,
+            on_event=on_event,
+            max_concurrent_tasks=max_concurrent_tasks,
         )
-        kwargs: dict[str, Any] = {
-            "on_event": on_event,
-            "routing_state_path": routing_state_path,
-            "reject_reused_session": True,
-            "context_reuse": resolved.context_reuse,
-        }
-        if max_concurrent_tasks is not None:
-            kwargs["max_concurrent_tasks"] = max_concurrent_tasks
-        if provider_environment:
-            kwargs["provider_environment"] = provider_environment
-        result = await supervisor.run_plan(session_dir, {"tasks": [task]}, **kwargs)
         self.observe_result(turn, result)
         return result
 
     def observe_event(self, turn: InteractiveTurn, event: Mapping[str, Any]) -> None:
         """Capture root coding provenance and the newest durable checkpoint."""
-        if not isinstance(turn, InteractiveTurn) or event.get("task_id") != _INTERACTIVE_TASK_ID:
+        if not isinstance(turn, InteractiveTurn) or event.get("task_id") != INTERACTIVE_TASK_ID:
             return
         kind = event.get("kind")
-        payload = _payload(event)
+        payload = event_payload(event)
         if kind in {"usage_event", "result"}:
             serving = payload.get("provider_metadata") if kind == "result" else payload
             if not isinstance(serving, Mapping):
@@ -2084,15 +1063,15 @@ class InteractiveSession:
                         force=force,
                     )
             return
-        if kind not in _CONTEXT_KINDS:
+        if kind not in CONTEXT_KINDS:
             return
         payload_task_id = payload.get("task_id")
-        if payload_task_id is not None and payload_task_id != _INTERACTIVE_TASK_ID:
+        if payload_task_id is not None and payload_task_id != INTERACTIVE_TASK_ID:
             return
         generation = event.get("generation")
         if isinstance(generation, bool) or not isinstance(generation, int) or generation <= 0:
             return
-        seed = self._context_seed_from_event(turn.session_dir, event, strict=True)
+        seed = context_seed_from_event(turn.session_dir, event, strict=True)
         if seed is None:
             return
         self._pending_seed = seed
