@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeGuard
-
-_USAGE_EVENT_KIND = "usage_event"
+from typing import Any
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,86 +25,69 @@ class UsageStats:
     estimated_cost_usd: float = 0.0
 
 
-def _is_count(value: Any) -> TypeGuard[int | float]:
-    """Return whether a usage value is a finite, non-negative number, not a bool.
+@dataclass(frozen=True, slots=True)
+class UsageBreakdown:
+    """Per-task and per-provider usage totals over one session's event log."""
 
-    Negative values are not valid usage counts: a corrupt or mis-encoded row
-    must not subtract from a total.
-    """
-    if isinstance(value, bool):
-        return False
-    if isinstance(value, int):
-        return value >= 0
-    return isinstance(value, float) and math.isfinite(value) and value >= 0
+    by_task: tuple[tuple[str, UsageStats], ...]
+    by_provider: tuple[tuple[str, UsageStats], ...]
+    total: UsageStats
 
 
-def _row_turn(payload: Mapping[str, Any]) -> int | None:
-    turn = payload.get("turn")
-    if isinstance(turn, bool) or not isinstance(turn, int):
+def _count(value: Any) -> int | None:
+    """A finite, non-negative, non-bool number as an int; a negative or corrupt
+    counter must never subtract from a total."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
         return None
-    return turn
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return int(value) if value >= 0 else None
 
 
-def row_input(usage: Mapping[str, Any]) -> int:
-    for key in ("input_tokens", "prompt_tokens"):
-        value = usage.get(key)
-        if _is_count(value):
-            return int(value)
-    return 0
+def _first_count(usage: Mapping[str, Any], keys: Iterable[str]) -> int | None:
+    for key in keys:
+        value = _count(usage.get(key))
+        if value is not None:
+            return value
+    return None
 
 
-def row_output(usage: Mapping[str, Any]) -> int:
-    for key in ("output_tokens", "completion_tokens"):
-        value = usage.get(key)
-        if _is_count(value):
-            return int(value)
-    return 0
+def reported_input(usage: Mapping[str, Any]) -> int | None:
+    """Provider-reported input tokens, or None when the provider reported none."""
+    return _first_count(usage, ("input_tokens", "prompt_tokens"))
 
 
-def _row_total(usage: Mapping[str, Any]) -> int:
-    value = usage.get("total_tokens")
-    if _is_count(value):
-        return int(value)
-    return row_input(usage) + row_output(usage)
-
-
-def row_cached(usage: Mapping[str, Any]) -> int:
-    """Normalize provider cache-read token counters without double counting.
+def reported_cached(usage: Mapping[str, Any]) -> int | None:
+    """Provider-reported cache-read tokens, or None when the provider reported none.
 
     OpenAI-compatible APIs report the value either directly or below prompt /
-    input token details. Anthropic-style usage reports ``cache_read_input_tokens``.
+    input token details; Anthropic-style usage reports ``cache_read_input_tokens``.
     The first valid representation wins because adapters may expose both the
     raw nested field and a normalized top-level alias for the same tokens.
     """
     for details_key in ("prompt_tokens_details", "input_tokens_details"):
         details = usage.get(details_key)
-        if isinstance(details, Mapping):
-            value = details.get("cached_tokens")
-            if _is_count(value):
-                return int(value)
-    for key in ("cache_read_input_tokens", "cached_tokens"):
-        value = usage.get(key)
-        if _is_count(value):
-            return int(value)
-    return 0
+        value = _count(details.get("cached_tokens")) if isinstance(details, Mapping) else None
+        if value is not None:
+            return value
+    return _first_count(usage, ("cache_read_input_tokens", "cached_tokens"))
 
 
-_row_input = row_input
-_row_output = row_output
-_row_cached = row_cached
+def row_input(usage: Mapping[str, Any]) -> int:
+    return reported_input(usage) or 0
 
 
-def _row_cost(payload: Mapping[str, Any]) -> float:
-    value = payload.get("estimated_cost_usd")
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return 0.0
-    value = float(value)
-    return value if math.isfinite(value) and value >= 0 else 0.0
+def row_output(usage: Mapping[str, Any]) -> int:
+    return _first_count(usage, ("output_tokens", "completion_tokens")) or 0
 
 
-@dataclass
-class _UsageAccumulator:
-    """Mutable per-group usage accumulator (total, task, or provider)."""
+def row_cached(usage: Mapping[str, Any]) -> int:
+    return reported_cached(usage) or 0
+
+
+@dataclass(slots=True)
+class _Accumulator:
+    """Mutable per-group usage totals (session, task, or provider)."""
 
     calls: int = 0
     turns: int | None = None
@@ -119,145 +100,77 @@ class _UsageAccumulator:
     provider: str | None = None
     estimated_cost_usd: float = 0.0
 
+    def add(self, payload: Mapping[str, Any]) -> None:
+        """Fold one usage_event payload; later rows win the model/provider label."""
+        raw_usage = payload.get("usage")
+        usage: Mapping[str, Any] = raw_usage if isinstance(raw_usage, Mapping) else {}
+        row_total = _first_count(usage, ("total_tokens",))
+        if row_total is None:
+            row_total = row_input(usage) + row_output(usage)
+        self.calls += 1
+        self.input_tokens += row_input(usage)
+        self.output_tokens += row_output(usage)
+        self.cached_tokens += row_cached(usage)
+        self.total_tokens += row_total
+        cost = payload.get("estimated_cost_usd")
+        if not isinstance(cost, bool) and isinstance(cost, int | float) and math.isfinite(cost):
+            self.estimated_cost_usd += max(0.0, float(cost))
+        turn = payload.get("turn")
+        if isinstance(turn, int) and not isinstance(turn, bool):
+            if self.turns is None or turn > self.turns:
+                self.turns, self.last_turn_tokens = turn, row_total
+            elif turn == self.turns:
+                self.last_turn_tokens += row_total
+        for name in ("model", "provider"):
+            value = payload.get(name)
+            if isinstance(value, str) and value:
+                setattr(self, name, value)
 
-def _accumulate(acc: _UsageAccumulator, payload: Mapping[str, Any]) -> None:
-    """Fold one usage_event payload's numbers into ``acc`` in place."""
-    usage = payload.get("usage")
-    if not isinstance(usage, Mapping):
-        usage = {}
-    acc.calls += 1
-    input_tokens = row_input(usage)
-    output_tokens = row_output(usage)
-    row_total = _row_total(usage)
-    acc.input_tokens += input_tokens
-    acc.output_tokens += output_tokens
-    acc.cached_tokens += row_cached(usage)
-    acc.total_tokens += row_total
-    acc.estimated_cost_usd += _row_cost(payload)
-    turn = _row_turn(payload)
-    if turn is not None:
-        if acc.turns is None or turn > acc.turns:
-            acc.turns = turn
-            acc.last_turn_tokens = row_total
-        elif turn == acc.turns:
-            acc.last_turn_tokens += row_total
-    model = payload.get("model")
-    if isinstance(model, str) and model:
-        acc.model = model
-    provider = payload.get("provider")
-    if isinstance(provider, str) and provider:
-        acc.provider = provider
-
-
-def _stats_from_accumulator(acc: _UsageAccumulator) -> UsageStats:
-    return UsageStats(
-        calls=acc.calls,
-        turns=acc.turns,
-        input_tokens=acc.input_tokens,
-        output_tokens=acc.output_tokens,
-        cached_tokens=acc.cached_tokens,
-        total_tokens=acc.total_tokens,
-        last_turn_tokens=acc.last_turn_tokens,
-        model=acc.model,
-        provider=acc.provider,
-        estimated_cost_usd=round(acc.estimated_cost_usd, 6),
-    )
-
-
-def usage_stats_from_events(events: Sequence[Mapping[str, Any]]) -> UsageStats | None:
-    """Aggregate the usage_event records of one session's event log.
-
-    ``events`` is the record sequence produced by
-    ``cambium.supervisor.read_events``; input order is authoritative for the
-    last model/provider selection. None when no usage_event record exists.
-    """
-    acc = _UsageAccumulator()
-    for event in events:
-        if not isinstance(event, Mapping) or event.get("kind") != _USAGE_EVENT_KIND:
-            continue
-        payload = event.get("payload")
-        if not isinstance(payload, Mapping):
-            continue
-        _accumulate(acc, payload)
-    return None if acc.calls == 0 else _stats_from_accumulator(acc)
-
-
-def _session_events(session_dir: str | Path) -> list[Mapping[str, Any]]:
-    """Read a session through the supervisor's canonical event replay."""
-    from . import supervisor
-
-    return supervisor.read_events(Path(session_dir))
-
-
-def session_usage_stats(session_dir: str | Path) -> UsageStats | None:
-    """Aggregate the usage_event rows of one session's durable event log.
-
-    Reads the session through ``cambium.supervisor.read_events`` so interactive
-    turn stores are merged with the root store. Missing stores produce no rows;
-    corrupt or inaccessible stores raise instead of being hidden.
-    """
-    return usage_stats_from_events(_session_events(session_dir))
-
-
-@dataclass(frozen=True, slots=True)
-class UsageBreakdown:
-    """Per-task and per-provider usage totals over one session's event log."""
-
-    by_task: tuple[tuple[str, UsageStats], ...]
-    by_provider: tuple[tuple[str, UsageStats], ...]
-    total: UsageStats
+    def freeze(self) -> UsageStats:
+        return UsageStats(
+            self.calls,
+            self.turns,
+            self.input_tokens,
+            self.output_tokens,
+            self.cached_tokens,
+            self.total_tokens,
+            self.last_turn_tokens,
+            self.model,
+            self.provider,
+            round(self.estimated_cost_usd, 6),
+        )
 
 
 def usage_breakdown_from_events(events: Sequence[Mapping[str, Any]]) -> UsageBreakdown | None:
-    """Aggregate usage_event records grouped by task and by provider in one pass.
+    """Aggregate usage_event records in one pass: total, by task, and by provider.
 
     ``events`` is the record sequence produced by
-    ``cambium.supervisor.read_events``; input order is authoritative for
-    group ordering (first-appearance order). Each group's ``UsageStats``
-    aggregates only the rows that share that task_id (record ``task_id``
-    key) or provider (payload ``provider`` key). Rows without a usable
-    task_id or provider contribute only to the totals. None when no
+    ``cambium.supervisor.read_events``; input order is authoritative for group
+    order (first appearance) and for the last model/provider label. A group
+    aggregates only rows sharing its record ``task_id`` or payload
+    ``provider``; rows without one count only toward the total. None when no
     usage_event record exists.
     """
-    total = _UsageAccumulator()
-    task_accs: dict[str, _UsageAccumulator] = {}
-    task_order: list[str] = []
-    provider_accs: dict[str, _UsageAccumulator] = {}
-    provider_order: list[str] = []
+    total = _Accumulator()
+    by_task: dict[str, _Accumulator] = {}
+    by_provider: dict[str, _Accumulator] = {}
     for event in events:
-        if not isinstance(event, Mapping) or event.get("kind") != _USAGE_EVENT_KIND:
+        if not isinstance(event, Mapping) or event.get("kind") != "usage_event":
             continue
         payload = event.get("payload")
         if not isinstance(payload, Mapping):
             continue
-        _accumulate(total, payload)
-        task_id = event.get("task_id")
-        if isinstance(task_id, str) and task_id:
-            acc = task_accs.get(task_id)
-            if acc is None:
-                acc = _UsageAccumulator()
-                task_accs[task_id] = acc
-                task_order.append(task_id)
-            _accumulate(acc, payload)
-        provider = payload.get("provider")
-        if isinstance(provider, str) and provider:
-            acc = provider_accs.get(provider)
-            if acc is None:
-                acc = _UsageAccumulator()
-                provider_accs[provider] = acc
-                provider_order.append(provider)
-            _accumulate(acc, payload)
+        total.add(payload)
+        task_id, provider = event.get("task_id"), payload.get("provider")
+        for groups, key in ((by_task, task_id), (by_provider, provider)):
+            if isinstance(key, str) and key:
+                groups.setdefault(key, _Accumulator()).add(payload)
     if total.calls == 0:
         return None
     return UsageBreakdown(
-        by_task=tuple(
-            (task_id, _stats_from_accumulator(task_accs[task_id])) for task_id in task_order
-        ),
-        by_provider=tuple(
-            (provider, _stats_from_accumulator(provider_accs[provider]))
-            for provider in provider_order
-        ),
-        total=_stats_from_accumulator(total),
+        by_task=tuple((key, acc.freeze()) for key, acc in by_task.items()),
+        by_provider=tuple((key, acc.freeze()) for key, acc in by_provider.items()),
+        total=total.freeze(),
     )
 
 
@@ -268,7 +181,15 @@ def session_usage_breakdown(session_dir: str | Path) -> UsageBreakdown | None:
     turn stores are merged with the root store. Missing stores produce no rows;
     corrupt or inaccessible stores raise instead of being hidden.
     """
-    return usage_breakdown_from_events(_session_events(session_dir))
+    from . import supervisor
+
+    return usage_breakdown_from_events(supervisor.read_events(Path(session_dir)))
+
+
+def session_usage_stats(session_dir: str | Path) -> UsageStats | None:
+    """Session-wide usage totals; see :func:`session_usage_breakdown`."""
+    breakdown = session_usage_breakdown(session_dir)
+    return None if breakdown is None else breakdown.total
 
 
 def percentile(values: Sequence[float], quantile: float) -> float:
@@ -284,12 +205,13 @@ def percentile(values: Sequence[float], quantile: float) -> float:
 __all__ = [
     "UsageBreakdown",
     "UsageStats",
-    "session_usage_breakdown",
-    "session_usage_stats",
     "percentile",
+    "reported_cached",
+    "reported_input",
     "row_cached",
     "row_input",
     "row_output",
+    "session_usage_breakdown",
+    "session_usage_stats",
     "usage_breakdown_from_events",
-    "usage_stats_from_events",
 ]
