@@ -991,20 +991,22 @@ def test_adversarial_wave4_regressions(tmp_path: Path) -> None:
         "cache_key": {
             "provider": "zai",
             "model": "glm-5.4",
-            "protocol": "openai_chat",
+            "cache_identity": "zai:glm-5.4",
+            "protocol": "chat_completions",
             "reasoning_effort": "xhigh",
             "tools_sha256": cp_mod.provider_task_tools_hash(),
+            "redacted": False,
             "provider_boundary": {"provider": "zai", "model": "glm-5.4"},
         }
     }
     child = {
         "fanout_config": {
             "model": "glm-5.4",
-            "protocol": "openai_chat",
+            "protocol": "chat_completions",
             "reasoning_effort": "high",
         }
     }
-    assert cp_mod.fork_cache_compatible(epoch, child) == (True, None)
+    assert cp_mod.fork_cache_compatible(child, epoch, frozenset({"zai"})) == (True, None)
 
     # 3. Second CancelledError during _cleanup_generation still cancels reader tasks.
     async def check_double_cancel() -> None:
