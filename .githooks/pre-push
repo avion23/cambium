@@ -1,28 +1,75 @@
 #!/bin/sh
-# Pre-push gate: full architecture check (including docs) and, when available,
-# mypy over src/cambium with the pyproject.toml configuration.
+# Pre-push gate: check the exact commit(s) being pushed (not unstaged working
+# tree state) with scripts/check_architecture.py and mypy over src/cambium.
 set -u
+set -f
 
 REPO_ROOT=$(git rev-parse --show-toplevel) || exit 1
 cd "$REPO_ROOT" || exit 1
 
-status=0
-PYTHON=/usr/bin/python3
-[ -x "$PYTHON" ] || PYTHON=$(command -v python3 2>/dev/null) || PYTHON=
-if [ -z "$PYTHON" ]; then
-    echo "pre-push: python3 not found; architecture check skipped" >&2
-elif [ -f scripts/check_architecture.py ]; then
-    "$PYTHON" -S "$REPO_ROOT/scripts/check_architecture.py" || status=1
+PUSH_TMP=
+cleanup() {
+    [ -n "$PUSH_TMP" ] && rm -rf "$PUSH_TMP"
+}
+trap cleanup EXIT INT TERM
+
+SHAS=
+if [ -t 0 ]; then
+    HEAD_INIT=$(git rev-parse --verify HEAD 2>/dev/null) || exit 1
+    SHAS=$HEAD_INIT
+else
+    while read -r _local_ref local_sha _remote_ref _remote_sha; do
+        case "$local_sha" in
+            '' | 0000000000000000000000000000000000000000*) continue ;;
+        esac
+        case " $SHAS " in
+            *" $local_sha "*) ;;
+            *) SHAS="${SHAS:+$SHAS }$local_sha" ;;
+        esac
+    done
 fi
 
+[ -z "$SHAS" ] && exit 0
+
+PYTHON=/usr/bin/python3
+[ -x "$PYTHON" ] || PYTHON=$(command -v python3 2>/dev/null) || PYTHON=
 MYPY=$(command -v mypy 2>/dev/null) || MYPY=
 if [ -z "$MYPY" ] && [ -x "${HOME:-/nonexistent}/.local/bin/mypy" ]; then
     MYPY="$HOME/.local/bin/mypy"
 fi
-if [ -z "$MYPY" ]; then
-    echo "pre-push: mypy not found on PATH or in ~/.local/bin; type check skipped" >&2
-else
-    "$MYPY" --config-file "$REPO_ROOT/pyproject.toml" src/cambium || status=1
+[ -z "$PYTHON" ] && echo "pre-push: python3 not found; architecture check skipped" >&2
+[ -z "$MYPY" ] && echo "pre-push: mypy not found on PATH or in ~/.local/bin; type check skipped" >&2
+
+HEAD_SHA=$(git rev-parse --verify HEAD 2>/dev/null) || HEAD_SHA=
+CLEAN_HEAD=0
+if [ -n "$HEAD_SHA" ] \
+    && git -c core.quotePath=false diff --quiet HEAD -- \
+        src/cambium scripts/check_architecture.py docs README.md agents.md pyproject.toml \
+    && [ -z "$(git -c core.quotePath=false ls-files --others --exclude-standard -- src/cambium docs)" ]; then
+    CLEAN_HEAD=1
 fi
+
+check_tree() {
+    tree_root=$1
+    if [ -n "$PYTHON" ] && [ -f "$tree_root/scripts/check_architecture.py" ]; then
+        "$PYTHON" -S "$tree_root/scripts/check_architecture.py" --root "$tree_root" || status=1
+    fi
+    if [ -n "$MYPY" ] && [ -d "$tree_root/src/cambium" ] && [ -f "$tree_root/pyproject.toml" ]; then
+        "$MYPY" --config-file "$tree_root/pyproject.toml" \
+            --cache-dir "$REPO_ROOT/.mypy_cache" "$tree_root/src/cambium" || status=1
+    fi
+}
+
+status=0
+for sha in $SHAS; do
+    if [ "$CLEAN_HEAD" -eq 1 ] && [ "$sha" = "$HEAD_SHA" ]; then
+        check_tree "$REPO_ROOT"
+    else
+        [ -n "$PUSH_TMP" ] && rm -rf "$PUSH_TMP"
+        PUSH_TMP=$(mktemp -d "${TMPDIR:-/tmp}/cambium-prepush.XXXXXX") || exit 1
+        git archive "$sha" | tar -xf - -C "$PUSH_TMP" || { status=1; continue; }
+        check_tree "$PUSH_TMP"
+    fi
+done
 
 exit $status

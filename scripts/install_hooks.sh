@@ -5,7 +5,7 @@ set -eu
 REPO_ROOT=$(git rev-parse --show-toplevel)
 cd "$REPO_ROOT"
 
-for hook in .githooks/pre-commit .githooks/pre-push; do
+for hook in .githooks/pre-commit .githooks/pre-merge-commit .githooks/pre-push; do
     if [ ! -x "$hook" ]; then
         echo "install_hooks: $hook is missing or not executable" >&2
         exit 1

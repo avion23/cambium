@@ -43,14 +43,14 @@ and verify the remote ref; never open or offer PRs.
 
 ## Verification gates
 
-Install the hooks once per clone; they run the same gates:
+Install the versioned Git hooks once per clone (`pre-commit` and `pre-merge-commit` check staged whitespace, staged Ruff lint/format/C901, and staged architecture/doc links; `pre-push` runs `check_architecture.py` and `mypy` on each pushed commit), and run the full verification suite before committing:
 
 ```sh
-./scripts/install_hooks.sh             # core.hooksPath -> .githooks (pre-commit, pre-push)
+./scripts/install_hooks.sh             # core.hooksPath -> .githooks (pre-commit, pre-merge-commit, pre-push)
 ruff format --check src tests scripts
 ruff check src tests scripts           # C901 <= 15, PLE, RUF100, PIE, T10
 mypy src/cambium
-python3 scripts/check_architecture.py  # layer DAG, UI/DSPy isolation, _private imports, tool bijection, doc paths
+python3 scripts/check_architecture.py  # layer DAG, UI/DSPy isolation, _private imports, tool bijection, doc links/paths
 python3 -m pytest -q
 git diff --check
 ```

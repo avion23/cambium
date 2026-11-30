@@ -1,0 +1,3 @@
+#!/bin/sh
+# Run the staged pre-commit gate on merge commits before recording the merge.
+exec "$(dirname "$0")/pre-commit" "$@"

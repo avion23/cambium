@@ -55,8 +55,7 @@ def _violations(tmp_path: Path, files: dict[str, str], **options: bool) -> list[
 
 
 def test_real_repository_passes() -> None:
-    # Docs are owned by a parallel branch; check_docs is covered on synthetic trees.
-    assert checker.check(ROOT, docs=False) == []
+    assert checker.check(ROOT) == []
 
 
 def _ast_imports(module) -> set[tuple]:
@@ -226,12 +225,45 @@ def test_fresh_import_probe_reports_loaded_frontends(tmp_path: Path) -> None:
             "src/cambium/schemas.py": BASE_TREE["src/cambium/schemas.py"] + "import dspy\n",
         },
     )
-    assert errors == ["src/cambium/schemas.py:4: headless core imports dspy at top level"]
-    errors = _violations(tmp_path, {"src/cambium/__init__.py": "from . import ui\n"})
     assert errors == [
-        "src/cambium/__init__.py:1: headless core imports cambium.ui at top level",
-        "fresh 'import cambium' loads cambium.ui",
+        "src/cambium/schemas.py:4: headless core imports dspy at top level",
+        "fresh 'import cambium' loads dspy",
     ]
+    errors = _violations(
+        tmp_path,
+        {
+            "src/cambium/__init__.py": "def __getattr__(name):\n    raise AttributeError(name)\n",
+            "src/dspy/__init__.py": "",
+            "src/cambium/render.py": (
+                "import importlib\n"
+                '_UI = importlib.import_module("cambium.ui.view")\n'
+                '_DSPY = __import__("dspy")\n'
+            ),
+        },
+    )
+    assert errors == [
+        "src/cambium/render.py:2: headless core imports cambium.ui at top level",
+        "src/cambium/render.py:3: headless core imports dspy at top level",
+        "fresh 'import cambium' loads cambium.ui, cambium.ui.view, dspy",
+    ]
+
+
+def test_triple_quotes_in_comments_or_strings_do_not_blind_scanner(tmp_path: Path) -> None:
+    errors = _violations(
+        tmp_path,
+        {
+            "src/cambium/diffundo.py": "VALUE = 1\n",
+            "src/cambium/diffundo_types.py": (
+                '# Docstrings below use """ quotes.\n'
+                '_Q = \'"""\'\n'
+                "from cambium.diffundo import VALUE\n"
+            ),
+        },
+        runtime=False,
+    )
+    assert (
+        "src/cambium/diffundo_types.py:3: diffundo_types imports its coordinator diffundo" in errors
+    )
 
 
 def test_noqa_c901_is_reported_but_not_inside_strings(tmp_path: Path) -> None:
@@ -298,24 +330,32 @@ def test_docs_must_not_reference_missing_modules(tmp_path: Path) -> None:
                 "Uses `src/cambium/gone.py` and `ui/view.py` and `tools.py:12`.\n\n"
                 "```sh\npython `deleted.py`\n```\n"
             ),
+            "agents.md": "Never import `cambium.conversations` or [old](docs/missing.md).\n",
             "docs/architecture/map.md": (
+                "# Map\n\n"
                 "| `conversations.py` | `ui/missing.py` | [x](../../src/cambium/tools.py) |\n"
-                "[gone](../../src/cambium/gone.py)\n"
+                "[gone](../../src/cambium/gone.py) and [bad](#no-such-anchor)\n"
             ),
         },
         runtime=False,
     )
     assert errors == [
         "README.md: references missing module src/cambium/gone.py",
+        "agents.md: references missing module cambium.conversations",
+        "agents.md: links to missing file docs/missing.md",
         "docs/architecture/map.md: references missing module conversations.py",
         "docs/architecture/map.md: references missing module ui/missing.py",
         "docs/architecture/map.md: links to missing file ../../src/cambium/gone.py",
+        "docs/architecture/map.md: links to missing anchor #no-such-anchor",
     ]
     assert checker.check(tmp_path, docs=False, runtime=False) == []
 
 
 def test_cli_exit_status(tmp_path: Path) -> None:
-    _tree(tmp_path, {"src/cambium/alpha.py": "from .beta import _x\n", "src/cambium/beta.py": ""})
+    _tree(
+        tmp_path,
+        {"src/cambium/alpha.py": "from .beta import _x\n", "src/cambium/beta.py": "_x = 1\n"},
+    )
     result = subprocess.run(
         [sys.executable, str(CHECKER_PATH), "--root", str(tmp_path), "--skip-docs"],
         capture_output=True,
@@ -390,11 +430,24 @@ VALID = '"""Valid module."""\n\n\ndef add(left: int, right: int) -> int:\n    re
 
 
 def test_hooks_are_executable_posix_scripts() -> None:
-    for name in ("pre-commit", "pre-push"):
-        hook = HOOKS / name
-        assert hook.read_text(encoding="utf-8").startswith("#!/bin/sh\n")
-        assert hook.stat().st_mode & 0o777 == 0o755
-    assert (ROOT / "scripts" / "install_hooks.sh").stat().st_mode & 0o777 == 0o755
+    paths = [
+        HOOKS / "pre-commit",
+        HOOKS / "pre-merge-commit",
+        HOOKS / "pre-push",
+        ROOT / "scripts" / "install_hooks.sh",
+    ]
+    for path in paths:
+        assert path.read_text(encoding="utf-8").startswith("#!/bin/sh\n")
+        assert os.access(path, os.X_OK), f"{path} is not executable"
+    ls_out = subprocess.run(
+        ["git", "ls-files", "-s", "--", *[str(p.relative_to(ROOT)) for p in paths]],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout
+    for line in ls_out.strip().splitlines():
+        assert line.startswith("100755 "), f"expected git mode 100755, got: {line}"
 
 
 @requires_ruff
@@ -469,6 +522,68 @@ def test_architecture_violation_in_package_is_rejected(hook_repo: Path) -> None:
     )
     assert result.returncode != 0
     assert "headless core imports cambium.ui at top level" in result.stderr
+
+
+@requires_ruff
+def test_staged_architecture_violation_reverted_in_worktree_is_rejected(hook_repo: Path) -> None:
+    (hook_repo / "src" / "cambium" / "diffundo.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _git(hook_repo, "add", "src/cambium/diffundo.py")
+    _git(hook_repo, "commit", "-q", "-m", "add diffundo")
+
+    types_file = hook_repo / "src" / "cambium" / "diffundo_types.py"
+    types_file.write_text("from cambium.diffundo import VALUE  # noqa: F401\n", encoding="utf-8")
+    _git(hook_repo, "add", "src/cambium/diffundo_types.py")
+    # Revert working tree copy to clean code while index still stages the upward import.
+    types_file.write_text("CLEAN = 1\n", encoding="utf-8")
+    bad = _git(hook_repo, "commit", "-m", "sneaky index violation")
+    assert bad.returncode != 0
+    assert "diffundo_types imports its coordinator diffundo" in bad.stderr
+
+
+@requires_ruff
+def test_non_ascii_staged_py_path_and_merge_hook_and_prepush_sha(
+    hook_repo: Path, tmp_path: Path
+) -> None:
+    # 1. Non-ASCII filename quoted by default git diff must pass when valid.
+    res, _elapsed = _commit(hook_repo, {"tests/ä.py": VALID})
+    assert res.returncode == 0, res.stdout + res.stderr
+
+    # 2. Merge commit introducing a cross-branch cycle must be blocked by pre-merge-commit.
+    _git(hook_repo, "checkout", "-q", "-b", "side")
+    res_side, _ = _commit(hook_repo, {"src/cambium/beta.py": "from . import tools  # noqa: F401\n"})
+    assert res_side.returncode == 0, res_side.stderr
+    _git(hook_repo, "checkout", "-q", "main")
+    res_main, _ = _commit(
+        hook_repo,
+        {
+            "src/cambium/tools.py": (
+                "from . import beta  # noqa: F401\n\n\n" + BASE_TREE["src/cambium/tools.py"]
+            )
+        },
+    )
+    # Wait: beta doesn't exist on main yet, so static cycle only forms on merge!
+    assert res_main.returncode == 0, res_main.stderr
+    merge_res = _git(hook_repo, "merge", "--no-ff", "-m", "merge cycle", "side")
+    assert merge_res.returncode != 0
+    assert "import cycle" in merge_res.stderr
+    _git(hook_repo, "merge", "--abort")
+    _git(hook_repo, "reset", "--hard", "HEAD~1")
+
+    # 3. pre-push must inspect the pushed branch SHA even when checked-out main is clean.
+    _git(hook_repo, "checkout", "-q", "-b", "broken-push")
+    (hook_repo / "src" / "cambium" / "core_bad.py").write_text(
+        "from .ui import view  # noqa: F401\n", encoding="utf-8"
+    )
+    _git(hook_repo, "add", "src/cambium/core_bad.py")
+    _git(hook_repo, "commit", "-q", "--no-verify", "-m", "bypassed bad commit")
+    _git(hook_repo, "checkout", "-q", "main")
+    remote = tmp_path / "remote.git"
+    _git(tmp_path, "init", "--bare", "-q", str(remote))
+    push_bad = _git(hook_repo, "push", str(remote), "broken-push:refs/heads/broken-push")
+    assert push_bad.returncode != 0
+    assert "headless core imports cambium.ui" in push_bad.stderr
+    push_good = _git(hook_repo, "push", str(remote), "main:refs/heads/main")
+    assert push_good.returncode == 0, push_good.stderr
 
 
 def test_install_hooks_sets_hooks_path(hook_repo: Path) -> None:

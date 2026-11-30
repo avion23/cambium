@@ -9,12 +9,13 @@ layout: continuation lines are indented deeper than their statement or start
 with a closing bracket, and a multi-line module-level literal closes at column 0.
 
 Checks:
-  1. acyclic import-time module graph and layer rules
+  1. acyclic import-time module graph and layer rules (static + dynamic imports)
   2. no cross-module _private imports
   3. no "noqa: C901" suppressions
   4. schemas.TOOL_SCHEMAS names == tools.TOOL_DISPATCH keys
   5. every __all__ entry is defined (or exported through __getattr__)
-  6. module paths named in README.md and docs/**/*.md exist (skip with --skip-docs)
+  6. module paths, dotted cambium.* names, relative links, and #anchors in
+     README.md, agents.md, and docs/**/*.md resolve (skip with --skip-docs)
 
 Exit status 1 and one line per violation on stderr when any check fails.
 """
@@ -68,6 +69,18 @@ _NOQA_C901_RE = re.compile(r"#\s*noqa\b[^\n]*\bC901\b")
 _LINE_STRINGS_RE = re.compile(
     r'"""[^\n]*?"""' r"|'''[^\n]*?'''" r'|"(?:\\.|[^"\\\n])*"' r"|'(?:\\.|[^'\\\n])*'"
 )
+_LEX_SPAN_RE = re.compile(
+    r'"""(?:\\.|[^\\])*?(?:"""|\Z)'
+    r"|'''(?:\\.|[^\\])*?(?:'''|\Z)"
+    r'|"(?:\\.|[^"\\\n])*"'
+    r"|'(?:\\.|[^'\\\n])*'"
+    r"|#[^\n]*",
+    re.S,
+)
+_STRIP_COMMENT_RE = re.compile(r'("(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|#[^\n]*)')
+_DYN_IMPORT_RE = re.compile(
+    r"""\b(?:import_module|__import__|_import_or_fail)\(\s*['"]([\w.]+)['"]"""
+)
 _TYPE_CHECKING_RE = re.compile(r"if\s+(?:typing\.)?TYPE_CHECKING\s*:")
 _DEF_RE = re.compile(r"(?:async\s+def|def|class)\s+(\w+)")
 _TARGET_RE = re.compile(r"(\w+(?:\s*,\s*\w+)*)\s*,?\s*(?::[^=]*)?(?<![=!<>+\-*/%&|^@])=(?!=)")
@@ -103,6 +116,7 @@ class Module:
         "path",
         "is_package",
         "imports",
+        "dynamic_imports",
         "defined",
         "has_getattr",
         "noqa",
@@ -114,6 +128,7 @@ class Module:
         self.path = path
         self.is_package = path.endswith("__init__.py")
         self.imports: list[Import] = []
+        self.dynamic_imports: list[Import] = []
         self.defined: set[str] = set()
         self.has_getattr = False
         self.noqa: list[int] = []
@@ -155,20 +170,21 @@ class _LineCounter:
 
 
 def _triple_quoted_lines(source: str, count: int) -> bytearray:
-    """Mark lines inside a triple-quoted string (its opening line is code)."""
+    """Mark lines inside a triple-quoted string, ignoring quotes in comments or 1-line strings."""
     inside = bytearray(count)
+    if '"""' not in source and "'''" not in source:
+        return inside
     line_of = _LineCounter(source)
-    following = {mark: source.find(mark) for mark in _TRIPLE_QUOTES}
-    while live := [(found, mark) for mark, found in following.items() if found >= 0]:
-        start, mark = min(live)
-        end = source.find(mark, start + 3)
-        end = len(source) if end < 0 else end
-        first, last = line_of(start), line_of(end)
-        inside[first + 1 : last + 1] = b"\x01" * (last - first)
-        for other, found in following.items():
-            if 0 <= found < end + 3:
-                following[other] = source.find(other, end + 3)
+    for match in _LEX_SPAN_RE.finditer(source):
+        span = match.group(0)
+        if span[:3] in _TRIPLE_QUOTES and match.end() > match.start():
+            first, last = line_of(match.start()), line_of(match.end() - 1)
+            inside[first + 1 : last + 1] = b"\x01" * (last - first)
     return inside
+
+
+def _strip_line_comment(line: str) -> str:
+    return _STRIP_COMMENT_RE.sub(lambda m: "" if m.group(0).startswith("#") else m.group(0), line)
 
 
 def _line_indices(source: str, needle: str) -> set[int]:
@@ -311,6 +327,24 @@ def _scan_definition(module: Module, lines: list[str], index: int) -> None:
         module.tables[targets[0]] = statement if previous is None else f"{previous}\n{statement}"
 
 
+def _scan_dynamic_imports(module: Module, source: str, lines: list[str], inside: bytearray) -> None:
+    dyn_lines: set[int] = set()
+    for needle in ("import_module", "__import__", "_import_or_fail"):
+        if needle in source:
+            dyn_lines |= _line_indices(source, needle)
+    for index in sorted(dyn_lines):
+        if inside[index]:
+            continue
+        code = _strip_line_comment(lines[index])
+        for match in _DYN_IMPORT_RE.finditer(code):
+            target = match.group(1)
+            internal = _is_internal(target)
+            context = _context(lines, inside, index)
+            module.dynamic_imports.append(
+                Import(index + 1, context, target if internal else target.split(".")[0], internal)
+            )
+
+
 def scan_module(module: Module, source: str, modules: set[str]) -> None:
     lines = source.split("\n")
     inside = _triple_quoted_lines(source, len(lines))
@@ -327,6 +361,7 @@ def scan_module(module: Module, source: str, modules: set[str]) -> None:
         context = Context.RUNTIME if text is line else _context(lines, inside, index)
         statement = _statement(lines, index, len(line) - len(text)).lstrip()
         _scan_import(module, index + 1, context, statement, modules)
+    _scan_dynamic_imports(module, source, lines, inside)
     for index, line in enumerate(lines):
         if line[:1] in _IDENTIFIER_START and not inside[index] and index not in import_lines:
             _scan_definition(module, lines, index)
@@ -460,7 +495,7 @@ def check_import_graph(modules: dict[str, Module], root: str) -> list[str]:
     graph: dict[str, set[str]] = {name: set() for name in modules}
     for module in modules.values():
         where = _rel(module.path, root)
-        for imp in module.imports:
+        for imp in (*module.imports, *module.dynamic_imports):
             if imp.context is Context.RUNTIME and imp.target in modules:
                 if imp.target != module.name:
                     graph[module.name].add(imp.target)
@@ -573,13 +608,20 @@ def check_public_all(modules: dict[str, Module], root: str) -> list[str]:
 
 _FENCE_RE = re.compile(r"^(`{3,}|~{3,}).*?^\1", re.M | re.S)
 _SPAN_RE = re.compile(r"`([^`\n]+)`")
-_LINK_RE = re.compile(r"\]\(([^)\s#]+\.py)(?:#[^)]*)?\)")
+_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(([^)\s]+)\)")
 _PY_PATH_RE = re.compile(r"(?<![\w/.-])((?:[\w.-]+/)*[\w-]+\.py)\b")
+_DOTTED_RE = re.compile(rf"(?<![\w/.-])({PACKAGE}(?:\.[A-Za-z_]\w*)+)(?!\.py\b)")
+_HEADING_RE = re.compile(r"^#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$", re.M)
+_INLINE_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+_SLUG_STRIP_RE = re.compile(r"[^\w\s-]")
 
 
 def _doc_files(root: str) -> list[str]:
-    readme = os.path.join(root, "README.md")
-    docs = [readme] if os.path.isfile(readme) else []
+    docs = [
+        path
+        for name in ("README.md", "agents.md")
+        if os.path.isfile(path := os.path.join(root, name))
+    ]
     for base, dirs, files in os.walk(os.path.join(root, "docs")):
         dirs.sort()
         docs += [os.path.join(base, name) for name in sorted(files) if name.endswith(".md")]
@@ -600,51 +642,112 @@ def _known_files(root: str) -> tuple[set[str], set[str]]:
     return modules, basenames
 
 
-def _doc_reference_error(token: str, modules: set[str], basenames: set[str]) -> bool:
-    """Whether a backticked *.py token names a file that does not exist.
-
-    Paths containing cambium/ or starting with ui/ must exist under src/cambium;
-    a bare file name must be some module or a file under scripts/ or tests/;
-    other relative paths (tests/..., scripts/...) are not module paths.
-    """
+def _doc_reference_error(root: str, token: str, modules: set[str], basenames: set[str]) -> bool:
+    """Whether a backticked *.py token names a file that does not exist."""
+    if "*" in token or "<" in token:
+        return False
     marker = f"{PACKAGE}/"
     if marker in token:
         return token.rsplit(marker, 1)[1] not in modules
     if token.startswith("ui/"):
         return token not in modules
+    if token.startswith(("src/", "scripts/", "tests/", ".githooks/")):
+        return not os.path.isfile(os.path.join(root, token))
     return "/" not in token and token not in basenames
 
 
-def check_docs(root: str) -> list[str]:
-    """Module paths backticked in README.md and docs/**/*.md, and .py links, must exist."""
+def _dotted_resolves(token: str, loaded: dict[str, Module]) -> bool:
+    if token in loaded:
+        return True
+    parent_name, _, attr = token.rpartition(".")
+    parent = loaded.get(parent_name)
+    if parent is None:
+        return False
+    return (
+        attr in parent.defined or attr in _exports(parent) or _defined_in_block(parent.path, attr)
+    )
+
+
+def _heading_slugs(path: str, cache: dict[str, set[str]]) -> set[str]:
+    if (cached := cache.get(path)) is not None:
+        return cached
+    with open(path, encoding="utf-8") as handle:
+        clean = _FENCE_RE.sub("", handle.read())
+    counts: dict[str, int] = {}
+    slugs: set[str] = set()
+    for raw in _HEADING_RE.findall(clean):
+        plain = _INLINE_LINK_RE.sub(r"\1", raw).replace("`", "")
+        base = _SLUG_STRIP_RE.sub("", plain.lower()).strip().replace(" ", "-")
+        if not base:
+            continue
+        seen = counts.get(base, 0)
+        counts[base] = seen + 1
+        slugs.add(base if seen == 0 else f"{base}-{seen}")
+    cache[path] = slugs
+    return slugs
+
+
+def _check_doc_link(doc: str, where: str, link: str, slug_cache: dict[str, set[str]]) -> str | None:
+    if "://" in link or link.startswith("mailto:"):
+        return None
+    path_part, _, anchor = link.partition("#")
+    target = (
+        doc if not path_part else os.path.normpath(os.path.join(os.path.dirname(doc), path_part))
+    )
+    if not os.path.exists(target):
+        return f"{where}: links to missing file {path_part or link}"
+    if anchor and target.endswith(".md") and os.path.isfile(target):
+        if anchor not in _heading_slugs(target, slug_cache):
+            return f"{where}: links to missing anchor {link}"
+    return None
+
+
+def check_docs(root: str, loaded: dict[str, Module] | None = None) -> list[str]:
+    """Module paths, dotted cambium.* names, and relative links/anchors in docs must resolve."""
     modules, basenames = _known_files(root)
+    if loaded is None:
+        loaded = load_modules(os.path.join(root, "src"))
+    slug_cache: dict[str, set[str]] = {}
     errors = []
     for doc in _doc_files(root):
         with open(doc, encoding="utf-8") as handle:
             text = handle.read()
         where = _rel(doc, root)
-        for span in _SPAN_RE.findall(_FENCE_RE.sub("", text)):
+        clean = _FENCE_RE.sub("", text)
+        for span in _SPAN_RE.findall(clean):
             for token in _PY_PATH_RE.findall(span):
-                if _doc_reference_error(token, modules, basenames):
+                if _doc_reference_error(root, token, modules, basenames):
                     errors.append(f"{where}: references missing module {token}")
-        for link in _LINK_RE.findall(text):
-            target = os.path.join(os.path.dirname(doc), link)
-            if "://" not in link and not os.path.isfile(target):
-                errors.append(f"{where}: links to missing file {link}")
+            for dotted in _DOTTED_RE.findall(span):
+                if not _dotted_resolves(dotted, loaded):
+                    errors.append(f"{where}: references missing module {dotted}")
+        for link in _LINK_RE.findall(clean):
+            if err := _check_doc_link(doc, where, link, slug_cache):
+                errors.append(err)
     return errors
 
 
-_RUNTIME_PROBE = (
+_FAST_RUNTIME_PROBE = (
     f"import sys; sys.path.insert(0, sys.argv[1]); import {PACKAGE}; "
+    "print(' '.join(sorted(m for m in sys.modules "
+    f"if m == 'dspy' or m.startswith(('dspy.', '{PACKAGE}.ui')))))"
+)
+_FULL_RUNTIME_PROBE = (
+    "import importlib, os, sys; src = sys.argv[1]; sys.path.insert(0, src); "
+    f"pkg = os.path.join(src, '{PACKAGE}'); skip = {{'cli', '__main__'}}; "
+    f"importlib.import_module('{PACKAGE}'); "
+    "[importlib.import_module(f'" + PACKAGE + ".{f[:-3]}') "
+    "for f in sorted(os.listdir(pkg)) if f.endswith('.py') and f != '__init__.py' and f[:-3] not in skip]; "
     "print(' '.join(sorted(m for m in sys.modules "
     f"if m == 'dspy' or m.startswith(('dspy.', '{PACKAGE}.ui')))))"
 )
 
 
-def _start_runtime_probe(src: str) -> subprocess.Popen[str]:
-    """Import the package in a fresh interpreter while the static scan runs."""
+def _start_runtime_probe(src: str, *, full: bool = True) -> subprocess.Popen[str]:
+    """Import headless core in a fresh -S interpreter while the static scan runs."""
+    probe = _FULL_RUNTIME_PROBE if full else _FAST_RUNTIME_PROBE
     return subprocess.Popen(
-        [sys.executable, "-c", _RUNTIME_PROBE, src],
+        [sys.executable, "-S", "-c", probe, src],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -661,11 +764,17 @@ def _finish_runtime_probe(probe: subprocess.Popen[str]) -> list[str]:
     return []
 
 
-def check(root: str | os.PathLike[str], *, docs: bool = True, runtime: bool = True) -> list[str]:
+def check(
+    root: str | os.PathLike[str],
+    *,
+    docs: bool = True,
+    runtime: bool = True,
+    full_runtime: bool = True,
+) -> list[str]:
     """Every violation for the repository at root (which contains src/cambium)."""
     root = os.path.abspath(root)
     src = os.path.join(root, "src")
-    probe = _start_runtime_probe(src) if runtime else None
+    probe = _start_runtime_probe(src, full=full_runtime) if runtime else None
     try:
         modules = load_modules(src)
         errors = [
@@ -676,7 +785,7 @@ def check(root: str | os.PathLike[str], *, docs: bool = True, runtime: bool = Tr
             *check_public_all(modules, root),
         ]
         if docs:
-            errors += check_docs(root)
+            errors += check_docs(root, modules)
     except BaseException:
         if probe is not None:
             probe.kill()
@@ -693,8 +802,13 @@ def main(argv: list[str] | None = None) -> int:
         "--root", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     )
     parser.add_argument("--skip-docs", action="store_true", help="skip the doc module-path check")
+    parser.add_argument(
+        "--fast-probe",
+        action="store_true",
+        help="probe top-level package import only (static scan still checks dynamic imports)",
+    )
     args = parser.parse_args(argv)
-    errors = check(args.root, docs=not args.skip_docs)
+    errors = check(args.root, docs=not args.skip_docs, full_runtime=not args.fast_probe)
     for error in errors:
         print(error, file=sys.stderr)
     if errors:

@@ -1,41 +1,58 @@
 #!/bin/sh
 # Fast pre-commit gate (target well under 150 ms). Checks only what is staged:
-# whitespace/conflict markers, ruff lint + format check on staged *.py, and the
-# architecture checker when package code or docs change. Never rewrites files.
-# Install with scripts/install_hooks.sh. Missing optional tools are skipped,
-# so scrubbed environments (PATH=/usr/bin:/bin, no HOME) still commit.
+# whitespace/conflict markers, ruff lint + format + C901 check on staged *.py,
+# and the architecture/docs checker on the staged tree when package code or docs
+# change. Never rewrites files. Missing optional tools are skipped so scrubbed
+# environments (PATH=/usr/bin:/bin, no HOME) still commit.
 set -u
 set -f
 
 REPO_ROOT=$(git rev-parse --show-toplevel) || exit 1
 cd "$REPO_ROOT" || exit 1
 
-if ! git diff --cached --check; then
+ARCH_TMP=
+cleanup() {
+    [ -n "$ARCH_TMP" ] && rm -rf "$ARCH_TMP"
+}
+trap cleanup EXIT INT TERM
+
+if ! git -c core.quotePath=false diff --cached --check; then
     echo "pre-commit: whitespace errors or conflict markers in staged changes (see above)" >&2
     exit 1
 fi
 
 NL='
 '
-STAGED_PY=$(git diff --cached --name-only --diff-filter=ACMR -- '*.py')
-ARCH_INPUTS=$(git diff --cached --name-only --diff-filter=ACMRD -- \
-    src/cambium scripts/check_architecture.py docs README.md)
+STAGED_PY=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMR -- '*.py')
+ARCH_INPUTS=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMRD -- \
+    src/cambium scripts/check_architecture.py docs README.md agents.md)
 if [ -z "$STAGED_PY" ] && [ -z "$ARCH_INPUTS" ]; then
     exit 0
 fi
 
 status=0
 ARCH_PID=
-if [ -n "$ARCH_INPUTS" ] && [ -f scripts/check_architecture.py ]; then
+if [ -n "$ARCH_INPUTS" ]; then
     PYTHON=/usr/bin/python3
     [ -x "$PYTHON" ] || PYTHON=$(command -v python3 2>/dev/null) || PYTHON=
     if [ -z "$PYTHON" ]; then
         echo "pre-commit: python3 not found; architecture check skipped" >&2
+    elif git -c core.quotePath=false diff --quiet -- \
+            src/cambium scripts/check_architecture.py docs README.md agents.md \
+        && [ -z "$(git -c core.quotePath=false ls-files --others --exclude-standard -- src/cambium docs)" ]; then
+        if [ -f "$REPO_ROOT/scripts/check_architecture.py" ]; then
+            "$PYTHON" -S "$REPO_ROOT/scripts/check_architecture.py" --fast-probe --root "$REPO_ROOT" &
+            ARCH_PID=$!
+        fi
     else
-        # Runs beside ruff. -S: the checker is stdlib-only, and skipping
-        # site-packages saves ~20 ms of interpreter startup.
-        "$PYTHON" -S "$REPO_ROOT/scripts/check_architecture.py" &
-        ARCH_PID=$!
+        ARCH_TMP=$(mktemp -d "${TMPDIR:-/tmp}/cambium-precommit.XXXXXX") || exit 1
+        git checkout-index --all --force --prefix="$ARCH_TMP/" || exit 1
+        CHECKER="$ARCH_TMP/scripts/check_architecture.py"
+        [ -f "$CHECKER" ] || CHECKER="$REPO_ROOT/scripts/check_architecture.py"
+        if [ -f "$CHECKER" ]; then
+            "$PYTHON" -S "$CHECKER" --fast-probe --root "$ARCH_TMP" &
+            ARCH_PID=$!
+        fi
     fi
 fi
 
@@ -49,10 +66,8 @@ if [ -n "$STAGED_PY" ]; then
     else
         OLD_IFS=$IFS
         IFS=$NL
-        # When working tree matches index for staged *.py (common case), check in one fast batch;
-        # when partially staged (git add -p), pipe exact staged index blobs via --stdin-filename.
         # shellcheck disable=SC2086
-        if git diff --quiet -- $STAGED_PY; then
+        if git -c core.quotePath=false diff --quiet -- $STAGED_PY; then
             "$RUFF" check --quiet -- $STAGED_PY || status=1
             "$RUFF" check --isolated --select C901 --ignore-noqa \
                 --config "lint.mccabe.max-complexity = 15" --quiet -- $STAGED_PY || status=1

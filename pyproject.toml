@@ -26,10 +26,7 @@ test = [
     "pytest-xdist>=3.6",
 ]
 # dev: superset of test, including the optional DSPy SDK.
-# ruff>=0.12, not ruff>=0.9: ruff<0.12 rejects `target-version = "py314"`
-# (verified 0.9.10/0.11.0: "unknown variant `py314`"); 0.12.0 accepts it.
-# Ruff 0.15+ formatter corrupts valid `except (A, B):` into syntactically-invalid
-# Python 2 syntax (canary-verified against fresh PyPI wheels; 0.12.0 is clean).
+# ruff<0.15 keeps canonical formatting reproducible across machines.
 dev = [
     "pytest>=9",
     "ruff>=0.12,<0.15",
@@ -58,7 +55,7 @@ markers = [
 
 [tool.ruff]
 line-length = 100
-target-version = "py314"
+target-version = "py312"
 
 [tool.ruff.lint]
 # C901 (mccabe) gates cyclomatic complexity at <= 15 across the entire codebase

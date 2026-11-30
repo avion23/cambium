@@ -2134,29 +2134,32 @@ async def _drive_generation_loop(host: GenerationHost, state: GenerationState) -
 
 async def _cleanup_generation(host: GenerationHost, state: GenerationState) -> None:
     cancelled: asyncio.CancelledError | None = None
-    if not state.keep_alive:
-        try:
-            await asyncio.wait_for(state.proc.wait(), WORKER_EXIT_WAIT_S)
-        except BaseException as exc:
-            if isinstance(exc, asyncio.CancelledError):
-                cancelled = exc
-            try:
-                await host.io.kill_worker(state.proc)
-            except Exception:
-                pass
+    try:
+        if not state.keep_alive:
             try:
                 await asyncio.wait_for(state.proc.wait(), WORKER_EXIT_WAIT_S)
-            except Exception:
-                pass
-    stdout_task = cast(asyncio.Task[None], state.stdout_task)
-    stderr_task = cast(asyncio.Task[None], state.stderr_task)
-    for rt in (stdout_task, stderr_task):
-        if not rt.done():
-            rt.cancel()
-    try:
-        await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
-    except Exception:
-        pass
+            except BaseException as exc:
+                if isinstance(exc, asyncio.CancelledError):
+                    cancelled = exc
+                try:
+                    await host.io.kill_worker(state.proc)
+                except Exception:
+                    pass
+                try:
+                    await asyncio.wait_for(state.proc.wait(), WORKER_EXIT_WAIT_S)
+                except BaseException as exc2:
+                    if isinstance(exc2, asyncio.CancelledError) and cancelled is None:
+                        cancelled = exc2
+    finally:
+        stdout_task = cast(asyncio.Task[None], state.stdout_task)
+        stderr_task = cast(asyncio.Task[None], state.stderr_task)
+        for rt in (stdout_task, stderr_task):
+            if not rt.done():
+                rt.cancel()
+        try:
+            await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+        except Exception:
+            pass
     if cancelled is not None:
         raise cancelled
 
