@@ -38,6 +38,7 @@ from .interactive_state import (
     InteractiveSessionLock,
     advance_manifest_anchor,
     atomic_json,
+    confined_session_path,
     context_seed_from_event,
     copy_seed,
     durable_mtime,
@@ -55,6 +56,7 @@ from .interactive_state import (
     parse_optional_preference,
     read_interactive_manifest,
     read_manifest_document,
+    target_generation,
 )
 from .interactive_state import (
     InteractiveSessionBusyError as InteractiveSessionBusyError,
@@ -110,7 +112,6 @@ class InteractiveSession:
 
         self._base_config = replace(config, interactive=True)
         self.repo = oneshot.resolve_repo(config.repo)
-        self._reconnected = False
         if config.session_root is None:
             self.root = oneshot.allocate_session_dir(self.repo)
         else:
@@ -121,20 +122,8 @@ class InteractiveSession:
             except OSError:
                 pass
         self._manifest_path = self.root / ".cambium" / MANIFEST_NAME
-        if self._manifest_path.is_file() and has_durable_state(self.root):
-            self._reconnected = True
         self._lock = InteractiveSessionLock(self.root / ".cambium" / LOCK_NAME)
-        self._turn = 0
-        self._branch_generation = 1
-        self._branch_start_turn = 0
-        self._seed: ContextSeed | None = None
-        self._pending_seed: ContextSeed | None = None
-        self._last_epoch = 0
-        self._last_checkpoint: str | None = None
-        self._provider_preference: str | None = None
-        self._model_preference: str | None = None
-        self._model_preferences: dict[str, str] = {}
-        self._serving_turn: int | None = None
+        self._reset_durable_state()
         self._lock_acquired = False
         self._load_manifest()
         selected = self._base_config.prompt_policy
@@ -167,10 +156,7 @@ class InteractiveSession:
                 continue
             turn = document["turn"]
             candidates.append(((durable_mtime(child), turn, child.name), child.resolve()))
-        if not candidates:
-            return None
-        candidates.sort(key=lambda item: item[0])
-        return candidates[-1][1]
+        return max(candidates, key=lambda item: item[0])[1] if candidates else None
 
     @classmethod
     def resolve_continue_session(cls, repo: str | Path, value: str | Path | None) -> Path:
@@ -193,33 +179,7 @@ class InteractiveSession:
             and not requested.is_dir()
         ):
             requested = oneshot.default_session_root(repo_path) / requested
-        sessions_root = oneshot.default_session_root(repo_path)
-        if sessions_root.parent.is_symlink() or sessions_root.is_symlink():
-            raise InteractiveSessionError(
-                "repository session root contains a symlink; refusing continuation"
-            )
-        sessions_root = sessions_root.resolve()
-        lexical = Path(os.path.abspath(os.fspath(requested)))
-        try:
-            relative = lexical.relative_to(sessions_root)
-        except ValueError as exc:
-            raise InteractiveSessionError(
-                "interactive session path must stay under the repository session root"
-            ) from exc
-        current = sessions_root
-        for component in relative.parts:
-            current /= component
-            if current.is_symlink():
-                raise InteractiveSessionError(
-                    "interactive session path must not contain symlinked components"
-                )
-        candidate = lexical.resolve()
-        try:
-            candidate.relative_to(sessions_root)
-        except ValueError as exc:
-            raise InteractiveSessionError(
-                "interactive session path must stay under the repository session root"
-            ) from exc
+        candidate = confined_session_path(requested, oneshot.default_session_root(repo_path))
         if not is_reconnectable(candidate, repo_path):
             raise InteractiveSessionError(f"no resumable interactive session found at {candidate}")
         return candidate
@@ -307,14 +267,7 @@ class InteractiveSession:
     def _manifest_document(self) -> dict[str, Any]:
         seed: dict[str, Any] | None = None
         if self._seed is not None:
-            seed = {
-                "source_session": str(self._seed.source_session),
-                "checkpoint_ref": self._seed.checkpoint_ref,
-                "descriptor": self._seed.descriptor,
-                "provider": self._seed.provider,
-                "model": self._seed.model,
-                "epoch": self._seed.epoch,
-            }
+            seed = {**asdict(self._seed), "source_session": str(self._seed.source_session)}
         return {
             "schema": INTERACTIVE_SCHEMA,
             "repo": str(self.repo),
@@ -331,20 +284,23 @@ class InteractiveSession:
     def _write_manifest(self) -> None:
         atomic_json(self._manifest_path, self._manifest_document())
 
-    def _reload_durable_state(self) -> None:
-        """Refresh state after taking ownership of the frontend lock."""
+    def _reset_durable_state(self) -> None:
         self._turn = 0
         self._branch_generation = 1
         self._branch_start_turn = 0
-        self._seed = None
-        self._pending_seed = None
+        self._seed: ContextSeed | None = None
+        self._pending_seed: ContextSeed | None = None
         self._last_epoch = 0
-        self._last_checkpoint = None
-        self._provider_preference = None
-        self._model_preference = None
-        self._model_preferences = {}
-        self._serving_turn = None
+        self._last_checkpoint: str | None = None
+        self._provider_preference: str | None = None
+        self._model_preference: str | None = None
+        self._model_preferences: dict[str, str] = {}
+        self._serving_turn: int | None = None
         self._reconnected = self._manifest_path.is_file() and has_durable_state(self.root)
+
+    def _reload_durable_state(self) -> None:
+        """Refresh state after taking ownership of the frontend lock."""
+        self._reset_durable_state()
         self._load_manifest()
         self._reconcile_successful_orphans()
         self._load_durable_head()
@@ -376,9 +332,7 @@ class InteractiveSession:
         self._model_preferences = parse_manifest_model_preferences(
             document.get("model_preferences", {})
         )
-        seed = parse_manifest_seed(document.get("seed"))
-        if seed is not None:
-            self._seed = seed
+        self._seed = parse_manifest_seed(document.get("seed"))
 
     def _reconcile_successful_orphans(self) -> None:
         """Adopt only contiguous turns proven successful before frontend death."""
@@ -579,23 +533,13 @@ class InteractiveSession:
         """Persist an actual serving pair unless ``/model`` explicitly pinned one."""
         if not isinstance(provider, str) or not provider:
             return
+        if self._pending_seed is not None:
+            self._pending_seed = replace(self._pending_seed, provider=provider, model=model)
         if not force and self._has_explicit_model_preference():
-            if self._pending_seed is not None:
-                self._pending_seed = replace(
-                    self._pending_seed,
-                    provider=provider,
-                    model=model,
-                )
             return
         changed = self._provider_preference != provider or self._model_preference != model
         self._provider_preference = provider
         self._model_preference = model
-        if self._pending_seed is not None:
-            self._pending_seed = replace(
-                self._pending_seed,
-                provider=provider,
-                model=model,
-            )
         if changed:
             self._write_manifest()
 
@@ -775,25 +719,22 @@ class InteractiveSession:
                 f"{provider_config_path} then rerun /model"
             )
 
-        if self.provider == requested_provider and self.model == requested_model:
-            changed = (
-                self._provider_preference != requested_provider
-                or self._model_preference != requested_model
-                or self._model_preferences.get(requested_provider) != requested_model
-            )
-            self._provider_preference = requested_provider
-            self._model_preference = requested_model
-            self._model_preferences[requested_provider] = requested_model
-            if changed:
-                self._write_manifest()
-            return (
-                f"model preference unchanged: provider={requested_provider} model={requested_model}"
-            )
-
+        unchanged = self.provider == requested_provider and self.model == requested_model
+        changed = (
+            not unchanged
+            or self._provider_preference != requested_provider
+            or self._model_preference != requested_model
+            or self._model_preferences.get(requested_provider) != requested_model
+        )
         self._provider_preference = requested_provider
         self._model_preference = requested_model
         self._model_preferences[requested_provider] = requested_model
-        self._write_manifest()
+        if changed:
+            self._write_manifest()
+        if unchanged:
+            return (
+                f"model preference unchanged: provider={requested_provider} model={requested_model}"
+            )
         return (
             f"model preference set: provider={requested_provider} model={requested_model} "
             "(subsequent turns; existing context may use the semantic-trunk fallback)"
@@ -930,52 +871,37 @@ class InteractiveSession:
         # The accepted-turn pointer remains unchanged until complete_turn or
         # conservative reconnect reconciliation proves this leaf succeeded.
         self._write_manifest()
-        config = replace(
-            self._base_config,
-            session_root=session_dir,
-            session_mode=SessionMode.NEW,
-        )
+        changes: dict[str, Any] = {}
         context_fork: dict[str, Any] | None = None
         summary_trunk_ref: str | None = None
         if self._seed is not None:
             copy_seed(self._seed, session_dir)
             summary_trunk_ref = self._seed.checkpoint_ref
-            if self._seed.descriptor:
-                context_fork = copy.deepcopy(self._seed.descriptor)
-            changes: dict[str, Any] = {}
+            if self.provider == self._seed.provider and self.model == self._seed.model:
+                context_fork = self._seed.descriptor or None
             if self._seed.provider is not None:
-                changes["provider"] = self._seed.provider
-                changes["assigned_provider"] = self._seed.provider
+                changes.update(provider=self._seed.provider, assigned_provider=self._seed.provider)
             if self._seed.model is not None:
                 changes["model"] = self._seed.model
-            if changes:
-                config = replace(config, **changes)
-        changes = {}
         if self._provider_preference is not None:
             changes.update(
-                {
-                    "provider": self._provider_preference,
-                    "assigned_provider": self._provider_preference,
-                }
+                provider=self._provider_preference, assigned_provider=self._provider_preference
             )
         if self._model_preference is not None:
             changes["model"] = self._model_preference
-        if changes:
-            config = replace(config, **changes)
-        if self._seed is not None and (
-            self.provider != self._seed.provider or self.model != self._seed.model
-        ):
-            context_fork = None
         self._pending_seed = None
         return InteractiveTurn(
             number=number,
             session_dir=session_dir,
             config=replace(
-                config,
+                self._base_config,
+                session_root=session_dir,
+                session_mode=SessionMode.NEW,
                 prompt=prompt,
-                task_id="interactive-main",
+                task_id=INTERACTIVE_TASK_ID,
                 worktree_path=session_dir / "wt",
                 branch=None,
+                **changes,
             ),
             context_fork=copy.deepcopy(context_fork),
             summary_trunk_ref=summary_trunk_ref,
@@ -1065,11 +991,7 @@ class InteractiveSession:
             return
         if kind not in CONTEXT_KINDS:
             return
-        payload_task_id = payload.get("task_id")
-        if payload_task_id is not None and payload_task_id != INTERACTIVE_TASK_ID:
-            return
-        generation = event.get("generation")
-        if isinstance(generation, bool) or not isinstance(generation, int) or generation <= 0:
+        if target_generation(event, payload) is None:
             return
         seed = context_seed_from_event(turn.session_dir, event, strict=True)
         if seed is None:

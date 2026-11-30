@@ -316,16 +316,9 @@ def validate_provider_credential(value: object) -> None:
 
 def fanout_provider_names(spec: Mapping[str, Any]) -> frozenset[str]:
     """Provider names a task references through fanout_config or assignment."""
-    names: set[str] = set()
     fanout_config = spec.get("fanout_config")
-    if isinstance(fanout_config, dict):
-        providers = fanout_config.get("providers")
-        if isinstance(providers, list | tuple):
-            names.update(
-                entry["name"]
-                for entry in providers
-                if isinstance(entry, dict) and isinstance(entry.get("name"), str)
-            )
+    providers = fanout_config.get("providers") if isinstance(fanout_config, dict) else None
+    names = _provider_entry_names(providers) if isinstance(providers, list | tuple) else set()
     assigned = spec.get("assigned_provider")
     if isinstance(assigned, str):
         names.add(assigned)
@@ -337,14 +330,9 @@ def provider_config_path(source: Mapping[str, str], spec: Mapping[str, Any] | No
     if spec is not None:
         configured = spec.get("provider_config_path")
         if isinstance(configured, str) and configured:
-            path = Path(configured).expanduser()
-            if not path.is_absolute():
-                path = Path.cwd() / path
-            return str(path.resolve())
+            return str(Path(configured).expanduser().resolve())
     configured = source.get("CAMBIUM_PROVIDERS")
     path = Path(configured).expanduser() if configured else DEFAULT_PROVIDER_PATH
-    if not path.is_absolute():
-        path = Path.cwd() / path
     return str(path.resolve())
 
 
@@ -501,9 +489,8 @@ def worker_environment(
             if value is not None:
                 source[name] = value
     oauth_environment, _oauth_access_values = oauth_worker_environment(spec, source, oauth_store)
-    for name, value in oauth_environment.items():
-        source[name] = value
-        allowed_provider_keys.add(name)
+    source.update(oauth_environment)
+    allowed_provider_keys.update(oauth_environment)
     overrides = {
         "CAMBIUM_TASK_ID": spec["task_id"],
         "CAMBIUM_GENERATION": str(generation),
@@ -609,10 +596,7 @@ def write_plan(session_dir: Path, plan: dict[str, Any]) -> Path:
         finally:
             os.close(directory_fd)
     finally:
-        try:
-            temporary.unlink()
-        except FileNotFoundError:
-            pass
+        temporary.unlink(missing_ok=True)
     return target
 
 
@@ -1106,13 +1090,10 @@ def release_lane(lanes: dict[str, LaneState], spec: Mapping[str, Any]) -> None:
     if not spec.get("_lane_reserved", False):
         return
     assigned = spec.get("assigned_provider")
-    if not isinstance(assigned, str):
-        if isinstance(spec, dict):
-            spec["_lane_reserved"] = False
-        return
-    lane = lanes.get(assigned)
-    if lane is not None and lane.in_flight > 0:
-        lane.in_flight -= 1
+    if isinstance(assigned, str):
+        lane = lanes.get(assigned)
+        if lane is not None and lane.in_flight > 0:
+            lane.in_flight -= 1
     if isinstance(spec, dict):
         spec["_lane_reserved"] = False
 
@@ -1274,7 +1255,7 @@ def _narrow_child_env_keys(child_data: dict[str, Any], parent_spec: Mapping[str,
     parent_keys = set(parent_spec.get("provider_env_keys") or ())
     raw_keys = child_data.get("provider_env_keys")
     if raw_keys is None:
-        child_keys = set(parent_keys)
+        child_keys = parent_keys
     elif isinstance(raw_keys, list | tuple):
         child_keys = set(raw_keys)
     else:
@@ -1283,7 +1264,7 @@ def _narrow_child_env_keys(child_data: dict[str, Any], parent_spec: Mapping[str,
         raise ValueError("child provider_env_keys must contain only names")
     if not child_keys.issubset(parent_keys):
         raise ValueError("child provider_env_keys would widen parent authorization")
-    child_data["provider_env_keys"] = sorted(child_keys & parent_keys)
+    child_data["provider_env_keys"] = sorted(child_keys)
     return parent_keys
 
 
@@ -1296,7 +1277,7 @@ def _narrow_child_authorized_providers(
     )
     raw_authorized = child_data.get("authorized_providers")
     if raw_authorized is None:
-        requested_authorized = set(parent_authorized)
+        requested_authorized = parent_authorized
         child_authorized_explicit = parent_authorized_explicit
     elif isinstance(raw_authorized, list | tuple):
         requested_authorized = set(raw_authorized)
@@ -1309,9 +1290,7 @@ def _narrow_child_authorized_providers(
         parent_authorized
     ):
         raise ValueError("child authorized_providers would widen parent authorization")
-    child_data["authorized_providers"] = sorted(
-        requested_authorized & parent_authorized if parent_authorized else requested_authorized
-    )
+    child_data["authorized_providers"] = sorted(requested_authorized)
     child_data["authorized_providers_explicit"] = child_authorized_explicit
     return parent_authorized, parent_authorized_explicit
 
@@ -1324,10 +1303,10 @@ def _validate_child_provider_config_path(
     if child_configured_path is not None:
         if not isinstance(child_configured_path, str) or not child_configured_path:
             raise ValueError("child provider_config_path must be a non-empty path")
-        if not isinstance(parent_configured_path, str) or not parent_configured_path:
-            raise ValueError("child provider_config_path override is forbidden")
         if (
-            Path(child_configured_path).expanduser().resolve()
+            not isinstance(parent_configured_path, str)
+            or not parent_configured_path
+            or Path(child_configured_path).expanduser().resolve()
             != Path(parent_configured_path).expanduser().resolve()
         ):
             raise ValueError("child provider_config_path override is forbidden")
@@ -1352,14 +1331,15 @@ def _narrow_child_fanout_providers(
 ) -> None:
     parent_providers = parent_fanout.get("providers")
     child_providers = child_fanout.get("providers")
+    if child_providers is None:
+        if isinstance(parent_providers, list | tuple):
+            child_fanout["providers"] = copy.deepcopy(list(parent_providers))
+        return
+    if not isinstance(child_providers, list | tuple):
+        raise ValueError("child fanout_config.providers must be a list")
+    child_provider_names = _provider_entry_names(child_providers)
     if isinstance(parent_providers, list | tuple):
         parent_provider_names = _provider_entry_names(parent_providers)
-        if child_providers is None:
-            child_fanout["providers"] = copy.deepcopy(list(parent_providers))
-            return
-        if not isinstance(child_providers, list | tuple):
-            raise ValueError("child fanout_config.providers must be a list")
-        child_provider_names = _provider_entry_names(child_providers)
         if not child_provider_names.issubset(parent_provider_names):
             raise ValueError("child fanout_config.providers would widen parent identity")
         child_fanout["providers"] = [
@@ -1367,10 +1347,7 @@ def _narrow_child_fanout_providers(
             for entry in parent_providers
             if isinstance(entry, dict) and entry.get("name") in child_provider_names
         ]
-    elif child_providers is not None:
-        if not isinstance(child_providers, list | tuple):
-            raise ValueError("child fanout_config.providers must be a list")
-        child_provider_names = _provider_entry_names(child_providers)
+    else:
         allowed_names = parent_authorized | {
             value
             for value in (parent_spec.get("assigned_provider"),)
@@ -1390,10 +1367,10 @@ def _narrow_child_fanout_config(
     raw_parent_fanout = parent_spec.get("fanout_config")
     parent_fanout = raw_parent_fanout if isinstance(raw_parent_fanout, dict) else {}
     child_fanout = child_data.get("fanout_config")
-    if child_fanout is not None and not isinstance(child_fanout, dict):
-        raise ValueError("child fanout_config must be an object")
-    if not isinstance(child_fanout, dict):
+    if child_fanout is None:
         return parent_fanout
+    if not isinstance(child_fanout, dict):
+        raise ValueError("child fanout_config must be an object")
     child_fanout = copy.deepcopy(child_fanout)
     parent_nested_keys = set(parent_fanout.get("provider_env_keys") or ())
     nested_keys = child_fanout.get("provider_env_keys")
@@ -1406,7 +1383,7 @@ def _narrow_child_fanout_config(
         raise ValueError("child fanout_config.provider_env_keys must contain names")
     if not nested_key_set.issubset(parent_keys | parent_nested_keys):
         raise ValueError("child fanout_config.provider_env_keys would widen parent authorization")
-    child_fanout["provider_env_keys"] = sorted(nested_key_set & (parent_keys | parent_nested_keys))
+    child_fanout["provider_env_keys"] = sorted(nested_key_set)
     _narrow_child_fanout_providers(
         child_fanout, parent_fanout, parent_spec, parent_authorized, parent_authorized_explicit
     )
@@ -1420,7 +1397,7 @@ def _apply_parent_provider_pin(
     parent_fanout: Mapping[str, Any],
     parent_authorized: set[str],
 ) -> None:
-    if parent_spec.get("_provider_pinned") and isinstance(parent_fanout, dict):
+    if parent_spec.get("_provider_pinned"):
         child_fanout = child_data.get("fanout_config")
         if isinstance(child_fanout, dict):
             for field_name in ("model", "tier", "reasoning_effort"):
@@ -1526,14 +1503,12 @@ def has_suspended_recovery(result: TaskResult) -> bool:
         result.status == "suspended"
         and result.resumable is True
         and result.suspension_reason in {"compaction", "turn_limit", "token_budget", "wall_clock"}
-        and isinstance(result.checkpoint_ref, str)
-        and bool(result.checkpoint_ref)
-        and isinstance(result.salvage_ref, str)
-        and bool(result.salvage_ref)
+        and all(
+            isinstance(value, str) and value
+            for value in (result.checkpoint_ref, result.salvage_ref, result.resume_command)
+        )
         and isinstance(result.worktree_path, str)
         and Path(result.worktree_path).is_absolute()
-        and isinstance(result.resume_command, str)
-        and bool(result.resume_command)
     )
 
 
@@ -1787,7 +1762,8 @@ def build_session_result(
             ),
             None,
         )
-    recovery_claim = status == "suspended" and task_result is not None
+    recovery_result = task_result if status == "suspended" else None
+    recovery_claim = recovery_result is not None
     return Result(
         status=status,
         exit_code=EXIT_CODES[status],
@@ -1806,9 +1782,7 @@ def build_session_result(
         failure_reason=failure_reason,
         provider=provider,
         fell_back_from=fell_back_from,
-        suspension_reason=(
-            task_result.suspension_reason if recovery_claim and task_result is not None else None
-        ),
+        suspension_reason=recovery_result.suspension_reason if recovery_result else None,
         resumable=(
             True
             if recovery_claim
@@ -1816,15 +1790,11 @@ def build_session_result(
             if projection_result is not None and projection_result.salvage_ref is not None
             else None
         ),
-        checkpoint_ref=(
-            task_result.checkpoint_ref if recovery_claim and task_result is not None else None
-        ),
+        checkpoint_ref=recovery_result.checkpoint_ref if recovery_result else None,
         salvage_ref=(projection_result.salvage_ref if projection_result is not None else None),
         worktree_path=(projection_result.worktree_path if projection_result is not None else None),
         progress=task_progress if recovery_claim else None,
-        resume_command=(
-            task_result.resume_command if recovery_claim and task_result is not None else None
-        ),
+        resume_command=recovery_result.resume_command if recovery_result else None,
     )
 
 

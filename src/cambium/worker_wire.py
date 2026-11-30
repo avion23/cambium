@@ -95,6 +95,15 @@ async def send(writer: asyncio.StreamWriter, msg: dict[str, Any]) -> None:
     write_message(writer, msg)
 
 
+async def send_task_event(
+    writer: asyncio.StreamWriter, config: AgentConfig, kind: str, **fields: Any
+) -> None:
+    await send(
+        writer,
+        {"type": kind, "task_id": config.task_id, "generation": config.generation, **fields},
+    )
+
+
 def _external_stop_requested(stop: threading.Event) -> bool:
     return isinstance(stop, CancellationEvent) and stop.cancel_requested
 
@@ -250,9 +259,7 @@ async def run_tool_with_lifecycle(
     ack_waiters: dict[tuple[str, str], asyncio.Future[dict[str, Any]]] | None,
 ) -> ToolResult:
     """Run one tool and bracket effectful calls with durable lifecycle rows."""
-    if name not in EFFECTFUL_TOOL_NAMES:
-        return await run_tool(name, arguments, ctx)
-    if writer is None or ack_waiters is None:
+    if name not in EFFECTFUL_TOOL_NAMES or writer is None or ack_waiters is None:
         # Direct unit callers do not have a supervisor transport.  Keep their
         # existing execution seam; real worker runs always supply both.
         return await run_tool(name, arguments, ctx)
@@ -269,14 +276,11 @@ async def run_tool_with_lifecycle(
     if ctx.hard_deadline is not None and time.monotonic() >= ctx.hard_deadline:
         return ToolResult(ok=False, error="tool not started: task hard wall deadline exceeded")
     try:
-        tool_result = await run_tool(name, arguments, ctx)
-    except asyncio.CancelledError:
-        raise
+        return await run_tool(name, arguments, ctx)
     except GenerationFenceError:
         raise
     except Exception as exc:
-        tool_result = ToolResult(ok=False, error=f"{name} failed: {exc}")
-    return tool_result
+        return ToolResult(ok=False, error=f"{name} failed: {exc}")
 
 
 async def finish_tool_lifecycle(
@@ -521,38 +525,13 @@ def _commit_fenced_changes(
     return sha, diff, diff_truncated, None
 
 
-def _finalize_noop_worktree(
-    *,
-    outcome: dict[str, Any],
-    config: AgentConfig,
-    worktree: Path,
-    generation: int,
-    resolved_base: str,
-    loop_outcome: dict[str, Any],
-    write_terminal_epoch: Callable[[], ContextCheckpoint | None],
-) -> dict[str, Any]:
-    if config.requires_commit:
-        workspace_differs, diff_error = _workspace_differs_from_base(worktree, resolved_base)
-        outcome["failure_reason"] = (
-            diff_error
-            if diff_error is not None
-            else (
-                "requires_commit unmet"
-                if workspace_differs
-                else "requires_commit unmet: no changes"
-            )
-        )
-        return outcome
-    require_generation(worktree, generation)
-    terminal_checkpoint = write_terminal_epoch()
-    outcome.update(
-        status="succeeded",
-        failure_reason=None,
-        summary=(loop_outcome.get("summary") or f"completed {config.task_id}")[:MAX_SUMMARY_CHARS],
+def _noop_commit_failure(worktree: Path, resolved_base: str) -> str:
+    workspace_differs, diff_error = _workspace_differs_from_base(worktree, resolved_base)
+    return (
+        diff_error
+        if diff_error is not None
+        else ("requires_commit unmet" if workspace_differs else "requires_commit unmet: no changes")
     )
-    if terminal_checkpoint is not None:
-        outcome["_context_checkpoint"] = terminal_checkpoint
-    return outcome
 
 
 def loop_result_envelope(
@@ -624,43 +603,40 @@ def finalize_worktree(
         if status_error is not None:
             outcome["failure_reason"] = status_error
             return outcome
-        if not changed:
-            return _finalize_noop_worktree(
-                outcome=outcome,
-                config=config,
+        commit_fields: dict[str, Any] = {}
+        if changed:
+            sha, diff, diff_truncated, commit_error = _commit_fenced_changes(
                 worktree=worktree,
                 generation=generation,
+                worker_identity=worker_identity,
+                config=config,
+                unstaged=unstaged,
                 resolved_base=resolved_base,
-                loop_outcome=loop_outcome,
-                write_terminal_epoch=_write_terminal_epoch,
             )
-        sha, diff, diff_truncated, commit_error = _commit_fenced_changes(
-            worktree=worktree,
-            generation=generation,
-            worker_identity=worker_identity,
-            config=config,
-            unstaged=unstaged,
-            resolved_base=resolved_base,
-        )
-        if commit_error is not None or sha is None:
-            outcome["failure_reason"] = commit_error
+            if commit_error is not None or sha is None:
+                outcome["failure_reason"] = commit_error
+                return outcome
+            require_generation(worktree, generation)
+            final_checkpoint = write_final_checkpoint(sha)
+            commit_fields.update(
+                commits=[sha], files_changed=changed, diff=diff, diff_truncated=diff_truncated
+            )
+            if final_checkpoint is not None:
+                commit_fields["_checkpoint_path"] = str(final_checkpoint)
+        elif config.requires_commit:
+            outcome["failure_reason"] = _noop_commit_failure(worktree, resolved_base)
             return outcome
-        require_generation(worktree, generation)
-        final_checkpoint = write_final_checkpoint(sha)
+        else:
+            require_generation(worktree, generation)
         terminal_checkpoint = _write_terminal_epoch()
         outcome.update(
+            **commit_fields,
             status="succeeded",
             failure_reason=None,
-            commits=[sha],
-            files_changed=changed,
-            diff=diff,
-            diff_truncated=diff_truncated,
             summary=(loop_outcome.get("summary") or f"completed {config.task_id}")[
                 :MAX_SUMMARY_CHARS
             ],
         )
-        if final_checkpoint is not None:
-            outcome["_checkpoint_path"] = str(final_checkpoint)
         if terminal_checkpoint is not None:
             outcome["_context_checkpoint"] = terminal_checkpoint
         return outcome
@@ -935,12 +911,9 @@ async def _emit_result_envelope(writer: asyncio.StreamWriter, outcome: dict[str,
         envelope["response_chunk_count"] = response_chunk_count
         envelope["response_bytes"] = response_bytes
     if status == TaskStatus.SUSPENDED.value:
-        epoch = outcome.get("epoch")
-        checkpoint_ref = outcome.get("checkpoint_ref")
-        if epoch is not None:
-            envelope["epoch"] = epoch
-        if checkpoint_ref is not None:
-            envelope["checkpoint_ref"] = checkpoint_ref
+        for field in ("epoch", "checkpoint_ref"):
+            if outcome.get(field) is not None:
+                envelope[field] = outcome[field]
         if outcome.get("suspension_reason") in {
             "compaction",
             "turn_limit",
@@ -1066,15 +1039,12 @@ async def _await_on_shutdown(
 async def _send_ack(
     writer: asyncio.StreamWriter, msg: dict[str, Any], session: _WireSession, kind: str = "ok"
 ) -> None:
-    await send(
+    await send_task_event(
         writer,
-        {
-            "type": kind,
-            "request_id": msg.get("request_id") if isinstance(msg, dict) else None,
-            "task_id": session.init_config.task_id,
-            "generation": session.init_config.generation,
-            "monotonic_ms": _monotonic_ms(),
-        },
+        session.init_config,
+        kind,
+        request_id=msg.get("request_id") if isinstance(msg, dict) else None,
+        monotonic_ms=_monotonic_ms(),
     )
 
 
@@ -1111,17 +1081,14 @@ class _WireSession:
 
 
 async def _send_ready(writer: asyncio.StreamWriter, session: _WireSession) -> None:
-    await send(
+    await send_task_event(
         writer,
-        {
-            "type": "ready",
-            "request_id": session.first["request_id"],
-            "task_id": session.init_config.task_id,
-            "pid": os.getpid(),
-            "generation": session.init_config.generation,
-            "proto": session.first.get("proto", PROTO),
-            "monotonic_ms": _monotonic_ms(),
-        },
+        session.init_config,
+        "ready",
+        request_id=session.first["request_id"],
+        pid=os.getpid(),
+        proto=session.first.get("proto", PROTO),
+        monotonic_ms=_monotonic_ms(),
     )
 
 
@@ -1204,20 +1171,13 @@ async def _handle_completed_task(
     if ready_control is not None and ready_control.get("type") in {"cancel", "shutdown"}:
         await _send_ack(writer, ready_control, session)
     await emit_terminal_outcome(writer, outcome, stop=session.stop)
-    if ready_control is not None and ready_control.get("type") == "shutdown":
+    shutdown = ready_control is not None and ready_control.get("type") == "shutdown"
+    if shutdown or not session.first.get("worker_reuse"):
         await _send_exit(
             writer,
             task_id=outcome["task_id"],
             generation=outcome["generation"],
-            reason="shutdown",
-        )
-        return 0
-    if not session.first.get("worker_reuse"):
-        await _send_exit(
-            writer,
-            task_id=outcome["task_id"],
-            generation=outcome["generation"],
-            reason=_exit_reason(outcome["status"]),
+            reason="shutdown" if shutdown else _exit_reason(outcome["status"]),
         )
         return 0
     await send(
@@ -1329,20 +1289,18 @@ async def _handle_wire_message(
         await _send_ack(writer, msg, session, "pong" if mtype == "ping" else "ok")
         return None
     if mtype == "steer":
-        payload = msg.get("payload") or {}
-        if isinstance(payload, dict) and payload.get("action") == "cancel":
+        if _cancel_control_message(msg):
             logger.info("steer: cancel requested")
             session.stop.request_cancel()
         else:
             logger.info("steer (v2.1 hook; continuing)")
         return None
-    if mtype == "cancel":
-        logger.info("cancel: aborting current task")
+    if mtype in {"cancel", "shutdown"}:
         await _send_ack(writer, msg, session)
-        session.stop.request_cancel()
-        return None
-    if mtype == "shutdown":
-        await _send_ack(writer, msg, session)
+        if mtype == "cancel":
+            logger.info("cancel: aborting current task")
+            session.stop.request_cancel()
+            return None
         if session.current is not None:
             session.stop.request_cancel()
             task = session.current

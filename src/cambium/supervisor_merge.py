@@ -34,8 +34,14 @@ from .supervisor_wire import envelope_text
 from .supervisor_worktree import (
     WorktreeHost,
     defer_worktree_salvage,
+    git_commit,
+    git_status,
     probe_worktree_status,
+    prune_worktree,
+    resync_primary_worktree,
+    snapshot_primary_worktree,
     status_line_is_fence,
+    worktree_history_guard,
 )
 from .worker_config import MAX_ENVELOPE_FIELD_CHARS
 
@@ -72,10 +78,6 @@ class MergeHost:
     git: Callable[..., Awaitable[subprocess.CompletedProcess[str]]]
     git_stdout: Callable[..., Awaitable[str | None]]
     worker_success_integrity: Callable[[dict[str, Any], Path], Awaitable[str | None]]
-    worktree_history_guard: Callable[..., Awaitable[str | None]]
-    snapshot_primary_worktree: Callable[[Path], Awaitable[dict[str, Any] | None]]
-    resync_primary_worktree: Callable[..., Awaitable[None]]
-    prune_worktree: Callable[..., Awaitable[None]]
     supervise_task: Callable[[dict[str, Any]], Coroutine[Any, Any, None]]
 
 
@@ -281,28 +283,14 @@ async def _advance_parent_worktree(
         return
     worktree = Path(parent_spec["worktree_path"])
     try:
-        parent_head = await host.git_stdout(
-            worktree, "rev-parse", "--verify", "HEAD^{commit}", check=False
-        )
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-        return
-    if parent_head is None or parent_head == accepted_head or parent_head != expected_old:
-        return
-    try:
-        status = await host.git(
-            worktree,
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-            check=False,
-        )
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-        return
-    if status.returncode != 0 or any(
-        not status_line_is_fence(line) for line in status.stdout.splitlines()
-    ):
-        return
-    try:
+        parent_head = await git_commit(host.git_stdout, worktree)
+        if parent_head != expected_old or parent_head == accepted_head:
+            return
+        status = await git_status(host.git, worktree)
+        if status.returncode != 0 or any(
+            not status_line_is_fence(line) for line in status.stdout.splitlines()
+        ):
+            return
         await host.git(worktree, "merge", "--ff-only", "--no-edit", accepted_head, check=False)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return
@@ -324,7 +312,7 @@ async def accept_parent_suspension_snapshot(
     integrity = await host.worker_success_integrity(spec, worktree)
     if integrity is not None:
         return None, integrity
-    head = await host.git_stdout(worktree, "rev-parse", "--verify", "HEAD^{commit}", check=False)
+    head = await git_commit(host.git_stdout, worktree)
     if head is None:
         return None, "worker_head_failed"
     prior_base = str(spec["base_commit"])
@@ -365,9 +353,7 @@ async def assert_parent_join_invariant(
     if integration_head is None:
         return True
     worktree = Path(parent_spec["worktree_path"])
-    parent_head = await host.git_stdout(
-        worktree, "rev-parse", "--verify", "HEAD^{commit}", check=False
-    )
+    parent_head = await git_commit(host.git_stdout, worktree)
     if parent_head == integration_head:
         integrity = await host.worker_success_integrity(parent_spec, worktree)
         if integrity is None:
@@ -552,7 +538,8 @@ async def prepare_resolver_worktree(host: MergeHost, spec: dict[str, Any]) -> No
         salvage_generation = read_generation(worktree) or 1
         worktree_host = host.worktree_host
         identity_verified, status_known, dirty = await probe_worktree_status(worktree_host, spec)
-        history_reason = await host.worktree_history_guard(
+        history_reason = await worktree_history_guard(
+            worktree_host,
             repo,
             worktree,
             spec["branch"],
@@ -580,7 +567,8 @@ async def prepare_resolver_worktree(host: MergeHost, spec: dict[str, Any]) -> No
             raise RuntimeError(
                 f"resolver worktree reset failed: {(reset.stderr + reset.stdout).strip()[:512]}"
             )
-        history_reason = await host.worktree_history_guard(
+        history_reason = await worktree_history_guard(
+            worktree_host,
             repo,
             worktree,
             spec["branch"],
@@ -650,7 +638,7 @@ async def prepare_resolver_worktree(host: MergeHost, spec: dict[str, Any]) -> No
 async def _cleanup_resolver_worktree(host: MergeHost, spec: dict[str, Any]) -> None:
     """Remove a resolver's private worktree and branch after its attempt."""
     try:
-        await host.prune_worktree(spec, force=True)
+        await prune_worktree(host.worktree_host, spec, force=True)
     except (OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as exc:
         await host.emit(
             "resolver_cleanup_failed",
@@ -1006,17 +994,13 @@ async def _ff_and_verify_parent_worktree(
     )
     if advanced.returncode != 0:
         raise RuntimeError("parent private integration fast-forward failed")
-    accepted = await host.git_stdout(
-        parent_worktree, "rev-parse", "--verify", "HEAD^{commit}", check=False
-    )
+    accepted = await git_commit(host.git_stdout, parent_worktree)
     if accepted != staging_tip:
         raise RuntimeError("parent private integration head mismatch")
     integrity = await host.worker_success_integrity(parent_spec, parent_worktree)
     if integrity is not None:
         raise RuntimeError(f"parent integration postcondition failed: {integrity}")
-    current_source_head = await host.git_stdout(
-        repo, "rev-parse", "--verify", f"{branch_ref}^{{commit}}", check=False
-    )
+    current_source_head = await git_commit(host.git_stdout, repo, branch_ref)
     if current_source_head != source_head:
         raise RuntimeError("child source branch changed before integration was accepted")
 
@@ -1068,14 +1052,10 @@ async def _integrate_child_into_suspended_parent(
             integrity = await host.worker_success_integrity(parent_spec, parent_worktree)
             if integrity is not None:
                 raise RuntimeError(f"parent integration precondition failed: {integrity}")
-            source_head = await host.git_stdout(
-                repo, "rev-parse", "--verify", f"{branch_ref}^{{commit}}", check=False
-            )
+            source_head = await git_commit(host.git_stdout, repo, branch_ref)
             if source_head is None:
                 raise RuntimeError("child source branch has no commit to integrate")
-            parent_head = await host.git_stdout(
-                parent_worktree, "rev-parse", "--verify", "HEAD^{commit}", check=False
-            )
+            parent_head = await git_commit(host.git_stdout, parent_worktree)
             if parent_head is None or parent_head != parent_spec.get("base_commit"):
                 raise RuntimeError("parent private base changed before child integration")
             staging_tip = await asyncio.to_thread(
@@ -1085,9 +1065,7 @@ async def _integrate_child_into_suspended_parent(
             if hasattr(seq, "ensure_staging_clean"):
                 await asyncio.to_thread(seq.ensure_staging_clean, repo)
                 await flush_sequencer_events(host, seq, deferred_observers=deferred)
-            current_source_head = await host.git_stdout(
-                repo, "rev-parse", "--verify", f"{branch_ref}^{{commit}}", check=False
-            )
+            current_source_head = await git_commit(host.git_stdout, repo, branch_ref)
             if current_source_head != source_head:
                 raise RuntimeError("child source branch changed during integration staging")
             integration_payload = {
@@ -1200,9 +1178,7 @@ async def _prepare_publish_staging_tip(
     # staging worktree. Rebasing that merge commit would replay the source
     # parent and recreate the conflict, so publish its verified tip directly
     # through the same atomic fast-forward primitive.
-    staging_tip = await host.git_stdout(
-        repo, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}", check=False
-    )
+    staging_tip = await git_commit(host.git_stdout, repo, f"refs/heads/{branch}")
     if not staging_tip:
         raise RuntimeError("resolver branch has no commit to publish")
     return staging_tip
@@ -1240,9 +1216,7 @@ async def merge_task(host: MergeHost, spec: dict[str, Any], handle: Any) -> str 
             current_main = await host.git_stdout(repo, "rev-parse", "refs/heads/main", check=False)
             if not current_main:
                 raise RuntimeError("no refs/heads/main to publish onto")
-            source_head = await host.git_stdout(
-                repo, "rev-parse", "--verify", f"{branch_ref}^{{commit}}", check=False
-            )
+            source_head = await git_commit(host.git_stdout, repo, branch_ref)
             if source_head is None:
                 raise RuntimeError("task source branch has no commit to publish")
             staging_tip = await _prepare_publish_staging_tip(
@@ -1259,17 +1233,13 @@ async def merge_task(host: MergeHost, spec: dict[str, Any], handle: Any) -> str 
             if hasattr(seq, "ensure_staging_clean") and not spec.get("_resolver_child"):
                 await asyncio.to_thread(seq.ensure_staging_clean, repo)
                 await flush_sequencer_events(host, seq, deferred_observers=deferred)
-            source_head_before_publish = await host.git_stdout(
-                repo, "rev-parse", "--verify", f"{branch_ref}^{{commit}}", check=False
-            )
+            source_head_before_publish = await git_commit(host.git_stdout, repo, branch_ref)
             if source_head_before_publish != source_head:
                 raise RuntimeError("task source branch changed during publication staging")
-            primary_snapshot = await host.snapshot_primary_worktree(repo)
+            primary_snapshot = await snapshot_primary_worktree(host.worktree_host, repo)
             await asyncio.to_thread(seq.publish_merge, repo, staging_tip, current_main)
             ref_published = True
-            source_head_after_publish = await host.git_stdout(
-                repo, "rev-parse", "--verify", f"{branch_ref}^{{commit}}", check=False
-            )
+            source_head_after_publish = await git_commit(host.git_stdout, repo, branch_ref)
             if source_head_after_publish != source_head:
                 raise RuntimeError("task source branch changed before publication was accepted")
             await host.emit(
@@ -1284,7 +1254,8 @@ async def merge_task(host: MergeHost, spec: dict[str, Any], handle: Any) -> str 
                 _deferred_observers=deferred,
             )
             committed_persisted = True
-            await host.resync_primary_worktree(
+            await resync_primary_worktree(
+                host.worktree_host,
                 repo,
                 current_main,
                 staging_tip,

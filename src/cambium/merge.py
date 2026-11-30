@@ -1,36 +1,9 @@
-"""Unio — the serialized merge sequencer (atomic publish to ``refs/heads/main``).
+"""Unio — serialized, ref-only publication to refs/heads/main.
 
-Implements the architecture §7.8 merge terminal step: stage a worker branch
-(rebase onto ``base`` inside a throwaway worktree), publish atomically with
-``git update-ref`` under the expected-old-SHA single-writer invariant, close
-the ref-advance/event crash gap on recovery, and clean up.
-
-Measured Git worktree and reference behavior is baked into the ordering:
-
-- The staging SHA is captured into ``refs/cambium/staging/<id>`` BEFORE any
-  worktree removal (Experiment 4: detached/rewritten commits become dangling
-  once the worktree admin dir and its reflog are gone).
-- ``GIT_QUARANTINE_PATH`` is stripped from every git subprocess env and a
-  publish call made from inside a quarantine environment is refused loudly
-  (Experiment 2e: ``update-ref`` fails under quarantine).
-- The worker branch is never rebased in place; its tip is copied to a local
-  staging branch inside the throwaway worktree first (Experiment 6a: rebasing
-  a branch checked out in another worktree fails with "already used by
-  worktree").
-- Publish is ref-only: it never touches a working tree or index, so leftover
-  staged state (Experiment 1b poison) does not block it.
-- The fast-forward is *enforced*: ``new_tip`` must be a descendant of
-  ``expected_old`` (``git merge-base --is-ancestor``) before the atomic
-  ``update-ref`` runs, so a rewind or sideways publish is refused even when the
-  old-value check would pass.
-- ``publish_merge`` requires ``refs/heads/main`` to already exist and rejects
-  an empty/zero ``expected_old`` — git reads an empty old-value as "the ref
-  must not exist" and would otherwise *create* ``main`` as a backdoor. The
-  first publish goes through ``create_main`` (empty-old "must not exist"
-  primitive, race-safe).
-
-All git calls are ``subprocess.run`` with list-form args (no shell=True),
-``cwd`` set to the repo or the throwaway worktree, output captured.
+Stage the worker tip on a separate branch, rebase in a throwaway worktree,
+retain the staging SHA before removal, then publish by expected-old CAS.
+Reconcile the ref-advance/event crash gap before cleanup. Never rebase the
+worker branch in place or publish from a quarantine environment.
 """
 
 from __future__ import annotations
@@ -49,8 +22,6 @@ from typing import Any, cast
 
 from cambium.process_env import build_subprocess_env
 
-from .auth import scrub_environment
-
 MAIN_REF = "refs/heads/main"
 STAGING_REF_PREFIX = "refs/cambium/staging"
 DEFAULT_QUARANTINE_MAX_ENTRIES = 15
@@ -63,21 +34,18 @@ CONFLICT_EVIDENCE_MAX_BYTES = 4 * 1024
 # exist" — an empty/zero expected_old would silently CREATE refs/heads/main.
 ZERO_SHA = "0" * 40
 
-_IN_PROGRESS_GIT_PATH_ARGS = (
-    "--git-path",
-    "rebase-merge",
-    "--git-path",
-    "rebase-apply",
-    "--git-path",
-    "MERGE_HEAD",
-    "--git-path",
-    "CHERRY_PICK_HEAD",
-    "--git-path",
-    "REVERT_HEAD",
-    "--git-path",
-    "BISECT_LOG",
-    "--git-path",
-    "sequencer",
+_IN_PROGRESS_GIT_PATH_ARGS = tuple(
+    arg
+    for name in (
+        "rebase-merge",
+        "rebase-apply",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+        "sequencer",
+    )
+    for arg in ("--git-path", name)
 )
 _UNMERGED_PAIRS = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
 _QUARANTINE_ENV = "GIT_QUARANTINE_PATH"
@@ -283,9 +251,10 @@ class MergeSequencer:
         if self._session_dir is None:
             raise StagingCleanupError("dirty staging requires a session quarantine directory")
         session_root = self._session_dir.resolve(strict=True)
-        cambium = self._secure_directory(session_root, ".cambium", session_root)
-        quarantine = self._secure_directory(cambium, "quarantine", session_root)
-        return self._secure_directory(quarantine, "merge", session_root)
+        root = session_root
+        for name in (".cambium", "quarantine", "merge"):
+            root = self._secure_directory(root, name, session_root)
+        return root
 
     @staticmethod
     def _open_directory(parent_fd: int, name: str) -> int:
@@ -308,10 +277,9 @@ class MergeSequencer:
         except OSError:
             return False
         opened = os.fstat(child_fd)
-        return (
-            stat.S_ISDIR(linked.st_mode)
-            and not stat.S_ISLNK(linked.st_mode)
-            and (linked.st_dev, linked.st_ino) == (opened.st_dev, opened.st_ino)
+        return stat.S_ISDIR(linked.st_mode) and (linked.st_dev, linked.st_ino) == (
+            opened.st_dev,
+            opened.st_ino,
         )
 
     @staticmethod
@@ -323,13 +291,13 @@ class MergeSequencer:
             current = pending.pop()
             info = current.lstat()
             total += info.st_blocks * 512
-            if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+            if not stat.S_ISDIR(info.st_mode):
                 continue
             with os.scandir(current) as entries:
                 pending.extend(Path(entry.path) for entry in entries)
         return total
 
-    def _artifact_bytes(self, repo: Path, path: Path) -> int:
+    def _artifact_bytes(self, path: Path) -> int:
         total = self._allocated_bytes(path)
         git_dir = self._run(path, "rev-parse", "--path-format=absolute", "--git-dir").stdout.strip()
         admin = Path(git_dir)
@@ -379,23 +347,20 @@ class MergeSequencer:
 
     @staticmethod
     def _quarantine_entries(root: Path) -> list[Path]:
-        if not root.exists():
-            return []
-        entries: list[Path] = []
-        for task_dir in root.glob("task-[0-9a-f]" + "[0-9a-f]" * 15):
-            if not task_dir.is_dir() or task_dir.is_symlink():
-                continue
-            entries.extend(
-                entry for entry in task_dir.iterdir() if entry.is_dir() and not entry.is_symlink()
-            )
-        return entries
+        return [
+            entry
+            for task_dir in root.glob("task-[0-9a-f]" + "[0-9a-f]" * 15)
+            if task_dir.is_dir() and not task_dir.is_symlink()
+            for entry in task_dir.iterdir()
+            if entry.is_dir() and not entry.is_symlink()
+        ]
 
     def _registered_paths(self, repo: Path) -> set[Path]:
-        result = self._run(repo, "worktree", "list", "--porcelain")
+        result = self._run(repo, "worktree", "list", "--porcelain", "-z")
         return {
-            Path(line[9:]).resolve()
-            for line in result.stdout.splitlines()
-            if line.startswith("worktree ")
+            Path(field.removeprefix("worktree ")).resolve()
+            for field in result.stdout.split("\0")
+            if field.startswith("worktree ")
         }
 
     def _owning_repo(self, entry: Path) -> Path:
@@ -431,7 +396,6 @@ class MergeSequencer:
 
     def _prune_quarantine(
         self,
-        repo: Path,
         *,
         newest: Path | None = None,
         newest_allocated_bytes: int | None = None,
@@ -444,10 +408,9 @@ class MergeSequencer:
         self._event("merge_staging_prune_started", entries=len(entries))
         now = time.time_ns()
 
-        def details(entry: Path) -> tuple[int, int]:
-            return entry.stat().st_mtime_ns, self._artifact_bytes(repo, entry)
-
-        measured = {entry: details(entry) for entry in entries}
+        measured = {
+            entry: (entry.stat().st_mtime_ns, self._artifact_bytes(entry)) for entry in entries
+        }
         newest_entry = newest
         if newest is not None and newest not in measured:
             newest_stat = newest.stat()
@@ -460,19 +423,18 @@ class MergeSequencer:
         if newest_entry is not None and newest_bytes > self._quarantine_max_bytes:
             raise StagingCleanupError("newest quarantine artifact exceeds the byte cap")
 
-        expired = sorted(
-            (e for e in entries if now - measured[e][0] >= self._quarantine_retention_ns),
-            key=lambda e: measured[e][0],
-        )
-        oldest = sorted((e for e in entries if e not in expired), key=lambda e: measured[e][0])
-        for entry in [*expired, *oldest]:
-            current_entries = [item for item in entries if item.exists()]
-            over = (
-                len(current_entries) > self._quarantine_max_entries
-                or sum(measured[item][1] for item in current_entries) > self._quarantine_max_bytes
+        def over_bounds() -> bool:
+            remaining = [item for item in entries if item.exists()]
+            return (
+                len(remaining) > self._quarantine_max_entries
+                or sum(measured[item][1] for item in remaining) > self._quarantine_max_bytes
                 or shutil.disk_usage(root).free < self._quarantine_min_free_bytes
             )
-            if entry not in expired and not over:
+
+        # A fixed retention interval makes every expired entry older than every live one.
+        for entry in sorted(entries, key=lambda e: measured[e][0]):
+            over = over_bounds()
+            if now - measured[entry][0] < self._quarantine_retention_ns and not over:
                 break
             if newest_entry is not None and entry == newest_entry:
                 continue
@@ -490,12 +452,7 @@ class MergeSequencer:
             if self._durable_event is not None:
                 self._durable_event("merge_staging_pruned", dict(prune_payload))
             self._delete_quarantine_entry(entry)
-        remaining = [item for item in entries if item.exists()]
-        if (
-            len(remaining) > self._quarantine_max_entries
-            or sum(measured[item][1] for item in remaining) > self._quarantine_max_bytes
-            or shutil.disk_usage(root).free < self._quarantine_min_free_bytes
-        ):
+        if over_bounds():
             raise StagingCleanupError("quarantine bounds cannot be satisfied")
 
     def _restore_quarantined_worktree(
@@ -553,7 +510,7 @@ class MergeSequencer:
                 raise StagingCleanupError("quarantine path changed during worktree move")
             destination_fd = os.open(destination_name, flags, dir_fd=task_fd)
             opened_destination = Path(f"/proc/{os.getpid()}/fd/{destination_fd}")
-            allocated = self._artifact_bytes(repo, opened_destination)
+            allocated = self._artifact_bytes(opened_destination)
             if not all(self._is_open_child(*link) for link in chain):
                 raise StagingCleanupError("quarantine path changed during worktree move")
             return destination_fd, allocated
@@ -582,20 +539,14 @@ class MergeSequencer:
             fds.append(source_parent_fd)
             session_fd = os.open(cast(Path, self._session_dir), flags)
             fds.append(session_fd)
-            cambium_fd = self._open_directory(session_fd, ".cambium")
-            fds.append(cambium_fd)
-            quarantine_fd = self._open_directory(cambium_fd, "quarantine")
-            fds.append(quarantine_fd)
-            root_fd = self._open_directory(quarantine_fd, "merge")
-            fds.append(root_fd)
-            task_fd = self._open_directory(root_fd, task_name)
-            fds.append(task_fd)
-            chain = (
-                (session_fd, ".cambium", cambium_fd),
-                (cambium_fd, "quarantine", quarantine_fd),
-                (quarantine_fd, "merge", root_fd),
-                (root_fd, task_name, task_fd),
-            )
+            chain: list[tuple[int, str, int]] = []
+            parent_fd = session_fd
+            for name in (".cambium", "quarantine", "merge", task_name):
+                child_fd = self._open_directory(parent_fd, name)
+                fds.append(child_fd)
+                chain.append((parent_fd, name, child_fd))
+                parent_fd = child_fd
+            root_fd, task_fd = fds[-2:]
             if not all(self._is_open_child(*link) for link in chain):
                 raise StagingCleanupError("quarantine path changed before worktree move")
             anchored_destination = Path(f"/proc/{os.getpid()}/fd/{task_fd}/{destination_name}")
@@ -609,7 +560,7 @@ class MergeSequencer:
                 task_fd=task_fd,
                 source_parent_fd=source_parent_fd,
                 flags=flags,
-                chain=chain,
+                chain=tuple(chain),
             )
             fds.append(destination_fd)
 
@@ -655,7 +606,6 @@ class MergeSequencer:
                 containment_failure("quarantine path changed before recording completed")
             try:
                 self._prune_quarantine(
-                    repo,
                     newest=anchored_destination,
                     newest_allocated_bytes=allocated,
                     root=anchored_root,
@@ -676,21 +626,6 @@ class MergeSequencer:
 
     # -- git plumbing -------------------------------------------------------
 
-    @staticmethod
-    def _git_env(
-        cwd: str | Path | None = None,
-        overrides: dict[str, str] | None = None,
-    ) -> dict[str, str]:
-        """Strict environment for git and its hooks, quarantine-free."""
-        if cwd is None:
-            env = scrub_environment()
-            env.pop(_QUARANTINE_ENV, None)
-            return env
-        return build_subprocess_env(
-            worktree=Path(cwd) if cwd is not None else None,
-            overrides=overrides,
-        )
-
     def _run(
         self,
         cwd: str | Path,
@@ -709,7 +644,7 @@ class MergeSequencer:
                 cwd=str(cwd),
                 capture_output=True,
                 text=True,
-                env=self._git_env(cwd, trusted_overrides),
+                env=build_subprocess_env(worktree=Path(cwd), overrides=trusted_overrides),
                 start_new_session=True,
             )
         except OSError as exc:
@@ -724,13 +659,7 @@ class MergeSequencer:
         return result.stdout.strip()
 
     def _is_registered_worktree(self, repo: Path, worktree_path: Path) -> bool:
-        result = self._run(repo, "worktree", "list", "--porcelain", "-z")
-        wanted = worktree_path.resolve()
-        return any(
-            field.startswith("worktree ")
-            and Path(field.removeprefix("worktree ")).resolve() == wanted
-            for field in result.stdout.split("\0")
-        )
+        return worktree_path.resolve() in self._registered_paths(repo)
 
     def _ensure_worker_tip(self, repo: Path, branch: str) -> str:
         """Resolve the worker branch tip, fetching it from origin if not local.
@@ -755,13 +684,6 @@ class MergeSequencer:
                     f"branch {branch!r} is not a local branch and could not be fetched from origin"
                 ),
             ) from None
-
-    @staticmethod
-    def _rebase_env(cwd: str | Path | None = None) -> dict[str, str]:
-        return MergeSequencer._git_env(
-            cwd,
-            {"GIT_EDITOR": "true", "GIT_SEQUENCE_EDITOR": "true"},
-        )
 
     def _conflicted_paths(self, worktree_path: Path, rebase_output: str) -> list[str]:
         """Unmerged paths from ``--porcelain=v1 -z``, falling back to rebase output.
@@ -849,7 +771,7 @@ class MergeSequencer:
             "rebase",
             base_tip,
             check=False,
-            env=self._rebase_env(worktree_path),
+            env={"GIT_EDITOR": "true", "GIT_SEQUENCE_EDITOR": "true"},
         )
         if rebase.returncode != 0:
             conflicts = self._conflicted_paths(worktree_path, rebase.stdout + rebase.stderr)
@@ -905,19 +827,7 @@ class MergeSequencer:
         raise GitError(repo, ["merge-base", "--is-ancestor", ancestor, descendant], result)
 
     def create_main(self, repo: Path, tip: str) -> None:
-        """Create ``refs/heads/main`` at ``tip`` — the first-publish path.
-
-        The supervisor calls this once before the first ``publish_merge``
-        (which requires ``main`` to already exist and rejects an empty/zero
-        ``expected_old``). Creation is race-safe: ``git update-ref <ref> <new>
-        ""`` uses git's empty-old "must not exist" primitive, so a concurrent
-        creation is rejected atomically rather than silently overwritten.
-
-        Raises:
-            QuarantineError: the process runs inside a quarantine environment.
-            GitError: ``tip`` does not resolve to a commit.
-            NonFastForwardError: ``refs/heads/main`` already exists.
-        """
+        """Create main atomically using Git's empty-old "must not exist" primitive."""
         repo = Path(repo)
         self._check_quarantine()
         if self._main_exists(repo):
@@ -928,44 +838,14 @@ class MergeSequencer:
                 current=current,
                 detail=f"{MAIN_REF} already exists; use publish_merge() to advance it",
             )
-        tip_commit = self._rev_parse(repo, tip)
-        result = self._run(repo, "update-ref", MAIN_REF, tip_commit, "", check=False)
-        if result.returncode == 0:
-            return
-        detail = (result.stderr + result.stdout).strip()
-        if "reference already exists" in detail:
-            raise NonFastForwardError(
-                new_tip=tip_commit,
-                expected_old="(absent)",
-                detail=f"{MAIN_REF} was created concurrently: {detail[:512]}",
-            )
-        raise RuntimeError(f"git update-ref {MAIN_REF} failed: {detail[:512]}")
+        self._update_main(repo, self._rev_parse(repo, tip), "")
 
     def publish_merge(self, repo: Path, new_tip: str, expected_old: str | None) -> None:
-        """Atomically fast-forward ``refs/heads/main`` to ``new_tip``.
+        """Advance main by expected-old CAS, after verifying ancestry.
 
-        Ref-only: never touches a working tree or the index. Two invariants are
-        enforced before the atomic ``git update-ref refs/heads/main <new> <old>``
-        runs:
-
-        - ``expected_old`` is a real commit SHA — an empty/zero value would make
-          git *create* ``main`` (empty old-value = "must not exist") and is
-          rejected; ``main`` must already exist, so the first publish goes
-          through :meth:`create_main`.
-        - ``new_tip`` is a verified descendant of ``expected_old``
-          (``git merge-base --is-ancestor``), so a rewind or sideways move is
-          refused even when the old-value check alone would pass.
-
-        A concurrent ``main`` move (another sequencer, or a human push) fails
-        loudly on the expected-old check instead of being silently overwritten.
-
-        Raises:
-            QuarantineError: the process runs inside a quarantine environment.
-            GitError: the repo path is unusable or a git call fails.
-            NonFastForwardError: ``expected_old`` is empty/zero, ``main`` is
-                absent, ``new_tip`` is not a descendant of ``expected_old``, or
-                ``refs/heads/main`` moved away from ``expected_old`` (including
-                the concurrent-race ``main.lock`` lock-file contention).
+        Reject missing/empty/zero expected_old (which would create main),
+        absent main, non-descendants, and concurrent ref changes. No working
+        tree or index changes; first publication belongs to create_main().
         """
         repo = Path(repo)
         self._check_quarantine()
@@ -995,11 +875,22 @@ class MergeSequencer:
                 ),
             )
 
+        self._update_main(repo, new_tip_commit, expected_old)
+
+    def _update_main(self, repo: Path, new_tip_commit: str, expected_old: str) -> None:
         result = self._run(repo, "update-ref", MAIN_REF, new_tip_commit, expected_old, check=False)
         if result.returncode == 0:
             return
 
         detail = (result.stderr + result.stdout).strip()
+        if not expected_old:
+            if "reference already exists" in detail:
+                raise NonFastForwardError(
+                    new_tip=new_tip_commit,
+                    expected_old="(absent)",
+                    detail=f"{MAIN_REF} was created concurrently: {detail[:512]}",
+                )
+            raise RuntimeError(f"git update-ref {MAIN_REF} failed: {detail[:512]}")
         if "ref updates forbidden inside quarantine environment" in detail:
             raise QuarantineError(
                 f"git update-ref was refused by a quarantine environment: {detail[:512]}"
@@ -1124,11 +1015,11 @@ class MergeSequencer:
                     task=self._task_id if task_key == self._task_key else None,
                     staging_sha=self._rev_parse(entry, "HEAD"),
                     quarantine_id=relative_id.as_posix(),
-                    allocated_bytes=self._artifact_bytes(repo, entry),
+                    allocated_bytes=self._artifact_bytes(entry),
                     reason="startup-reconciled",
                     expiry=entry.stat().st_mtime_ns + self._quarantine_retention_ns,
                 )
-            self._prune_quarantine(repo)
+            self._prune_quarantine()
         try:
             current = self._rev_parse(repo, MAIN_REF)
         except GitError:
@@ -1189,15 +1080,14 @@ class MergeSequencer:
             raise StagingCleanupError("cannot remove clean staging worktree")
 
     def _drop_staging_refs(self, repo: Path) -> None:
-        failures: list[str] = []
-        if self._staging_branch is not None:
-            result = self._run(repo, "branch", "-D", self._staging_branch, check=False)
-            if result.returncode != 0:
-                failures.append("branch")
-        if self._staging_ref is not None:
-            result = self._run(repo, "update-ref", "-d", self._staging_ref, check=False)
-            if result.returncode != 0:
-                failures.append("ref")
+        failures = [
+            label
+            for label, command, flag, ref in (
+                ("branch", "branch", "-D", self._staging_branch),
+                ("ref", "update-ref", "-d", self._staging_ref),
+            )
+            if ref is not None and self._run(repo, command, flag, ref, check=False).returncode
+        ]
         if failures:
             raise StagingCleanupError("cannot remove staging " + " and ".join(failures))
 

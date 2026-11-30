@@ -17,7 +17,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 from typing import Protocol as TypingProtocol
 from urllib.parse import urlparse
 
@@ -76,30 +76,16 @@ def read_provider_response(response: Any, provider: str) -> bytes:
     return body
 
 
-def notify_observer(
-    callback: Callable[[Mapping[str, Any]], None] | None,
-    event: Mapping[str, Any],
-) -> None:
-    """Keep read-only progress observers outside provider call correctness."""
-    if callback is None:
-        return
-    try:
-        callback(event)
-    except Exception:
-        pass
+def notify_observer[T](callback: Callable[[T], None] | None, event: T) -> None:
+    """Keep read-only observers outside provider call correctness."""
+    if callback is not None:
+        try:
+            callback(event)
+        except Exception:
+            pass
 
 
-def notify_provider_error(
-    callback: Callable[[ProviderError], None] | None,
-    error: ProviderError,
-) -> None:
-    """Keep provider-error observers outside provider call correctness."""
-    if callback is None:
-        return
-    try:
-        callback(error)
-    except Exception:
-        pass
+notify_provider_error = notify_observer
 
 
 def _decode_sse_object(data: str | bytes) -> dict[str, Any] | None:
@@ -228,14 +214,22 @@ def _normalized_chat_usage(usage: Any) -> dict[str, Any] | None:
     if not isinstance(usage, dict):
         return None
     cached = cached_tokens(usage)
-    normalized = dict(usage)
-    normalized.pop("cached_tokens", None)
+    normalized = {key: value for key, value in usage.items() if key != "cached_tokens"}
     if cached is not None:
         normalized["cached_tokens"] = cached
     return normalized
 
 
 # Providers without structural refusal fields pass refusal-like prose through as valid content.
+class _ResponseFields(NamedTuple):
+    model: str
+    content: str
+    usage: dict[str, Any] | None
+    tool_calls: tuple[dict[str, Any], ...] | None
+    assistant_phase: str | None = None
+    assistant_messages: tuple[dict[str, str], ...] = ()
+
+
 class RawResponse:
     """Parsed /chat/completions response before it becomes a CallResult."""
 
@@ -254,42 +248,23 @@ class RawResponse:
         account_quota_owner: str | None = None,
     ) -> CallResult:
         try:
-            choices = self.payload["choices"]
-            choice = choices[0]
-            if not isinstance(choice, Mapping):
-                raise TypeError("choice must be an object")
-            if choice.get("finish_reason") == "content_filter":
-                raise ProviderError(
-                    provider.name, ProviderOutcome.REFUSAL, "provider content filter refusal"
-                )
-            message = choice["message"]
-            if not isinstance(message, Mapping):
-                raise TypeError("message must be an object")
-            if message.get("refusal"):
-                raise ProviderError(
-                    provider.name, ProviderOutcome.REFUSAL, "model refusal marker in response"
-                )
-            content = message.get("content")
-            tool_calls = _validated_tool_calls(provider, message.get("tool_calls"))
-            if not isinstance(content, str):
-                if tool_calls is None:
-                    raise ProviderError(
-                        provider.name, ProviderOutcome.ERROR, "malformed response: content missing"
-                    )
-                content = ""
-            usage = _normalized_chat_usage(self.payload.get("usage"))
-            model = self.payload.get("model") or provider.model
-            if not isinstance(model, str):
-                raise TypeError("model must be a string")
-            return self._result(
-                provider,
-                prompt,
-                model,
-                content,
-                usage,
-                tool_calls,
-                retry_after_s,
-                account_quota_owner,
+            fields = self._decode(provider)
+            return CallResult(
+                provider=provider.name,
+                model=fields.model,
+                tier=provider.tier,
+                content=fields.content,
+                latency_s=self.latency_s,
+                usage=fields.usage,
+                estimated_cost_usd=estimate_cost(provider, fields.usage),
+                tool_calls=fields.tool_calls,
+                retry_after_s=retry_after_s,
+                account_quota_owner=account_quota_owner,
+                prompt_prefix_bytes=prompt_prefix_bytes(prompt),
+                prompt_prefix_tokens_estimate=prompt_prefix_estimate_tokens(prompt),
+                provider_cache_hit=provider_cache_hit(fields.usage),
+                assistant_phase=fields.assistant_phase,
+                assistant_messages=fields.assistant_messages,
             )
         except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
             raise ProviderError(
@@ -298,37 +273,35 @@ class RawResponse:
                 "malformed response: invalid response fields",
             ) from exc
 
-    def _result(
-        self,
-        provider: ProviderConfig,
-        prompt: dict[str, Any],
-        model: str,
-        content: str,
-        usage: dict[str, Any] | None,
-        tool_calls: tuple[dict[str, Any], ...] | None,
-        retry_after_s: float | None,
-        account_quota_owner: str | None,
-        *,
-        assistant_phase: str | None = None,
-        assistant_messages: tuple[dict[str, str], ...] = (),
-    ) -> CallResult:
-        return CallResult(
-            provider=provider.name,
-            model=model,
-            tier=provider.tier,
-            content=content,
-            latency_s=self.latency_s,
-            usage=usage,
-            estimated_cost_usd=estimate_cost(provider, usage),
-            tool_calls=tool_calls,
-            retry_after_s=retry_after_s,
-            account_quota_owner=account_quota_owner,
-            prompt_prefix_bytes=prompt_prefix_bytes(prompt),
-            prompt_prefix_tokens_estimate=prompt_prefix_estimate_tokens(prompt),
-            provider_cache_hit=provider_cache_hit(usage),
-            assistant_phase=assistant_phase,
-            assistant_messages=assistant_messages,
-        )
+    def _decode(self, provider: ProviderConfig) -> _ResponseFields:
+        choices = self.payload["choices"]
+        choice = choices[0]
+        if not isinstance(choice, Mapping):
+            raise TypeError("choice must be an object")
+        if choice.get("finish_reason") == "content_filter":
+            raise ProviderError(
+                provider.name, ProviderOutcome.REFUSAL, "provider content filter refusal"
+            )
+        message = choice["message"]
+        if not isinstance(message, Mapping):
+            raise TypeError("message must be an object")
+        if message.get("refusal"):
+            raise ProviderError(
+                provider.name, ProviderOutcome.REFUSAL, "model refusal marker in response"
+            )
+        content = message.get("content")
+        tool_calls = _validated_tool_calls(provider, message.get("tool_calls"))
+        if not isinstance(content, str):
+            if tool_calls is None:
+                raise ProviderError(
+                    provider.name, ProviderOutcome.ERROR, "malformed response: content missing"
+                )
+            content = ""
+        usage = _normalized_chat_usage(self.payload.get("usage"))
+        model = self.payload.get("model") or provider.model
+        if not isinstance(model, str):
+            raise TypeError("model must be a string")
+        return _ResponseFields(model, content, usage, tool_calls)
 
 
 class CodexRawResponse(RawResponse):
@@ -341,68 +314,44 @@ class CodexRawResponse(RawResponse):
         super().__init__(payload, latency_s)
         self.text = text
 
-    def to_result(
-        self,
-        provider: ProviderConfig,
-        prompt: dict[str, Any],
-        *,
-        retry_after_s: float | None = None,
-        account_quota_owner: str | None = None,
-    ) -> CallResult:
-        try:
-            usage = codex_usage(self.payload)
-            response = self.payload.get("response")
-            answer = _codex_answer(self.payload)
-            phase = answer.get("phase") if answer is not None else None
-            messages = tuple(
-                {
-                    "content": "".join(
-                        part.get("text", "")
-                        for part in item.get("content", [])
-                        if isinstance(part, dict) and part.get("type") == "output_text"
-                    ),
-                    **({"phase": item["phase"]} if "phase" in item else {}),
-                }
-                for item in (response.get("output", []) if isinstance(response, dict) else [])
-                if isinstance(item, dict) and item.get("type") == "message"
-            )
-            calls = tuple(
-                {
-                    "id": item.get("call_id", item.get("id")),
-                    "type": "function",
-                    "function": {
-                        "name": item.get("name"),
-                        "arguments": item.get("arguments"),
-                    },
-                }
-                for item in (response.get("output", []) if isinstance(response, dict) else [])
-                if isinstance(item, dict) and item.get("type") == "function_call"
-            )
-            for call in calls:
-                if tool_call_name(call) is None:
-                    raise ValueError("function call has no name")
-                tool_call_arguments(call)
-            model = provider.model
-            if isinstance(response, dict) and isinstance(response.get("model"), str):
-                model = response["model"]
-            return self._result(
-                provider,
-                prompt,
-                model,
-                self.text,
-                usage,
-                calls or None,
-                retry_after_s,
-                account_quota_owner,
-                assistant_phase=phase if phase in {"commentary", "final_answer"} else None,
-                assistant_messages=messages,
-            )
-        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
-            raise ProviderError(
-                provider.name,
-                ProviderOutcome.ERROR,
-                "malformed response: invalid response fields",
-            ) from exc
+    def _decode(self, provider: ProviderConfig) -> _ResponseFields:
+        usage = codex_usage(self.payload)
+        response = self.payload.get("response")
+        answer = _codex_answer(self.payload)
+        phase = answer.get("phase") if answer is not None else None
+        messages = tuple(
+            {
+                "content": _codex_text(item),
+                **({"phase": item["phase"]} if "phase" in item else {}),
+            }
+            for item in _codex_output(self.payload, "message")
+        )
+        calls = tuple(
+            {
+                "id": item.get("call_id", item.get("id")),
+                "type": "function",
+                "function": {
+                    "name": item.get("name"),
+                    "arguments": item.get("arguments"),
+                },
+            }
+            for item in _codex_output(self.payload, "function_call")
+        )
+        for call in calls:
+            if tool_call_name(call) is None:
+                raise ValueError("function call has no name")
+            tool_call_arguments(call)
+        model = provider.model
+        if isinstance(response, dict) and isinstance(response.get("model"), str):
+            model = response["model"]
+        return _ResponseFields(
+            model,
+            self.text,
+            usage,
+            calls or None,
+            phase if phase in {"commentary", "final_answer"} else None,
+            messages,
+        )
 
 
 class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -444,8 +393,8 @@ def _codex_input_item(message: Mapping[str, Any]) -> dict[str, Any]:
     if role == "system":
         role = "developer"
     content = message.get("content")
+    part_type = "output_text" if role == "assistant" else "input_text"
     if isinstance(content, str):
-        part_type = "output_text" if role == "assistant" else "input_text"
         parts = [{"type": part_type, "text": content}]
     elif isinstance(content, list):
         # Normalize chat-shaped parts: the responses endpoint requires
@@ -453,7 +402,6 @@ def _codex_input_item(message: Mapping[str, Any]) -> dict[str, Any]:
         # assistant turns (live-verified: the backend rejects input_text on
         # assistant items). Non-dict parts are dropped so a malformed item
         # can never poison the request.
-        part_type = "output_text" if role == "assistant" else "input_text"
         parts = []
         for part in content:
             if not isinstance(part, Mapping):
@@ -489,8 +437,8 @@ def _should_replay_native_tools(prompt: Mapping[str, Any]) -> bool:
     )
 
 
-def _parse_canonical_tool_call_message(message: Mapping[str, Any]) -> list[dict[str, Any]] | None:
-    if message.get("role") != "assistant" or message.get("tool_calls"):
+def _canonical_assistant_object(message: Mapping[str, Any]) -> dict[str, Any] | None:
+    if message.get("role") != "assistant":
         return None
     content = message.get("content")
     if not isinstance(content, str) or not content.startswith("{"):
@@ -499,14 +447,20 @@ def _parse_canonical_tool_call_message(message: Mapping[str, Any]) -> list[dict[
         parsed = json.loads(content)
     except (json.JSONDecodeError, RecursionError):
         return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _parse_canonical_tool_call_message(message: Mapping[str, Any]) -> list[dict[str, Any]] | None:
+    if message.get("tool_calls"):
+        return None
+    parsed = _canonical_assistant_object(message)
     if (
-        not isinstance(parsed, dict)
+        parsed is None
         or parsed.get("type") != "tool_call"
         or not isinstance(parsed.get("calls"), list)
         or not parsed["calls"]
     ):
         return None
-    calls: list[dict[str, Any]] = []
     for entry in parsed["calls"]:
         if (
             not isinstance(entry, dict)
@@ -515,8 +469,7 @@ def _parse_canonical_tool_call_message(message: Mapping[str, Any]) -> list[dict[
             or not isinstance(entry.get("arguments"), dict)
         ):
             return None
-        calls.append(entry)
-    return calls
+    return parsed["calls"]
 
 
 def _paired_tool_observations(
@@ -540,17 +493,9 @@ def _paired_tool_observations(
 
 
 def _unwrap_canonical_finish_content(message: Mapping[str, Any]) -> str | None:
-    if message.get("role") != "assistant":
-        return None
-    content = message.get("content")
-    if not isinstance(content, str) or not content.startswith("{"):
-        return None
-    try:
-        parsed = json.loads(content)
-    except (json.JSONDecodeError, RecursionError):
-        return None
+    parsed = _canonical_assistant_object(message)
     if (
-        isinstance(parsed, dict)
+        parsed is not None
         and parsed.get("type") == "finish"
         and isinstance(parsed.get("summary"), str)
         and parsed["summary"].strip()
@@ -863,10 +808,9 @@ def codex_usage(completed: dict[str, Any]) -> dict[str, Any] | None:
         normalized["prompt_tokens_details"] = dict(input_details)
         if cached is not None:
             normalized["prompt_tokens_details"]["cached_tokens"] = cached
-        normalized["input_tokens_details"] = dict(input_details)
-    output_details = usage.get("output_tokens_details")
-    if isinstance(output_details, dict):
-        normalized["output_tokens_details"] = dict(output_details)
+    for key in ("input_tokens_details", "output_tokens_details"):
+        if isinstance(usage.get(key), dict):
+            normalized[key] = dict(usage[key])
     if usage.get("total_tokens") is not None:
         normalized["total_tokens"] = usage["total_tokens"]
     if cached is not None:
@@ -874,13 +818,28 @@ def codex_usage(completed: dict[str, Any]) -> dict[str, Any] | None:
     return normalized
 
 
-def _codex_answer(payload: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Select the answer item, not a concatenation of commentary and answer."""
+def _codex_output(payload: Mapping[str, Any], kind: str) -> Iterator[dict[str, Any]]:
     response = payload.get("response", {})
     output = response.get("output", []) if isinstance(response, dict) else []
-    messages = [item for item in output if isinstance(item, dict) and item.get("type") == "message"]
-    final = [item for item in messages if item.get("phase") == "final_answer"]
-    return (final or messages)[-1] if messages else None
+    return (item for item in output if isinstance(item, dict) and item.get("type") == kind)
+
+
+def _codex_text(item: Mapping[str, Any]) -> str:
+    return "".join(
+        part.get("text", "")
+        for part in item.get("content", [])
+        if isinstance(part, dict) and part.get("type") == "output_text"
+    )
+
+
+def _codex_answer(payload: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Select the answer item, not a concatenation of commentary and answer."""
+    last = final = None
+    for item in _codex_output(payload, "message"):
+        last = item
+        if item.get("phase") == "final_answer":
+            final = item
+    return final or last
 
 
 def _codex_sse_events(stream: str) -> Iterator[dict[str, Any]]:
@@ -996,11 +955,7 @@ def parse_codex_sse(
     _backfill_codex_output(completed, text_parts, output_items)
     answer = _codex_answer(completed)
     if answer is not None:
-        text = "".join(
-            part.get("text", "")
-            for part in answer.get("content", [])
-            if isinstance(part, dict) and part.get("type") == "output_text"
-        )
+        text = _codex_text(answer)
     return completed, text, None
 
 
@@ -1052,16 +1007,16 @@ def chat_stream_progress(
 
 
 def _chat_stream_malformed(provider: ProviderConfig, message: str) -> ProviderError:
-    return ProviderError(provider.name, ProviderOutcome.ERROR, message)
+    return ProviderError(
+        provider.name, ProviderOutcome.ERROR, f"malformed response: chat stream {message}"
+    )
 
 
 def _stream_index(
     provider: ProviderConfig, item: Mapping[str, Any], default: int, message: str
 ) -> int:
     """Return an item's non-negative ``index``, or ``default`` when absent."""
-    if "index" not in item:
-        return default
-    index = item["index"]
+    index = item.get("index", default)
     if type(index) is not int or index < 0:
         raise _chat_stream_malformed(provider, message)
     return index
@@ -1085,17 +1040,11 @@ def _chat_event_choices(
     """Validate that an event carries at most one object-shaped choice."""
     choices = event["choices"]
     if not isinstance(choices, list):
-        raise _chat_stream_malformed(
-            provider, "malformed response: chat stream has invalid choices"
-        )
+        raise _chat_stream_malformed(provider, "has invalid choices")
     if any(not isinstance(choice, Mapping) for choice in choices):
-        raise _chat_stream_malformed(
-            provider, "malformed response: chat stream contains an invalid completion choice"
-        )
+        raise _chat_stream_malformed(provider, "contains an invalid completion choice")
     if len(choices) > 1:
-        raise _chat_stream_malformed(
-            provider, "malformed response: chat stream contains multiple completion choices"
-        )
+        raise _chat_stream_malformed(provider, "contains multiple completion choices")
     return choices
 
 
@@ -1141,48 +1090,40 @@ class _ChatStreamAssembly:
     def _add_choice(self, choice: Mapping[str, Any]) -> None:
         provider = self.provider
         self.saw_choice = True
-        index = _stream_index(
-            provider, choice, 0, "malformed response: chat stream has an invalid choice index"
-        )
+        index = _stream_index(provider, choice, 0, "has an invalid choice index")
         if self.choice_index is None:
             self.choice_index = index
         elif index != self.choice_index:
             raise _chat_stream_malformed(
                 provider,
-                "malformed response: chat stream contains multiple completion choice indexes",
+                "contains multiple completion choice indexes",
             )
         raw_finish_reason = choice.get("finish_reason")
         has_delta = "delta" in choice
         delta = choice.get("delta")
         if has_delta and not isinstance(delta, Mapping):
-            raise _chat_stream_malformed(
-                provider, "malformed response: chat stream has an invalid choice delta"
-            )
+            raise _chat_stream_malformed(provider, "has an invalid choice delta")
         if self.finish_reason is not None:
             if raw_finish_reason is not None or (has_delta and delta):
                 raise _chat_stream_malformed(
                     provider,
-                    "malformed response: chat stream contains data after terminal finish_reason",
+                    "contains data after terminal finish_reason",
                 )
             return
         if raw_finish_reason is not None:
             if not isinstance(raw_finish_reason, str) or not raw_finish_reason.strip():
-                raise _chat_stream_malformed(
-                    provider, "malformed response: chat stream has an invalid finish_reason"
-                )
+                raise _chat_stream_malformed(provider, "has an invalid finish_reason")
             self.finish_reason = raw_finish_reason
         if has_delta:
             self._add_delta(cast(Mapping[str, Any], delta))
 
     def _add_delta(self, delta: Mapping[str, Any]) -> None:
         provider = self.provider
-        piece = _optional_stream_str(
-            provider, delta, "content", "malformed response: chat stream has invalid content delta"
-        )
+        piece = _optional_stream_str(provider, delta, "content", "has invalid content delta")
         if piece is not None:
             self.content.append(piece)
         refusal_piece = _optional_stream_str(
-            provider, delta, "refusal", "malformed response: chat stream has invalid refusal delta"
+            provider, delta, "refusal", "has invalid refusal delta"
         )
         if refusal_piece:
             self.refusal = (self.refusal or "") + refusal_piece
@@ -1190,9 +1131,7 @@ class _ChatStreamAssembly:
         if raw_calls is None:
             return
         if not isinstance(raw_calls, list):
-            raise _chat_stream_malformed(
-                provider, "malformed response: chat stream has invalid tool_calls"
-            )
+            raise _chat_stream_malformed(provider, "has invalid tool_calls")
         seen_call_indexes: set[int] = set()
         for position, raw_call in enumerate(raw_calls):
             self._add_tool_call(position, raw_call, seen_call_indexes)
@@ -1200,19 +1139,15 @@ class _ChatStreamAssembly:
     def _add_tool_call(self, position: int, raw_call: Any, seen_call_indexes: set[int]) -> None:
         provider = self.provider
         if not isinstance(raw_call, Mapping):
-            raise _chat_stream_malformed(
-                provider, "malformed response: chat stream has an invalid tool call"
-            )
+            raise _chat_stream_malformed(provider, "has an invalid tool call")
         index = _stream_index(
             provider,
             raw_call,
             position,
-            "malformed response: chat stream has an invalid tool call index",
+            "has an invalid tool call index",
         )
         if index in seen_call_indexes:
-            raise _chat_stream_malformed(
-                provider, "malformed response: chat stream has duplicate tool call indexes"
-            )
+            raise _chat_stream_malformed(provider, "has duplicate tool call indexes")
         seen_call_indexes.add(index)
         call = self.tool_calls.setdefault(
             index,
@@ -1228,14 +1163,12 @@ class _ChatStreamAssembly:
         if function is None:
             return
         if not isinstance(function, Mapping):
-            raise _chat_stream_malformed(
-                provider, "malformed response: chat stream has an invalid tool call function"
-            )
+            raise _chat_stream_malformed(provider, "has an invalid tool call function")
         name = _optional_stream_str(
             provider,
             function,
             "name",
-            "malformed response: chat stream has an invalid tool call name",
+            "has an invalid tool call name",
         )
         if name:
             current = str(call["function"].get("name", ""))
@@ -1246,7 +1179,7 @@ class _ChatStreamAssembly:
             provider,
             function,
             "arguments",
-            "malformed response: chat stream has invalid tool call arguments",
+            "has invalid tool call arguments",
         )
         if arguments is not None:
             call["function"]["arguments"] += arguments
@@ -1255,17 +1188,13 @@ class _ChatStreamAssembly:
         provider = self.provider
         tool_calls = self.tool_calls
         if not self.saw_choice:
-            raise _chat_stream_malformed(
-                provider, "malformed response: chat stream has no completion choices"
-            )
+            raise _chat_stream_malformed(provider, "has no completion choices")
         if self.finish_reason is None:
-            raise _chat_stream_malformed(
-                provider, "malformed response: chat stream has no terminal finish_reason"
-            )
+            raise _chat_stream_malformed(provider, "has no terminal finish_reason")
         if self.finish_reason in {"tool_calls", "function_call"} and not tool_calls:
             raise _chat_stream_malformed(
                 provider,
-                "malformed response: chat stream tool-call finish_reason has no tool calls",
+                "tool-call finish_reason has no tool calls",
             )
         message: dict[str, Any] = {
             "role": "assistant",

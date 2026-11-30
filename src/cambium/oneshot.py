@@ -445,27 +445,25 @@ def interactive_wall_budget_s(
     deadline that is merely their nominal generation time.
     """
     if config.max_wall_s is not None:
-        explicit = _as_float(config.max_wall_s)
-        if explicit is not None:
-            return explicit
+        return float(config.max_wall_s)
     if not config.interactive:
         return DEFAULT_WALL_BUDGET_S
     if config.interactive_wall_budget_s is not None:
-        interactive_budget = _as_float(config.interactive_wall_budget_s)
-        if interactive_budget is not None:
-            return interactive_budget
+        return float(config.interactive_wall_budget_s)
 
     selected_name = config.provider
     candidates = list(providers)
     if selected_name is not None:
         candidates = [item for item in candidates if getattr(item, "name", None) == selected_name]
 
-    configured_budgets = [
-        converted
-        for item in candidates
-        for converted in (_as_float(getattr(item, "interactive_wall_budget_s", None)),)
-        if converted is not None and not isinstance(converted, bool) and converted > 0
-    ]
+    def positive_values(field: str) -> list[float]:
+        return [
+            value
+            for item in candidates
+            if (value := _as_float(getattr(item, field, None))) is not None and value > 0
+        ]
+
+    configured_budgets = positive_values("interactive_wall_budget_s")
     if configured_budgets:
         # An unpinned turn may be assigned to any authorized candidate; choose
         # the largest declared bound so the eventual provider is covered.
@@ -476,31 +474,20 @@ def interactive_wall_budget_s(
         provider=selected_name,
         model=config.model,
     )
-    hints = [
-        converted
-        for item in candidates
-        for converted in (_as_float(getattr(item, "throughput_hint_tps", 0.0)),)
-        if converted is not None and not isinstance(converted, bool) and converted > 0
-    ]
-    throughput = observed_rate
-    if throughput is None and hints:
-        # The slowest authorized candidate is the safe default for a cascade;
-        # a fast sibling cannot rescue a turn that was assigned elsewhere.
-        throughput = min(hints)
+    # Use the slowest authorized candidate when there is no measured rate.
+    throughput = (
+        observed_rate
+        if observed_rate is not None
+        else min(positive_values("throughput_hint_tps"), default=None)
+    )
     if throughput is None or throughput <= 0:
-        # A fresh interactive session has no throughput hint and no observed
-        # history.  Until measured evidence can refine it, an omitted
-        # interactive wall budget uses the same generous 18,000-second
-        # ceiling as a non-interactive turn rather than a shorter floor.
         return DEFAULT_WALL_BUDGET_S
 
-    # observed_output is float and the constant is int: max() is already float.
     estimated_output = max(DEFAULT_INTERACTIVE_ESTIMATED_OUTPUT_TOKENS, observed_output)
     max_tokens = _as_float(config.max_tokens)
     if max_tokens is not None and max_tokens != 0:
         estimated_output = min(max_tokens, estimated_output)
-    safety = _as_float(config.interactive_throughput_safety_factor)
-    scaled = estimated_output / throughput * max(2.0, safety if safety is not None else 2.0)
+    scaled = estimated_output / throughput * float(config.interactive_throughput_safety_factor)
     return max(DEFAULT_INTERACTIVE_WALL_BUDGET_S, scaled)
 
 
@@ -665,54 +652,77 @@ def _collect_provider_env(
     return environment, tuple(env_keys)
 
 
-def _resolve_pool_provider(
+def _resolve_configured_provider(
     config: OneShotConfig,
     repo: Path,
     auth_store: AuthStore | None,
     routing_debt: Mapping[str, Any],
+    *,
+    use_pool: bool,
 ) -> tuple[OneShotConfig, dict[str, str]]:
     from .routing import provider_exclusion_reason
 
     config_path = provider_config_path(config, repo)
     try:
         providers = load_providers(config_path)
+        selected = None
+        if not use_pool:
+            _report_provider_quarantine(providers)
+            selected = _select_pinned_provider(providers, config, routing_debt)
     except (OSError, ProviderSelectionError, ValueError) as exc:
         raise ValueError(f"provider selection failed: {exc}") from exc
-    _report_provider_quarantine(providers)
+    if use_pool:
+        _report_provider_quarantine(providers)
+
     store = auth_store if auth_store is not None else AuthStore()
     authorized = _eligible_authorized_providers(
         providers,
         store,
         routing_debt,
         allowed_names=config.authorized_providers,
-        allowed_models=config.model_candidates,
+        allowed_models=config.model_candidates if use_pool else (),
     )
+    fanout_config = _with_fanout_reasoning_effort(config.fanout_config, config.reasoning_effort)
+    if selected is None:
+        if not authorized:
+            exclusions = [
+                f"{provider.name} ({reason})"
+                for provider in providers
+                if (reason := provider_exclusion_reason(provider, routing_debt)) is not None
+            ]
+            detail = "; excluded " + ", ".join(exclusions) if exclusions else ""
+            raise ValueError(
+                "no eligible provider with stored credentials; configure an API key or OAuth "
+                f"session{detail}"
+            )
+        provider = model = None
+        assigned_provider = config.assigned_provider
+    else:
+        # Keep the credential-ready fallback pool, but never pin an unauthorized primary.
+        if not any(candidate.name == selected.name for candidate in authorized):
+            raise ValueError(
+                f"selected provider {selected.name!r} is not authorized: credential is unavailable"
+            )
+        provider = assigned_provider = selected.name
+        model = config.model if config.model is not None else selected.model
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError(f"provider {selected.name!r} has no configured model")
+        if config.provider is None and selected.model != model:
+            raise ValueError(f"model {model!r} is not configured for provider {selected.name!r}")
+        fanout_config.update(tier=selected.tier.value, model=model)
+
     _validate_single_codex_oauth(authorized)
-    if not authorized:
-        exclusions = [
-            f"{provider.name} ({reason})"
-            for provider in providers
-            if (reason := provider_exclusion_reason(provider, routing_debt)) is not None
-        ]
-        detail = "; excluded " + ", ".join(exclusions) if exclusions else ""
-        raise ValueError(
-            "no eligible provider with stored credentials; configure an API key or OAuth "
-            f"session{detail}"
-        )
     environment, provider_env_keys = _collect_provider_env(authorized, store)
     resolved = replace(
         config,
-        provider=None,
-        model=None,
+        provider=provider,
+        model=model,
+        assigned_provider=assigned_provider,
         provider_config_path=config_path,
         authorized_providers=tuple(candidate.name for candidate in authorized),
-        # The fanout model/tier are left to the supervisor's routing
-        # resolution so the ledger balances the pick; the worker requires
-        # a concrete (tier, model) which admission always writes before
-        # spawn.
-        fanout_config=_with_fanout_reasoning_effort(config.fanout_config, config.reasoning_effort),
         provider_env_keys=provider_env_keys,
         model_candidates=tuple(sorted({candidate.model for candidate in authorized})),
+        fanout_config=fanout_config,
     )
     return _apply_interactive_wall_budget(resolved, authorized), environment
 
@@ -780,72 +790,6 @@ def _select_pinned_provider(
     return selected
 
 
-def _resolve_pinned_provider(
-    config: OneShotConfig,
-    repo: Path,
-    auth_store: AuthStore | None,
-    routing_debt: Mapping[str, Any],
-) -> tuple[OneShotConfig, dict[str, str]]:
-    config_path = provider_config_path(config, repo)
-    try:
-        providers = load_providers(config_path)
-        _report_provider_quarantine(providers)
-        selected = _select_pinned_provider(providers, config, routing_debt)
-    except (OSError, ProviderSelectionError, ValueError) as exc:
-        raise ValueError(f"provider selection failed: {exc}") from exc
-
-    # AUDIT-001: an explicitly selected provider must be authorized before it
-    # can become the pinned primary. Otherwise a credentialed sibling could
-    # be handed to the worker while the selected provider silently fell back.
-    # Authorization covers inline keys and AuthStore entries alike; OAuth
-    # providers are the intentional exception to the key check since their
-    # credential is an OAuth document, not an api_key_env key.
-    store = auth_store if auth_store is not None else AuthStore()
-    authorized = _eligible_authorized_providers(
-        providers,
-        store,
-        routing_debt,
-        allowed_names=config.authorized_providers,
-    )
-    if not any(candidate.name == selected.name for candidate in authorized):
-        raise ValueError(
-            f"selected provider {selected.name!r} is not authorized: credential is unavailable"
-        )
-
-    effective_model = config.model if config.model is not None else selected.model
-    if not isinstance(effective_model, str) or not effective_model.strip():
-        raise ValueError(f"provider {selected.name!r} has no configured model")
-    if config.provider is None and selected.model != effective_model:
-        raise ValueError(
-            f"model {effective_model!r} is not configured for provider {selected.name!r}"
-        )
-
-    # The selected provider is the pinned primary. Keep every enabled,
-    # credential-ready provider in the authorization carrier: Diffundo uses
-    # that bounded set to substitute after endpoint-death or timeout evidence,
-    # with same-tier candidates before other tiers. A sibling without its
-    # credential is never handed to the worker.
-    _validate_single_codex_oauth(authorized)
-    fanout_config = _with_fanout_reasoning_effort(config.fanout_config, config.reasoning_effort)
-    fanout_config["tier"] = selected.tier.value
-    fanout_config["model"] = effective_model
-    environment, provider_env_keys = _collect_provider_env(authorized, store)
-    resolved = replace(
-        config,
-        provider=selected.name,
-        model=effective_model,
-        assigned_provider=selected.name,
-        provider_config_path=config_path,
-        authorized_providers=tuple(candidate.name for candidate in authorized),
-        provider_env_keys=provider_env_keys,
-        model_candidates=tuple(sorted({candidate.model for candidate in authorized})),
-        fanout_config=fanout_config,
-    )
-    # Interactive budgeting should account for the ready fallback pool too;
-    # the selected provider remains the pinned primary in ``assigned_provider``.
-    return _apply_interactive_wall_budget(resolved, authorized), environment
-
-
 def resolve_provider(
     config: OneShotConfig,
     repo: Path,
@@ -877,7 +821,7 @@ def resolve_provider(
         )
     )
     if use_pool:
-        return _resolve_pool_provider(config, repo, auth_store, routing_debt)
+        return _resolve_configured_provider(config, repo, auth_store, routing_debt, use_pool=True)
 
     if (
         config.fanout_config is not None
@@ -889,7 +833,7 @@ def resolve_provider(
     if config.provider is None and config.provider_env_keys:
         return _resolve_env_key_providers(config, auth_store, routing_debt)
 
-    return _resolve_pinned_provider(config, repo, auth_store, routing_debt)
+    return _resolve_configured_provider(config, repo, auth_store, routing_debt, use_pool=False)
 
 
 def allocate_session_dir(repo: str | Path) -> Path:
@@ -908,15 +852,10 @@ def _oneshot_branch_for_cleanup(
     if config.branch is not None:
         return None
     tasks = plan.get("tasks")
-    if not isinstance(tasks, list) or len(tasks) != 1:
+    if not isinstance(tasks, list) or len(tasks) != 1 or not isinstance(tasks[0], dict):
         return None
-    task = tasks[0]
-    if not isinstance(task, dict):
-        return None
-    branch = task.get("branch")
-    if branch != default_session_branch(session_dir):
-        return None
-    return branch
+    branch = default_session_branch(session_dir)
+    return branch if tasks[0].get("branch") == branch else None
 
 
 def _delete_oneshot_branch(repo: Path, branch: str) -> None:
@@ -931,12 +870,6 @@ def _delete_oneshot_branch(repo: Path, branch: str) -> None:
     if deleted.returncode != 0:
         detail = (deleted.stderr + deleted.stdout).strip()[:512]
         raise RuntimeError(f"branch deletion failed: {detail or f'git exit {deleted.returncode}'}")
-
-
-def _delete_routing_state_lock(lock_path: Path) -> None:
-    """Remove the transient lock next to the durable routing-state file."""
-    with suppress(FileNotFoundError):
-        lock_path.unlink()
 
 
 def _warn_oneshot_cleanup(target: str, error: Exception) -> None:
@@ -1001,14 +934,11 @@ def build_plan(
     """Map one resolved config to the supervisor's one-task plan."""
     target_repo = resolve_repo(config.repo) if repo is None else Path(repo).resolve()
     _reject_nested_ephemeral(target_repo)
+    explicit_session = session_dir if session_dir is not None else config.session_root
     target_session = (
-        Path(session_dir).expanduser().resolve()
-        if session_dir is not None
-        else (
-            Path(config.session_root).expanduser().resolve()
-            if config.session_root is not None
-            else default_session_root(target_repo)
-        )
+        Path(explicit_session).expanduser().resolve()
+        if explicit_session is not None
+        else default_session_root(target_repo)
     )
     if config.session_mode is SessionMode.RESUME:
         admit_session(config, target_session)
@@ -1139,7 +1069,7 @@ async def run_oneshot(config: OneShotConfig, on_event: EventSink | None = None) 
             _warn_oneshot_cleanup(f"one-shot branch {oneshot_branch!r}", exc)
     if result.exit_code == 0:
         try:
-            _delete_routing_state_lock(routing_state_lock_path)
+            routing_state_lock_path.unlink(missing_ok=True)
         except Exception as exc:
             _warn_oneshot_cleanup(f"routing-state lock {routing_state_lock_path!s}", exc)
     return result
