@@ -971,3 +971,77 @@ def test_runtime_public_dispatch_surface(tmp_path: Path, monkeypatch: pytest.Mon
     assert specs == [pending] and specs[0] is pending
     assert seen_debt is debt and lanes is runtime._lanes
     assert options == {"provider_environment": {"KEY": "value"}, "oauth_store": None}
+
+
+def test_adversarial_wave4_regressions(tmp_path: Path) -> None:
+    from cambium import checkpoints as cp_mod
+    from cambium import supervisor_generation as sg_mod
+    from cambium import supervisor_worktree as sw_mod
+
+    # 1. Tracked symlink inside removed directory passes _only_removed; untracked symlink fails.
+    repo = tmp_path / "repo"
+    (repo / "x" / "real").mkdir(parents=True)
+    (repo / "x" / "real" / "f.txt").write_text("hi", encoding="utf-8")
+    (repo / "x" / "link").symlink_to("real")
+    assert sw_mod._only_removed(repo, repo / "x", frozenset({"x/real/f.txt", "x/link"})) is True
+    assert sw_mod._only_removed(repo, repo / "x", frozenset({"x/real/f.txt"})) is False
+
+    # 2. Legacy xhigh epoch cache_key remains fork-cache-compatible for openai_chat.
+    epoch = {
+        "cache_key": {
+            "provider": "zai",
+            "model": "glm-5.4",
+            "protocol": "openai_chat",
+            "reasoning_effort": "xhigh",
+            "tools_sha256": cp_mod.provider_task_tools_hash(),
+            "provider_boundary": {"provider": "zai", "model": "glm-5.4"},
+        }
+    }
+    child = {
+        "fanout_config": {
+            "model": "glm-5.4",
+            "protocol": "openai_chat",
+            "reasoning_effort": "high",
+        }
+    }
+    assert cp_mod.fork_cache_compatible(epoch, child) == (True, None)
+
+    # 3. Second CancelledError during _cleanup_generation still cancels reader tasks.
+    async def check_double_cancel() -> None:
+        never_finishes = asyncio.Event()
+
+        class FakeProc:
+            async def wait(self) -> int:
+                await never_finishes.wait()
+                return 0
+
+        class FakeIO:
+            async def kill_worker(self, _proc: Any) -> None:
+                return None
+
+        class FakeHost:
+            io = FakeIO()
+
+        stdout_task = asyncio.create_task(never_finishes.wait())
+        stderr_task = asyncio.create_task(never_finishes.wait())
+        state = type(
+            "FakeState",
+            (),
+            {
+                "keep_alive": False,
+                "proc": FakeProc(),
+                "stdout_task": stdout_task,
+                "stderr_task": stderr_task,
+            },
+        )()
+        cleanup_task = asyncio.create_task(sg_mod._cleanup_generation(FakeHost(), state))  # type: ignore[arg-type]
+        await asyncio.sleep(0)
+        cleanup_task.cancel()
+        await asyncio.sleep(0)
+        cleanup_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cleanup_task
+        assert stdout_task.done() and stdout_task.cancelled()
+        assert stderr_task.done() and stderr_task.cancelled()
+
+    asyncio.run(check_double_cancel())

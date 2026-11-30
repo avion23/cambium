@@ -691,10 +691,17 @@ def _raise_walk_error(exc: OSError) -> None:
 
 
 def _only_removed(repo: Path, directory: Path, removed: frozenset[str]) -> bool:
-    """Whether every file under ``directory`` is a tracked path the resync removes."""
+    """Whether every entry under ``directory`` is a tracked path the resync removes."""
     for root, dirs, files in os.walk(directory, onerror=_raise_walk_error):
-        if any((Path(root) / d).is_symlink() for d in dirs):
-            return False
+        keep_dirs: list[str] = []
+        for d in dirs:
+            entry = Path(root) / d
+            if entry.is_symlink():
+                if entry.relative_to(repo).as_posix() not in removed:
+                    return False
+                continue
+            keep_dirs.append(d)
+        dirs[:] = keep_dirs
         for name in files:
             if (Path(root) / name).relative_to(repo).as_posix() not in removed:
                 return False
