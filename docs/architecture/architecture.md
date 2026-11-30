@@ -158,7 +158,7 @@ Delegation semantics: [subagents](subagents.md).
 ## Verification gates
 
 ```sh
-./scripts/install_hooks.sh          # sets core.hooksPath to .githooks (pre-commit, pre-push)
+./scripts/install_hooks.sh          # sets core.hooksPath to .githooks (pre-commit, pre-merge-commit, pre-push)
 ruff format --check src tests scripts
 ruff check src tests scripts        # C901 <= 15, PLE, RUF100, PIE, T10
 mypy src/cambium

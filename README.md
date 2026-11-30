@@ -55,7 +55,7 @@ with usable credentials. Pin with `--model [PROVIDER/]MODEL` or
 ## Verification gates
 
 `./scripts/install_hooks.sh` sets `core.hooksPath` to `.githooks`, activating
-`pre-commit` and `pre-push`. The gates:
+`pre-commit`, `pre-merge-commit`, and `pre-push`. The gates:
 
 ```sh
 ruff format --check src tests scripts
