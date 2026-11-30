@@ -752,6 +752,16 @@ def provider_task_tools_hash() -> str:
     )
 
 
+def _normalized_reasoning(protocol_raw: Any, effort: Any) -> Any:
+    if not isinstance(effort, str) or not isinstance(protocol_raw, str):
+        return effort
+    try:
+        proto = Protocol(protocol_raw)
+    except ValueError:
+        return effort
+    return normalize_protocol_reasoning_effort(proto, effort)
+
+
 def fork_cache_compatible(
     child_spec: dict[str, Any],
     epoch: Mapping[str, Any],
@@ -793,18 +803,9 @@ def fork_cache_compatible(
     child_protocol = fanout.get("protocol")
     if child_protocol is not None and child_protocol != cache_key.get("protocol"):
         return False, "child provider protocol differs from the epoch"
-    child_reasoning = fanout.get("reasoning_effort")
-    epoch_reasoning = cache_key.get("reasoning_effort")
-    if isinstance(cache_key.get("protocol"), str):
-        try:
-            proto = Protocol(cache_key["protocol"])
-        except ValueError:
-            proto = None
-        if proto is not None:
-            if isinstance(child_reasoning, str):
-                child_reasoning = normalize_protocol_reasoning_effort(proto, child_reasoning)
-            if isinstance(epoch_reasoning, str):
-                epoch_reasoning = normalize_protocol_reasoning_effort(proto, epoch_reasoning)
+    proto_raw = cache_key.get("protocol")
+    child_reasoning = _normalized_reasoning(proto_raw, fanout.get("reasoning_effort"))
+    epoch_reasoning = _normalized_reasoning(proto_raw, cache_key.get("reasoning_effort"))
     if child_reasoning is not None and child_reasoning != epoch_reasoning:
         return False, "child reasoning effort differs from the epoch"
     return True, None

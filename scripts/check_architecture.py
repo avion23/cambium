@@ -734,10 +734,10 @@ _FAST_RUNTIME_PROBE = (
 )
 _FULL_RUNTIME_PROBE = (
     "import importlib, os, sys; src = sys.argv[1]; sys.path.insert(0, src); "
-    f"pkg = os.path.join(src, '{PACKAGE}'); skip = {{'cli', '__main__'}}; "
+    f"pkg = os.path.join(src, '{PACKAGE}'); skip = {{'cli', '__main__', '__init__'}}; "
     f"importlib.import_module('{PACKAGE}'); "
     "[importlib.import_module(f'" + PACKAGE + ".{f[:-3]}') "
-    "for f in sorted(os.listdir(pkg)) if f.endswith('.py') and f != '__init__.py' and f[:-3] not in skip]; "
+    "for f in sorted(os.listdir(pkg)) if f.endswith('.py') and f[:-3] not in skip]; "
     "print(' '.join(sorted(m for m in sys.modules "
     f"if m == 'dspy' or m.startswith(('dspy.', '{PACKAGE}.ui')))))"
 )
