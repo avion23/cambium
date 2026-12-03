@@ -2958,8 +2958,6 @@ def _ensure_repo_initialized(repo: Path) -> None:
     if not (repo / ".git").exists():
         repo.mkdir(parents=True, exist_ok=True)
         _sh("git", "init", "-b", "main", str(repo))
-        _sh("git", "-C", str(repo), "config", "user.name", "cambium")
-        _sh("git", "-C", str(repo), "config", "user.email", "cambium@example.com")
         _sh("git", "-C", str(repo), "config", "gc.auto", "0")
     rc = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "--verify", "refs/heads/main"],

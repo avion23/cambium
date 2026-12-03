@@ -9,9 +9,11 @@ and callers that construct an environment do not accidentally reintroduce
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import shutil
+import subprocess
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
@@ -62,7 +64,39 @@ _FIXED_NAMES = frozenset(
     }
 )
 
-_PROTECTED_NAMES = _OVERRIDE_NAMES | _FIXED_NAMES
+_GIT_IDENTITY_KEYS = (
+    ("user.name", ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME")),
+    ("user.email", ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL")),
+)
+
+_IDENTITY_NAMES = frozenset(name for _key, names in _GIT_IDENTITY_KEYS for name in names)
+
+_PROTECTED_NAMES = _OVERRIDE_NAMES | _FIXED_NAMES | _IDENTITY_NAMES
+
+
+@functools.cache
+def operator_git_identity() -> tuple[tuple[str, str], ...]:
+    """The operator's global Git identity as author/committer variables.
+
+    Children never see ``HOME``, so Git cannot read the operator's global
+    config and would stamp worker commits with ``user@hostname``. Only the
+    identity is forwarded, never the global config itself (credential helpers,
+    URL rewrites). An unset key stays unset and Git's own default applies.
+    """
+    pairs: list[tuple[str, str]] = []
+    for key, names in _GIT_IDENTITY_KEYS:
+        proc = subprocess.run(
+            ["git", "config", "--global", "--get", key],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 1:
+            continue
+        if proc.returncode != 0:
+            raise RuntimeError(f"git config --global --get {key} failed: {proc.stderr.strip()}")
+        pairs.extend((name, proc.stdout.strip()) for name in names)
+    return tuple(pairs)
 
 
 def _names(names: Iterable[str] | None) -> tuple[str, ...]:
@@ -119,6 +153,7 @@ def build_subprocess_env(
         "GIT_CONFIG_COUNT": "1",
         "GIT_CONFIG_KEY_0": "core.hooksPath",
         "GIT_CONFIG_VALUE_0": "/dev/null",
+        **dict(operator_git_identity()),
     }
     for name in names:
         if name in _PROTECTED_NAMES:
@@ -139,4 +174,4 @@ def build_subprocess_env(
     return env
 
 
-__all__ = ["build_subprocess_env"]
+__all__ = ["build_subprocess_env", "operator_git_identity"]

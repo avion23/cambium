@@ -60,7 +60,7 @@ child's code into the parent tree.
 | `tasktree.py` | Task DAG; `MAX_DEPTH = 3`, `MAX_WIDTH = 8` |
 | `child_policy.py` | `context_mode` × `placement` validation and defaults |
 | `ipc.py` | NDJSON line framing for supervisor/worker messages |
-| `process_env.py` | Least-privilege subprocess environments |
+| `process_env.py` | Least-privilege subprocess environments; forwards only the operator's Git identity |
 | `worker.py` | Model/action loop and tool-execution orchestration |
 | `worker_config.py` | Worker configuration, wire payload validation, provider routing, fenced Git |
 | `worker_wire.py` | Stdio wire session, tool-lifecycle acknowledgements, heartbeats, fenced commit publication |
