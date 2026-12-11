@@ -184,6 +184,7 @@ class OneShotConfig:
     max_tokens: int = DEFAULT_MAX_TOKENS
     max_turns: int = DEFAULT_MAX_TURNS
     max_restarts: int | None = None
+    max_workers: int = 0
     target_file: str | None = None
     marker: str | None = None
     # Cache-first context reuse is enabled for operator-facing one-shot runs.
@@ -207,6 +208,8 @@ class OneShotConfig:
                 raise ValueError(f"{name} must be a positive integer")
         if self.rolling_compact is not None and type(self.rolling_compact) is not bool:
             raise ValueError("rolling_compact must be a boolean")
+        if type(self.max_workers) is not int or self.max_workers < 0:
+            raise ValueError("max_workers must be a non-negative integer")
         if self.cast_policy is not None:
             if not isinstance(self.cast_policy, Mapping):
                 raise ValueError("cast_policy must be a mapping")
@@ -256,12 +259,12 @@ def _reject_nested_ephemeral(repo: Path) -> None:
         return
     roots = (
         os.environ["CAMBIUM_SESSION_ID"],
-        os.environ.get("CAMBIUM_SESSION_DIR") or str(Path.home() / ".cambium"),
+        os.environ.get("CAMBIUM_SESSION_DIR") or str(effective_home() / ".cambium"),
     )
     if any(repo.is_relative_to(Path(root).expanduser().resolve()) for root in roots):
         raise ValueError(
             "refusing nested-ephemeral run against a session worktree "
-            "(use --allow-nested-ephemeral)"
+            "(set CAMBIUM_ALLOW_NESTED_EPHEMERAL=1)"
         )
 
 
@@ -397,7 +400,7 @@ def _interactive_observed_metrics(
     the active interactive branch is considered, which keeps ``/reset`` from
     inheriting an old provider's performance profile.
     """
-    total_output = 0.0
+    timed_output = 0.0
     total_latency = 0.0
     largest_turn_output = 0.0
     for turn_dir in interactive_history_dirs(session_dir):
@@ -420,12 +423,12 @@ def _interactive_observed_metrics(
             if output is None:
                 continue
             turn_output += output
-            total_output += output
             latency = _usage_count(payload.get("latency_s"))
             if latency is not None and latency > 0:
+                timed_output += output
                 total_latency += latency
         largest_turn_output = max(largest_turn_output, turn_output)
-    rate = total_output / total_latency if total_output > 0 and total_latency > 0 else None
+    rate = timed_output / total_latency if timed_output > 0 and total_latency > 0 else None
     return rate, largest_turn_output
 
 
@@ -640,15 +643,28 @@ def _validate_single_codex_oauth(authorized: Sequence[Any]) -> None:
 def _collect_provider_env(
     authorized: Sequence[Any],
     store: AuthStore,
+    *,
+    pinned: Any | None = None,
 ) -> tuple[dict[str, str], tuple[str, ...]]:
     environment: dict[str, str] = {}
     env_keys: list[str] = []
+    seen_keys: set[str] = set()
     for candidate in authorized:
         if _is_codex_oauth_provider(candidate) or candidate.auth is AuthMode.NONE:
             continue
         environment.update(_stored_provider_environment(candidate, store))
-        if candidate.api_key_env:
+        if candidate.api_key_env and candidate.api_key_env not in seen_keys:
+            seen_keys.add(candidate.api_key_env)
             env_keys.append(candidate.api_key_env)
+    if (
+        pinned is not None
+        and not _is_codex_oauth_provider(pinned)
+        and pinned.auth is not AuthMode.NONE
+    ):
+        environment.update(_stored_provider_environment(pinned, store))
+        if pinned.api_key_env and pinned.api_key_env not in seen_keys:
+            seen_keys.add(pinned.api_key_env)
+            env_keys.append(pinned.api_key_env)
     return environment, tuple(env_keys)
 
 
@@ -665,14 +681,9 @@ def _resolve_configured_provider(
     config_path = provider_config_path(config, repo)
     try:
         providers = load_providers(config_path)
-        selected = None
-        if not use_pool:
-            _report_provider_quarantine(providers)
-            selected = _select_pinned_provider(providers, config, routing_debt)
     except (OSError, ProviderSelectionError, ValueError) as exc:
         raise ValueError(f"provider selection failed: {exc}") from exc
-    if use_pool:
-        _report_provider_quarantine(providers)
+    _report_provider_quarantine(providers)
 
     store = auth_store if auth_store is not None else AuthStore()
     authorized = _eligible_authorized_providers(
@@ -682,6 +693,13 @@ def _resolve_configured_provider(
         allowed_names=config.authorized_providers,
         allowed_models=config.model_candidates if use_pool else (),
     )
+    selected = None
+    if not use_pool:
+        try:
+            selected = _select_pinned_provider(providers, authorized, config, routing_debt)
+        except (OSError, ProviderSelectionError, ValueError) as exc:
+            raise ValueError(f"provider selection failed: {exc}") from exc
+
     fanout_config = _with_fanout_reasoning_effort(config.fanout_config, config.reasoning_effort)
     if selected is None:
         if not authorized:
@@ -712,7 +730,7 @@ def _resolve_configured_provider(
         fanout_config.update(tier=selected.tier.value, model=model)
 
     _validate_single_codex_oauth(authorized)
-    environment, provider_env_keys = _collect_provider_env(authorized, store)
+    environment, provider_env_keys = _collect_provider_env(authorized, store, pinned=selected)
     resolved = replace(
         config,
         provider=provider,
@@ -757,29 +775,38 @@ def _resolve_env_key_providers(
 
 def _select_pinned_provider(
     providers: Sequence[Any],
+    authorized: Sequence[Any],
     config: OneShotConfig,
     routing_debt: Mapping[str, Any],
 ) -> Any:
     from .routing import provider_exclusion_reason
 
     if config.provider is None and config.model is not None:
-        model_matches = [candidate for candidate in providers if candidate.model == config.model]
-        exclusions = [
-            f"{candidate.name} ({reason})"
-            for candidate in model_matches
-            if (reason := provider_exclusion_reason(candidate, routing_debt)) is not None
+        authorized_matches = [
+            candidate for candidate in authorized if candidate.model == config.model
         ]
-        matching = [
-            candidate
-            for candidate in model_matches
-            if provider_exclusion_reason(candidate, routing_debt) is None
-        ]
-        if not matching and exclusions:
-            raise ProviderSelectionError(
-                f"no eligible provider for model {config.model!r}; excluded "
-                + ", ".join(exclusions)
-            )
-        selected = select_provider(matching)
+        if authorized_matches:
+            selected = select_provider(authorized_matches)
+        else:
+            model_matches = [
+                candidate for candidate in providers if candidate.model == config.model
+            ]
+            exclusions = [
+                f"{candidate.name} ({reason})"
+                for candidate in model_matches
+                if (reason := provider_exclusion_reason(candidate, routing_debt)) is not None
+            ]
+            matching = [
+                candidate
+                for candidate in model_matches
+                if provider_exclusion_reason(candidate, routing_debt) is None
+            ]
+            if not matching and exclusions:
+                raise ProviderSelectionError(
+                    f"no eligible provider for model {config.model!r}; excluded "
+                    + ", ".join(exclusions)
+                )
+            selected = select_provider(matching)
     else:
         selected = select_provider(providers, name=config.provider)
     exclusion = provider_exclusion_reason(selected, routing_debt)
@@ -1048,11 +1075,6 @@ async def run_oneshot(config: OneShotConfig, on_event: EventSink | None = None) 
     preflight(resolved, repo, session_dir)
     plan = build_plan(resolved, repo, session_dir)
     oneshot_branch = _oneshot_branch_for_cleanup(resolved, plan, session_dir)
-    # The usage-debt ledger is repo-scoped by default so real runs keep
-    # cross-session burn per repository without touching a user-global file;
-    # tests against temporary repos are isolated automatically.
-    routing_path = routing_state_path(resolved, repo)
-    routing_state_lock_path = routing_path.with_name(f".{routing_path.name}.lock")
     result = await run_resolved_plan(
         resolved,
         repo,
@@ -1061,15 +1083,11 @@ async def run_oneshot(config: OneShotConfig, on_event: EventSink | None = None) 
         provider_environment,
         reject_reused_session=resolved.session_mode is SessionMode.NEW,
         on_event=on_event,
+        max_concurrent_tasks=resolved.max_workers or None,
     )
     if result.exit_code == 0 and oneshot_branch is not None:
         try:
             _delete_oneshot_branch(repo, oneshot_branch)
         except Exception as exc:
             _warn_oneshot_cleanup(f"one-shot branch {oneshot_branch!r}", exc)
-    if result.exit_code == 0:
-        try:
-            routing_state_lock_path.unlink(missing_ok=True)
-        except Exception as exc:
-            _warn_oneshot_cleanup(f"routing-state lock {routing_state_lock_path!s}", exc)
     return result

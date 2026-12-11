@@ -211,6 +211,8 @@ def _flag(value: Any) -> bool | None:
     if isinstance(value, bool):
         return value
     if isinstance(value, int | float):
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
         return value != 0
     token = _token(value)
     if token in {"true", "yes", "ok", "pass", "passed", "success", "succeeded"}:
@@ -636,7 +638,7 @@ def _validate_resume_command(value: str, session_id: str | None = None) -> None:
 
 def final_diff(value: str) -> str:
     try:
-        size = len(value.encode("utf-8", errors="surrogateescape"))
+        size = len(value.encode("utf-8"))
     except UnicodeEncodeError as exc:
         raise ValueError("unified_diff contains invalid Unicode") from exc
     if size > _MAX_UNIFIED_DIFF_BYTES:

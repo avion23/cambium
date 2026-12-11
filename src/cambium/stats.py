@@ -116,7 +116,7 @@ class _Accumulator:
         if not isinstance(cost, bool) and isinstance(cost, int | float) and math.isfinite(cost):
             self.estimated_cost_usd += max(0.0, float(cost))
         turn = payload.get("turn")
-        if isinstance(turn, int) and not isinstance(turn, bool):
+        if isinstance(turn, int) and not isinstance(turn, bool) and turn >= 0:
             if self.turns is None or turn > self.turns:
                 self.turns, self.last_turn_tokens = turn, row_total
             elif turn == self.turns:
@@ -177,13 +177,13 @@ def usage_breakdown_from_events(events: Sequence[Mapping[str, Any]]) -> UsageBre
 def session_usage_breakdown(session_dir: str | Path) -> UsageBreakdown | None:
     """Aggregate a session's usage_event rows grouped by task and provider.
 
-    Reads the session through ``cambium.supervisor.read_events`` so interactive
+    Reads the session through ``cambium.event_replay.read_events`` so interactive
     turn stores are merged with the root store. Missing stores produce no rows;
     corrupt or inaccessible stores raise instead of being hidden.
     """
-    from . import supervisor
+    from .event_replay import read_events
 
-    return usage_breakdown_from_events(supervisor.read_events(Path(session_dir)))
+    return usage_breakdown_from_events(read_events(Path(session_dir)))
 
 
 def session_usage_stats(session_dir: str | Path) -> UsageStats | None:
@@ -193,8 +193,25 @@ def session_usage_stats(session_dir: str | Path) -> UsageStats | None:
 
 
 def percentile(values: Sequence[float], quantile: float) -> float:
-    ordered = sorted(values)
-    position = (len(ordered) - 1) * quantile
+    if not values:
+        raise ValueError("percentile requires a non-empty sequence")
+    if (
+        isinstance(quantile, bool)
+        or not isinstance(quantile, int | float)
+        or not math.isfinite(quantile)
+        or not 0.0 <= float(quantile) <= 1.0
+    ):
+        raise ValueError(f"quantile must be finite and in [0.0, 1.0], got {quantile!r}")
+    cleaned: list[float] = []
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise ValueError(f"percentile value must be numeric, got {value!r}")
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError(f"percentile values must be finite, got {value!r}")
+        cleaned.append(number)
+    ordered = sorted(cleaned)
+    position = (len(ordered) - 1) * float(quantile)
     lower = math.floor(position)
     upper = math.ceil(position)
     if lower == upper:

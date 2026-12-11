@@ -21,7 +21,14 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .auth import AuthError, AuthSchemaError, AuthStore, read_stdin_key
+from .auth import (
+    AuthError,
+    AuthSchemaError,
+    AuthStore,
+    AuthStoreMissing,
+    derived_env_name,
+    read_stdin_key,
+)
 from .cli_support import (
     ExitCode,
     SafeArgumentParser,
@@ -284,6 +291,7 @@ def _add_session_parser(commands: Any) -> None:
         "whose merge was already reconciled are skipped, and interrupted tasks are "
         "re-spawned from their base commit.",
     )
+    resume.add_argument("--session-dir", metavar="DIR", help="session directory")
     resume.add_argument(
         "session_id",
         metavar="SESSION",
@@ -746,6 +754,7 @@ async def _run_oneshot(args: argparse.Namespace) -> int:
             max_tokens=budget_or_default(args.max_tokens, oneshot.DEFAULT_MAX_TOKENS),
             max_turns=budget_or_default(args.max_turns, oneshot.DEFAULT_MAX_TURNS),
             max_restarts=args.max_restarts,
+            max_workers=args.max_workers,
             context_reuse=True,
         )
     except ValueError as exc:
@@ -810,6 +819,8 @@ async def _run_tui(args: argparse.Namespace) -> int:
         max_wall_s=args.max_wall_s,
         max_tokens=budget_or_default(args.max_tokens, oneshot.DEFAULT_MAX_TOKENS),
         max_turns=budget_or_default(args.max_turns, oneshot.DEFAULT_MAX_TURNS),
+        max_restarts=args.max_restarts,
+        max_workers=args.max_workers,
     )
     return await tui.run_tui(config, quiet=args.quiet, max_workers=args.max_workers)
 
@@ -833,17 +844,136 @@ def _run_optimize(args: argparse.Namespace) -> int:
     return prompt_optimize.run(args)
 
 
+def _resolve_resume_session_dir(args: argparse.Namespace) -> Path:
+    from . import session
+
+    if args.session_dir is not None:
+        root = Path(args.session_dir).expanduser().resolve()
+        return session_target_path(root, args.session_id).resolve()
+    candidate = Path(args.session_id).expanduser()
+    if candidate.is_absolute() or (candidate / "plan.json").is_file() or candidate.is_dir():
+        return candidate.resolve()
+    return session_target_path(session.session_root(Path.cwd()), args.session_id).resolve()
+
+
+def _plan_provider_requirements(
+    tasks: list[dict[str, Any]],
+) -> tuple[set[str], set[str], set[str], list[Path]]:
+    wanted_env_keys: set[str] = set()
+    wanted_providers: set[str] = set()
+    pinned_providers: set[str] = set()
+    config_paths: list[Path] = []
+    for task in tasks:
+        if not isinstance(task, dict):
+            continue
+        env_keys = task.get("provider_env_keys")
+        if isinstance(env_keys, list):
+            wanted_env_keys.update(k for k in env_keys if isinstance(k, str) and k)
+        authorized = task.get("authorized_providers")
+        if isinstance(authorized, list):
+            wanted_providers.update(p for p in authorized if isinstance(p, str) and p)
+        assigned = task.get("assigned_provider")
+        if isinstance(assigned, str) and assigned:
+            wanted_providers.add(assigned)
+            pinned_providers.add(assigned)
+        cfg = task.get("provider_config_path")
+        if isinstance(cfg, str) and cfg:
+            cfg_path = Path(cfg).expanduser().resolve()
+            if cfg_path not in config_paths:
+                config_paths.append(cfg_path)
+    return wanted_env_keys, wanted_providers, pinned_providers, config_paths
+
+
+def _load_resume_providers(config_paths: list[Path]) -> list[Any]:
+    from .oneshot import OneShotConfig, provider_config_path
+    from .provider_config import load_providers
+
+    paths = list(config_paths)
+    if not paths:
+        default_cfg = provider_config_path(OneShotConfig(), Path.cwd())
+        if default_cfg.is_file():
+            paths.append(default_cfg)
+    loaded: list[Any] = []
+    for cfg_path in paths:
+        if cfg_path.is_file():
+            try:
+                loaded.extend(load_providers(cfg_path))
+            except (OSError, ValueError):
+                continue
+    return loaded
+
+
+def _resume_provider_environment(plan: Any) -> dict[str, str]:
+    """Load authorized AuthStore credentials referenced by a persisted plan."""
+    from . import supervisor
+    from .provider_config import AuthMode
+
+    wanted_env_keys, wanted_providers, pinned_providers, config_paths = _plan_provider_requirements(
+        supervisor.plan_tasks(plan)
+    )
+    if not wanted_env_keys and not wanted_providers:
+        return {}
+    try:
+        credentials = {c.provider: c.api_key for c in AuthStore().read().providers}
+    except AuthStoreMissing:
+        credentials = {}
+    loaded = _load_resume_providers(config_paths)
+    ordered = [p for p in loaded if p.name not in pinned_providers] + [
+        p for p in loaded if p.name in pinned_providers
+    ]
+    environment: dict[str, str] = {}
+    for provider in ordered:
+        if provider.auth in {AuthMode.CODEX_CHATGPT, AuthMode.NONE} or not provider.api_key_env:
+            continue
+        if provider.name not in wanted_providers and provider.api_key_env not in wanted_env_keys:
+            continue
+        secret = provider.api_key or credentials.get(provider.name)
+        if secret:
+            environment[provider.api_key_env] = secret
+    for provider_name, api_key in credentials.items():
+        env_name = derived_env_name(provider_name)
+        if env_name not in environment and (
+            provider_name in wanted_providers or env_name in wanted_env_keys
+        ):
+            environment[env_name] = api_key
+    return environment
+
+
+def _run_session_resume(args: argparse.Namespace) -> int:
+    from . import render, supervisor
+
+    path = _resolve_resume_session_dir(args)
+    plan_path = path / "plan.json"
+    if not plan_path.is_file():
+        message = f"cannot resume without a persisted plan: {plan_path}"
+        print(f"cambium session: {message}", file=sys.stderr)
+        return ExitCode.FAILURE
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    try:
+        provider_env = _resume_provider_environment(plan)
+    except AuthError as exc:
+        print(f"cambium session: {exc}", file=sys.stderr)
+        return ExitCode.FAILURE
+    try:
+        result = asyncio.run(
+            supervisor.run_plan(
+                path,
+                plan,
+                provider_environment=provider_env or None,
+            )
+        )
+    except supervisor.SessionAlreadyRunningError as exc:
+        print(f"cambium session: {exc}", file=sys.stderr)
+        return ExitCode.TEMPORARY_FAILURE
+    print(render.render_text_result(result))
+    return result.exit_code
+
+
 def _run_session(args: argparse.Namespace) -> int:
     from . import render, session, stats, supervisor
 
     if args.session_command == "resume":
-        path = Path(args.session_id).expanduser().resolve()
-        plan = path / "plan.json"
-        if not plan.is_file():
-            message = f"cannot resume without a persisted plan: {plan}"
-            print(f"cambium session: {message}", file=sys.stderr)
-            return ExitCode.FAILURE
-        return supervisor.main(["--session-dir", str(path), "--plan", str(plan)])
+        return _run_session_resume(args)
     root = (
         session.session_root(Path.cwd())
         if args.session_dir is None
@@ -919,9 +1049,12 @@ async def _guarded(
 
     try:
         return await asyncio.to_thread(handler, args)
-    except (OSError, ValueError, sqlite3.Error, StoreError, QuotaLedgerError) as exc:
+    except ValueError as exc:
         print(f"cambium {args.command}: {exc}", file=sys.stderr)
         return error_code
+    except (OSError, sqlite3.Error, StoreError, QuotaLedgerError) as exc:
+        print(f"cambium {args.command}: {exc}", file=sys.stderr)
+        return ExitCode.FAILURE
 
 
 async def async_main(argv: list[str] | None = None) -> int:
@@ -964,7 +1097,10 @@ async def async_main(argv: list[str] | None = None) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    return asyncio.run(async_main(argv))
+    try:
+        return asyncio.run(async_main(argv))
+    except KeyboardInterrupt:
+        return ExitCode.INTERRUPTED
 
 
 if __name__ == "__main__":

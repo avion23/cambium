@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .provider_scheduler import QuotaWindowSnapshot
+from .stats import row_cached, row_input, row_output
 from .summary_trunk import SUMMARY_ENTRY_OPEN
 
 _TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled", "exited", "rejected"})
@@ -127,6 +128,8 @@ class AgentSnapshot:
     admission_to_ready_s: float | None = None
     runtime_s: float | None = None
     integration_s: float | None = None
+    checkpoint_seq: int = 0
+    usage_context_seq: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,6 +231,8 @@ class _Agent:
     admission_to_ready_s: float | None = None
     runtime_s: float | None = None
     integration_s: float | None = None
+    checkpoint_seq: int = 0
+    usage_context_seq: int = 0
 
 
 def _payload(event: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -256,30 +261,16 @@ def _count(value: Any) -> int:
     return 0 if number is None else int(number)
 
 
-def _first_count(usage: Mapping[str, Any], *keys: str) -> int:
-    return next((_count(usage.get(key)) for key in keys if key in usage), 0)
-
-
 def _usage_counts(payload: Mapping[str, Any]) -> tuple[int, int, int, int]:
     usage = payload.get("usage")
     if not isinstance(usage, Mapping):
         return 0, 0, 0, 0
 
-    input_tokens = _first_count(usage, "input_tokens", "prompt_tokens")
-    output_tokens = _first_count(usage, "output_tokens", "completion_tokens")
-    for details_key in ("input_tokens_details", "prompt_tokens_details"):
-        details = usage.get(details_key)
-        if isinstance(details, Mapping) and "cached_tokens" in details:
-            cached_tokens = _count(details.get("cached_tokens"))
-            break
-    else:
-        cached_tokens = _first_count(usage, "cache_read_input_tokens", "cached_tokens")
-
-    total_tokens = (
-        _count(usage.get("total_tokens"))
-        if "total_tokens" in usage
-        else input_tokens + output_tokens
-    )
+    input_tokens = row_input(usage)
+    output_tokens = row_output(usage)
+    cached_tokens = row_cached(usage)
+    raw_total = _finite_non_negative(usage.get("total_tokens"))
+    total_tokens = int(raw_total) if raw_total is not None else input_tokens + output_tokens
     return input_tokens, output_tokens, cached_tokens, total_tokens
 
 
@@ -299,20 +290,28 @@ def _event_fingerprint(event: Mapping[str, Any]) -> bytes:
     return hashlib.sha256(encoded).digest()
 
 
-def _event_clock_time(event: Mapping[str, Any]) -> tuple[str, float] | None:
-    """Return a finite event timestamp together with its clock domain."""
-    value = event.get("monotonic_ms")
-    number = _finite_non_negative(value)
-    if number is not None:
-        return "monotonic", number / 1000.0
+def _event_monotonic_s(event: Mapping[str, Any]) -> float | None:
+    number = _finite_non_negative(event.get("monotonic_ms"))
+    return number / 1000.0 if number is not None else None
+
+
+def _event_wall_s(event: Mapping[str, Any]) -> float | None:
     value = event.get("ts")
     if isinstance(value, str):
         try:
             value = float(value)
         except ValueError:
             return None
-    number = _finite_non_negative(value)
-    return ("wall", number) if number is not None else None
+    return _finite_non_negative(value)
+
+
+def _event_clock_time(event: Mapping[str, Any]) -> tuple[str, float] | None:
+    """Return a finite event timestamp together with its clock domain."""
+    monotonic = _event_monotonic_s(event)
+    if monotonic is not None:
+        return "monotonic", monotonic
+    wall = _event_wall_s(event)
+    return ("wall", wall) if wall is not None else None
 
 
 def _interval_seconds(
@@ -576,8 +575,14 @@ class ObservabilityState:
         self._last_seq = 0
         self._synthetic_seq = 0
         self._unsequenced_hashes: deque[bytes] = deque(maxlen=64)
-        self._first_time: float | None = None
-        self._last_time: float | None = None
+        self._first_mono: float | None = None
+        self._last_mono: float | None = None
+        self._mono_count = 0
+        self._first_wall: float | None = None
+        self._last_wall: float | None = None
+        self._wall_count = 0
+        self._timed_output_tokens = 0.0
+        self._timed_output_latency_s = 0.0
         self._session_status = "idle"
         self._quota_windows: dict[tuple[str, str], QuotaWindowSnapshot] = {}
         self._provider_time_s = 0.0
@@ -953,9 +958,8 @@ class ObservabilityState:
             if serving_model is not None:
                 agent.assigned_model = agent.model = serving_model
 
-    @staticmethod
     def _apply_agent_usage(
-        agent: _Agent, payload: Mapping[str, Any], historical_usage: bool
+        self, agent: _Agent, payload: Mapping[str, Any], historical_usage: bool, arrival_seq: int
     ) -> None:
         input_tokens, output_tokens, cached_tokens, total_tokens = _usage_counts(payload)
         agent.calls += 1
@@ -974,17 +978,19 @@ class ObservabilityState:
             measured_output = _finite_non_negative(usage.get("output_tokens"))
             if measured_output is None:
                 measured_output = _finite_non_negative(usage.get("completion_tokens"))
-        agent.output_tokens_per_s = (
-            measured_output / latency
-            if measured_output is not None and latency is not None and latency > 0
-            else None
-        )
+        if measured_output is not None and latency is not None and latency > 0:
+            agent.output_tokens_per_s = measured_output / latency
+            self._timed_output_tokens += measured_output
+            self._timed_output_latency_s += latency
+        else:
+            agent.output_tokens_per_s = None
         cost = _finite_non_negative(payload.get("estimated_cost_usd"))
         if cost is not None:
             agent.estimated_cost_usd += cost
         if not historical_usage and input_tokens > 0:
             agent.exact_prompt_tokens = input_tokens
         if not historical_usage:
+            updated_context = False
             for field in (
                 "active_context_bytes",
                 "active_context_messages",
@@ -995,12 +1001,16 @@ class ObservabilityState:
                 value = payload.get(field)
                 if type(value) is int and value >= 0:
                     setattr(agent, field, value)
+                    updated_context = True
+            if updated_context:
+                agent.usage_context_seq = arrival_seq
 
     @staticmethod
-    def _apply_agent_context(agent: _Agent, payload: Mapping[str, Any]) -> None:
+    def _apply_agent_context(agent: _Agent, payload: Mapping[str, Any], arrival_seq: int) -> None:
         checkpoint_ref = _string(payload.get("checkpoint_ref")) or _string(payload.get("state_ref"))
         if checkpoint_ref is not None:
             agent.checkpoint_ref = checkpoint_ref
+            agent.checkpoint_seq = arrival_seq
         cache_key = payload.get("cache_key")
         if not isinstance(cache_key, Mapping):
             return
@@ -1010,7 +1020,8 @@ class ObservabilityState:
         ):
             value = cache_key.get(key)
             if type(value) is int and value >= 0:
-                setattr(agent, attr, max(getattr(agent, attr), value))
+                setattr(agent, attr, value)
+                agent.checkpoint_seq = arrival_seq
 
     def _apply_task_event(
         self,
@@ -1063,9 +1074,9 @@ class ObservabilityState:
                 if tool is not None:
                     agent.tool = tool
         if kind == "usage_event":
-            self._apply_agent_usage(agent, payload, historical_usage)
+            self._apply_agent_usage(agent, payload, historical_usage, self._synthetic_seq)
         if kind in _CONTEXT_EVENT_KINDS and not historical_usage:
-            self._apply_agent_context(agent, payload)
+            self._apply_agent_context(agent, payload, self._synthetic_seq)
 
     def _apply_session_status(
         self, kind: str, payload: Mapping[str, Any], task_id: str | None, historical_usage: bool
@@ -1086,6 +1097,31 @@ class ObservabilityState:
         elif self._session_status == "idle" and task_id is not None and not historical_usage:
             self._session_status = "running"
 
+    def _record_clock_bounds(self, event: Mapping[str, Any]) -> None:
+        monotonic = _event_monotonic_s(event)
+        if monotonic is not None:
+            self._mono_count += 1
+            if self._first_mono is None:
+                self._first_mono = monotonic
+            self._last_mono = monotonic
+        wall = _event_wall_s(event)
+        if wall is not None:
+            self._wall_count += 1
+            if self._first_wall is None:
+                self._first_wall = wall
+            self._last_wall = wall
+
+    def _elapsed_s(self) -> float | None:
+        if (
+            self._first_mono is not None
+            and self._last_mono is not None
+            and (self._mono_count >= 2 or self._wall_count < 2)
+        ):
+            return max(0.0, self._last_mono - self._first_mono)
+        if self._first_wall is not None and self._last_wall is not None:
+            return max(0.0, self._last_wall - self._first_wall)
+        return None
+
     def apply(self, event: Mapping[str, Any]) -> None:
         if not isinstance(event, Mapping):
             return
@@ -1100,17 +1136,15 @@ class ObservabilityState:
             return
         self._synthetic_seq += 1
         seq = valid_seq if valid_seq is not None else self._synthetic_seq
-        self._last_seq = max(self._last_seq, seq)
+        if valid_seq is not None:
+            self._last_seq = max(self._last_seq, valid_seq)
         kind = _string(event.get("kind")) or "event"
         payload = _payload(event)
         task_id = _string(event.get("task_id"))
         historical_usage = kind == "usage_event" and event.get(_STATUS_HISTORICAL_MARKER) is True
         generation = event.get("generation")
         clock = _event_clock_time(event)
-        if clock is not None:
-            timestamp = clock[1]
-            self._first_time = timestamp if self._first_time is None else self._first_time
-            self._last_time = timestamp
+        self._record_clock_bounds(event)
         if kind == "usage_event":
             self._apply_quota_windows(payload)
         parent_id = _string(payload.get("parent_task_id"))
@@ -1195,7 +1229,7 @@ class ObservabilityState:
             active_agents += agent.state in _ACTIVE_STATES
             queued_agents += agent.state == "queued"
             succeeded_agents += agent.state == "succeeded"
-            failed_agents += agent.state in {"failed", "cancelled"}
+            failed_agents += agent.state in _FAILURE_STATES
             if agent.state in _ACTIVE_STATES and agent.output_tokens_per_s is not None:
                 rate += agent.output_tokens_per_s
             snapshots.append(
@@ -1235,6 +1269,9 @@ class ObservabilityState:
                 )
             )
 
+        if active_agents == 0 and self._timed_output_latency_s > 0:
+            rate = self._timed_output_tokens / self._timed_output_latency_s
+
         context_agent = self._agents.get(root_task_id) if root_task_id is not None else None
         if context_agent is None or context_agent.checkpoint_ref is None:
             context_agent = next(
@@ -1264,12 +1301,20 @@ class ObservabilityState:
                 checkpoint_raw_bytes,
                 checkpoint_messages,
             ) = checkpoint_metrics
-            summary_trunk_bytes = max(summary_trunk_bytes, checkpoint_trunk_bytes)
-            summary_segments = max(summary_segments, checkpoint_segments)
-            raw_tail_bytes = max(raw_tail_bytes, checkpoint_raw_bytes)
-            active_context_messages = max(active_context_messages, checkpoint_messages)
-        active_context_bytes = max(
-            context_source.active_context_bytes, summary_trunk_bytes + raw_tail_bytes
+            if context_source.usage_context_seq <= context_source.checkpoint_seq:
+                summary_trunk_bytes = checkpoint_trunk_bytes
+                summary_segments = checkpoint_segments
+                raw_tail_bytes = checkpoint_raw_bytes
+                active_context_messages = checkpoint_messages
+            else:
+                summary_trunk_bytes = summary_trunk_bytes or checkpoint_trunk_bytes
+                summary_segments = summary_segments or checkpoint_segments
+                raw_tail_bytes = raw_tail_bytes or checkpoint_raw_bytes
+                active_context_messages = active_context_messages or checkpoint_messages
+        active_context_bytes = (
+            summary_trunk_bytes + raw_tail_bytes
+            if summary_trunk_bytes or raw_tail_bytes
+            else context_source.active_context_bytes
         )
         context = ContextSnapshot(
             task_id=context_agent.task_id if context_agent is not None else None,
@@ -1287,11 +1332,7 @@ class ObservabilityState:
             approximate=True,
         )
 
-        elapsed_s = (
-            max(0.0, self._last_time - self._first_time)
-            if self._first_time is not None and self._last_time is not None
-            else None
-        )
+        elapsed_s = self._elapsed_s()
         return SessionSnapshot(
             session_status=self._session_status,
             agents=tuple(snapshots),

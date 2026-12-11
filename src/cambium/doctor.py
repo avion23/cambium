@@ -67,6 +67,7 @@ from .textutil import format_cache_percentage
 MIN_PYTHON = (3, 12)  # pyproject.toml ``requires-python``
 MIN_GIT = (2, 40)
 EVENTS_DB_REL = ".cambium/events.db"
+_NON_SECRET_LITERALS = frozenset({"true", "false", "none", "null"})
 
 
 class Status(enum.StrEnum):
@@ -298,7 +299,10 @@ def _doctor_providers(cwd: Path) -> tuple[str, tuple[_DoctorProvider, ...]]:
     else:
         specs = validate_provider_specs(DEFAULT_SAMPLE)
         configured = [
-            SimpleNamespace(auth=AuthMode(item.get("auth", "api_key")))
+            SimpleNamespace(
+                auth=AuthMode(item.get("auth", "api_key")),
+                model=str(item.get("model", "")),
+            )
             for item in DEFAULT_SAMPLE["providers"]
         ]
         source = "default sample"
@@ -377,8 +381,13 @@ def check_provider_env(cwd: Path) -> tuple[Status, str]:
         source, providers = _doctor_providers(cwd)
     except (OSError, ValueError) as exc:
         return Status.FAIL, f"provider config validation failed: {exc}"
+    routing_path: Path | None = None
+    if not os.environ.get("CAMBIUM_ROUTING_STATE"):
+        repo_routing = cwd / ".cambium" / "routing-state.json"
+        if repo_routing.is_file():
+            routing_path = repo_routing
     try:
-        debt_store = DebtStore()
+        debt_store = DebtStore(routing_path)
         debt_store.load()
         debts = debt_store.as_mapping()
         disabled = {
@@ -571,7 +580,10 @@ def check_oauth_live(cwd: Path) -> tuple[Status, str]:
     if not codex:
         return Status.PASS, "no codex_chatgpt providers configured; nothing to probe live"
     store = OAuthStore()
-    client_id = resolve_codex_client_id(os.environ.get("CAMBIUM_CODEX_CLIENT_ID"))
+    try:
+        client_id = resolve_codex_client_id(os.environ.get("CAMBIUM_CODEX_CLIENT_ID"))
+    except OAuthError as exc:
+        return Status.FAIL, f"oauth live check failed: {exc}"
     statuses = [Status.PASS]
     try:  # Any HTTP response proves endpoint reachability.
         with urllib.request.urlopen(DEFAULT_ISSUER, timeout=10.0) as response:
@@ -617,7 +629,13 @@ def format_report(
     environment = dict(os.environ)
     safe_environment = auth.scrub_environment(environment)
     secrets = sorted(
-        {value for name, value in environment.items() if name not in safe_environment and value},
+        {
+            value
+            for name, value in environment.items()
+            if name not in safe_environment
+            and len(value.encode("utf-8")) >= auth.MIN_API_KEY_BYTES
+            and value.strip().lower() not in _NON_SECRET_LITERALS
+        },
         key=lambda value: (-len(value), value),
     )
     lines = [title]
