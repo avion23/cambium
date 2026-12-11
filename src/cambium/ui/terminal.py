@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import codecs
 import os
+import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ from ..textutil import ansi_color_depth, terminal_grapheme_spans_raw
 SYNCHRONIZED_UPDATE_BEGIN = "\x1b[?2026h"
 SYNCHRONIZED_UPDATE_END = "\x1b[?2026l"
 _FRAME_CURSOR_REPOSITION = "\x1b[1A\r"
+_ESCAPE_TIMEOUT_S = 0.03
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,6 +256,7 @@ class TerminalInput:
         self.queue: asyncio.Queue[str | None] = asyncio.Queue()
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.pending = ""
+        self._escape_timer: asyncio.TimerHandle | None = None
         self.text, self.cursor = "", 0
         self.pasting = False
         self._suppress_lf = False
@@ -283,14 +286,68 @@ class TerminalInput:
                 self.timeline.stream.flush()
         except BaseException:
             self.loop.remove_reader(fd)
-            termios.tcsetattr(fd, termios.TCSANOW, self.saved)
+            try:
+                termios.tcsetattr(fd, termios.TCSANOW, self.saved)
+            except (OSError, termios.error):
+                pass
             raise
+
+    def _cancel_escape_timer(self) -> None:
+        if self._escape_timer is not None:
+            self._escape_timer.cancel()
+            self._escape_timer = None
+
+    def _schedule_escape_timer(self) -> None:
+        self._cancel_escape_timer()
+        self._escape_timer = self.loop.call_later(_ESCAPE_TIMEOUT_S, self._flush_pending_escape)
+
+    def _flush_pending_escape(self) -> None:
+        self._escape_timer = None
+        if self.pending != "\x1b":
+            return
+        self.pending = ""
+        if not self.pasting:
+            self._key("\x1b")
+        self._paint()
+
+    def _write_history(self) -> None:
+        if not self.history:
+            return
+        self.history_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{self.history_path.name}.",
+            suffix=".tmp",
+            dir=self.history_path.parent,
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                fd = -1
+                handle.write("\n".join(self.history[-1000:]) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, self.history_path)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            try:
+                tmp_path.unlink()
+            except FileNotFoundError:
+                pass
 
     def close(self) -> None:
         import termios
 
+        self._cancel_escape_timer()
         self.loop.remove_reader(self.fd)
-        termios.tcsetattr(self.fd, termios.TCSANOW, self.saved)
+        try:
+            termios.tcsetattr(self.fd, termios.TCSANOW, self.saved)
+        except (OSError, termios.error):
+            pass
         if self._bracketed_paste:
             try:
                 self.timeline.stream.write("\x1b[?2004l")
@@ -298,9 +355,7 @@ class TerminalInput:
             except (OSError, ValueError):
                 pass  # Output may already be disconnected during frontend teardown.
         try:
-            self.history_path.parent.mkdir(parents=True, exist_ok=True)
-            self.history_path.write_text("\n".join(self.history[-1000:]) + "\n")
-            self.history_path.chmod(0o600)
+            self._write_history()
         except OSError:
             pass  # Optional editor history must not prevent terminal restoration or exit.
 
@@ -308,7 +363,8 @@ class TerminalInput:
         if not self.queue.empty():
             return self.queue.get_nowait()
         self.reading = True
-        self.timeline.move_to_input(label="…" if self.block is not None else "›")
+        label = "…" if self.block is not None or self.continued else "›"
+        self.timeline.move_to_input(label=label)
         self._paint()
         try:
             return await self.queue.get()
@@ -343,12 +399,18 @@ class TerminalInput:
                 value, self.block = "\n".join(self.block), None
             else:
                 self.block.append(value)
+                if self.reading:
+                    self.timeline.move_to_input(label="…")
                 return
         elif value.strip() == "<<<":
             self.block = []
+            if self.reading:
+                self.timeline.move_to_input(label="…")
             return
         elif value.endswith("\\"):
             self.continued.append(value[:-1])
+            if self.reading:
+                self.timeline.move_to_input(label="…")
             return
         elif self.continued:
             value = "\n".join([*self.continued, value])
@@ -473,6 +535,7 @@ class TerminalInput:
             self._insert("    " if key == "\t" else key)
 
     def _read_ready(self) -> None:
+        self._cancel_escape_timer()
         try:
             data = os.read(self.fd, 65536)
             if not data:
@@ -499,6 +562,7 @@ class TerminalInput:
                     # CSI sequences can arrive across reads; never execute a
                     # newline inside a pasted payload as an operator command.
                     if len(self.pending) == 1:
+                        self._schedule_escape_timer()
                         break
                     if self.pending[1] in "[O":
                         sequence_end = next(

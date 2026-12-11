@@ -393,7 +393,18 @@ def transcript_blocks(
     width: int,
     *,
     color: bool | int = False,
+    expand_tool_details: bool = False,
 ) -> list[list[tuple[str, str]]]:
+    if expand_tool_details:
+        return [
+            entry_lines(
+                entry,
+                width,
+                detail_limit=TOOL_DETAIL_RENDER_LIMIT if entry.role in {"error", "tool"} else None,
+                color=color,
+            )
+            for entry in entries
+        ]
     blocks: list[list[tuple[str, str]]] = []
     for name, group in groupby(
         entries,
@@ -540,7 +551,8 @@ class LinearTimeline:
 
     def _handle_sigterm(self, signum: int, frame: Any) -> None:
         del frame
-        self.close()
+        # Never perform non-reentrant terminal I/O inside a POSIX signal
+        # handler; unwinding through __exit__ calls close() safely.
         raise SystemExit(128 + signum)
 
     def close(self) -> None:
@@ -552,12 +564,16 @@ class LinearTimeline:
                 pass
             self._previous_sigterm_handler = None
         if self.enabled and self._timeline_initialized:
-            if self._input_active:
-                self.hide_cursor(commit=True)
-            self.flush()
-            self.stream.write("\r\n" if self._cursor_controls else "\n")
-            self.stream.flush()
-            self._timeline_initialized = False
+            try:
+                if self._input_active:
+                    self.hide_cursor(commit=True)
+                self.flush()
+                self.stream.write("\r\n" if self._cursor_controls else "\n")
+                self.stream.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+            finally:
+                self._timeline_initialized = False
 
     def _stream_delta_rows(
         self,
@@ -614,11 +630,17 @@ class LinearTimeline:
 
     @staticmethod
     def _entry_rows(
-        entries: tuple[TranscriptEntry, ...], width: int, color: bool | int
+        entries: tuple[TranscriptEntry, ...],
+        width: int,
+        color: bool | int,
+        *,
+        expand_tool_details: bool = False,
     ) -> tuple[tuple[str, str], ...]:
         rows: list[tuple[str, str]] = []
         previous_kind = ""
-        for block in transcript_blocks(entries, width, color=color):
+        for block in transcript_blocks(
+            entries, width, color=color, expand_tool_details=expand_tool_details
+        ):
             kind = transcript_block_kind(block)
             if rows and kind == "tool" and previous_kind != "tool":
                 rows.append(("system", ""))
@@ -633,11 +655,32 @@ class LinearTimeline:
         previous: tuple[TranscriptEntry, ...],
         width: int,
         color: bool | int,
+        *,
+        expand_tool_details: bool = False,
     ) -> tuple[tuple[str, str], ...]:
+        if not current:
+            return ()
+        if not previous:
+            return cls._entry_rows(current, width, color, expand_tool_details=expand_tool_details)
+        if all(entry.entry_id > 0 for entry in previous) and all(
+            entry.entry_id > 0 for entry in current
+        ):
+            last_emitted_id = max(entry.entry_id for entry in previous)
+            delta = tuple(entry for entry in current if entry.entry_id > last_emitted_id)
+            return cls._entry_rows(delta, width, color, expand_tool_details=expand_tool_details)
         if current[: len(previous)] == previous:
-            return cls._entry_rows(current[len(previous) :], width, color)
-        overlap = _suffix_prefix_overlap(previous, current)
-        return cls._entry_rows(current[overlap:], width, color)
+            return cls._entry_rows(
+                current[len(previous) :], width, color, expand_tool_details=expand_tool_details
+            )
+        common_prefix = 0
+        for prev_entry, cur_entry in zip(previous, current, strict=False):
+            if prev_entry != cur_entry:
+                break
+            common_prefix += 1
+        overlap = max(common_prefix, _suffix_prefix_overlap(previous, current))
+        return cls._entry_rows(
+            current[overlap:], width, color, expand_tool_details=expand_tool_details
+        )
 
     def _input_line_text(self) -> str | None:
         if not self._input_active:
@@ -867,14 +910,18 @@ class LinearTimeline:
         # Never render retained rows for a status-only update.  New rows are
         # rendered from only the entries added since the last draw.  A resize
         # changes the width of future rows, not the already committed timeline.
+        expand_details = transcript.tool_details_expanded
         if not self._timeline_initialized:
-            history_new = self._entry_rows(current_entries, width, self.color)
+            history_new = self._entry_rows(
+                current_entries, width, self.color, expand_tool_details=expand_details
+            )
         elif entries_changed:
             history_new = self._entry_delta_rows(
                 current_entries,
                 self._last_history_entries,
                 width,
                 self.color,
+                expand_tool_details=expand_details,
             )
         else:
             history_new = ()

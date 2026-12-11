@@ -97,7 +97,7 @@ def _result_text(data: Mapping[str, Any]) -> str | None:
 def is_private_runtime_text(value: str) -> bool:
     """Reject reasoning and raw action envelopes at the terminal boundary."""
     clean = value.strip()
-    if not clean:
+    if not clean or not clean.startswith(("{", "[")):
         return False
     if re.search(
         r'"type"\s*:\s*"(?:action|apply_patch|delegate|finish|function(?:_call)?|'
@@ -111,8 +111,6 @@ def is_private_runtime_text(value: str) -> bool:
         re.IGNORECASE,
     ):
         return True
-    if not clean.startswith(("{", "[")):
-        return False
     try:
         parsed = json.loads(clean)
     except (TypeError, ValueError, json.JSONDecodeError):
@@ -327,6 +325,7 @@ class TranscriptEntry:
     tool_ok: bool | None = None
     duration_ms: int | float | None = None
     owner_task_id: str | None = None
+    entry_id: int = 0
 
 
 @dataclass(slots=True)
@@ -534,6 +533,7 @@ class Transcript:
         if max_entries < 8:
             raise ValueError("max_entries must be at least 8")
         self._entries: deque[TranscriptEntry] = deque(maxlen=max_entries)
+        self._next_entry_id = 0
         self._clear_stream()
         self._turn_serial = 0
         self._turn_by_task: dict[str, int] = {}
@@ -584,12 +584,21 @@ class Transcript:
         self._tool_details_expanded = not self._tool_details_expanded
         return self._tool_details_expanded
 
+    def _allocate_entry(self, entry: TranscriptEntry) -> TranscriptEntry:
+        self._next_entry_id += 1
+        return replace(entry, entry_id=self._next_entry_id)
+
+    def _append_entry(self, entry: TranscriptEntry) -> TranscriptEntry:
+        stamped = self._allocate_entry(entry)
+        self._entries.append(stamped)
+        return stamped
+
     def add(self, role: str, text: str) -> None:
         if role not in ROLE_LABELS:
             raise ValueError(f"unknown transcript role: {role}")
         clean = sanitize_terminal_text(text).strip("\n")
         if clean and not is_private_runtime_text(clean):
-            self._entries.append(TranscriptEntry(role=role, text=clean))
+            self._append_entry(TranscriptEntry(role=role, text=clean))
 
     def user(self, text: str) -> None:
         self._turn_serial += 1
@@ -702,7 +711,7 @@ class Transcript:
     def _commit_stream(self) -> None:
         if (entry := self._stream_entry()) is not None:
             clean = sanitize_terminal_text(entry.text).strip("\n")
-            self._entries.append(replace(entry, text=clean))
+            self._append_entry(replace(entry, text=clean))
         self._clear_stream()
 
     def _bounded_stream_text(self, text: str) -> str:
@@ -746,7 +755,7 @@ class Transcript:
                 self._commit_stream()
             else:
                 self._clear_stream()
-        self._entries.append(TranscriptEntry(role=role, text=text))
+        self._append_entry(TranscriptEntry(role=role, text=text))
 
     def append_validated_response(self, text: str, *, stream_key: str | None = None) -> None:
         """Append one supervisor-validated durable response prefix to history."""
@@ -783,14 +792,7 @@ class Transcript:
         self._stream_tool_name = tool_name
 
         current = self._stream_text
-        if not current:
-            merged = text
-        elif text == current or (append and current.endswith(text)):
-            merged = current
-        elif text.startswith(current) or not append:
-            merged = text
-        else:
-            merged = current + text
+        merged = current + text if current and append else text
         self._stream_text = self._bounded_stream_text(sanitize_terminal_text(merged))
 
     def finish_stream(self, final_text: str | None = None) -> None:
@@ -813,7 +815,7 @@ class Transcript:
             elif current != final:
                 final = f"{current}\n{final}"
         elif entry is not None:
-            self._entries.append(entry)
+            self._append_entry(entry)
         if final:
             self.assistant(final)
 
@@ -868,16 +870,27 @@ class Transcript:
         self,
         task_id: str | None,
         tool: Any,
+        *,
+        data: Mapping[str, Any] | None = None,
+        duration_ms: int | float | None = None,
     ) -> None:
         self._tool_error_total += 1
         self._tool_failure_count += 1
         name = safe_bounded_text(tool, 72) or "tool"
-        self._entries.append(
+        if data is not None:
+            text = sanitize_terminal_text(_tool_entry_text(data, name, False, duration_ms)).strip(
+                "\n"
+            )
+        else:
+            duration = f" · {_format_duration(duration_ms)}" if duration_ms is not None else ""
+            text = f"{name}: failed{duration}"
+        self._append_entry(
             TranscriptEntry(
                 role="tool",
-                text=f"{name}: failed",
+                text=text or f"{name}: failed",
                 tool_name=name,
                 tool_ok=False,
+                duration_ms=duration_ms,
                 owner_task_id=task_id,
             )
         )
@@ -891,7 +904,10 @@ class Transcript:
         return candidate.startswith("max_restarts (") and not current.startswith("max_restarts (")
 
     def _refresh_failure_entry(self, block: _FailureBlock) -> None:
-        entry = TranscriptEntry(role="error", text=self._failure_text(block))
+        text = self._failure_text(block)
+        if block.entry is not None and block.entry.text == text:
+            return
+        entry = self._allocate_entry(TranscriptEntry(role="error", text=text))
         if block.entry is not None:
             for index, current in enumerate(self._entries):
                 if current is block.entry:
@@ -1020,13 +1036,13 @@ class Transcript:
             context_line = _failure_context_line(kind, data)
             if context_line is not None:
                 self._remember_failure_context(task_id, turn, context_line)
-            self._remember_tool_failure(task_id, tool)
+            self._remember_tool_failure(task_id, tool, data=data, duration_ms=duration)
             return
         if not tool:
             return
         text = sanitize_terminal_text(_tool_entry_text(data, tool, ok, duration)).strip("\n")
         if text:
-            self._entries.append(
+            self._append_entry(
                 TranscriptEntry(
                     role="tool",
                     text=text,

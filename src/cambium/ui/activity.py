@@ -38,6 +38,7 @@ from .transcript import (
 )
 
 _FINAL_STATUS = {"DONE": "✓ DONE", "ERROR": "✗ ERROR", "IDLE": "IDLE"}
+_NON_TERMINAL_FAILURE_KINDS = frozenset({"child_failed", "compaction_failed"})
 
 
 def _activity_tail(value: Any) -> str:
@@ -52,7 +53,8 @@ def _activity_tail(value: Any) -> str:
 class ActivityState:
     """Small mutable view of the work currently keeping a turn busy."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, root_task_id: str = "interactive-main") -> None:
+        self._root_task_id = root_task_id
         self._reset(None)
 
     def _reset(self, started_at: float | None) -> None:
@@ -172,25 +174,24 @@ class ActivityState:
 
     def _finish_tool(self, data: Mapping[str, Any], now: float) -> None:
         tool_id = event_tool_id(data)
-        label: str | None
+        normalized_name = self._tool_name(data)
         if tool_id is not None:
             key, label = f"id:{tool_id}", tool_id
         else:
-            label = data.get("tool") or data.get("tool_name") or data.get("name")
-            if not isinstance(label, str):
-                return
+            label = normalized_name
             key = next(
                 (
                     k
                     for k in reversed(self._tools)
-                    if self._tools[k][0] == label and not k.startswith("id:")
+                    if self._tools[k][0] == normalized_name and not k.startswith("id:")
                 ),
                 "",
             )
-        if key not in self._tools:
-            return
-        del self._tools[key]
+        removed = self._tools.pop(key, None) is not None
+        had_heartbeat = self._heartbeat_tool is not None
         self._heartbeat_tool = None
+        if not removed and not had_heartbeat:
+            return
         self._responding = False
         if not self._tools:
             self._state = "WAITING"
@@ -303,52 +304,72 @@ class ActivityState:
             self._state = "RUNNING"
         self._responding = phase == "streaming"
 
-    def observe_event(self, record: Mapping[str, Any], *, now: float | None = None) -> None:
-        """Fold one synthetic or durable event into the activity view."""
-        if not self._active:
-            if self._finished:
-                return
-            self.start(now=now)
-        kind = record.get("kind")
-        if not isinstance(kind, str):
-            return
-        data = event_data(record)
-        event_now = time.monotonic() if now is None else now
-        self._observe_provider(data)
-        self._observe_cooldown(data)
+    @staticmethod
+    def _event_task_id(record: Mapping[str, Any], data: Mapping[str, Any]) -> str | None:
+        for value in (record.get("task_id"), data.get("task_id")):
+            if isinstance(value, str) and value:
+                return value
+        return None
 
-        if (
-            kind in TURN_ERROR_KINDS
-            or kind in FAILURE_EVENT_KINDS
-            or (data.get("status") in FAILURE_STATUSES)
-        ):
+    def _is_root_or_session_event(self, record: Mapping[str, Any], data: Mapping[str, Any]) -> bool:
+        task_id = self._event_task_id(record, data)
+        return task_id is None or task_id == self._root_task_id
+
+    def _observe_terminal_event(
+        self, kind: str, record: Mapping[str, Any], data: Mapping[str, Any]
+    ) -> bool:
+        if not self._is_root_or_session_event(record, data):
+            return False
+        if kind in _NON_TERMINAL_FAILURE_KINDS:
+            return True
+        if kind == "merge_failed" and data.get("recoverable") is True:
+            return True
+        if kind == "session_ended":
+            if self._event_task_id(record, data) is not None:
+                return False
+            session_status = data.get("session_status")
+            results = data.get("results")
+            root_failed = (
+                isinstance(results, Mapping) and results.get(self._root_task_id) in FAILURE_STATUSES
+            )
+            if session_status in FAILURE_STATUSES or root_failed:
+                self.complete(succeeded=False)
+            elif session_status == "cancelled":
+                self.cancel()
+            else:
+                self.complete(succeeded=True)
+            return True
+        if kind in TURN_ERROR_KINDS or kind in FAILURE_EVENT_KINDS:
             self.complete(succeeded=False)
-            return
+            return True
         if kind in TURN_DONE_KINDS:
-            if data.get("status") == "suspended":
+            status = data.get("status")
+            if status in FAILURE_STATUSES:
+                self.complete(succeeded=False)
+            elif status == "suspended":
                 self._state = "SUSPENDED"
                 self._responding = False
                 self._cooldown = None
                 self._tools.clear()
+                self._heartbeat_tool = None
+                self._heartbeat_phase = None
+                self._heartbeat_tail = ""
             else:
-                self.complete()
-            return
+                self.complete(succeeded=True)
+            return True
+        return False
 
-        if kind == "heartbeat":
-            self._observe_heartbeat(data, event_now)
-            return
-
-        if self._is_tool_start(kind, data):
-            self._start_tool(data, event_now)
-            return
-        if self._is_tool_end(kind, data):
-            self._finish_tool(data, event_now)
-            return
-
+    def _observe_stream_event(
+        self, kind: str, record: Mapping[str, Any], data: Mapping[str, Any], event_now: float
+    ) -> None:
         update = stream_update(record)
         if update is not None and update[0] == "assistant" and update[1]:
+            if self._heartbeat_phase != "streaming":
+                self._heartbeat_tail = ""
             self._responding = True
             self._state = "STREAMING"
+            self._heartbeat_phase = "streaming"
+            self._heartbeat_tool = None
             self._mark_progress(("assistant", update[1][-80:]), event_now)
             self._observe_stream_rate(data, update[1], event_now)
         elif update is not None and update[0] == "tool" and update[1]:
@@ -360,6 +381,43 @@ class ActivityState:
             self._mark_progress(("tool-output", tool_name, update[1][-80:]), event_now)
         elif kind in FIRST_TOKEN_KINDS:
             self._state = "STREAMING"
+            self._responding = True
+            self._heartbeat_phase = "streaming"
+            self._heartbeat_tool = None
+            self._heartbeat_tail = ""
+            self._mark_progress(("first-token",), event_now)
+
+    def observe_event(self, record: Mapping[str, Any], *, now: float | None = None) -> None:
+        """Fold one synthetic or durable event into the activity view."""
+        if not self._active:
+            if self._finished:
+                return
+            self.start(now=now)
+        kind = record.get("kind")
+        if not isinstance(kind, str):
+            return
+        data = event_data(record)
+        event_now = time.monotonic() if now is None else now
+        is_root = self._is_root_or_session_event(record, data)
+        if is_root:
+            self._observe_provider(data)
+            self._observe_cooldown(data)
+
+        if self._is_tool_start(kind, data):
+            self._start_tool(data, event_now)
+            return
+        if self._is_tool_end(kind, data):
+            self._finish_tool(data, event_now)
+            return
+        if self._observe_terminal_event(kind, record, data):
+            return
+        if kind == "heartbeat":
+            if is_root:
+                self._observe_heartbeat(data, event_now)
+            return
+        if not is_root:
+            return
+        self._observe_stream_event(kind, record, data, event_now)
 
     def _render_tool_row(
         self, current: float, quiet_for: float, spinner: str, turn_elapsed: float

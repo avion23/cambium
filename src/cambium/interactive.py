@@ -116,11 +116,6 @@ class InteractiveSession:
             self.root = oneshot.allocate_session_dir(self.repo)
         else:
             self.root = Path(config.session_root).expanduser().resolve()
-            self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-            try:
-                os.chmod(self.root, 0o700)
-            except OSError:
-                pass
         self._manifest_path = self.root / ".cambium" / MANIFEST_NAME
         self._lock = InteractiveSessionLock(self.root / ".cambium" / LOCK_NAME)
         self._reset_durable_state()
@@ -132,7 +127,7 @@ class InteractiveSession:
             prompt_policy=validate_policy(selected) if selected is not None else load_policy(),
         )
         self._load_durable_head()
-        self._reconcile_provider_preference()
+        self._reconcile_provider_preference(persist=False)
 
     @classmethod
     def latest_for_repo(cls, repo: Path) -> Path | None:
@@ -190,6 +185,10 @@ class InteractiveSession:
             return
         self._lock.acquire()
         try:
+            try:
+                os.chmod(self.root, 0o700)
+            except OSError:
+                pass
             self._reload_durable_state()
         except BaseException:
             self._lock.release()
@@ -471,7 +470,6 @@ class InteractiveSession:
                 continue
             current = (
                 self._seed is not None
-                and turn == self._turn
                 and self._seed.source_session == turn_dir.resolve()
                 and self._seed.checkpoint_ref == seed.checkpoint_ref
             )
@@ -528,7 +526,12 @@ class InteractiveSession:
         )
 
     def _set_serving_preference(
-        self, provider: str, model: str | None, *, force: bool = False
+        self,
+        provider: str,
+        model: str | None,
+        *,
+        force: bool = False,
+        persist: bool = True,
     ) -> None:
         """Persist an actual serving pair unless ``/model`` explicitly pinned one."""
         if not isinstance(provider, str) or not provider:
@@ -540,10 +543,10 @@ class InteractiveSession:
         changed = self._provider_preference != provider or self._model_preference != model
         self._provider_preference = provider
         self._model_preference = model
-        if changed:
+        if changed and persist:
             self._write_manifest()
 
-    def _reconcile_provider_preference(self) -> None:
+    def _reconcile_provider_preference(self, *, persist: bool = True) -> None:
         """Drop an unavailable or incompatible persisted provider/model pin."""
         provider = self.provider
         if provider is None:
@@ -570,13 +573,13 @@ class InteractiveSession:
             options[0],
         )
         if selected[0] != provider or self.model is None:
-            self._set_serving_preference(*selected, force=True)
+            self._set_serving_preference(*selected, force=True, persist=persist)
         elif (
             selected[1] != self.model
             and not self._has_explicit_model_preference()
             and self._base_config.model is None
         ):
-            self._set_serving_preference(*selected, force=True)
+            self._set_serving_preference(*selected, force=True, persist=persist)
 
     def _record_serving_preference(
         self,
@@ -662,15 +665,11 @@ class InteractiveSession:
 
         try:
             options = self.eligible_provider_models()
-            configured = tuple(
-                (candidate.name, candidate.model)
+            configured_names = {
+                candidate.name
                 for candidate in self._load_configured_providers()
-                if candidate.enabled
-                and isinstance(candidate.name, str)
-                and candidate.name
-                and isinstance(candidate.model, str)
-                and candidate.model
-            )
+                if isinstance(candidate.name, str) and candidate.name
+            }
         except (OSError, ValueError) as exc:
             return f"model: provider config/auth unavailable ({exc})"
 
@@ -691,24 +690,21 @@ class InteractiveSession:
                     if isinstance(stored_model, str) and stored_model
                     else provider_options[0][1]
                 )
+            elif requested_provider in configured_names:
+                return (
+                    f"model: provider {requested_provider!r} is not eligible "
+                    f"(disabled or credential unavailable); add/change the entry in "
+                    f"{provider_config_path} then rerun /model"
+                )
             else:
                 current_provider = self.provider
                 if current_provider is None:
-                    if any(provider == requested_provider for provider, _model in configured):
-                        return (
-                            f"model: provider {requested_provider!r} is not eligible "
-                            f"(disabled or credential unavailable); add/change the entry in "
-                            f"{provider_config_path} then rerun /model"
-                        )
                     return (
                         "model: expected an eligible provider or PROVIDER:MODEL "
                         "(routing is currently automatic)"
                     )
                 requested_provider = current_provider
                 requested_model = target
-
-                if (requested_provider, requested_model) in configured:
-                    options = configured
 
         if requested_provider is None or requested_model is None:
             return "model: expected PROVIDER or PROVIDER:MODEL"
@@ -844,6 +840,8 @@ class InteractiveSession:
             finally:
                 event_store.close()
             self._seed = new_seed
+            self._last_epoch = new_seed.epoch
+            self._last_checkpoint = new_seed.checkpoint_ref
             self._write_manifest()
             return (
                 f"compacted: K0 rollover epoch={checkpoint.epoch}->{rolled.epoch} "
@@ -860,7 +858,11 @@ class InteractiveSession:
         if not isinstance(prompt, str) or not prompt.strip():
             raise InteractiveSessionError("interactive prompt must be non-empty")
         self._reconcile_provider_preference()
-        number = self._turn + 1
+        max_existing_turn = max(
+            (existing for existing, _turn_dir in listed_turn_dirs(self.root)),
+            default=0,
+        )
+        number = max(self._turn, max_existing_turn) + 1
         session_dir = self._turn_dir(number)
         if session_dir.exists():
             raise InteractiveSessionError(
@@ -1018,6 +1020,12 @@ class InteractiveSession:
         if succeeded:
             self._seed = self._pending_seed
         self._pending_seed = None
+        if self._seed is not None:
+            self._last_epoch = self._seed.epoch
+            self._last_checkpoint = self._seed.checkpoint_ref
+        else:
+            self._last_epoch = 0
+            self._last_checkpoint = None
         self._write_manifest()
 
     def describe(self) -> str:

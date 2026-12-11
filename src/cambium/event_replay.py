@@ -5,7 +5,6 @@ Strictly lower-layer module over :mod:`cambium.store` with zero upward imports.
 
 from __future__ import annotations
 
-import math
 import re
 import sqlite3
 from collections.abc import Iterable, Mapping, Sequence
@@ -23,7 +22,7 @@ _STATUS_SESSION_BOUNDARY_KINDS = frozenset(
     {"session_started", "session_resumed", "session_ended", "session_cancelled", "shutdown"}
 )
 
-_EventRecord = tuple[int, int, float | None, int, dict[str, Any]]
+_EventRecord = tuple[int, int, int, dict[str, Any]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,17 +67,6 @@ def _interactive_turn_event_stores(session_dir: Path) -> list[tuple[int, Path]]:
             stores.append((number, event_db))
     stores.sort(key=lambda item: item[0])
     return stores
-
-
-def _interactive_event_timestamp(event: Mapping[str, Any]) -> float | None:
-    value = event.get("ts")
-    if isinstance(value, bool) or not isinstance(value, int | float | str):
-        return None
-    try:
-        timestamp = float(value)
-    except (OverflowError, ValueError):
-        return None
-    return timestamp if math.isfinite(timestamp) else None
 
 
 def _interactive_event_turn(event: Mapping[str, Any], fallback_turn: int) -> int:
@@ -127,21 +115,16 @@ def _transient_event_store_lock(exc: StoreError) -> bool:
     )
 
 
-def _event_sort_key(item: _EventRecord) -> tuple[int, int, bool, float, int]:
-    return (
-        item[0],
-        item[1],
-        item[2] is None,
-        item[2] if item[2] is not None else 0.0,
-        item[3],
-    )
+def _event_sort_key(item: _EventRecord) -> tuple[int, int, int]:
+    """Order by ``(turn, source, local_seq)`` without comparing seq across DBs."""
+    return (item[0], item[1], item[2])
 
 
 def _numbered_records(records: list[_EventRecord], sequence_base: int = 0) -> list[dict[str, Any]]:
     records.sort(key=_event_sort_key)
     return [
         {**event, "seq": sequence_base + sequence}
-        for sequence, (_, _, _, _, event) in enumerate(records, 1)
+        for sequence, (_, _, _, event) in enumerate(records, 1)
     ]
 
 
@@ -190,8 +173,8 @@ def _find_first_contributing_turn(
     turn_stores: Sequence[tuple[int, Path]],
     positions: Mapping[str, int],
     limits: Mapping[str, int] | None,
-) -> tuple[int | None, list[dict[str, Any]]]:
-    """Return the first turn store with rows beyond the current cursor."""
+) -> tuple[int | None, list[dict[str, Any]], bool]:
+    """Return ``(turn, page, locked)`` for the first turn store beyond the cursor."""
     for turn, event_db in turn_stores:
         store_key = _interactive_store_key(turn)
         if limits is not None and store_key not in limits:
@@ -200,12 +183,14 @@ def _find_first_contributing_turn(
         source_limit = limits.get(store_key) if limits is not None else None
         if source_limit is not None and source_after >= source_limit:
             continue
-        candidate_page, _locked = _read_page_or_empty(
+        candidate_page, locked = _read_page_or_empty(
             event_db, after_seq=source_after, page_size=1, limit=source_limit
         )
+        if locked:
+            return None, [], True
         if candidate_page:
-            return turn, candidate_page
-    return None, []
+            return turn, candidate_page, False
+    return None, [], False
 
 
 def _collect_early_root_records(
@@ -240,13 +225,7 @@ def _collect_early_root_records(
     new_root_after = early_root[-1]["seq"]
     next_positions["root"] = new_root_after
     records.extend(
-        (
-            _interactive_event_turn(event, fallback_turn),
-            event["seq"],
-            _interactive_event_timestamp(event),
-            1,
-            event,
-        )
+        (_interactive_event_turn(event, fallback_turn), 1, event["seq"], event)
         for event in early_root
     )
     return new_root_after
@@ -260,7 +239,7 @@ def _drain_single_turn_store(
     source_limit: int | None,
     first_page: list[dict[str, Any]] | None,
     records: list[_EventRecord],
-) -> int:
+) -> tuple[int, bool]:
     """Append up to the remaining global page budget from one turn store."""
     while len(records) < _INTERACTIVE_READ_PAGE_SIZE:
         page_size = _INTERACTIVE_READ_PAGE_SIZE - len(records)
@@ -275,22 +254,19 @@ def _drain_single_turn_store(
                 event_db, after_seq=source_after, page_size=page_size, limit=source_limit
             )
             if locked:
-                break
+                return source_after, True
         if not page:
             break
         if prefetched and source_limit is not None:
             page = [event for event in page if event["seq"] <= source_limit]
         if page:
             source_after = max(event["seq"] for event in page)
-            records.extend(
-                (turn, event["seq"], _interactive_event_timestamp(event), 0, event)
-                for event in page
-            )
+            records.extend((turn, 0, event["seq"], event) for event in page)
         if prefetched:
             continue
         if len(page) < page_size or (source_limit is not None and page[-1]["seq"] >= source_limit):
             break
-    return source_after
+    return source_after, False
 
 
 def _collect_tail_root_records(
@@ -320,7 +296,7 @@ def _collect_tail_root_records(
         next_positions["root"] = max(event["seq"] for event in root_events)
     for event in root_events:
         logical_turn = _interactive_event_turn(event, fallback_turn)
-        records.append((logical_turn, event["seq"], _interactive_event_timestamp(event), 1, event))
+        records.append((logical_turn, 1, event["seq"], event))
 
 
 def _read_interactive_events_with_cursor(
@@ -344,50 +320,57 @@ def _read_interactive_events_with_cursor(
     records: list[_EventRecord] = []
     fallback_turn = turn_stores[-1][0] + 1 if turn_stores else 0
 
-    prefetched_turn, prefetched_page = _find_first_contributing_turn(turn_stores, positions, limits)
+    prefetched_turn, prefetched_page, blocked_on_lock = _find_first_contributing_turn(
+        turn_stores, positions, limits
+    )
     root_event_db = session_dir / ".cambium" / "events.db"
     root_after = positions.get("root", 0)
-    if prefetched_turn is not None:
-        root_after = _collect_early_root_records(
+    if not blocked_on_lock:
+        if prefetched_turn is not None:
+            root_after = _collect_early_root_records(
+                root_event_db,
+                first_turn=prefetched_turn,
+                fallback_turn=fallback_turn,
+                root_after=root_after,
+                limits=limits,
+                next_positions=next_positions,
+                records=records,
+            )
+
+        for turn, event_db in turn_stores:
+            store_key = _interactive_store_key(turn)
+            if limits is not None and store_key not in limits:
+                continue
+            start_after = positions.get(store_key, 0)
+            source_limit = limits.get(store_key) if limits is not None else None
+            first_page = prefetched_page if turn == prefetched_turn else None
+            if turn == prefetched_turn:
+                prefetched_page = []
+            end_after, store_locked = _drain_single_turn_store(
+                turn,
+                event_db,
+                source_after=start_after,
+                source_limit=source_limit,
+                first_page=first_page,
+                records=records,
+            )
+            if end_after > start_after:
+                next_positions[store_key] = end_after
+            if store_locked:
+                blocked_on_lock = True
+                break
+            if len(records) >= _INTERACTIVE_READ_PAGE_SIZE:
+                break
+
+    if not blocked_on_lock:
+        _collect_tail_root_records(
             root_event_db,
-            first_turn=prefetched_turn,
             fallback_turn=fallback_turn,
             root_after=root_after,
             limits=limits,
             next_positions=next_positions,
             records=records,
         )
-
-    for turn, event_db in turn_stores:
-        store_key = _interactive_store_key(turn)
-        if limits is not None and store_key not in limits:
-            continue
-        start_after = positions.get(store_key, 0)
-        source_limit = limits.get(store_key) if limits is not None else None
-        first_page = prefetched_page if turn == prefetched_turn else None
-        if turn == prefetched_turn:
-            prefetched_page = []
-        end_after = _drain_single_turn_store(
-            turn,
-            event_db,
-            source_after=start_after,
-            source_limit=source_limit,
-            first_page=first_page,
-            records=records,
-        )
-        if end_after > start_after:
-            next_positions[store_key] = end_after
-        if len(records) >= _INTERACTIVE_READ_PAGE_SIZE:
-            break
-
-    _collect_tail_root_records(
-        root_event_db,
-        fallback_turn=fallback_turn,
-        root_after=root_after,
-        limits=limits,
-        next_positions=next_positions,
-        records=records,
-    )
 
     merged = _numbered_records(records, cursor.watermark)
     next_cursor = EventCursor(
@@ -484,11 +467,11 @@ def _read_interactive_with_root_events(
     records: list[_EventRecord] = []
     for turn, event_db in turn_stores:
         for event in _read_all_or_empty(event_db):
-            records.append((turn, event["seq"], _interactive_event_timestamp(event), 0, event))
+            records.append((turn, 0, event["seq"], event))
     fallback_turn = turn_stores[-1][0] + 1
     for event in root_events:
         turn = _interactive_event_turn(event, fallback_turn)
-        records.append((turn, event["seq"], _interactive_event_timestamp(event), 1, event))
+        records.append((turn, 1, event["seq"], event))
     return records
 
 
@@ -510,11 +493,9 @@ def _read_interactive_turn_stores_after(
         except StoreError as exc:
             if not _transient_event_store_lock(exc):
                 raise
-            continue
+            break
         remaining = max(remaining - consumed, 0)
-        records.extend(
-            (turn, event["seq"], _interactive_event_timestamp(event), 0, event) for event in events
-        )
+        records.extend((turn, 0, event["seq"], event) for event in events)
     return records
 
 
@@ -582,7 +563,7 @@ def _collect_latest_child_ids(
     for event in root_events:
         payload = event.get("payload")
         turn_value = payload.get("turn") if isinstance(payload, Mapping) else None
-        if type(turn_value) is int and turn_value < latest_turn:
+        if type(turn_value) is int and 0 <= turn_value < latest_turn:
             continue
         _add_child_ids_from_event(latest_child_ids, event)
     return latest_child_ids
@@ -613,9 +594,8 @@ def _append_summary_children(
         records.append(
             (
                 turn,
-                event["seq"],
-                _interactive_event_timestamp(event),
                 source,
+                event["seq"],
                 {
                     "kind": "result",
                     "task_id": raw_task_id,
@@ -707,13 +687,13 @@ def read_status_events(session_dir: Path | str) -> list[dict[str, Any]]:
             if projected is None:
                 continue
             event = _normalize_child_parent(projected)
-            records.append((turn, event["seq"], _interactive_event_timestamp(event), 0, event))
+            records.append((turn, 0, event["seq"], event))
 
     for raw_event in root_events:
         payload = raw_event.get("payload")
         event_turn = payload.get("turn") if isinstance(payload, Mapping) else None
         projected = raw_event
-        if type(event_turn) is int and event_turn < latest_turn:
+        if type(event_turn) is int and 0 <= event_turn < latest_turn:
             projected = _project_historical_status_event(
                 raw_event,
                 turn=event_turn,
@@ -725,6 +705,6 @@ def read_status_events(session_dir: Path | str) -> list[dict[str, Any]]:
                 continue
         event = _normalize_child_parent(projected)
         logical_turn = _interactive_event_turn(raw_event, latest_turn + 1)
-        records.append((logical_turn, event["seq"], _interactive_event_timestamp(event), 1, event))
+        records.append((logical_turn, 1, event["seq"], event))
 
     return _numbered_records(records)

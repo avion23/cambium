@@ -148,7 +148,19 @@ def render_dashboard(
         )
     )
 
-    cache_lines = _cache_rows(cache_stats)
+    # Fixed chrome rows: 4 header + 1 cache border + 2 agents border/header +
+    # 1 events border + 2 footer/bottom = 10 rows. Cap each body section so the
+    # footer and bottom border are never truncated at small terminal heights.
+    body_budget = max(3, height - 10)
+    raw_cache_lines = _cache_rows(cache_stats)
+    max_cache_rows = max(1, body_budget - 4)
+    if len(raw_cache_lines) > max_cache_rows:
+        kept = max(0, max_cache_rows - 1)
+        omitted = len(raw_cache_lines) - kept
+        cache_lines = [*raw_cache_lines[:kept], f" ... +{omitted} more providers"]
+    else:
+        cache_lines = raw_cache_lines
+
     lines.append(_border("provider cache", width))
     lines.extend(_inside(line, width) for line in cache_lines)
 
@@ -165,9 +177,9 @@ def render_dashboard(
         )
     lines.append(_inside(header, width))
 
-    event_rows = min(8, max(3, height // 4))
-    cache_section_rows = 1 + len(cache_lines)
-    agent_capacity = max(3, height - 9 - event_rows - cache_section_rows)
+    remaining_body = max(2, body_budget - len(cache_lines))
+    event_rows = min(8, max(1, min(height // 4, remaining_body // 2)))
+    agent_capacity = max(1, remaining_body - event_rows)
     agents = snapshot.agents[-agent_capacity:]
     for agent in agents:
         role = "M" if agent.role == "main" else "S"
@@ -255,15 +267,36 @@ def _latest_session(repo: Path | None) -> Path | None:
     return max(candidates, key=event_log_mtime, default=None)
 
 
+def _resolve_session_candidate(value: str | Path, *, repo: str | Path | None) -> Path:
+    requested = Path(value).expanduser()
+    value_text = os.fspath(value)
+    if (
+        not requested.is_absolute()
+        and requested.parent == Path(".")
+        and not value_text.startswith(".")
+        and not requested.is_dir()
+    ):
+        base_repo = Path.cwd() if repo is None else Path(repo).expanduser().resolve()
+        candidate = base_repo / ".cambium" / "sessions" / requested
+        if candidate.exists():
+            return candidate.resolve()
+    return requested.resolve()
+
+
 def resolve_session(value: str | Path | None, *, repo: str | Path | None = None) -> Path:
     if value is not None:
-        session = Path(value).expanduser().resolve()
+        session = _resolve_session_candidate(value, repo=repo)
+    elif repo is not None:
+        latest = _latest_session(Path(repo).expanduser().resolve())
+        if latest is None:
+            raise ValueError("no Cambium session with an event log was found")
+        session = latest.resolve()
     else:
         env_value = os.environ.get("CAMBIUM_SESSION_ID")
         if env_value:
-            session = Path(env_value).expanduser().resolve()
+            session = _resolve_session_candidate(env_value, repo=None)
         else:
-            latest = _latest_session(None if repo is None else Path(repo).expanduser().resolve())
+            latest = _latest_session(None)
             if latest is None:
                 raise ValueError("no Cambium session with an event log was found")
             session = latest.resolve()
