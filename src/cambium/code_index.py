@@ -15,6 +15,7 @@ import os
 import re
 import selectors
 import signal
+import stat
 import subprocess
 import time
 import tokenize
@@ -141,6 +142,9 @@ def _inside(root: Path, candidate: Path, message: str = "path escapes the worktr
     resolved = candidate.resolve()
     if not resolved.is_relative_to(resolved_root):
         raise ValueError(message)
+    relative = resolved.relative_to(resolved_root)
+    if any(part in {".git", ".cambium"} for part in relative.parts):
+        raise ValueError("path is inside reserved .git/.cambium metadata")
     return resolved
 
 
@@ -182,13 +186,22 @@ def _walk_source_files(
 
 def _query_files(root: Path, scope: str | None):
     selected = _inside(root, root / (scope or "."))
-    if not selected.exists():
-        raise ValueError(f"source path does not exist: {scope}")
-    return [selected] if selected.is_file() else _walk_source_files(selected)
+    try:
+        info = selected.stat()
+    except FileNotFoundError as exc:
+        raise ValueError(f"source path does not exist: {scope}") from exc
+    if stat.S_ISDIR(info.st_mode):
+        return _walk_source_files(selected)
+    if stat.S_ISREG(info.st_mode):
+        return [selected]
+    raise ValueError(f"source path is not a regular file or directory: {scope}")
 
 
 def _read(path: Path) -> str | None:
     try:
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_FILE_BYTES:
+            return None
         with path.open("rb") as source:
             data = source.read(_MAX_FILE_BYTES + 1)
         return data.decode("utf-8") if len(data) <= _MAX_FILE_BYTES else None
@@ -540,10 +553,9 @@ def query_lsp(
         raise ValueError("LSP timeout_s must be in (0, 60]")
     worktree = Path(root).resolve()
     target = _inside(worktree, worktree / path, "LSP path escapes the worktree")
-    try:
-        text = target.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
-        raise ValueError("LSP target is not readable UTF-8") from exc
+    text = _read(target)
+    if text is None:
+        raise ValueError("LSP target is not readable UTF-8")
     command = _lsp_command()
     env = {k: v for k, v in os.environ.items() if k in _LSP_ENV_ALLOWLIST and isinstance(v, str)}
     process = subprocess.Popen(

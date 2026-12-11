@@ -502,6 +502,8 @@ def _fallback_entry(entry: SummaryEntry) -> SummaryEntry:
         verification_results=(),
         relevant_failed_approaches=(),
         open_items=entry.open_items[:1],
+        open_items_resolved=(),
+        verification_invalidated=(),
         verbatim_evidence=(),
     )
     targets: list[tuple[str, int | None]] = [("outcome", None), ("objective", None)]

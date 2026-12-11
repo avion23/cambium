@@ -32,7 +32,6 @@ from cambium.checkpoints import (
     load_turn_checkpoint,
     messages_sha256,
     provider_boundary,
-    safe_task_id,
     sha256_hex,
     workspace_hash,
     write_epoch_checkpoint,
@@ -95,6 +94,7 @@ from cambium.worker_actions import (
     is_evidence_read_call,
     native_tool_action,
     normalize_tool_calls,
+    parent_envelope_message,
     parse_provider_action,
     permission_denied,
     phase_failure,
@@ -168,6 +168,7 @@ from cambium.worker_context import (
     AgentProgress,
     CompactionPause,
     ContinuationState,
+    SituationTracker,
     WallPause,
     account_usage,
     append_resume_situation_events,
@@ -394,6 +395,7 @@ class _AgentLoopRunner:
         self.situation_events = initial_situation_events(
             config, worktree, self.repository, self.branch, self.tools
         )
+        self.situation_tracker = SituationTracker(events=self.situation_events)
         self.lint_diag = LintDiag()
         self.budget_usd = fanout_budget_usd(config.fanout_config)
         self.progress_detector = ProgressDetector(config.progress_window)
@@ -461,12 +463,18 @@ class _AgentLoopRunner:
         if self.stop.is_set():
             return self._result("cancelled", None, completed_turn)
         if time.monotonic() >= self.wall_deadline:
-            return self._result("failed", "wall hard deadline exceeded", completed_turn)
+            return self._result(
+                "failed",
+                phase_failure(
+                    "wall hard deadline exceeded", final_synthesis=self.final_synthesis_call
+                ),
+                completed_turn,
+            )
         if (
             self.writer is None
             or self.config.checkpoint_root is None
             or completed_turn <= 0
-            or reason not in {"token_budget", "wall_clock"}
+            or reason not in {"token_budget", "wall_clock", "turn_limit"}
         ):
             return None
         commits_so_far = self.outcome.get("commits_so_far", [])
@@ -474,13 +482,20 @@ class _AgentLoopRunner:
             isinstance(commit, str) for commit in commits_so_far
         ):
             return None
+        require_generation(self.worktree, self.config.generation)
         path = await self._persist_turn_checkpoint(
             completed_turn, commits=commits_so_far, suspension_reason=reason
         )
         if self.stop.is_set():
             return self._result("cancelled", None, completed_turn)
         if time.monotonic() >= self.wall_deadline:
-            return self._result("failed", "wall hard deadline exceeded", completed_turn)
+            return self._result(
+                "failed",
+                phase_failure(
+                    "wall hard deadline exceeded", final_synthesis=self.final_synthesis_call
+                ),
+                completed_turn,
+            )
         if path is None:
             return None
         checkpoint_ref = (
@@ -516,7 +531,6 @@ class _AgentLoopRunner:
     async def _restore_turn_context(self) -> None:
         if (
             self.turn_checkpoint_resumed
-            and self.state.compaction_deferred
             and self.state.base_messages is None
             and self.config.context_reuse
             and self.config.checkpoint_root is not None
@@ -863,10 +877,12 @@ class _AgentLoopRunner:
                 self.tools,
                 summaries,
                 self.model_identity,
-                parent_envelope=self.config.parent_envelope,
+                parent_envelope=None,
                 prompt_policy=self.config.prompt_policy,
             )
             semantic_trunk, semantic_tail = partition_summary_trunk(semantic_prompt["messages"])
+            if self.config.parent_envelope:
+                semantic_tail.append(parent_envelope_message(self.config.parent_envelope))
             self.state.base_messages = tuple(copy.deepcopy(semantic_trunk))
             self.state.context_continuation = copy.deepcopy(semantic_tail)
             self.state.adopt_epoch(semantic_checkpoint.epoch)
@@ -948,10 +964,11 @@ class _AgentLoopRunner:
             self.state.context_continuation = copy.deepcopy(initial_tail)
             self.state.sync_transcript()
 
-        # A deferred turn checkpoint owns the whole raw range. Restore it before
-        # the first call, rather than truncating it through the legacy prompt path.
+        # Any turn checkpoint owns the whole raw range. Restore trunk mode
+        # before the first call rather than falling back to the legacy prompt
+        # path or duplicating <cambium-task>.
         await self._restore_turn_context()
-        if self.turn_checkpoint_resumed and self.state.compaction_deferred:
+        if self.turn_checkpoint_resumed:
             # Turn checkpoints do not carry an exact cache descriptor. Never
             # relabel their persisted text as an exact fork.
             self.inherited_redacted = True
@@ -993,8 +1010,6 @@ class _AgentLoopRunner:
                 self.progress_detector.clear_read_evidence()
             self.state.transcript = bounded_transcript
             return None
-        if self.state.finalized:
-            self.state.drop_finalization()
         # The tuple is immutable and every message is deep-copied at the prompt
         # boundary. No later turn can rewrite the epoch prefix in place.
         if self.config.context_reuse:
@@ -1067,6 +1082,7 @@ class _AgentLoopRunner:
             prompt = fork_prompt(
                 self.state.base_messages, self.state.context_continuation, self.tools
             )
+        reduced_state = self.situation_tracker.sync(self.config.task_id)
         situation_state = worker_situation_state(
             config=self.config,
             worktree=self.worktree,
@@ -1082,6 +1098,8 @@ class _AgentLoopRunner:
             base_messages=self.state.base_messages,
             context_continuation=self.state.context_continuation,
             wall_deadline=self.wall_deadline,
+            reduced_state=reduced_state,
+            prior_usage_state=self.situation_tracker.prior_usage_state,
         )
         situation_frame = situation_message(situation_state)["content"]
         situation_provenance = situation_frame_provenance(situation_state, situation_frame)
@@ -1310,7 +1328,7 @@ class _AgentLoopRunner:
         account_usage(self.state, result)
 
     def _can_accept_prose_finish(self) -> bool:
-        if self.verification_failed or not self.last_tool_batch_ok:
+        if self.state.finalized or self.verification_failed or not self.last_tool_batch_ok:
             return False
         if self.code_changed:
             return self.verified_after_change or not self.config.shell_permission
@@ -1556,6 +1574,7 @@ class _AgentLoopRunner:
                 network=self.config.network_permission,
             ),
             progress=progress_sink,
+            task_id=self.config.task_id,
         )
 
     async def _execute_parallel_shell_batch(
@@ -1589,16 +1608,16 @@ class _AgentLoopRunner:
 
     async def _execute_sequential_tool_batch(
         self, turn: int, tool_calls: list[dict[str, Any]]
-    ) -> tuple[list[tuple[str, dict[str, Any], ToolResult]], dict[str, Any] | None, bool, bool]:
+    ) -> tuple[list[tuple[str, dict[str, Any], ToolResult]], list[dict[str, Any]], bool, bool]:
         batch_results: list[tuple[str, dict[str, Any], ToolResult]] = []
-        successful_delegate: dict[str, Any] | None = None
+        successful_delegates: list[dict[str, Any]] = []
         for tool_call in tool_calls:
             if self.stop.is_set():
                 self.progress.tool = None
-                return batch_results, successful_delegate, True, False
+                return batch_results, successful_delegates, True, False
             if time.monotonic() >= self.wall_deadline:
                 self.progress.tool = None
-                return batch_results, successful_delegate, False, True
+                return batch_results, successful_delegates, False, True
             name = tool_call["name"]
             arguments = tool_call["arguments"]
             self.progress.tool = name
@@ -1625,9 +1644,7 @@ class _AgentLoopRunner:
                     if progress_sink is not None:
                         await cast(Any, progress_sink).flush()
             if name == "delegate" and tool_result.ok:
-                successful_delegate = arguments
-                if self.writer is not None:
-                    await emit_child_proposal(self.writer, self.config.task_id, arguments)
+                successful_delegates.append(arguments)
             if name in ("write_file", "edit_file") and tool_result.ok:
                 self.code_changed = True
                 self.verified_after_change = False
@@ -1636,7 +1653,7 @@ class _AgentLoopRunner:
                 self.verified_after_change = tool_result.ok
                 self.verification_failed = not tool_result.ok
             batch_results.append((name, arguments, tool_result))
-        return batch_results, successful_delegate, False, False
+        return batch_results, successful_delegates, False, False
 
     async def _execute_concurrent_tool_batch(
         self, tool_calls: list[dict[str, Any]]
@@ -1670,19 +1687,19 @@ class _AgentLoopRunner:
 
     async def _dispatch_tool_batch(
         self, turn: int, tool_calls: list[dict[str, Any]]
-    ) -> tuple[list[tuple[str, dict[str, Any], ToolResult]], dict[str, Any] | None, bool, bool]:
+    ) -> tuple[list[tuple[str, dict[str, Any], ToolResult]], list[dict[str, Any]], bool, bool]:
         if time.monotonic() >= self.wall_deadline:
-            return [], None, False, True
+            return [], [], False, True
         parallel_shell_batch = len(tool_calls) > 1 and all(
             is_parallel_shell_call(tool_call) for tool_call in tool_calls
         )
         if parallel_shell_batch:
             results = await self._execute_parallel_shell_batch(turn, tool_calls)
-            return results, None, False, False
+            return results, [], False, False
         if not all(tool_call["name"] in CONCURRENT_TOOL_NAMES for tool_call in tool_calls):
             return await self._execute_sequential_tool_batch(turn, tool_calls)
         results = await self._execute_concurrent_tool_batch(tool_calls)
-        return results, None, False, False
+        return results, [], False, False
 
     def _record_batch_observations(
         self,
@@ -1848,7 +1865,10 @@ class _AgentLoopRunner:
             self.state.base_messages is not None
             and self.config.checkpoint_root is not None
             and any(
-                name == "delegate" and value.ok and args["spec"]["context_mode"] == "semantic"
+                name == "delegate"
+                and value.ok
+                and isinstance(args.get("spec"), dict)
+                and args["spec"].get("context_mode") == "semantic"
                 for name, args, value in batch_results
             )
         )
@@ -1921,12 +1941,12 @@ class _AgentLoopRunner:
             return self._result("cancelled", None, turn - 1)
         (
             batch_results,
-            successful_delegate,
+            successful_delegates,
             batch_cancelled,
             batch_deadline_exceeded,
         ) = await self._dispatch_tool_batch(turn, tool_calls)
         batch_deadline_exceeded = batch_deadline_exceeded or any(
-            "hard wall deadline" in (tool_result.error or "") for _, _, tool_result in batch_results
+            tool_result.deadline_exceeded for _, _, tool_result in batch_results
         )
         self._record_batch_observations(
             turn,
@@ -1968,12 +1988,20 @@ class _AgentLoopRunner:
         )
         if early is not None:
             return early
-        if (
-            self.config.context_reuse
-            and successful_delegate is not None
-            and not self.state.finalized
-        ):
-            return await self._suspend_for_delegate(turn, result, sent_prompt, batch_results)
+        if self.config.context_reuse and successful_delegates and not self.state.finalized:
+            suspended = await self._suspend_for_delegate(turn, result, sent_prompt, batch_results)
+            if (
+                suspended is not None
+                and suspended.get("status") == TaskStatus.SUSPENDED.value
+                and "suspension_reason" not in suspended
+                and self.writer is not None
+            ):
+                for delegate_args in successful_delegates:
+                    await emit_child_proposal(self.writer, self.config.task_id, delegate_args)
+            return suspended
+        if not self.config.context_reuse and successful_delegates and self.writer is not None:
+            for delegate_args in successful_delegates:
+                await emit_child_proposal(self.writer, self.config.task_id, delegate_args)
         return None
 
     async def _run_single_turn(self, turn: int) -> dict[str, Any] | None:
@@ -2032,18 +2060,9 @@ class _AgentLoopRunner:
         return None
 
     async def _finish_turn_limit_exhausted(self, last_turn: int) -> dict[str, Any]:
-        if self.writer is not None and self.config.checkpoint_root is not None:
-            await self._persist_turn_checkpoint(
-                last_turn,
-                commits=self.outcome.get("commits_so_far", []),
-                suspension_reason="turn_limit",
-            )
-            return {
-                **self._result(TaskStatus.SUSPENDED.value, None, last_turn),
-                "suspension_reason": "turn_limit",
-                "checkpoint_ref": f"{safe_task_id(self.config.task_id)}/turn-{last_turn:03d}.json",
-                "epoch": last_turn,
-            }
+        paused = await self._suspended_budget_checkpoint("turn_limit", last_turn)
+        if paused is not None:
+            return paused
         return self._result(
             "failed",
             f"no terminal action before turn limit ({self.config.max_turns})",

@@ -623,7 +623,7 @@ def finalize_worktree(
             )
             if final_checkpoint is not None:
                 commit_fields["_checkpoint_path"] = str(final_checkpoint)
-        elif config.requires_commit:
+        elif config.requires_commit and loop_outcome.get("status") != TaskStatus.SUSPENDED.value:
             outcome["failure_reason"] = _noop_commit_failure(worktree, resolved_base)
             return outcome
         else:
@@ -1131,6 +1131,24 @@ async def _resolve_tool_lifecycle_ack(
     return None
 
 
+async def _handle_ready_control_after_task(
+    writer: asyncio.StreamWriter,
+    ready_control: dict[str, Any] | None,
+    session: _WireSession,
+    *,
+    reusing: bool,
+) -> int | None:
+    if ready_control is None:
+        return None
+    mtype = ready_control.get("type")
+    if mtype in {"ping", "check_health"}:
+        await _send_ack(writer, ready_control, session, "pong" if mtype == "ping" else "ok")
+        return None
+    if mtype == "init" and reusing:
+        return await _handle_rebind_init(writer, ready_control, session)
+    return None
+
+
 async def _handle_completed_task(
     writer: asyncio.StreamWriter,
     session: _WireSession,
@@ -1173,6 +1191,8 @@ async def _handle_completed_task(
     await emit_terminal_outcome(writer, outcome, stop=session.stop)
     shutdown = ready_control is not None and ready_control.get("type") == "shutdown"
     if shutdown or not session.first.get("worker_reuse"):
+        if ready_control is not None and ready_control.get("type") in {"ping", "check_health"}:
+            await _handle_ready_control_after_task(writer, ready_control, session, reusing=False)
         await _send_exit(
             writer,
             task_id=outcome["task_id"],
@@ -1190,7 +1210,7 @@ async def _handle_completed_task(
             "monotonic_ms": _monotonic_ms(),
         },
     )
-    return None
+    return await _handle_ready_control_after_task(writer, ready_control, session, reusing=True)
 
 
 def _parse_wire_init(msg: dict[str, Any]) -> AgentConfig:
@@ -1223,6 +1243,8 @@ async def _handle_rebind_init(
             return await _fatal(writer, msg, f"worktree chdir failed: {exc}")
     session.first = msg
     session.init_config = new_config
+    os.environ["CAMBIUM_TASK_ID"] = new_config.task_id
+    os.environ["CAMBIUM_GENERATION"] = str(new_config.generation)
     session.stop = CancellationEvent()
     session.lifecycle_ack_waiters = {}
     await _send_ready(writer, session)
@@ -1343,6 +1365,20 @@ async def _open_wire_session(
     return session, 0
 
 
+async def _cancel_current_task(session: _WireSession) -> None:
+    session.stop.request_cancel()
+    if session.current is None:
+        return
+    task = session.current
+    session.current = None
+    session.current_request_id = None
+    task.cancel()
+    try:
+        await task
+    except BaseException:
+        pass
+
+
 async def run_wire(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
@@ -1374,14 +1410,7 @@ async def run_wire(
         try:
             msg = read_task.result()
         except TimeoutError:
-            session.stop.request_cancel()
-            if session.current is not None:
-                task = session.current
-                session.current = None
-                try:
-                    await task
-                except BaseException:
-                    pass
+            await _cancel_current_task(session)
             await _send_exit(
                 writer,
                 task_id=session.init_config.task_id,
@@ -1390,13 +1419,16 @@ async def run_wire(
             )
             return 0
         except MessageTooLong:
+            await _cancel_current_task(session)
             return await _fatal(writer, {}, "wire line exceeded the length cap")
         except OSError as exc:
+            await _cancel_current_task(session)
             return await _fatal(writer, {}, f"wire read failed: {exc}")
 
         if msg is None:
             if session.first.get("worker_reuse") and session.current is None:
                 return 0
+            await _cancel_current_task(session)
             await _send_exit(
                 writer,
                 task_id=session.init_config.task_id,

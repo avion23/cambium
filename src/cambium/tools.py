@@ -146,6 +146,7 @@ class ToolContext:
     progress: ToolProgressSink | None = None
     policy: ToolPermissionPolicy | None = None
     hard_deadline: float | None = None
+    task_id: str | None = None
 
     def __post_init__(self) -> None:
         self.cwd = Path(self.cwd).resolve()
@@ -169,6 +170,7 @@ class ToolResult:
     output_ref: str | None = None
     output_sha256: str | None = None
     output_bytes: int | None = None
+    deadline_exceeded: bool = False
 
 
 class _ToolFailure(Exception):
@@ -302,27 +304,124 @@ def _atomic_write(path: Path, content: str) -> None:
                 pass
 
 
-def _line_window(text: str, start_line: int, max_lines: int) -> str:
-    selected_start: int | None = None
-    selected_end = selected_chars = selected_count = total_lines = 0
-    cap = READ_BATCH_MAX_BYTES_PER_FILE + 1
-    for match in re.finditer(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+", text):
-        total_lines += 1
-        ls, le = match.start(), match.end()
-        if start_line <= total_lines < start_line + max_lines:
-            selected_count += 1
-            if selected_start is None:
-                selected_start = ls
-            if selected_chars <= cap:
-                selected_end = min(le, selected_start + cap)
-            selected_chars += le - ls
-    if not selected_count:
-        header = f"showing no lines from {start_line}; file has {total_lines} lines\n"
+_READ_WINDOW_CHUNK_BYTES = 64 * 1024
+_READ_WINDOW_MAX_SCAN_BYTES = MAX_EDIT_BYTES
+_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
+
+
+@dataclass(slots=True)
+class _WindowScanState:
+    start_line: int
+    end_line: int
+    cap: int
+    line_no: int = 0
+    in_line: bool = False
+    pending_cr: bool = False
+    selected_count: int = 0
+    selected_bytes: int = 0
+    selected_chunks: list[str] | None = None
+
+    def __post_init__(self) -> None:
+        if self.selected_chunks is None:
+            self.selected_chunks = []
+
+    def _append_selected(self, segment: str) -> None:
+        if (
+            not segment
+            or not (self.start_line <= self.line_no < self.end_line)
+            or self.selected_bytes >= self.cap
+        ):
+            return
+        raw = segment.encode("utf-8")
+        remaining = self.cap - self.selected_bytes
+        piece = (
+            segment if len(raw) <= remaining else raw[:remaining].decode("utf-8", errors="ignore")
+        )
+        assert self.selected_chunks is not None
+        self.selected_chunks.append(piece)
+        self.selected_bytes += len(piece.encode("utf-8"))
+
+    def _begin_line(self) -> None:
+        if not self.in_line:
+            self.line_no += 1
+            self.in_line = True
+            if self.start_line <= self.line_no < self.end_line:
+                self.selected_count += 1
+
+    def feed(self, text: str) -> None:
+        if not text:
+            return
+        pos = 0
+        if self.pending_cr:
+            self.pending_cr = False
+            if text[0] == "\n":
+                self._append_selected("\r\n")
+                self.in_line = False
+                pos = 1
+            else:
+                self._append_selected("\r")
+                self.in_line = False
+        if text.endswith("\r"):
+            body = text[pos:-1]
+            trailing_cr = True
+        else:
+            body = text[pos:]
+            trailing_cr = False
+        cursor = 0
+        for match in _LINE_BREAK_RE.finditer(body):
+            self._begin_line()
+            self._append_selected(body[cursor : match.end()])
+            self.in_line = False
+            cursor = match.end()
+        if cursor < len(body):
+            self._begin_line()
+            self._append_selected(body[cursor:])
+        if trailing_cr:
+            self._begin_line()
+            self.pending_cr = True
+
+    def finish(self) -> None:
+        if self.pending_cr:
+            self.pending_cr = False
+            self._append_selected("\r")
+            self.in_line = False
+
+
+def _stream_line_window(path: Path, start_line: int, max_lines: int) -> str:
+    scan = _WindowScanState(
+        start_line=start_line,
+        end_line=start_line + max_lines,
+        cap=READ_BATCH_MAX_BYTES_PER_FILE + 1,
+    )
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    scanned_bytes = 0
+    truncated_scan = False
+    with path.open("rb") as handle:
+        while chunk := handle.read(_READ_WINDOW_CHUNK_BYTES):
+            scanned_bytes += len(chunk)
+            scan.feed(decoder.decode(chunk, final=False))
+            if scanned_bytes >= _READ_WINDOW_MAX_SCAN_BYTES and (
+                scan.line_no >= scan.end_line
+                or scan.selected_bytes >= scan.cap
+                or scan.selected_count == 0
+            ):
+                if handle.read(1):
+                    truncated_scan = True
+                    break
+        if not truncated_scan:
+            scan.feed(decoder.decode(b"", final=True))
+        scan.finish()
+    qual = "at least " if truncated_scan else ""
+    if not scan.selected_count:
+        header = f"showing no lines from {start_line}; file has {qual}{scan.line_no} lines\n"
         return _truncate_text(header, READ_BATCH_MAX_BYTES_PER_FILE, READ_TRUNCATION_MARKER)
-    assert selected_start is not None
-    header = f"showing lines {start_line}-{start_line + selected_count - 1} of {total_lines}\n"
+    header = (
+        f"showing lines {start_line}-{start_line + scan.selected_count - 1} "
+        f"of {qual}{scan.line_no}\n"
+    )
+    assert scan.selected_chunks is not None
     return _truncate_text(
-        header + text[selected_start:selected_end],
+        header + "".join(scan.selected_chunks),
         READ_BATCH_MAX_BYTES_PER_FILE,
         READ_TRUNCATION_MARKER,
     )
@@ -337,12 +436,10 @@ def _read_file_sync(
     try:
         _ensure_regular_file(path, display_path)
         if offset is not None or limit is not None:
-            with path.open("r", encoding="utf-8", newline="") as handle:
-                text = handle.read()
             return ToolResult(
                 ok=True,
-                output=_line_window(
-                    text,
+                output=_stream_line_window(
+                    path,
                     offset if offset is not None else 1,
                     limit if limit is not None else MAX_READ_LINES,
                 ),
@@ -471,6 +568,7 @@ def _process_output(stdout: Any, stderr: Any) -> str:
 
 
 _PROCESS_CAPTURE_BYTES = MAX_OUTPUT_BYTES + 1
+_PROCESS_MAX_TEMP_BYTES = 16 * 1024 * 1024
 _PROCESS_READ_CHUNK_BYTES = 8192
 _PROCESS_DRAIN_TIMEOUT_S = 0.5
 _PROCESS_PROGRESS_MAX_BYTES = 2048
@@ -701,13 +799,13 @@ async def _run_shell_process(
             except ProcessLookupError:
                 pass
             await _bounded_process_drain(completion)
-            stdout.flush()
-            stderr.flush()
-            output, output_ref, output_sha256, output_bytes = _shell_output(
-                stdout, stderr, ctx, output_limit
-            )
             if isinstance(exc, asyncio.CancelledError):
                 raise
+            stdout.flush()
+            stderr.flush()
+            output, output_ref, output_sha256, output_bytes = await asyncio.to_thread(
+                _shell_output, stdout, stderr, ctx, output_limit
+            )
             raise _timeout_expired(
                 command,
                 timeout,
@@ -719,7 +817,7 @@ async def _run_shell_process(
 
         stdout.flush()
         stderr.flush()
-        output, *meta = _shell_output(stdout, stderr, ctx, output_limit)
+        output, *meta = await asyncio.to_thread(_shell_output, stdout, stderr, ctx, output_limit)
         if process.returncode is None:
             raise _timeout_expired(command, timeout, ctx, hard_limited, output, tuple(meta))  # type: ignore[arg-type]
         completed = subprocess.CompletedProcess(command, process.returncode, output, "")
@@ -734,8 +832,13 @@ async def _capture_process_stream(
     stream_name: str,
     progress: ToolProgressSink | None,
 ) -> None:
+    captured = 0
     while chunk := await stream.read(_PROCESS_READ_CHUNK_BYTES):
-        target.write(chunk)
+        remaining = _PROCESS_MAX_TEMP_BYTES - captured
+        if remaining > 0:
+            portion = chunk[:remaining]
+            target.write(portion)
+            captured += len(portion)
         await _notify_progress(progress, stream_name, chunk)
 
 
@@ -774,6 +877,32 @@ def _normalize_git_op_tokens(op: str, raw_args: str, cwd: Path) -> list[str]:
     return tokens
 
 
+def _has_no_index_option(options: Sequence[str]) -> bool:
+    return any(
+        token == "--no-index" or (token.startswith("--no-in") and "--no-index".startswith(token))
+        for token in options
+    )
+
+
+def _validate_git_no_index_paths(
+    tokens: Sequence[str], options: Sequence[str], ctx: ToolContext
+) -> None:
+    if not _has_no_index_option(options):
+        return
+    worktree = Path(ctx.cwd).resolve()
+    after = list(tokens[tokens.index("--") + 1 :]) if "--" in tokens else []
+    before = [token for token in options if not token.startswith("-")]
+    for raw_path in (*before, *after):
+        requested = worktree / Path(raw_path).expanduser()
+        resolved = requested.resolve()
+        _reject_active_session_read(ctx, requested, resolved)
+        if not _assigned_worktree_file(resolved, worktree):
+            raise _ToolFailure(
+                "git diff --no-index path must stay inside the assigned worktree and outside "
+                f"reserved .git/.cambium metadata: {raw_path}"
+            )
+
+
 def _build_git_command(op: str, argument_tokens: list[str]) -> tuple[list[str], list[str]]:
     options = (
         argument_tokens[: argument_tokens.index("--")]
@@ -781,7 +910,7 @@ def _build_git_command(op: str, argument_tokens: list[str]) -> tuple[list[str], 
         else argument_tokens
     )
     if op not in {"status", "diff", "log"}:
-        return ["git", op, *argument_tokens], options
+        return ["git", "-c", "core.hooksPath=/dev/null", op, *argument_tokens], options
     forbidden = {"--output", "--ext-diff", "--textconv", "--show-signature"}
     for token in options:
         flag = token.partition("=")[0]
@@ -796,7 +925,17 @@ def _build_git_command(op: str, argument_tokens: list[str]) -> tuple[list[str], 
     flags = ["--no-ext-diff", "--no-textconv"] if op in {"diff", "log"} else []
     if op == "log":
         flags.append("--no-show-signature")
-    cmd = ["git", "--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false", op, *flags]
+    cmd = [
+        "git",
+        "--no-pager",
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        op,
+        *flags,
+    ]
     return [*cmd, *argument_tokens], options
 
 
@@ -807,18 +946,23 @@ async def _git_op(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     cwd = Path(ctx.cwd)
     tokens = _normalize_git_op_tokens(op, args.get("args", ""), cwd)
     command, options = _build_git_command(op, tokens)
+    if op == "diff":
+        _validate_git_no_index_paths(tokens, options, ctx)
     try:
         result = await _run_shell_process(command, cwd, GIT_TIMEOUT_S, ctx, MAX_OUTPUT_BYTES)
     except subprocess.TimeoutExpired as exc:
         output = _truncate_text(
             _process_output(exc.stdout, exc.stderr), MAX_OUTPUT_BYTES, OUTPUT_TRUNCATION_MARKER
         )
+        hard_deadline = bool(getattr(exc, "hard_deadline", False))
         reason = (
             "git operation exceeded the task hard wall deadline"
-            if getattr(exc, "hard_deadline", False)
+            if hard_deadline
             else f"git {op} timed out after {GIT_TIMEOUT_S}s"
         )
-        return ToolResult(False, output, reason, **_process_artifacts(exc))
+        return ToolResult(
+            False, output, reason, deadline_exceeded=hard_deadline, **_process_artifacts(exc)
+        )
     except OSError as exc:
         raise _ToolFailure(f"could not run git {op}: {exc}") from exc
 
@@ -829,7 +973,7 @@ async def _git_op(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     if (
         op == "diff"
         and result.returncode == 1
-        and "--no-index" in options
+        and _has_no_index_option(options)
         and getattr(result, "stderr_bytes", None) == 0
         and not any(
             t.startswith("--")
@@ -863,12 +1007,15 @@ async def _run_shell(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         output = (
             exc.output if isinstance(exc.output, str) else _process_output(exc.stdout, exc.stderr)
         )
+        hard_deadline = bool(getattr(exc, "hard_deadline", False))
         reason = (
             "run_shell exceeded the task hard wall deadline"
-            if getattr(exc, "hard_deadline", False)
+            if hard_deadline
             else f"run_shell timed out after {timeout_s}s"
         )
-        return ToolResult(False, output, reason, **_process_artifacts(exc))
+        return ToolResult(
+            False, output, reason, deadline_exceeded=hard_deadline, **_process_artifacts(exc)
+        )
     except FileNotFoundError as exc:
         raise _ToolFailure(f"command not found: {command[0]!r}") from exc
     except OSError as exc:
@@ -1031,7 +1178,7 @@ async def _inspect_state(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     session_dir = os.environ.get("CAMBIUM_SESSION_ID")
     if not session_dir:
         raise _ToolFailure("state inspection requires a supervised session")
-    task_id = args.get("task_id") or os.environ.get("CAMBIUM_TASK_ID")
+    task_id = args.get("task_id") or ctx.task_id or os.environ.get("CAMBIUM_TASK_ID")
     return ToolResult(True, await asyncio.to_thread(state_text, session_dir, task_id))
 
 

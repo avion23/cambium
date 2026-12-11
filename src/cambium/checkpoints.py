@@ -622,7 +622,7 @@ def validate_turn_checkpoint_ref_shape(checkpoint_ref: str) -> tuple[str, int]:
     return task_component, int(match.group("turn"))
 
 
-def context_message(value: Any, location: str) -> dict[str, Any]:
+def context_message(value: Any, location: str, *, enforce_cap: bool = True) -> dict[str, Any]:
     """Validate one message stored in a turn or epoch checkpoint."""
     if not isinstance(value, dict) or set(value) not in (
         {"role", "content"},
@@ -635,11 +635,12 @@ def context_message(value: Any, location: str) -> dict[str, Any]:
         raise ContextForkError(f"checkpoint {location}.role is invalid")
     if not isinstance(content, str):
         raise ContextForkError(f"checkpoint {location}.content must be a string")
-    cap = MAX_OBSERVATION_BYTES
-    if _OBSERVATION_HEADER_RE.match(content) and content.endswith("\n... [truncated]"):
-        cap += len(b"\n... [truncated]")
-    if len(content.encode("utf-8")) > cap:
-        raise ContextForkError(f"checkpoint {location}.content exceeds the field cap")
+    if enforce_cap:
+        cap = MAX_OBSERVATION_BYTES
+        if _OBSERVATION_HEADER_RE.match(content) and content.endswith("\n... [truncated]"):
+            cap += len(b"\n... [truncated]")
+        if len(content.encode("utf-8")) > cap:
+            raise ContextForkError(f"checkpoint {location}.content exceeds the field cap")
     if "phase" in value and (
         role != "assistant" or value["phase"] not in {"commentary", "final_answer"}
     ):
@@ -647,8 +648,13 @@ def context_message(value: Any, location: str) -> dict[str, Any]:
     return dict(value)
 
 
-def _context_messages(messages: Sequence[Any], field: str) -> list[dict[str, Any]]:
-    return [context_message(message, f"{field}[{i}]") for i, message in enumerate(messages)]
+def _context_messages(
+    messages: Sequence[Any], field: str, *, enforce_cap: bool = True
+) -> list[dict[str, Any]]:
+    return [
+        context_message(message, f"{field}[{i}]", enforce_cap=enforce_cap)
+        for i, message in enumerate(messages)
+    ]
 
 
 def ensure_private_directory(path: Path) -> None:
@@ -745,11 +751,23 @@ def exposed_tool_schemas(shell_permission: bool) -> list[dict[str, Any]]:
     return schemas
 
 
-def provider_task_tools_hash() -> str:
+def provider_task_tools_hash(*, shell_permission: bool = True) -> str:
     """Return the canonical tools-JSON hash for provider tasks."""
     return sha256_hex(
-        json.dumps(exposed_tool_schemas(shell_permission=True), sort_keys=True).encode("utf-8")
+        json.dumps(exposed_tool_schemas(shell_permission=shell_permission), sort_keys=True).encode(
+            "utf-8"
+        )
     )
+
+
+def _child_shell_permission(child_spec: Mapping[str, Any]) -> bool:
+    permissions = child_spec.get("permissions")
+    if isinstance(permissions, Mapping) and isinstance(permissions.get("shell"), bool):
+        return permissions["shell"]
+    shell = child_spec.get("shell_permission")
+    if isinstance(shell, bool):
+        return shell
+    return True
 
 
 def _normalized_reasoning(protocol_raw: Any, effort: Any) -> Any:
@@ -793,7 +811,8 @@ def fork_cache_compatible(
     fanout = child_spec.get("fanout_config") or {}
     if not isinstance(model, str) or model != fanout.get("model"):
         return False, "child model differs from the epoch model"
-    if cache_key.get("tools_sha256") != provider_task_tools_hash():
+    shell_permission = _child_shell_permission(child_spec)
+    if cache_key.get("tools_sha256") != provider_task_tools_hash(shell_permission=shell_permission):
         return False, "child tool schema differs from the epoch"
     boundary = cache_key.get("provider_boundary")
     if not isinstance(boundary, dict):
@@ -1101,10 +1120,18 @@ def _apply_checkpoint_redaction(
 def _publish_epoch_checkpoint(path: Path, content: str) -> None:
     try:
         create_epoch_checkpoint(path, content)
-    except ContextForkError:
-        info = path.lstat()
-        existing = path.read_text(encoding="utf-8")
-        if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode) or existing != content:
+    except ContextForkError as exc:
+        try:
+            info = path.lstat()
+        except OSError:
+            raise exc from None
+        if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+            raise
+        try:
+            existing = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            raise exc from None
+        if existing != content:
             raise
 
 
@@ -1143,8 +1170,8 @@ def write_epoch_checkpoint(
         else (messages if messages is not None else [])
     )
     raw_suffix = [] if continuation_suffix is None else continuation_suffix
-    validated_provider = _context_messages(raw_provider, "provider_messages")
-    validated_suffix = _context_messages(raw_suffix, "continuation_suffix")
+    validated_provider = _context_messages(raw_provider, "provider_messages", enforce_cap=False)
+    validated_suffix = _context_messages(raw_suffix, "continuation_suffix", enforce_cap=False)
     if not validated_provider or validated_provider[0]["role"] != "system":
         raise ContextForkError("checkpoint provider_messages must start with system")
     resolved_usage = {} if cumulative_usage is None else cumulative_usage
@@ -1217,7 +1244,13 @@ def write_epoch_checkpoint(
     _publish_epoch_checkpoint(
         path, json.dumps(split_checkpoint_payload(payload), sort_keys=True, indent=2)
     )
-    return replace(checkpoint, checkpoint_ref=checkpoint_ref, cache_key=persisted_cache_key)
+    return replace(
+        checkpoint,
+        checkpoint_ref=checkpoint_ref,
+        cache_key=persisted_cache_key,
+        provider_messages=payload["provider_messages"],
+        continuation_suffix=payload["continuation_suffix"],
+    )
 
 
 def _validate_epoch_header(

@@ -431,7 +431,12 @@ def _situation_blocks(
     blocks: list[tuple[dict[str, str], dict[str, list[str]]]] = []
     for message in messages:
         content = message.get("content")
-        if message.get("role") != "user" or not isinstance(content, str):
+        if (
+            message.get("role") != "user"
+            or not isinstance(content, str)
+            or not content.startswith("<cambium-loop-state>")
+            or not content.endswith("</cambium-loop-state>")
+        ):
             continue
         lines = content.splitlines()
         opening = (i for i, line in enumerate(lines) if line.startswith("<cambium-situation "))
