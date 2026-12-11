@@ -60,6 +60,7 @@ RESPONSE_DELAY_S = 0.0
 RESPONSE_HOLD_MODE = False
 RESPONSE_HOLD_UNTIL: float | None = None
 RESPONSE_HOLD_SET = threading.Event()
+RESPONSE_CANCEL = threading.Event()
 RESPONSE_SENT_AT: list[float] = []
 
 DEFAULT_USAGE = {"prompt_tokens": 17, "completion_tokens": 9, "total_tokens": 26}
@@ -79,6 +80,7 @@ def _reset_server() -> None:
         RESPONSE_HOLD_MODE = False
         RESPONSE_HOLD_UNTIL = None
         RESPONSE_HOLD_SET.clear()
+        RESPONSE_CANCEL.clear()
 
 
 def _enqueue(
@@ -168,9 +170,11 @@ class _FakeOpenAIHandler(BaseHTTPRequestHandler):
             with REQUEST_LOCK:
                 hold = RESPONSE_HOLD_UNTIL
             if hold is not None:
-                time.sleep(max(0.0, hold - time.time()))
+                RESPONSE_CANCEL.wait(timeout=max(0.0, hold - time.time()))
         elif delay > 0:
-            time.sleep(delay)
+            RESPONSE_CANCEL.wait(timeout=delay)
+        if RESPONSE_CANCEL.is_set():
+            return
         RESPONSE_SENT_AT.append(time.time())
         encoded = json.dumps(response).encode("utf-8")
         status = 500 if "error" in response else 200
@@ -202,6 +206,8 @@ class _FakeOpenAIServer:
         return f"http://127.0.0.1:{self._httpd.server_port}"
 
     def close(self) -> None:
+        RESPONSE_CANCEL.set()
+        RESPONSE_HOLD_SET.set()
         self._httpd.shutdown()
         self._httpd.server_close()
         self._thread.join()

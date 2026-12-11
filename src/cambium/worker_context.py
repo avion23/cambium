@@ -12,6 +12,7 @@ import copy
 import inspect
 import json
 import os
+import re
 import stat
 import threading
 import time
@@ -20,7 +21,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 
-from cambium.branch_state import BranchState, Usage, inspect_state
+from cambium.branch_state import BranchState, Usage, inspect_state, reduce
 from cambium.checkpoints import (
     CHECKPOINT_EPOCH_SCHEMA,
     CHECKPOINT_SCHEMA,
@@ -31,9 +32,11 @@ from cambium.checkpoints import (
     budget_window_descriptor,
     cap_utf8,
     create_epoch_checkpoint,
+    default_provider_boundary,
     fit_checkpoint_messages,
     is_non_negative_int,
     load_epoch_checkpoint,
+    new_cache_identity_for_boundary,
     provider_boundary_supports_cache_identity,
     safe_task_id,
     sha256_hex,
@@ -507,6 +510,30 @@ class WorkerSituationState(BranchState):
     emit_git_in_delta: bool = False
 
 
+@dataclass
+class SituationTracker:
+    """Incremental BranchState reducer for the worker's local event prefix."""
+
+    events: list[dict[str, Any]] = field(default_factory=list)
+    state: BranchState = field(default_factory=BranchState)
+    prior_usage_state: BranchState | None = None
+    _reduced_count: int = 0
+
+    def sync(self, task_id: str) -> BranchState:
+        """Fold only newly appended events since the last sync."""
+        if self._reduced_count > len(self.events):
+            self.state = BranchState()
+            self.prior_usage_state = None
+            self._reduced_count = 0
+        while self._reduced_count < len(self.events):
+            event = self.events[self._reduced_count]
+            if event.get("kind") == "usage_event" and event.get("task_id") == task_id:
+                self.prior_usage_state = self.state
+            self.state = reduce(self.state, event)
+            self._reduced_count += 1
+        return self.state
+
+
 def _prior_worker_epoch_snapshot(
     *,
     config: AgentConfig,
@@ -517,6 +544,7 @@ def _prior_worker_epoch_snapshot(
     epoch_count: int,
     base_messages: tuple[dict[str, Any], ...] | None,
     context_continuation: Sequence[Mapping[str, Any]],
+    prior_usage_state: BranchState | None = None,
 ) -> tuple[SituationSnapshot | None, bool]:
     """Return ``(prior_snapshot, emit_git_in_delta)`` for this worker turn."""
     if base_messages is not None:
@@ -528,18 +556,21 @@ def _prior_worker_epoch_snapshot(
             ),
             False,
         )
-    last_usage_index = next(
-        (
-            index
-            for index in range(len(events) - 1, -1, -1)
-            if events[index].get("kind") == "usage_event"
-            and events[index].get("task_id") == config.task_id
-        ),
-        None,
-    )
-    if last_usage_index is None:
-        return None, False
-    prior_state = inspect_state(events[:last_usage_index])
+    if prior_usage_state is not None:
+        prior_state = prior_usage_state
+    else:
+        last_usage_index = next(
+            (
+                index
+                for index in range(len(events) - 1, -1, -1)
+                if events[index].get("kind") == "usage_event"
+                and events[index].get("task_id") == config.task_id
+            ),
+            None,
+        )
+        if last_usage_index is None:
+            return None, False
+        prior_state = inspect_state(events[:last_usage_index])
     prior_anchors = list(prior_state.anchors)
     if config.base_commit:
         prior_anchors.append(f"commit:{config.base_commit}")
@@ -581,9 +612,11 @@ def worker_situation_state(
     base_messages: tuple[dict[str, Any], ...] | None,
     context_continuation: Sequence[Mapping[str, Any]],
     wall_deadline: float,
+    reduced_state: BranchState | None = None,
+    prior_usage_state: BranchState | None = None,
 ) -> BranchState:
     """Project the latest local event prefix plus the validated Git snapshot."""
-    state = inspect_state(events)
+    state = reduced_state if reduced_state is not None else inspect_state(events)
     if config.resume is not None:
         child_usage = dict(
             zip(config.resume["child_ids"], config.resume["child_usage"], strict=True)
@@ -601,7 +634,10 @@ def worker_situation_state(
     checkpoint_ref = (
         current_epoch_checkpoint.checkpoint_ref if current_epoch_checkpoint is not None else None
     )
-    lineage = "exact" if current_epoch_checkpoint is not None else state.context.lineage
+    if current_epoch_checkpoint is not None:
+        lineage = "semantic" if current_epoch_checkpoint.cache_key.redacted else "exact"
+    else:
+        lineage = state.context.lineage
     tool_names = tuple(
         tool["name"] for tool in tools if isinstance(tool.get("name"), str) and tool["name"]
     )
@@ -678,6 +714,7 @@ def worker_situation_state(
         epoch_count=epoch_count,
         base_messages=base_messages,
         context_continuation=context_continuation,
+        prior_usage_state=prior_usage_state,
     )
     return WorkerSituationState(
         **{field.name: getattr(projected, field.name) for field in fields(BranchState)},
@@ -966,13 +1003,18 @@ def write_cast_rollover_manifest(
     )
     try:
         create_epoch_checkpoint(path, content)
-    except ContextForkError:
+    except ContextForkError as exc:
         try:
             info = path.lstat()
-            existing = path.read_text(encoding="utf-8")
-        except (FileNotFoundError, OSError, UnicodeDecodeError):
+        except OSError:
+            raise exc from None
+        if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
             raise
-        if stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode) and existing == content:
+        try:
+            existing = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            raise exc from None
+        if existing == content:
             return path
         raise
     return path
@@ -1085,18 +1127,17 @@ def restore_turn_context(
         parent_envelope=config.parent_envelope,
         prompt_policy=config.prompt_policy,
     )
-    initial_trunk, _initial_tail = partition_summary_trunk(initial_prompt["messages"])
-    context_continuation = copy.deepcopy(transcript_snapshot)
-    if (
-        len(initial_trunk) > 1
-        and context_continuation
-        and context_continuation[0] == initial_trunk[1]
-    ):
-        context_continuation = context_continuation[1:]
+    initial_trunk, initial_tail = partition_summary_trunk(initial_prompt["messages"])
+    rest = copy.deepcopy(transcript_snapshot)
+    if len(initial_trunk) > 1 and rest and rest[0] == initial_trunk[1]:
+        rest = rest[1:]
+    else:
+        rest = [*copy.deepcopy(initial_tail), *rest]
+    trunk, tail = partition_summary_trunk([*initial_trunk[:2], *rest])
     return (
-        tuple(copy.deepcopy(initial_trunk)),
-        context_continuation,
-        copy.deepcopy([*initial_trunk[1:], *context_continuation]),
+        tuple(copy.deepcopy(trunk)),
+        copy.deepcopy(tail),
+        copy.deepcopy([*trunk[1:], *tail]),
     )
 
 
@@ -1453,7 +1494,7 @@ async def _run_summary_attempts(
 ) -> tuple[SummaryEntry | None, str | None, WallPause | None]:
     deferred_reason: str | None = None
     for summary_attempt in range(2):
-        sent_summary_prompt = summary_prompt
+        sent_summary_prompt = copy.deepcopy(summary_prompt)
         provider_errors: list[ProviderError] = []
         now = time.monotonic()
         remaining_wall_s = wall_deadline - now
@@ -1781,6 +1822,54 @@ def _fold_tail_ready(
     )
 
 
+_LOOP_STATE_TURN_RE = re.compile(r"\A<cambium-loop-state>[^\n]*\bturn=([0-9]+)\b")
+
+
+def _compute_summary_through_turn(
+    fold_tail: Sequence[Mapping[str, Any]],
+    kept_tail: Sequence[Mapping[str, Any]],
+    existing_entries: Sequence[SummaryEntry],
+    turn: int,
+) -> int:
+    observed_turn: int | None = None
+    for message in fold_tail:
+        content = message.get("content")
+        if message.get("role") == "user" and isinstance(content, str):
+            match = _LOOP_STATE_TURN_RE.match(content)
+            if match is not None:
+                parsed = int(match.group(1))
+                if parsed > 0:
+                    observed_turn = parsed if observed_turn is None else max(observed_turn, parsed)
+    if observed_turn is not None:
+        candidate = min(observed_turn, max(1, turn))
+    else:
+        candidate = max(1, turn - 1) if kept_tail else max(1, turn)
+    if existing_entries and candidate <= existing_entries[-1].through_turn:
+        return existing_entries[-1].through_turn + 1
+    return candidate
+
+
+def _ensure_rollover_cache_identity(
+    *,
+    config: AgentConfig,
+    coding_provider: str | None,
+    checkpoint_model: str,
+    coding_cache_identity: str,
+    rollover_reason: str | None,
+    checkpoint_boundary: Mapping[str, Any] | None,
+    provider_compat: Mapping[str, tuple[str, str | None]],
+) -> str:
+    if rollover_reason is None or coding_cache_identity:
+        return coding_cache_identity
+    protocol, reasoning_effort = provider_compat.get(coding_provider or "", ("unknown", None))
+    effective_boundary = checkpoint_boundary or default_provider_boundary(
+        config, coding_provider, checkpoint_model, protocol, reasoning_effort
+    )
+    if provider_boundary_supports_cache_identity(effective_boundary):
+        return new_cache_identity_for_boundary(effective_boundary)
+    return coding_cache_identity
+
+
 async def bound_context_continuation(
     turn: int,
     *,
@@ -1862,10 +1951,10 @@ async def bound_context_continuation(
         and state.current_epoch_checkpoint.generation == config.generation
     )
     try:
-        summary_through_turn = turn
         existing_entries = summary_entries(trunk_messages)
-        if existing_entries:
-            summary_through_turn = max(summary_through_turn, existing_entries[-1].through_turn + 1)
+        summary_through_turn = _compute_summary_through_turn(
+            fold_tail, kept_tail, existing_entries, turn
+        )
         summary_prompt, expectation = build_summary_request(
             trunk_messages,
             fold_tail,
@@ -1929,14 +2018,23 @@ async def bound_context_continuation(
         checkpoint_boundary = (
             provider_boundaries.get(coding_provider) if coding_provider is not None else None
         )
+        coding_cache_identity = _ensure_rollover_cache_identity(
+            config=config,
+            coding_provider=coding_provider,
+            checkpoint_model=checkpoint_model,
+            coding_cache_identity=coding_cache_identity,
+            rollover_reason=rollover_reason,
+            checkpoint_boundary=checkpoint_boundary,
+            provider_compat=provider_compat,
+        )
         checkpoint = await asyncio.to_thread(
             write_epoch_checkpoint,
             config,
             turn=turn,
             epoch=prior_epoch + 1,
             provider_messages=copy.deepcopy(new_trunk),
-            continuation_suffix=[],
-            admitted_child_task_ids=resume_child_task_ids(fold_tail),
+            continuation_suffix=copy.deepcopy(kept_tail),
+            admitted_child_task_ids=resume_child_task_ids([*fold_tail, *kept_tail]),
             provider=coding_provider,
             model=checkpoint_model,
             tools_sha256=sha256_hex(json.dumps(tools, sort_keys=True).encode("utf-8")),
@@ -1955,7 +2053,9 @@ async def bound_context_continuation(
         )
         if checkpoint is None:
             raise ContextForkError("summary flush has no checkpoint root")
-        checkpoint = load_epoch_checkpoint(config, checkpoint.checkpoint_ref, expect_task_id=True)
+        checkpoint = await asyncio.to_thread(
+            load_epoch_checkpoint, config, checkpoint.checkpoint_ref, expect_task_id=True
+        )
     except Exception as exc:
         failure_reason = cap_utf8(
             str(exc).strip() or exc.__class__.__name__, MAX_ENVELOPE_FIELD_CHARS

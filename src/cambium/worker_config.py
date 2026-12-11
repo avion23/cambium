@@ -9,7 +9,9 @@ import copy
 import json
 import math
 import os
+import signal
 import subprocess
+import tempfile
 import time
 import zlib
 from collections.abc import Mapping
@@ -561,31 +563,35 @@ def fenced_git(
 ) -> tuple[int, str, str]:
     """Run mutating git while continuously enforcing the generation fence."""
     require_generation(worktree, generation)
-    proc = subprocess.Popen(
-        ["git", "-c", "core.hooksPath=/dev/null", *args],
-        cwd=cwd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=scrub_environment(),
-        start_new_session=True,
-    )
-    while proc.poll() is None:
-        if validate_worker_generation(read_generation(worktree), generation):
-            time.sleep(0.001)
-            continue
-        try:
-            os.killpg(proc.pid, 9)
-        except ProcessLookupError:
-            pass
-        proc.communicate()
-        raise GenerationFenceError(
-            f"generation mismatch for {worktree}: worker={generation}, "
-            "persisted generation is different or missing"
+    with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
+        proc = subprocess.Popen(
+            ["git", "-c", "core.hooksPath=/dev/null", *args],
+            cwd=cwd,
+            stdout=stdout_file,
+            stderr=stderr_file,
+            env=scrub_environment(),
+            start_new_session=True,
         )
-    stdout, stderr = proc.communicate()
-    require_generation(worktree, generation)
-    return proc.returncode, stdout.strip(), stderr.strip()
+        while proc.poll() is None:
+            if validate_worker_generation(read_generation(worktree), generation):
+                time.sleep(0.001)
+                continue
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            raise GenerationFenceError(
+                f"generation mismatch for {worktree}: worker={generation}, "
+                "persisted generation is different or missing"
+            )
+        proc.wait()
+        require_generation(worktree, generation)
+        stdout_file.seek(0)
+        stderr_file.seek(0)
+        stdout = stdout_file.read().decode("utf-8", errors="replace").strip()
+        stderr = stderr_file.read().decode("utf-8", errors="replace").strip()
+        return proc.returncode, stdout, stderr
 
 
 def cap_diff(diff: str) -> tuple[str, bool]:
@@ -1125,10 +1131,11 @@ class AgentConfig:
         authorized_explicit = values.get("authorized_providers_explicit")
         if authorized_explicit is None:
             authorized_explicit = authorized_raw is not None
-        elif authorized_raw is None:
-            authorized_explicit = False
-        if type(authorized_explicit) is not bool:
-            raise ValueError(f"{source} authorized_providers_explicit must be a boolean")
+        else:
+            if type(authorized_explicit) is not bool:
+                raise ValueError(f"{source} authorized_providers_explicit must be a boolean")
+            if authorized_raw is None:
+                authorized_explicit = False
         max_transcript_chars = _positive_int(
             values.get("max_transcript_chars"),
             f"{source} max_transcript_chars",

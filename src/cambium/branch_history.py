@@ -425,11 +425,44 @@ def _artifact_page(root: Path, event: _Event, *, offset: int, limit: int) -> tup
     return page.decode("utf-8", errors="replace"), end if end < output_bytes else None
 
 
+def _contained_checkpoint_path(root: Path, session: str, state_ref: str) -> Path:
+    if not isinstance(state_ref, str) or not state_ref:
+        raise BranchHistoryError("checkpoint state_ref is missing")
+    session_root = (root / session if session else root).resolve()
+    raw = Path(state_ref).expanduser()
+    candidate = raw if raw.is_absolute() else session_root / raw
+    try:
+        relative = candidate.relative_to(session_root)
+    except ValueError as exc:
+        raise BranchHistoryError("checkpoint path escapes its session") from exc
+    if not relative.parts or ".." in relative.parts:
+        raise BranchHistoryError("checkpoint path escapes its session")
+    current = session_root
+    for component in relative.parts:
+        current /= component
+        try:
+            info = current.lstat()
+        except FileNotFoundError as exc:
+            raise BranchHistoryError(f"checkpoint not found: {current}") from exc
+        except OSError as exc:
+            raise BranchHistoryError(f"checkpoint is unreadable: {current}") from exc
+        if stat.S_ISLNK(info.st_mode):
+            raise BranchHistoryError("checkpoint path must not traverse symlinks")
+    try:
+        resolved = current.resolve()
+        resolved.relative_to(session_root)
+    except (OSError, ValueError) as exc:
+        raise BranchHistoryError("checkpoint path escapes its session") from exc
+    return resolved
+
+
 def _validated_exchange(
     tool_event: _Event,
     checkpoint: _Event | None,
     identity: tuple[str, int, int, int],
     ref: Any,
+    *,
+    root: Path,
 ) -> tuple[str, bool, str, str]:
     """Return the tool name, outcome, and recorded exchange proven by a checkpoint."""
     task_id, generation, turn, batch_index = identity
@@ -444,8 +477,9 @@ def _validated_exchange(
     state_ref = checkpoint.payload["state_ref"]
     if not state_ref:
         raise BranchHistoryError(f"tool call checkpoint has no state_ref: {ref}")
+    checkpoint_path = _contained_checkpoint_path(root, checkpoint.session, state_ref)
     messages = _checkpoint_messages(
-        _regular_json(Path(state_ref).expanduser()),
+        _regular_json(checkpoint_path),
         task_id=task_id,
         generation=generation,
         turn=turn,
@@ -495,7 +529,7 @@ def _read_tool(
             "ambiguous tool ref across interactive turns; list tools for scoped refs"
         )
     tool_name, tool_ok, action, observation = _validated_exchange(
-        tool_event, checkpoints.get(tool_event.session), identity, ref
+        tool_event, checkpoints.get(tool_event.session), identity, ref, root=root
     )
     lines = [
         str(ref),
@@ -523,7 +557,9 @@ def _read_tool(
     return _bounded("\n".join(lines))
 
 
-def _latest_transcript(events: Iterable[_Event], task_id: str, offset: int, limit: int) -> str:
+def _latest_transcript(
+    events: Iterable[_Event], task_id: str, offset: int, limit: int, *, root: Path
+) -> str:
     checkpoint: _Event | None = None
     for event in events:
         if (
@@ -534,9 +570,10 @@ def _latest_transcript(events: Iterable[_Event], task_id: str, offset: int, limi
             checkpoint = event
     if checkpoint is None:
         raise BranchHistoryError(f"branch has no retrievable checkpoint: {task_id}")
-    messages = _checkpoint_messages(
-        _regular_json(Path(checkpoint.payload["state_ref"]).expanduser())
+    checkpoint_path = _contained_checkpoint_path(
+        root, checkpoint.session, checkpoint.payload["state_ref"]
     )
+    messages = _checkpoint_messages(_regular_json(checkpoint_path), task_id=task_id)
     rows = [
         f"[{index}] {message['role']}\n{_bounded(message['content'], MAX_MESSAGE_BYTES)}"
         for index, message in enumerate(messages[offset : offset + limit], start=offset)
@@ -590,7 +627,7 @@ def query_branch_history(session_dir: Path | str, arguments: Mapping[str, Any]) 
         case HistoryAction.TRANSCRIPT:
             if task_id is None:
                 raise BranchHistoryError("branch_history action=transcript requires task_id")
-            return _latest_transcript(events, task_id, offset, limit)
+            return _latest_transcript(events, task_id, offset, limit, root=root)
 
 
 __all__ = [

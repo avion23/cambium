@@ -286,7 +286,7 @@ def _decode_action_json(text: str) -> tuple[Any, int]:
 
 
 def _complete_delegates(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    from cambium.child_policy import complete_child_policy
+    from cambium.child_policy import ChildPolicyError, complete_child_policy
 
     siblings = sum(call["name"] == "delegate" for call in calls)
     for call in calls:
@@ -297,11 +297,14 @@ def _complete_delegates(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
         arguments = dict(call["arguments"])
         if isinstance(arguments.get("spec"), dict):
-            arguments["spec"] = complete_child_policy(
-                arguments["spec"],
-                siblings=siblings,
-                read_only=arguments.get("kind") == "investigation",
-            )
+            try:
+                arguments["spec"] = complete_child_policy(
+                    arguments["spec"],
+                    siblings=siblings,
+                    read_only=arguments.get("kind") == "investigation",
+                )
+            except ChildPolicyError:
+                pass
         arguments.setdefault("kind", "feature")
         call["arguments"] = arguments
     return calls
@@ -578,9 +581,15 @@ def prose_finish_action(
         return None
     if _PROSE_PREAMBLE_RE.match(text):
         return None
+    if len(text.encode("utf-8")) > MAX_RESPONSE_TOTAL_BYTES:
+        return None
+    try:
+        summary = user_response(text)
+    except ValueError:
+        return None
     return {
         "type": "finish",
-        "summary": user_response(text),
+        "summary": summary,
         "objective_met": True,
     }
 
@@ -591,16 +600,23 @@ def parse_provider_action(result: CallResult) -> tuple[CallResult, dict[str, Any
     if native is not None:
         return result, native
     for message in getattr(result, "assistant_messages", ()):
+        if not isinstance(message, Mapping):
+            continue
+        content = message.get("content")
+        if not isinstance(content, str):
+            continue
         try:
-            action = parse_agent_action(message["content"])
+            action = parse_agent_action(content)
         except ValueError:
             continue
         phase = message.get("phase")
         return replace(
             result,
-            content=message["content"],
+            content=content,
             assistant_phase=phase if phase in {"commentary", "final_answer"} else None,
         ), action
+    if not isinstance(result.content, str):
+        raise ValueError("agent action content must be a string")
     return result, parse_agent_action(result.content)
 
 
@@ -1893,6 +1909,13 @@ class ProgressDetector:
         return sections
 
     @staticmethod
+    def _is_truncated_read_body(text: str) -> bool:
+        return any(
+            marker in text
+            for marker in ("... [file truncated]", "... [output truncated]", "... [truncated]")
+        )
+
+    @staticmethod
     def _read_batch_section_identity(
         path: str, body: str, arguments: Mapping[str, Any]
     ) -> tuple[str, str]:
@@ -1908,8 +1931,7 @@ class ProgressDetector:
                 start == 1
                 and end == total
                 and window.group("at_least") is None
-                and "... [file truncated]" not in content
-                and "... [output truncated]" not in content
+                and not ProgressDetector._is_truncated_read_body(content)
             )
             coverage: Mapping[str, Any] | str = (
                 "complete"
@@ -1925,7 +1947,7 @@ class ProgressDetector:
             coverage = "complete"
             content = ""
         elif not has_window_args:
-            complete = "... [file truncated]" not in body and "... [output truncated]" not in body
+            complete = not ProgressDetector._is_truncated_read_body(body)
             coverage = "complete" if complete else "unresolved-full-read"
         else:
             coverage = {"offset": arguments.get("offset"), "limit": arguments.get("limit")}
@@ -1993,24 +2015,22 @@ class ProgressDetector:
         bookkeeping_before: int,
         branch_updates: dict[str, Any],
         inspect_updates: dict[str, tuple[str, str, str, str]],
-    ) -> tuple[bool, bool | None]:
+    ) -> tuple[bool, bool]:
         self._branch_snapshots = dict(branch_before)
         self._inspect_snapshots = dict(inspect_before)
         self._bookkeeping_read_count = bookkeeping_before
         identities = self._read_call_identities(call, result_content)
         novel_read = False
-        repeated_flag: bool | None = None
+        repeated_read = False
         for pair in identities:
             pair_is_new = pair not in prior_pairs and pair not in staged_pairs
             if pair_is_new:
                 novel_read = True
-                repeated_flag = False
-                self._repeat_warning_sent = False
-            elif not self._repeat_warning_sent:
-                repeated_flag = True
+            else:
+                repeated_read = True
             staged_pairs[pair] = None
         self._capture_bookkeeping_update(call, identities, branch_updates, inspect_updates)
-        return novel_read, repeated_flag
+        return novel_read, repeated_read
 
     def _capture_bookkeeping_update(
         self,
@@ -2042,8 +2062,8 @@ class ProgressDetector:
         prior_non_read = set(self._recent_non_read_signatures)
         staged_non_read: dict[str, None] = {}
         novel_read = False
+        saw_repeated_read = False
         novel_non_read = False
-        repeated_evidence = False
 
         branch_before = dict(self._branch_snapshots)
         inspect_before = dict(self._inspect_snapshots)
@@ -2056,8 +2076,11 @@ class ProgressDetector:
                 self._invalidate_read_identities()
                 prior_pairs.clear()
                 staged_pairs.clear()
+                self._recent_non_read_signatures.clear()
+                prior_non_read.clear()
+                staged_non_read.clear()
                 novel_read = False
-                repeated_evidence = False
+                saw_repeated_read = False
 
             if is_evidence_read_call(call):
                 if ok:
@@ -2074,14 +2097,22 @@ class ProgressDetector:
                     )
                     if call_novel:
                         novel_read = True
-                    if call_repeated is not None:
-                        repeated_evidence = call_repeated
+                    if call_repeated:
+                        saw_repeated_read = True
                 continue
 
             signature = progress_signature(None, {"type": "tool_call", "calls": [call]})
             if signature not in prior_non_read and signature not in staged_non_read:
                 novel_non_read = True
             staged_non_read[signature] = None
+
+        if novel_read:
+            self._repeat_warning_sent = False
+            repeated_evidence = False
+        elif saw_repeated_read:
+            repeated_evidence = not self._repeat_warning_sent
+        else:
+            repeated_evidence = False
 
         self._branch_snapshots = _merge_bounded_snapshots(
             branch_before, branch_updates, self._progress_history_limit

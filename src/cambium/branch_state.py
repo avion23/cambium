@@ -113,10 +113,10 @@ _LIFECYCLE_EVENTS = {
     "worker_failed": Lifecycle.FAILED,
     "worker_terminated": Lifecycle.FAILED,
     "task_failed": Lifecycle.FAILED,
-    "exit": Lifecycle.FAILED,
     "cancelled": Lifecycle.CANCELLED,
     "task_cancelled": Lifecycle.CANCELLED,
 }
+_EXIT_SUCCESS_REASONS = frozenset({"done", "succeeded", "success"})
 _AUTHORITATIVE_FAILURE_KINDS = frozenset(
     {
         "worker_failed",
@@ -399,18 +399,24 @@ def _progress(
 
 
 def _tool_anchor(state: BranchState, values: Mapping[str, Any]) -> str | None:
-    generation = _nonnegative_int(values.get("generation")) or state.generation
+    task_id = _task_id(values)
+    if task_id is None:
+        return None
+    branch = _branch(state, task_id)
+    if branch is None:
+        return None
+    generation = _nonnegative_int(values.get("generation")) or branch.generation
     turn = _nonnegative_int(values.get("turn"))
     if turn is None:
-        turn = state.turn
-    if generation is None or turn is None:
+        turn = branch.turn
+    if generation is None or generation < 1 or turn is None or turn < 1:
         return None
     batch_index = _nonnegative_int(values.get("batch_index")) or 0
     # One owner for the reference format: branch_history parses and resolves
     # these refs, and its tool_ref carries the interactive-turn scope without
     # which a repeated identity is ambiguous across turns.
     session = optional_string(values.get("session")) or ""
-    return tool_ref(values["task_id"], generation, turn, batch_index, session=session)
+    return tool_ref(task_id, generation, turn, batch_index, session=session)
 
 
 def _set_delta(state: BranchState, delta: str) -> BranchState:
@@ -796,9 +802,6 @@ def _update_resources_from_usage(resources: Resources, values: Mapping[str, Any]
 
 def _update_context_metrics(context: Context, values: Mapping[str, Any]) -> Context:
     metrics = {key: _nonnegative_int(values.get(key)) for key in _CONTEXT_METRICS}
-    active_messages = _nonnegative_int(values.get("active_context_messages"))
-    if active_messages is not None:
-        metrics["raw_tail_messages"] = active_messages
     return _present(context, **metrics)
 
 
@@ -927,7 +930,8 @@ def _reduce_root_context(
         cache_key=cache_key,
     )
     if kind in {"context_checkpoint", "context_epoch_advanced"}:
-        context = replace(context, lineage="exact")
+        lineage = "semantic" if (cache_key is not None and cache_key.redacted) else "exact"
+        context = replace(context, lineage=lineage, last_error=None)
     if kind == "context_epoch_advanced":
         folded_from = _nonnegative_int(values.get("folded_from_epoch"))
         context = replace(context, folded_from_epoch=folded_from)
@@ -958,12 +962,17 @@ def _reduce_context(state: BranchState, values: Mapping[str, Any]) -> BranchStat
     child = _child(state, task_id)
     if child is not None:
         epoch = _nonnegative_int(values.get("epoch"))
-        exact = kind in {"context_checkpoint", "context_epoch_advanced"}
+        exact_kind = kind in {"context_checkpoint", "context_epoch_advanced"}
+        child_lineage = (
+            ("semantic" if (cache_key is not None and cache_key.redacted) else "exact")
+            if exact_kind
+            else child.lineage
+        )
         child = replace(
             child,
             epoch=child.epoch if epoch is None else epoch,
             checkpoint_ref=optional_string(values.get("checkpoint_ref")) or child.checkpoint_ref,
-            lineage="exact" if exact else child.lineage,
+            lineage=child_lineage,
         )
         return _put_child(state, child)
     if not _is_root(state, task_id):
@@ -1147,6 +1156,22 @@ def _reduce_child_failure(state: BranchState, values: Mapping[str, Any]) -> Bran
     return _add_blocker(state, f"child {child_id}: {reason}")
 
 
+def _reduce_exit(state: BranchState, values: Mapping[str, Any]) -> BranchState:
+    state = _prepare_identity(state, values)
+    reason_raw = optional_string(values.get("reason"))
+    reason = reason_raw.casefold() if reason_raw is not None else ""
+    if reason in _EXIT_SUCCESS_REASONS:
+        desired = Lifecycle.SUCCEEDED
+    elif reason == "suspended":
+        desired = Lifecycle.SUSPENDED
+    elif reason == "cancelled":
+        desired = Lifecycle.CANCELLED
+    else:
+        desired = Lifecycle.FAILED
+    state = _progress(state, values, desired)
+    return _set_delta(state, "lifecycle event: exit")
+
+
 def _reduce_generic_lifecycle(state: BranchState, values: Mapping[str, Any]) -> BranchState:
     kind: Any = values.get("kind")
     desired = _LIFECYCLE_EVENTS.get(kind)
@@ -1165,9 +1190,6 @@ def _reduce_generic_lifecycle(state: BranchState, values: Mapping[str, Any]) -> 
         state = _add_blocker(
             state, optional_string(_value(values, "reason", "message", "error_type"))
         )
-    if kind == "compaction_failed":
-        last_error = optional_string(values.get("reason"))
-        state = replace(state, context=replace(state.context, last_error=last_error))
     return _set_delta(state, f"lifecycle event: {kind}")
 
 
@@ -1202,6 +1224,7 @@ _EVENT_HANDLERS: dict[str, _Reducer] = {
     ),
     **dict.fromkeys(("result", "result_envelope", "child_result"), _reduce_result),
     **dict.fromkeys(("child_rejected", "child_failed"), _reduce_child_failure),
+    "exit": _reduce_exit,
     "context_fork": _reduce_context_fork,
     "task_assigned": _reduce_task_assigned,
     "child_admitted": _reduce_child_admitted,

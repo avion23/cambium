@@ -9,12 +9,23 @@ from pathlib import Path
 from typing import Any
 
 from .branch_history import session_event_stores
+from .branch_model import Lifecycle
 from .branch_state import BranchState, Identity, reduce
 from .situation import render_situation_frame
 from .store import iter_event_pages
 
 _EVENT_PAGE_SIZE = 4096
 _PARENT_KEYS = ("parent_task_id", "parent_branch_id")
+_PARENT_CHILD_EVENT_KINDS = frozenset(
+    {
+        "child_admitted",
+        "child_rejected",
+        "child_failed",
+        "context_fork",
+        "context_fork_skipped",
+        "child_result",
+    }
+)
 
 
 def _iter_store_events(store: Path) -> Iterator[Mapping[str, Any]]:
@@ -44,33 +55,79 @@ def _event_parent_id(event: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _project_child_admission(
+def _project_parent_child_event(
     state: BranchState, event: Mapping[str, Any], task_id: str
 ) -> BranchState:
-    """Promote one parent-owned admission into the focused child state.
-
-    ``child_admitted`` is owned by the parent, but its durable payload is the
-    only evidence for a child that has not started yet.  The reducer already
-    validates and records that event as a child, so use it once and promote
-    the resulting child fields into the focused branch identity instead of
-    manufacturing a child-owned event.
-    """
-
-    admitted = reduce(state, event)
-    child = next((item for item in admitted.children if item.branch_id == task_id), None)
+    """Promote one parent-owned child event into the focused child state."""
+    parent_id = _event_parent_id(event) or (
+        event.get("task_id") if isinstance(event.get("task_id"), str) else None
+    )
+    reduced = reduce(state, event)
+    child = next((item for item in reduced.children if item.branch_id == task_id), None)
     if child is None:
-        raise ValueError(f"child admission did not record child {task_id}")
-    return replace(
-        admitted,
-        identity=replace(
-            admitted.identity,
-            branch_id=task_id,
-            parent_branch_id=child.parent_branch_id,
-            generation=child.generation,
-            lifecycle=child.lifecycle,
-            turn=child.turn,
+        resolved_parent = reduced.identity.parent_branch_id or (
+            parent_id if parent_id != task_id else None
+        )
+        if resolved_parent != reduced.identity.parent_branch_id:
+            return replace(
+                reduced,
+                identity=replace(reduced.identity, parent_branch_id=resolved_parent),
+            )
+        return reduced
+
+    lifecycle = (
+        child.lifecycle
+        if reduced.identity.lifecycle is Lifecycle.UNKNOWN
+        else reduced.identity.lifecycle
+    )
+    assigned_provider = child.assigned_provider or reduced.resources.assigned_provider
+    assigned_model = child.assigned_model or reduced.resources.assigned_model
+    provider_lease = reduced.resources.provider_lease
+    if assigned_provider is not None and assigned_model is not None:
+        provider_lease = f"{assigned_provider}/{assigned_model}"
+    elif assigned_provider is not None and provider_lease is None:
+        provider_lease = assigned_provider
+    resources = replace(
+        reduced.resources,
+        provider=child.provider or assigned_provider or reduced.resources.provider,
+        model=child.model or assigned_model or reduced.resources.model,
+        assigned_provider=assigned_provider,
+        assigned_model=assigned_model,
+        provider_lease=provider_lease,
+    )
+    context = replace(
+        reduced.context,
+        epoch=child.epoch if child.epoch is not None else reduced.context.epoch,
+        checkpoint_ref=child.checkpoint_ref or reduced.context.checkpoint_ref,
+        lineage=child.lineage if child.lineage != "unknown" else reduced.context.lineage,
+    )
+    artifacts = replace(
+        reduced.artifacts,
+        accepted_integration_head=(
+            child.accepted_artifact_head or reduced.artifacts.accepted_integration_head
         ),
-        children=tuple(item for item in admitted.children if item is not child),
+    )
+    return replace(
+        reduced,
+        identity=replace(
+            reduced.identity,
+            branch_id=task_id,
+            parent_branch_id=(
+                child.parent_branch_id
+                or reduced.identity.parent_branch_id
+                or (parent_id if parent_id != task_id else None)
+            ),
+            generation=(
+                child.generation if child.generation is not None else reduced.identity.generation
+            ),
+            lifecycle=lifecycle,
+            turn=child.turn if child.turn is not None else reduced.identity.turn,
+        ),
+        resources=resources,
+        context=context,
+        artifacts=artifacts,
+        result=child.result if child.result is not None else reduced.result,
+        children=tuple(item for item in reduced.children if item is not child),
     )
 
 
@@ -80,21 +137,23 @@ def _task_state(store: Path, task_id: str) -> BranchState | None:
     state = BranchState(identity=Identity(branch_id=task_id))
     found = False
     for event in _iter_store_events(store):
-        payload = dict(event.get("payload") or {})
-        admission = event.get("kind") == "child_admitted"
+        raw_payload = event.get("payload")
+        payload = dict(raw_payload) if isinstance(raw_payload, Mapping) else {}
+        owner = event.get("task_id")
         if (
-            admission
-            and isinstance(event.get("payload"), Mapping)
+            owner != task_id
+            and event.get("kind") in _PARENT_CHILD_EVENT_KINDS
+            and isinstance(raw_payload, Mapping)
             and payload.get("child_task_id") == task_id
         ):
             found = True
-            state = _project_child_admission(state, event, task_id)
+            state = _project_parent_child_event(state, event, task_id)
             continue
-        owner = event.get("task_id")
         found = found or owner == task_id
-        if payload.get("parent_task_id") in descendants:
+        parent_ref = payload.get("parent_task_id") or owner
+        if parent_ref in descendants:
             child = payload.get("child_task_id")
-            if isinstance(child, str):
+            if isinstance(child, str) and child:
                 descendants.add(child)
         if owner not in descendants:
             continue
