@@ -50,6 +50,7 @@ import errno
 import hashlib
 import json
 import logging
+import math
 import os
 import queue
 import sqlite3
@@ -210,6 +211,15 @@ def _event_row_limit(max_rows: int | None) -> int:
     return limit
 
 
+def _validate_positive_finite(name: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError(f"{name} must be a positive finite number")
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise ValueError(f"{name} must be a positive finite number")
+    return number
+
+
 def _probe_store_format(path: Path) -> str | None:
     try:
         path_stat = path.lstat()
@@ -263,13 +273,12 @@ def read_events_file(
         return _read_sqlite_events(path, busy_timeout_ms, after_seq, max_rows)
     row_limit = _event_row_limit(max_rows)
     events: list[dict[str, Any]] = []
-    seen = 0
     for event in _iter_jsonl_events(path, exact_ids=True):
-        if seen >= row_limit:
+        if event["seq"] <= after_seq:
+            continue
+        if len(events) >= row_limit:
             raise StoreError(f"event store {path} exceeds the {row_limit}-row read cap")
-        seen += 1
-        if event["seq"] > after_seq:
-            events.append(event)
+        events.append(event)
     return events
 
 
@@ -547,9 +556,14 @@ def _decode_sqlite_rows(
         try:
             event = EventStore._row_to_event(row)
         except json.JSONDecodeError as exc:
+            row_seq = row[0] if row else None
+            if type(row_seq) is not int or row_seq <= previous_seq:
+                raise _event_store_error(path, "invalid JSON payload") from exc
             has_later = index < len(rows) - 1 or (
                 check_later_in_db
-                and conn.execute("SELECT 1 FROM events WHERE seq > ? LIMIT 1", (row[0],)).fetchone()
+                and conn.execute(
+                    "SELECT 1 FROM events WHERE seq > ? LIMIT 1", (row_seq,)
+                ).fetchone()
                 is not None
             )
             if has_later:
@@ -663,13 +677,14 @@ class _BoundedEventQueue:
     persistence succeeds; a callback failure restores the item in order.
     """
 
-    __slots__ = ("_items", "_maxsize", "_cond", "_pending_evictions")
+    __slots__ = ("_items", "_maxsize", "_cond", "_pending_evictions", "_popped_max_seq")
 
     def __init__(self, maxsize: int) -> None:
         self._items: deque[Any] = deque()
         self._maxsize = maxsize
         self._cond = threading.Condition()
         self._pending_evictions: deque[Any] = deque()
+        self._popped_max_seq = 0
 
     def _complete_eviction_put(
         self,
@@ -688,7 +703,8 @@ class _BoundedEventQueue:
         except BaseException:
             with self._cond:
                 if self._remove_pending_eviction(evicted):
-                    self._restore_evicted(evicted)
+                    if not self._restore_evicted(evicted) and dropped_holder is not None:
+                        dropped_holder[0] = 1
                 self._cond.notify_all()
             raise
 
@@ -774,7 +790,10 @@ class _BoundedEventQueue:
                     raise queue.Empty
                 self._cond.wait(remaining)
             self._cond.notify_all()
-            return self._items.popleft()
+            item = self._items.popleft()
+            if isinstance(item, tuple) and type(item[0]) is int and item[0] > self._popped_max_seq:
+                self._popped_max_seq = item[0]
+            return item
 
     def wake(self) -> None:
         with self._cond:
@@ -795,13 +814,16 @@ class _BoundedEventQueue:
                 return item
         return None
 
-    def _restore_evicted(self, item: Any) -> None:
+    def _restore_evicted(self, item: Any) -> bool:
         evicted_seq = item[0]
+        if evicted_seq <= self._popped_max_seq:
+            return False
         for i, queued in enumerate(self._items):
             if queued is _SENTINEL or (isinstance(queued, tuple) and queued[0] > evicted_seq):
                 self._items.insert(i, item)
-                return
+                return True
         self._items.append(item)
+        return True
 
     def _remove_pending_eviction(self, item: Any) -> bool:
         for i, pending in enumerate(self._pending_evictions):
@@ -829,12 +851,14 @@ class EventStore:
         critical_timeout_s: float = 10.0,
         checkpoint_busy_retry_s: float = 10.0,
     ) -> None:
-        if max_queue_size < 1:
+        if type(max_queue_size) is not int or max_queue_size < 1:
             raise ValueError("max_queue_size must be >= 1")
-        if critical_timeout_s <= 0:
-            raise ValueError("critical_timeout_s must be > 0")
-        if checkpoint_busy_retry_s <= 0:
-            raise ValueError("checkpoint_busy_retry_s must be > 0")
+        fsync_interval_s = _validate_positive_finite("fsync_interval_s", fsync_interval_s)
+        startup_timeout_s = _validate_positive_finite("startup_timeout_s", startup_timeout_s)
+        critical_timeout_s = _validate_positive_finite("critical_timeout_s", critical_timeout_s)
+        checkpoint_busy_retry_s = _validate_positive_finite(
+            "checkpoint_busy_retry_s", checkpoint_busy_retry_s
+        )
         self._path = Path(path)
         self._path.parent.mkdir(parents=True, exist_ok=True)
         _make_private_dir(self._path.parent)
@@ -861,10 +885,14 @@ class EventStore:
         )
         self._thread.start()
         if not self._started.wait(startup_timeout_s):
+            self._stop_requested.set()
+            self._queue.wake()
+            self._thread.join(_CLOSE_STOP_JOIN_TIMEOUT_S)
             raise StoreInitError(
                 f"event store did not start within {startup_timeout_s}s: {self._path}"
             )
         if self._dead is not None:
+            self._thread.join(min(startup_timeout_s, 1.0))
             raise StoreInitError("event store failed to initialize") from self._dead
 
     @property
@@ -946,7 +974,7 @@ class EventStore:
         kind = cast(str, event["kind"])
         payload_obj = event.get("payload", {})
         try:
-            payload = json.dumps(payload_obj)
+            payload = json.dumps(payload_obj, allow_nan=False)
         except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError("event payload must be JSON serializable") from exc
         ts = event.get("ts")
@@ -1060,8 +1088,6 @@ class EventStore:
             if not _is_sqlite_busy(exc):
                 raise
             raise StoreTimeout(message) from exc
-        if time.monotonic() > deadline:
-            raise StoreTimeout(message)
 
     def _check_writer_alive(self) -> None:
         with self._lock:
@@ -1094,7 +1120,7 @@ class EventStore:
             return
         if failure is not None:
             self._request_stop(failure, deadline=close_deadline)
-            self._thread.join(_CLOSE_JOIN_TIMEOUT_S)
+            self._thread.join(max(close_deadline - time.monotonic(), 0.0))
             self._raise_close_failure(self._close_failure())
             return
 
@@ -1128,13 +1154,13 @@ class EventStore:
         if failure is not None:
             failure = self._set_close_failure(failure)
             self._request_stop(failure, deadline=close_deadline)
-            self._thread.join(_CLOSE_JOIN_TIMEOUT_S)
+            self._thread.join(max(close_deadline - time.monotonic(), 0.0))
             if self._thread.is_alive():
                 self._force_stop_alive_writer(failure, close_deadline)
             self._raise_close_failure(self._close_failure())
             return
 
-        self._thread.join(_CLOSE_JOIN_TIMEOUT_S)
+        self._thread.join(max(close_deadline - time.monotonic(), 0.0))
         if self._thread.is_alive():
             failure = self._set_close_failure(
                 StoreTimeout("event store close: writer did not stop within the close deadline")
@@ -1226,13 +1252,17 @@ class EventStore:
                     self._next_seq = max(int(row[0]), derived_next_seq)
                     if self._next_seq != row[0]:
                         conn.execute(_UPDATE_NEXT_SEQ, (self._next_seq,))
+            if self._stop_requested.is_set():
+                self._close_writer_resources(conn, db_fd, wal_fd, lock_fd)
                 self._started.set()
+                return None
+            self._started.set()
             return conn, db_fd, wal_fd, lock_fd
         except BaseException as exc:
+            self._close_writer_resources(conn, db_fd, wal_fd, lock_fd)
             with self._lock:
                 self._dead = exc
                 self._started.set()
-            self._close_writer_resources(conn, db_fd, wal_fd, lock_fd)
             return None
 
     @staticmethod
@@ -1244,9 +1274,15 @@ class EventStore:
     ) -> None:
         for fd in (wal_fd, db_fd):
             if fd is not None:
-                os.close(fd)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         if conn is not None:
-            conn.close()
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
         if lock_fd >= 0:
             _release_writer_lock(lock_fd)
 
@@ -1323,6 +1359,9 @@ class EventStore:
                     self._fsync_now()
                     dirty = False
                     next_fsync = time.monotonic() + self._fsync_interval_s
+                    pending.event.set()
+                    cur_item, cur_inserted = None, False
+                    continue
                 if self._stop_requested.is_set():
                     _abort_current_item(item)
                     break
@@ -1397,16 +1436,22 @@ class EventStore:
         _set_busy_timeout(self._conn, _CHECKPOINT_BUSY_TIMEOUT_MS)
         try:
             while True:
+                if self._stop_requested.is_set():
+                    raise self._termination_error()
                 rows = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
                 busy = rows[0][0] if rows else 1
                 if busy == 0:
                     break
+                if self._stop_requested.is_set():
+                    raise self._termination_error()
                 if time.monotonic() >= deadline:
                     raise StoreError(
                         f"wal_checkpoint(TRUNCATE) stayed busy ({busy} frames) for "
                         f"{self._checkpoint_busy_retry_s}s; durability not acked"
                     )
-                time.sleep(_CHECKPOINT_RETRY_SLEEP_S)
+                self._stop_requested.wait(
+                    min(_CHECKPOINT_RETRY_SLEEP_S, max(deadline - time.monotonic(), 0.0))
+                )
         finally:
             _set_busy_timeout(self._conn, _WRITER_BUSY_TIMEOUT_MS)
         os.fsync(self._wal_fd)

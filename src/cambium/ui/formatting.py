@@ -6,7 +6,11 @@ import math
 import re
 from typing import Any
 
-from ..textutil import sanitize_terminal_text, terminal_display_width, terminal_grapheme_spans
+from ..textutil import (
+    sanitize_terminal_text,
+    terminal_display_width,
+    terminal_grapheme_spans_raw,
+)
 
 _RESET = "\x1b[0m"
 _DIM = "\x1b[2m"
@@ -134,8 +138,8 @@ def _rendered_visible_offsets(rendered: str) -> tuple[str, list[int]]:
 def take_first_grapheme(text: str) -> tuple[str, str]:
     """Split styled text after its first grapheme, retaining renderer SGR."""
     rendered = safe_rendered(text)
-    visible, visible_offsets = _rendered_visible_offsets(rendered)
-    spans = terminal_grapheme_spans(visible)
+    visible_text, visible_offsets = _rendered_visible_offsets(rendered)
+    spans = terminal_grapheme_spans_raw(visible_text)
     if not spans:
         return rendered, ""
     end = visible_offsets[spans[0][1] - 1] + 1
@@ -149,15 +153,17 @@ def take_display_width(text: str, width: int) -> tuple[str, str]:
         return "", rendered
 
     # Keep renderer-owned SGR sequences in the returned halves while asking
-    # the shared terminal helper for grapheme boundaries and cell widths.
-    visible, visible_offsets = _rendered_visible_offsets(rendered)
-    spans = terminal_grapheme_spans(visible)
+    # the shared terminal helper for grapheme boundaries and cell widths on
+    # the already-sanitized visible text so code-point offsets always match.
+    visible_text, visible_offsets = _rendered_visible_offsets(rendered)
+    spans = terminal_grapheme_spans_raw(visible_text)
     if not spans:
         return rendered, ""
-    if terminal_display_width(rendered) <= width:
+    if sum(span_width for _, _, span_width in spans) <= width:
         return rendered, ""
 
     used = 0
+    split = 0
     for start, end, span_width in spans:
         if used and used + span_width > width:
             split = visible_offsets[start]

@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import sqlite3
+import tempfile
 import time
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
@@ -143,9 +144,22 @@ def fork_descriptor(checkpoint_ref: str, cache_key: Mapping[str, Any]) -> dict[s
     return descriptor
 
 
+def _fsync_directory(directory: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        dir_fd = os.open(directory, flags)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
 def atomic_json(path: Path, document: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     data = json.dumps(
         document,
         sort_keys=True,
@@ -153,14 +167,27 @@ def atomic_json(path: Path, document: Mapping[str, Any]) -> None:
         ensure_ascii=False,
         allow_nan=False,
     )
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=path.parent,
+    )
+    temporary = Path(tmp_name)
     try:
-        with open(temporary, "w", encoding="utf-8", newline="") as stream:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
+            fd = -1
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.chmod(temporary, 0o600)
         os.replace(temporary, path)
+        _fsync_directory(path.parent)
     finally:
+        if fd >= 0:
+            os.close(fd)
         try:
             temporary.unlink()
         except FileNotFoundError:
@@ -236,6 +263,7 @@ class InteractiveSessionLock:
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
         flags |= getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(self.path, flags, 0o600)
+        locked = False
         try:
             os.fchmod(fd, 0o600)
             if fcntl is not None:
@@ -243,15 +271,14 @@ class InteractiveSessionLock:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError as exc:
                     owner = previous.get("pid") if previous is not None else None
-                    os.close(fd)
                     detail = f"session is already running: {self.path.parent.parent}"
                     if isinstance(owner, int) and not _pid_alive(owner):
                         detail += f" (stale owner pid={owner})"
                     raise InteractiveSessionBusyError(detail) from exc
+                locked = True
             elif previous is not None and not previous.get("released"):
                 owner = previous.get("pid")
                 if _pid_alive(owner):
-                    os.close(fd)
                     raise InteractiveSessionBusyError(
                         f"session is already running: {self.path.parent.parent}"
                     )
@@ -262,11 +289,17 @@ class InteractiveSessionLock:
             )
             self._write_metadata(self._metadata(released=False))
         except BaseException:
-            if self._fd is None:
+            self._fd = None
+            self._recovered_stale = False
+            if locked and fcntl is not None:
                 try:
-                    os.close(fd)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
                 except OSError:
                     pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
             raise
 
     def release(self) -> None:
@@ -1001,13 +1034,25 @@ def default_session_branch(session_dir: Path) -> str:
     return f"cambium-oneshot-{suffix}"
 
 
+def _is_canonical_turn_dir_name(name: str) -> bool:
+    match = TURN_DIR_RE.fullmatch(name)
+    if match is None:
+        return False
+    return name == f"turn-{int(match.group(1)):04d}"
+
+
 def interactive_history_dirs(session_dir: str | Path | None) -> tuple[Path, ...]:
     """Return turn leaves after the current branch's start, for budget metrics."""
     if session_dir is None:
         return ()
     candidate = Path(session_dir).expanduser().resolve()
-    root = candidate.parent if candidate.name.startswith("turn-") else candidate
-    document = read_manifest_document(root / ".cambium" / MANIFEST_NAME) or {}
+    root = candidate.parent if _is_canonical_turn_dir_name(candidate.name) else candidate
+    manifest = root / ".cambium" / MANIFEST_NAME
+    if not manifest.is_file():
+        return ()
+    document = read_manifest_document(manifest)
+    if document is None or document.get("schema") != INTERACTIVE_SCHEMA:
+        return ()
     start = document.get("branch_start_turn")
     branch_start_turn = start if type(start) is int and start >= 0 else 0
     return tuple(path for number, path in listed_turn_dirs(root) if number > branch_start_turn)

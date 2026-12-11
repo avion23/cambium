@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import inspect
 import os
 import signal
 import sqlite3
@@ -364,6 +365,41 @@ def _write_result(out: TextIO, render: Any, response: Any) -> None:
         _write_line(out, rendered)
 
 
+async def _run_legacy_oneshot(
+    oneshot: Any,
+    prompt_config: Any,
+    *,
+    on_event: Any,
+    max_workers: int | None,
+) -> Any:
+    if max_workers and max_workers > 0:
+        if hasattr(prompt_config, "max_workers"):
+            return await oneshot.run_oneshot(
+                replace(prompt_config, max_workers=max_workers), on_event=on_event
+            )
+        if "max_concurrent_tasks" in inspect.signature(oneshot.run_oneshot).parameters:
+            return await oneshot.run_oneshot(
+                prompt_config, on_event=on_event, max_concurrent_tasks=max_workers
+            )
+        repo = oneshot.resolve_repo(prompt_config.repo)
+        session_dir = Path(prompt_config.session_root).expanduser().resolve()
+        oneshot.preflight(prompt_config, repo, session_dir)
+        oneshot.admit_session(prompt_config, session_dir)
+        resolved, provider_environment = oneshot.resolve_provider(prompt_config, repo)
+        plan = oneshot.build_plan(resolved, repo, session_dir)
+        return await oneshot.run_resolved_plan(
+            resolved,
+            repo,
+            session_dir,
+            plan,
+            provider_environment,
+            reject_reused_session=True,
+            on_event=on_event,
+            max_concurrent_tasks=max_workers,
+        )
+    return await oneshot.run_oneshot(prompt_config, on_event=on_event)
+
+
 async def _run_legacy(
     config: Any,
     *,
@@ -418,9 +454,11 @@ async def _run_legacy(
                         disable=lambda: None,
                     )
 
-                response = await oneshot.run_oneshot(
+                response = await _run_legacy_oneshot(
+                    oneshot,
                     prompt_config,
                     on_event=_live_sink,
+                    max_workers=max_workers,
                 )
                 if response.exit_code != 0:
                     failed = True
@@ -668,7 +706,14 @@ class _InteractiveTuiRunner:
         self.source = source
         self.out = out
         self.err = err
-        self.max_workers = max_workers
+        self.quiet = bool(quiet)
+        config_max_workers = getattr(config, "max_workers", None)
+        if max_workers and max_workers > 0:
+            self.max_workers: int | None = max_workers
+        elif isinstance(config_max_workers, int) and config_max_workers > 0:
+            self.max_workers = config_max_workers
+        else:
+            self.max_workers = None
         self.state = ObservabilityState(recent_limit=16)
         self.sequence = 0
         self.failed = False
@@ -817,7 +862,12 @@ class _InteractiveTuiRunner:
         def read() -> None:
             error: BaseException | None
             try:
-                value = _read_timeline_prompt(self.source, self.timeline, native=self.native_input)
+                if self.quiet:
+                    value = _read_prompt(self.source, self.out, native=self.native_input)
+                else:
+                    value = _read_timeline_prompt(
+                        self.source, self.timeline, native=self.native_input
+                    )
             except BaseException as exc:
                 value, error = None, exc
             else:
@@ -868,18 +918,28 @@ class _InteractiveTuiRunner:
         for reader in tuple(self.reader_threads):
             reader.join(timeout=0.05)
 
+    def _emit_quiet(self, message: str) -> None:
+        if self.quiet and message:
+            _write_line(self.out, message)
+            self.out.flush()
+
     def _handle_idle_command(self, command: str) -> bool:
         if command == "v":
-            self.transcript.toggle_tool_details()
+            expanded = self.transcript.toggle_tool_details()
+            message = f"tool details: {'expanded' if expanded else 'compact'}"
+            self.transcript.system(message)
+            self._emit_quiet(message)
             return True
         if command == "!cancel":
-            self.transcript.system(
-                "No turn is active; press !cancel or Ctrl-C while a turn is running."
-            )
+            message = "No turn is active; press !cancel or Ctrl-C while a turn is running."
+            self.transcript.system(message)
+            self._emit_quiet(message)
             return True
         if command == "/clear":
             self.transcript.clear()
-            self.transcript.system("Timeline cleared; durable session history is unchanged.")
+            message = "Timeline cleared; durable session history is unchanged."
+            self.transcript.system(message)
+            self._emit_quiet(message)
             return True
         if command == "/new":
             self.session.reset()
@@ -888,7 +948,9 @@ class _InteractiveTuiRunner:
             self.cumulative = Cumulative(billing_labels=dict(self.billing_labels))
             self.sequence = 0
             self.transcript.clear()
-            self.transcript.system("Started a fresh semantic branch; old artifacts remain durable.")
+            message = "Started a fresh semantic branch; old artifacts remain durable."
+            self.transcript.system(message)
+            self._emit_quiet(message)
             return True
         if command.startswith("/"):
             output = _command_output(
@@ -899,9 +961,12 @@ class _InteractiveTuiRunner:
                 timeline=self.timeline,
             )
             if output is None:
-                self.transcript.error(f"Unknown command: {command}. Type /help.")
+                message = f"Unknown command: {command}. Type /help."
+                self.transcript.error(message)
+                self._emit_quiet(message)
             else:
                 self.transcript.system(output)
+                self._emit_quiet(output)
             return True
         return False
 
@@ -964,13 +1029,13 @@ class _InteractiveTuiRunner:
         *,
         turn: Any,
         request_cancel: Callable[[], None],
-    ) -> None:
+    ) -> bool:
         if queued_prompt is None:
             self.input_eof = True
-            return
+            return False
         if queued_prompt.strip() in {"!cancel", "/cancel"}:
             request_cancel()
-            return
+            return True
         command = queued_prompt.strip()
         inspection = (
             _command_output(
@@ -986,18 +1051,20 @@ class _InteractiveTuiRunner:
         )
         notice = inspection or (f"queued: {queued_prompt}" if command else None)
         if notice is None:
-            return
+            return False
         if inspection is None:
             self.pending_prompts.append(queued_prompt)
             if _is_quit_prompt(queued_prompt):
                 self.input_closing = True
         self.transcript.system(notice)
+        self._emit_quiet(notice)
         if not self.live_render_enabled:
-            return
+            return False
         queued_snapshot = self.state.snapshot(session_dir=turn.session_dir)
         self._guarded_draw(
             lambda: self._draw_timeline(queued_snapshot, active=True, force=True),
         )
+        return False
 
     async def _await_turn_task(
         self,
@@ -1016,8 +1083,11 @@ class _InteractiveTuiRunner:
                 self.input_task = None
                 queued_prompt = task.result()
                 self._flush_timeline()
-                self._handle_active_input(queued_prompt, turn=turn, request_cancel=request_cancel)
-                self._start_input_read()
+                cancelling = self._handle_active_input(
+                    queued_prompt, turn=turn, request_cancel=request_cancel
+                )
+                if not cancelling and turn_task not in done and not turn_task.done():
+                    self._start_input_read()
             if turn_task in done:
                 return await turn_task
 
@@ -1032,9 +1102,9 @@ class _InteractiveTuiRunner:
         activity.cancel()
         snapshot = self._accumulate_turn(turn)
         self.transcript.finish_stream()
-        self.transcript.system(
-            "turn cancelled; the previous successful checkpoint remains the branch head."
-        )
+        notice = "turn cancelled; the previous successful checkpoint remains the branch head."
+        self.transcript.system(notice)
+        self._emit_quiet(notice)
         self._draw_final(snapshot)
 
     def _record_turn_error(
@@ -1068,17 +1138,43 @@ class _InteractiveTuiRunner:
         self.active_turn = None
         self.active_activity = None
 
+    def _prepare_turn_or_record_error(self, prompt: str) -> InteractiveTurn | None:
+        from cambium.auth import AuthError
+
+        try:
+            return self._begin_turn_state(prompt)
+        except (AuthError, InteractiveSessionError, OSError, ValueError) as exc:
+            self.failed = True
+            self.transcript.error(str(exc))
+            _write_line(self.err, sanitize_terminal_text(f"cambium tui: {exc}", single_line=True))
+            self._draw_final(self.last_snapshot)
+            return None
+
+    def _finish_turn_output(
+        self, turn: InteractiveTurn, response: Any, activity: ActivityState, render: Any
+    ) -> None:
+        snapshot = self._accumulate_turn(turn)
+        self.transcript.finish_stream(
+            None if self.response_seen else response_markdown(render, response)
+        )
+        if self.quiet:
+            _write_result(self.out, render, response)
+            self.out.flush()
+        self._draw_final(snapshot, activity_line=activity.status_line())
+
     async def _execute_turn(self, prompt: str) -> int | None:
         from cambium import render
         from cambium.auth import AuthError
         from cambium.cli_support import ExitCode
         from cambium.supervisor import SessionAlreadyRunningError
 
-        turn = self._begin_turn_state(prompt)
+        turn = self._prepare_turn_or_record_error(prompt)
+        if turn is None:
+            return None
         completed = False
         cancel_requested = False
         self.response_seen = False
-        activity = ActivityState()
+        activity = ActivityState(root_task_id=turn.config.task_id or "interactive-main")
         activity.start()
         self.active_turn = turn
         self.active_activity = activity
@@ -1161,11 +1257,7 @@ class _InteractiveTuiRunner:
         finally:
             await self._cleanup_turn_run(activity, activity_task, signal_installed, previous_sigint)
 
-        snapshot = self._accumulate_turn(turn)
-        self.transcript.finish_stream(
-            None if self.response_seen else response_markdown(render, response)
-        )
-        self._draw_final(snapshot, activity_line=activity.status_line())
+        self._finish_turn_output(turn, response, activity, render)
         return None
 
     async def run(self) -> int:
@@ -1181,7 +1273,7 @@ class _InteractiveTuiRunner:
             self.loop, sigwinch, self._redraw_for_resize
         )
         try:
-            if self.native_input and os.name == "posix":
+            if self.native_input and os.name == "posix" and self.timeline.enabled:
                 from .terminal import TerminalInput
 
                 self.editor = TerminalInput(
@@ -1236,14 +1328,18 @@ async def _run_interactive(
     max_workers: int | None = None,
 ) -> int:
     """Run one persistent cache-aligned branch in one linear timeline."""
+    from cambium.auth import AuthError
     from cambium.cli_support import ExitCode
 
-    session = InteractiveSession(config)
     try:
+        session = InteractiveSession(config)
         session.acquire()
     except InteractiveSessionBusyError as exc:
         _write_line(err, sanitize_terminal_text(f"cambium tui: {exc}", single_line=True))
         return ExitCode.TEMPORARY_FAILURE
+    except (AuthError, InteractiveSessionError, OSError, ValueError) as exc:
+        _write_line(err, sanitize_terminal_text(f"cambium tui: {exc}", single_line=True))
+        return ExitCode.FAILURE
 
     try:
         transcript = Transcript()
@@ -1291,7 +1387,7 @@ async def run_tui(
     err = sys.stderr if error_stream is None else error_stream
     capabilities = terminal_capabilities(out)
     cursor_safe = capabilities.cursor_controls
-    if is_tty(source) and is_tty(out) and cursor_safe and not quiet:
+    if is_tty(source) and is_tty(out) and cursor_safe:
         return await _run_interactive(
             config,
             source=source,
