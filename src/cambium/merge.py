@@ -33,6 +33,7 @@ CONFLICT_EVIDENCE_MAX_BYTES = 4 * 1024
 # git reads an all-zero old-value (like the empty string) as "the ref must not
 # exist" — an empty/zero expected_old would silently CREATE refs/heads/main.
 ZERO_SHA = "0" * 40
+_HEX_OID_RE = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?\Z")
 
 _IN_PROGRESS_GIT_PATH_ARGS = tuple(
     arg
@@ -375,11 +376,48 @@ class MergeSequencer:
             raise StagingCleanupError("quarantine worktree is not registered in its repository")
         return common_dir
 
+    def _staging_branch_for_worktree(self, worktree_path: Path) -> str:
+        """Return the staging branch checked out or being rebased in ``worktree_path``."""
+        branch = self._run(
+            worktree_path, "symbolic-ref", "--quiet", "--short", "HEAD", check=False
+        ).stdout.strip()
+        if branch:
+            return branch
+        for marker in ("rebase-merge/head-name", "rebase-apply/head-name"):
+            result = self._run(
+                worktree_path,
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                marker,
+                check=False,
+            )
+            if result.returncode != 0 or not result.stdout.strip():
+                continue
+            head_name_path = Path(result.stdout.strip())
+            if not head_name_path.is_file():
+                continue
+            try:
+                raw = head_name_path.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                continue
+            if raw.startswith("refs/heads/"):
+                return raw.removeprefix("refs/heads/")
+            if raw:
+                return raw
+        return ""
+
+    def _rev_parse_optional(self, repo: Path, ref: str | None) -> str | None:
+        if not ref:
+            return None
+        try:
+            return self._rev_parse(repo, ref)
+        except GitError:
+            return None
+
     def _delete_quarantine_entry(self, entry: Path) -> None:
         common_dir = self._owning_repo(entry)
-        branch = self._run(
-            entry, "symbolic-ref", "--quiet", "--short", "HEAD", check=False
-        ).stdout.strip()
+        branch = self._staging_branch_for_worktree(entry)
         result = self._run(common_dir, "worktree", "remove", "--force", str(entry), check=False)
         if result.returncode != 0:
             raise StagingCleanupError("cannot prune registered quarantine worktree")
@@ -448,10 +486,10 @@ class MergeSequencer:
                 "entries": 1,
                 "allocated_bytes": measured[entry][1],
             }
+            self._delete_quarantine_entry(entry)
             self._event("merge_staging_pruned", **prune_payload)
             if self._durable_event is not None:
                 self._durable_event("merge_staging_pruned", dict(prune_payload))
-            self._delete_quarantine_entry(entry)
         if over_bounds():
             raise StagingCleanupError("quarantine bounds cannot be satisfied")
 
@@ -746,6 +784,12 @@ class MergeSequencer:
         worker_tip = self._ensure_worker_tip(repo, branch)
 
         if self._is_registered_worktree(repo, worktree_path):
+            existing_branch = self._staging_branch_for_worktree(worktree_path)
+            if existing_branch.startswith("cambium-merge/"):
+                self._staging_branch = existing_branch
+                self._staging_ref = (
+                    f"{STAGING_REF_PREFIX}/{existing_branch.removeprefix('cambium-merge/')}"
+                )
             reasons = self._dirty_reasons(worktree_path)
             if reasons:
                 self._quarantine_staging(repo, worktree_path, reasons)
@@ -849,10 +893,18 @@ class MergeSequencer:
         """
         repo = Path(repo)
         self._check_quarantine()
-        if expected_old is None or expected_old == "" or expected_old == ZERO_SHA:
+        if (
+            not isinstance(expected_old, str)
+            or _HEX_OID_RE.fullmatch(expected_old) is None
+            or expected_old == "0" * len(expected_old)
+        ):
             raise NonFastForwardError(
                 new_tip=new_tip,
-                expected_old=expected_old or "(empty/zero)",
+                expected_old=(
+                    expected_old
+                    if isinstance(expected_old, str) and expected_old
+                    else "(empty/zero)"
+                ),
                 detail=(
                     "expected_old must be a real commit SHA: git reads an empty/"
                     "zero old-value as 'the ref must not exist' and would CREATE "
@@ -1027,16 +1079,16 @@ class MergeSequencer:
         if worktree_path is not None and self._is_registered_worktree(repo, worktree_path):
             worktree_path = Path(worktree_path).resolve()
             self._worktree_path = worktree_path
-            branch = self._run(
-                worktree_path, "symbolic-ref", "--quiet", "--short", "HEAD", check=False
-            ).stdout.strip()
+            branch = self._staging_branch_for_worktree(worktree_path)
             self._staging_branch = branch or None
-            suffix = branch.removeprefix("cambium-merge/") if branch else ""
+            suffix = (
+                branch.removeprefix("cambium-merge/") if branch.startswith("cambium-merge/") else ""
+            )
             self._staging_ref = f"{STAGING_REF_PREFIX}/{suffix}" if suffix else None
             reasons = self._dirty_reasons(worktree_path)
             if reasons:
                 staging_ref = self._staging_ref
-                staging_tip = self._rev_parse(repo, staging_ref) if staging_ref else None
+                staging_tip = self._rev_parse_optional(repo, staging_ref)
                 if staging_tip == current:
                     if self._durable_event is None:
                         raise StagingCleanupError(
@@ -1056,7 +1108,7 @@ class MergeSequencer:
                     )
             elif self._staging_ref is not None:
                 reconciled_ref = self._staging_ref
-                reconciled_tip = self._rev_parse(repo, reconciled_ref)
+                reconciled_tip = self._rev_parse_optional(repo, reconciled_ref)
         if reconciled_tip == current:
             self._event(
                 "merge_committed",

@@ -23,6 +23,8 @@ import logging
 import uuid
 from typing import Any, Protocol
 
+from .jsonutil import reject_json_constant
+
 logger = logging.getLogger(__name__)
 
 MAX_LINE_BYTES = 1_048_576  # 1 MiB line cap; enforced before admission.
@@ -144,7 +146,12 @@ async def read_message(
         if not content.strip():
             continue
         try:
-            msg = json.loads(content.decode("utf-8"))
+            msg = json.loads(
+                content.decode("utf-8"),
+                parse_constant=reject_json_constant(
+                    lambda _value: ValueError("wire line contains non-standard JSON constant")
+                ),
+            )
         except (ValueError, RecursionError):
             logger.debug("skipping unparseable line")
             continue

@@ -167,7 +167,13 @@ def validate_child_admission(
         "spec": proposal.get("spec", {}),
     }
     try:
-        build_tree({"tasks": [*host.session_tasks, candidate]})
+        tree_tasks = [
+            task
+            for task in host.session_tasks
+            if task.get("kind") != "resolver"
+            and not (isinstance(task.get("spec"), Mapping) and task["spec"].get("_resolver_child"))
+        ]
+        build_tree({"tasks": [*tree_tasks, candidate]})
         child_spec = build_child_spec(host.session_dir, parent_spec, proposal, parent_envelope)
         if private_integration_base is not None:
             if Path(child_spec["repo"]).resolve() != Path(parent_spec["repo"]).resolve():
@@ -420,10 +426,12 @@ def child_results_for_resume(
             workspace_changed = True
         envelope = host.child_result_by_task.get(child_id)
         if envelope is None:
-            summary = result.reason if result is not None else "child result missing"
+            summary = (
+                result.reason if result is not None and result.reason else "child result missing"
+            )
             envelope = {
                 "parent_task_id": parent_task_id,
-                "summary": cap_utf8(cast(str, summary), MAX_ENVELOPE_FIELD_CHARS),
+                "summary": cap_utf8(summary, MAX_ENVELOPE_FIELD_CHARS),
                 "status": (
                     "cancelled" if result is not None and result.reason == "cancelled" else "failed"
                 ),
@@ -529,7 +537,14 @@ async def _pin_declared_child(
     context_mode, placement = declared
     parent_provider = cache_key.get("provider") if isinstance(cache_key, dict) else None
     if context_mode == "trunk":
-        if not pin_exact_fork(child_spec, epoch, parent_task_id, child_task_id, kind):
+        if not pin_exact_fork(
+            child_spec,
+            epoch,
+            parent_task_id,
+            child_task_id,
+            kind,
+            provider_environment=host.provider_environment,
+        ):
             raise ChildPolicyError(
                 "child context_mode=trunk requires an exact compatible "
                 "parent checkpoint (unredacted required); use semantic or fresh instead "
@@ -570,6 +585,31 @@ async def _pin_declared_child(
     )
 
 
+def _pin_without_context_reuse(
+    host: ChildAdmissionHost,
+    child_spec: dict[str, Any],
+    parent_task_id: str,
+    declared: tuple[str, str] | None,
+) -> None:
+    if declared is None:
+        return
+    if declared[0] in {"trunk", "semantic"}:
+        raise ChildPolicyError(
+            f"child context_mode={declared[0]} requires context reuse to be enabled"
+        )
+    if declared[0] == "fresh":
+        child_spec.pop("summary_trunk_ref", None)
+        child_spec.pop("context_fork", None)
+        child_spec.pop("parent_envelope", None)
+    if declared[1] == "spread":
+        parent_spec = session_spec(host.session_tasks, parent_task_id)
+        parent_provider = (
+            parent_spec.get("assigned_provider") if isinstance(parent_spec, Mapping) else None
+        )
+        apply_spread(child_spec, parent_provider)
+    child_spec["_required_context_mode"] = declared[0]
+
+
 async def pin_fork_child(
     host: ChildAdmissionHost,
     child_spec: dict[str, Any],
@@ -590,16 +630,7 @@ async def pin_fork_child(
     """
     declared = declared_child_policy(child_spec)
     if not host.context_reuse:
-        if declared is not None and declared[0] in {"trunk", "semantic"}:
-            raise ChildPolicyError(
-                f"child context_mode={declared[0]} requires context reuse to be enabled"
-            )
-        if declared is not None:
-            if declared[0] == "fresh":
-                child_spec.pop("summary_trunk_ref", None)
-                child_spec.pop("context_fork", None)
-                child_spec.pop("parent_envelope", None)
-            child_spec["_required_context_mode"] = declared[0]
+        _pin_without_context_reuse(host, child_spec, parent_task_id, declared)
         return
     epoch = host.task_epochs.get(parent_task_id)
     cache_key = epoch.get("cache_key") if isinstance(epoch, dict) else None
@@ -613,7 +644,9 @@ async def pin_fork_child(
     if not isinstance(epoch, dict):
         return
     authorized = frozenset(child_spec.get("authorized_providers") or ())
-    compatible, reason = fork_cache_compatible_supervisor(child_spec, epoch, authorized)
+    compatible, reason = fork_cache_compatible_supervisor(
+        child_spec, epoch, authorized, provider_environment=host.provider_environment
+    )
     semantic_reuse = (
         not compatible
         and isinstance(cache_key, dict)
@@ -665,6 +698,8 @@ def pin_exact_fork(
     parent_task_id: str,
     child_task_id: str,
     kind: str | None,
+    *,
+    provider_environment: Mapping[str, str] | None = None,
 ) -> bool:
     """Pin an exact cache-compatible fork; return False when impossible."""
     if not isinstance(epoch, dict):
@@ -673,7 +708,9 @@ def pin_exact_fork(
     if not isinstance(cache_key, dict):
         return False
     authorized = frozenset(child_spec.get("authorized_providers") or ())
-    compatible, _reason = fork_cache_compatible_supervisor(child_spec, epoch, authorized)
+    compatible, _reason = fork_cache_compatible_supervisor(
+        child_spec, epoch, authorized, provider_environment=provider_environment
+    )
     if not compatible:
         return False
     apply_exact_fork(child_spec, epoch, parent_task_id, child_task_id, kind, cache_key)
@@ -890,7 +927,12 @@ def reserve_assigned_lane(host: ChildAdmissionHost, spec: dict[str, Any]) -> Non
         raise ValueError("assigned provider lane reservation requires a provider")
     lane = host.lanes.get(provider_name)
     if lane is None:
-        providers = load_providers(provider_config_path(os.environ, spec))
+        env_source = (
+            {**os.environ, **host.provider_environment}
+            if host.provider_environment is not None
+            else os.environ
+        )
+        providers = load_providers(provider_config_path(env_source, spec))
         configured = next(
             (provider for provider in providers if provider.name == provider_name),
             None,
@@ -1103,7 +1145,9 @@ async def complete_child(
         ]
         host.child_envelopes[parent_task_id].append(envelope)
         host.child_result_meta.setdefault(task_id, (None, None))
-    await publish_child_result(host, task_id, envelope)
-    future = host.child_completion.get(task_id)
-    if future is not None and not future.done():
-        future.set_result(envelope)
+    try:
+        await publish_child_result(host, task_id, envelope)
+    finally:
+        future = host.child_completion.get(task_id)
+        if future is not None and not future.done():
+            future.set_result(envelope)
