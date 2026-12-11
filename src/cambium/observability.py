@@ -959,7 +959,7 @@ class ObservabilityState:
                 agent.assigned_model = agent.model = serving_model
 
     def _apply_agent_usage(
-        self, agent: _Agent, payload: Mapping[str, Any], historical_usage: bool, seq: int
+        self, agent: _Agent, payload: Mapping[str, Any], historical_usage: bool, arrival_seq: int
     ) -> None:
         input_tokens, output_tokens, cached_tokens, total_tokens = _usage_counts(payload)
         agent.calls += 1
@@ -1003,14 +1003,14 @@ class ObservabilityState:
                     setattr(agent, field, value)
                     updated_context = True
             if updated_context:
-                agent.usage_context_seq = seq
+                agent.usage_context_seq = arrival_seq
 
     @staticmethod
-    def _apply_agent_context(agent: _Agent, payload: Mapping[str, Any], seq: int) -> None:
+    def _apply_agent_context(agent: _Agent, payload: Mapping[str, Any], arrival_seq: int) -> None:
         checkpoint_ref = _string(payload.get("checkpoint_ref")) or _string(payload.get("state_ref"))
         if checkpoint_ref is not None:
             agent.checkpoint_ref = checkpoint_ref
-            agent.checkpoint_seq = seq
+            agent.checkpoint_seq = arrival_seq
         cache_key = payload.get("cache_key")
         if not isinstance(cache_key, Mapping):
             return
@@ -1021,7 +1021,7 @@ class ObservabilityState:
             value = cache_key.get(key)
             if type(value) is int and value >= 0:
                 setattr(agent, attr, value)
-                agent.checkpoint_seq = seq
+                agent.checkpoint_seq = arrival_seq
 
     def _apply_task_event(
         self,
@@ -1074,9 +1074,9 @@ class ObservabilityState:
                 if tool is not None:
                     agent.tool = tool
         if kind == "usage_event":
-            self._apply_agent_usage(agent, payload, historical_usage, seq)
+            self._apply_agent_usage(agent, payload, historical_usage, self._synthetic_seq)
         if kind in _CONTEXT_EVENT_KINDS and not historical_usage:
-            self._apply_agent_context(agent, payload, seq)
+            self._apply_agent_context(agent, payload, self._synthetic_seq)
 
     def _apply_session_status(
         self, kind: str, payload: Mapping[str, Any], task_id: str | None, historical_usage: bool

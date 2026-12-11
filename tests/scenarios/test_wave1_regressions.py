@@ -625,6 +625,60 @@ def test_observability_clock_domains_seq_rejected_context_shrink_and_session_rat
     assert snap.output_tokens_per_s == pytest.approx(50.0)
 
 
+def test_observability_unsequenced_live_usage_after_durable_checkpoint_wins(
+    tmp_path: Path,
+) -> None:
+    ckpt = tmp_path / ".cambium" / "checkpoints" / "root" / "epoch-001.json"
+    ckpt.parent.mkdir(parents=True)
+    ckpt.write_text(
+        json.dumps(
+            {
+                "provider_messages": [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": "task"},
+                    {"role": "assistant", "content": "x" * 2000},
+                ],
+                "continuation_suffix": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    state = observability.ObservabilityState()
+    state.apply(
+        {
+            "seq": 50,
+            "kind": "context_checkpoint",
+            "task_id": "root",
+            "monotonic_ms": 1_000,
+            "payload": {
+                "checkpoint_ref": "root/epoch-001.json",
+                "cache_key": {"prefix_bytes": 2100, "message_count": 3},
+            },
+        }
+    )
+    # Unsequenced live usage_event arrives AFTER durable seq=50 checkpoint.
+    state.apply(
+        {
+            "kind": "usage_event",
+            "task_id": "root",
+            "monotonic_ms": 2_000,
+            "payload": {
+                "active_context_bytes": 900,
+                "active_context_messages": 2,
+                "summary_trunk_bytes": 600,
+                "raw_tail_bytes": 300,
+                "usage": {"input_tokens": 200, "output_tokens": 50},
+            },
+        }
+    )
+    snap = state.snapshot(session_dir=tmp_path)
+    assert snap.last_seq == 50
+    assert snap.context.active_context_bytes == 900
+    assert snap.context.active_context_messages == 2
+    assert snap.context.summary_trunk_bytes == 600
+    assert snap.context.raw_tail_bytes == 300
+
+
 def test_render_usage_breakdown_dict_inputs_and_non_finite_guards() -> None:
     total = {"calls": 2, "input_tokens": 100, "output_tokens": 50, "total_tokens": 150}
     rendered = render.render_usage_breakdown(
