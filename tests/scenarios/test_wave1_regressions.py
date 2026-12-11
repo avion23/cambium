@@ -19,6 +19,7 @@ from cambium import (
     cli_support,
     doctor,
     eval_harness,
+    interactive_state,
     observability,
     oneshot,
     render,
@@ -370,6 +371,12 @@ def test_oneshot_reject_nested_ephemeral_uses_effective_home_and_env_hint(
 def test_oneshot_interactive_observed_metrics_separates_timed_and_untimed_output(
     tmp_path: Path,
 ) -> None:
+    manifest = tmp_path / ".cambium" / "interactive.json"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text(
+        json.dumps({"schema": interactive_state.INTERACTIVE_SCHEMA, "branch_start_turn": 0}),
+        encoding="utf-8",
+    )
     turn_dir = tmp_path / "turn-0001"
     _write_events(
         turn_dir / ".cambium" / "events.db",
