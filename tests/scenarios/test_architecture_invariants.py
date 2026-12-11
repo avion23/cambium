@@ -402,6 +402,18 @@ def test_profile_overhead_json_uses_unit_neutral_fields() -> None:
     assert "_codex_request_body" not in vars(module)
 
 
+def test_conftest_isolates_default_auth_and_oauth_stores(tmp_path: Path) -> None:
+    import cambium.auth as auth_mod
+    import cambium.oauth as oauth_mod
+
+    auth_store = auth_mod.AuthStore()
+    oauth_store = oauth_mod.OAuthStore()
+    assert auth_store.path.is_relative_to(tmp_path)
+    assert oauth_store.path.is_relative_to(tmp_path)
+    assert oauth_mod.codex_cli_auth_path().is_relative_to(tmp_path)
+    assert auth_mod.effective_home().is_relative_to(tmp_path)
+
+
 def test_tool_schema_dispatch_bijection(tmp_path: Path) -> None:
     errors = _violations(
         tmp_path,

@@ -109,3 +109,44 @@ def _isolate_routing_state(
     # ``-m cambium.supervisor`` also stay off the real ledger.
     monkeypatch.setenv("CAMBIUM_ROUTING_STATE", str(isolated))
     yield
+
+
+@pytest.fixture(autouse=True)
+def _isolate_auth_stores(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+):
+    """Keep offline tests away from the developer's real auth/oauth stores.
+
+    ``auth.effective_home()`` resolves ``pwd.getpwuid(os.geteuid())`` rather
+    than ``$HOME``, so overriding ``HOME`` in a test does not stop default
+    ``AuthStore()`` or ``OAuthStore()`` instances from reading or mutating
+    ``~/.local/share/cambium/{auth,oauth}.json``. Live acceptance tests opt out
+    via the ``acceptance`` marker.
+    """
+
+    if request.config.getoption("cambium_isolated_module", default=None) is not None:
+        yield
+        return
+    if request.node.get_closest_marker("acceptance") is not None:
+        yield
+        return
+
+    import cambium.auth
+    import cambium.oauth
+
+    isolated_home = tmp_path / "_isolated_home"
+    isolated_data = isolated_home / ".local" / "share" / "cambium"
+    monkeypatch.setattr(cambium.auth, "effective_home", lambda: isolated_home)
+    monkeypatch.setattr(
+        cambium.auth, "auth_store_path", lambda: isolated_data / cambium.auth.AUTH_FILE_NAME
+    )
+    monkeypatch.setattr(cambium.oauth, "effective_home", lambda: isolated_home)
+    monkeypatch.setattr(
+        cambium.oauth, "oauth_store_path", lambda: isolated_data / cambium.oauth.OAUTH_FILE_NAME
+    )
+    monkeypatch.setattr(
+        cambium.oauth, "codex_cli_auth_path", lambda: isolated_home / ".codex" / "auth.json"
+    )
+    yield
