@@ -159,11 +159,11 @@ Delegation semantics: [subagents](subagents.md).
 
 ```sh
 ./scripts/install_hooks.sh          # sets core.hooksPath to .githooks (pre-commit, pre-merge-commit, pre-push)
-ruff format --check src tests scripts
-ruff check src tests scripts        # C901 <= 15, PLE, RUF100, PIE, T10
-mypy src/cambium
-python3 scripts/check_architecture.py
-python3 -m pytest -q
+uv run ruff format --check src tests scripts
+uv run ruff check src tests scripts        # C901 <= 15, PLE, RUF100, PIE, T10
+uv run mypy src/cambium
+uv run python3 scripts/check_architecture.py
+uv run pytest -q
 ```
 
 `check_architecture.py` fails on: a cycle in the layer DAG, a headless module
@@ -176,7 +176,7 @@ in docs that does not exist.
 acceptance consumes real quota:
 
 ```sh
-python3 -m pytest -n 0 -m acceptance tests/acceptance/test_live_frontends.py -q
-python3 -m pytest -n 0 -m acceptance tests/acceptance/test_live_coding_gate.py -q
-python3 -m pytest -n 0 -m acceptance tests/acceptance/test_live_provider_matrix.py -q
+uv run pytest -n 0 -m acceptance tests/acceptance/test_live_frontends.py -q
+uv run pytest -n 0 -m acceptance tests/acceptance/test_live_coding_gate.py -q
+uv run pytest -n 0 -m acceptance tests/acceptance/test_live_provider_matrix.py -q
 ```

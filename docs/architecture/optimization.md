@@ -8,13 +8,13 @@ Before editing prompts or runtime policies, inspect real execution traces and me
 
 ```sh
 # 1. Inspect an individual session trace (per-turn tokens, cache hits, folds, tools)
-cambium inspect-run <session_dir> [--turns] [--json]
+uv run cambium inspect-run <session_dir> [--turns] [--json]
 
 # 2. Run a repeatable benchmark suite with paired repetitions
-cambium eval [--suite PATH] [--model [PROVIDER/]MODEL] [--reasoning-effort EFFORT] [--repeats N] [--concurrency N] [--tag NAME]
+uv run cambium eval [--suite PATH] [--model [PROVIDER/]MODEL] [--reasoning-effort EFFORT] [--repeats N] [--concurrency N] [--tag NAME]
 
 # 3. Statistically compare baseline vs. candidate evaluation artifacts
-cambium compare <baseline> <candidate> [--json]
+uv run cambium compare <baseline> <candidate> [--json]
 ```
 
 - **`inspect-run`** reduces durable `events.db` and checkpoints into per-attempt and optional per-turn usage, call kinds (action vs. summary), CAST folds/rollovers, provider-reported cache hits (`UNKNOWN` when absent), tool failures, and terminal outcomes.
@@ -66,14 +66,14 @@ From a checkout with the optional DSPy environment installed:
 
 ```sh
 # Inspect cases and budgets without constructing an LM.
-python -m cambium optimize prompts --optimizer gepa --dry-run
+uv run cambium optimize prompts --optimizer gepa --dry-run
 
 # Baseline only; no prompt replacement.
-python -m cambium optimize prompts --optimizer zero --provider zai \
+uv run cambium optimize prompts --optimizer zero --provider zai \
   --output .cambium/prompt-baseline
 
 # Hill climb coding/delegation policy and automatically install an improvement.
-python -m cambium optimize prompts --optimizer gepa --component coding \
+uv run cambium optimize prompts --optimizer gepa --component coding \
   --provider zai --reflection-provider zai \
   --max-evals 12 --max-calls 200 --max-tokens 500000 --budget-usd 2 \
   --max-wall-s 300 --output .cambium/gepa-coding
@@ -156,8 +156,8 @@ Derived variants are labelled as variants, not claimed to be transcripts that oc
 | --- | --- | --- |
 | Train | `arithmetic`, `parallel-modules` | Small repair and failed independent-module runs |
 | Train | `parallel-utilities` | The CSV/configuration join failure, with explicit semantic children |
-| Train | `calibration-memory` | Synthetic calibration facts that must survive context compaction; demoted from validation because cross-turn serving-model stability is provider-sensitive |
-| Train | `parallel-derive` | Synthetic parallel delegation over independent numeric utilities; demoted from validation because malformed-action/provider variance made it unsuitable as a stable validation gate |
+| Train | `calibration-memory` | Synthetic calibration facts that must survive context compaction |
+| Train | `parallel-derive` | Synthetic parallel delegation over independent numeric utilities |
 | Validation | `cambium-self-fix` | Synthetic fixture for `render_tokens_per_s(None)`, distilled from the recorded self-modification |
 | Validation | `blocking-child` | One read-only child sharing the current trunk/provider |
 | Validation | `finish-report` | Synthetic strict finish envelope and machine-readable completion report |

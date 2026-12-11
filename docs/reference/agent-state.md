@@ -121,9 +121,8 @@ envelope is unchanged.
 
 ## Root results and explicit recovery
 
-The CAMB-3 root-result/recovery surface is implemented and passed combined
-offline verification; execution-window policy and evidence limits are in the
-[context engine](../architecture/context-engine.md). The canonical root `Result` adds
+Execution-window policy and evidence limits for root results and explicit
+recovery are in the [context engine](../architecture/context-engine.md). The canonical root `Result` adds
 `suspension_reason`, `resumable`, `checkpoint_ref`, `salvage_ref`,
 `worktree_path`, bounded `progress`, and `resume_command`. These fields do not
 expand the nine-key child result. Suspension reasons are `compaction`,

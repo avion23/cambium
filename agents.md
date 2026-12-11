@@ -47,19 +47,19 @@ Install the versioned Git hooks once per clone (`pre-commit` and `pre-merge-comm
 
 ```sh
 ./scripts/install_hooks.sh             # core.hooksPath -> .githooks (pre-commit, pre-merge-commit, pre-push)
-ruff format --check src tests scripts
-ruff check src tests scripts           # C901 <= 15, PLE, RUF100, PIE, T10
-mypy src/cambium
-python3 scripts/check_architecture.py  # layer DAG, UI/DSPy isolation, _private imports, tool bijection, doc links/paths
-python3 -m pytest -q
+uv run ruff format --check src tests scripts
+uv run ruff check src tests scripts    # C901 <= 15, PLE, RUF100, PIE, T10
+uv run mypy src/cambium
+uv run python3 scripts/check_architecture.py  # layer DAG, UI/DSPy isolation, _private imports, tool bijection, doc links/paths
+uv run pytest -q
 git diff --check
 ```
 
 Run the smallest reproducing check first:
 
 ```sh
-python3 -m pytest -o addopts='' tests/scenarios/<affected>.py -q
-python3 -m pytest -n 0 -m acceptance tests/acceptance/test_live_frontends.py -q
+uv run pytest -o addopts='' tests/scenarios/<affected>.py -q
+uv run pytest -n 0 -m acceptance tests/acceptance/test_live_frontends.py -q
 ```
 
 Real-PTY claims need a real terminal; model-loop claims need a real provider.
