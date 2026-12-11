@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-import os
 import subprocess
 import sys
 import tempfile
@@ -22,13 +21,23 @@ from pathlib import Path
 from typing import Any
 
 from .oneshot import OneShotConfig, build_plan, resolve_provider
+from .process_env import build_subprocess_env
 from .prompts import validate_policy
+from .stats import row_cached, row_input, row_output
 from .supervisor import run_plan
 from .worker import MAX_CONSECUTIVE_INVALID_ACTIONS
 
 
 class ExperimentBudgetExceeded(RuntimeError):
     pass
+
+
+def _finite_nonneg_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return int(value) if value >= 0 else None
 
 
 @dataclass
@@ -61,16 +70,25 @@ class ExperimentBudget:
         with self._lock:
             return max(1, self.max_tokens - self.tokens)
 
-    def record(self, usage: dict, cost: float = 0.0) -> tuple[int, float]:
-        delta_tokens = int(
-            usage.get("total_tokens", 0)
-            or (
-                (usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0)
-                + (usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0)
-            )
-        )
-        parsed_cost = float(cost)
-        delta_cost = parsed_cost if math.isfinite(parsed_cost) and parsed_cost > 0 else 0.0
+    def remaining_usd(self) -> float:
+        with self._lock:
+            return max(0.0, self.max_usd - self.cost_usd)
+
+    def spent_usd(self) -> float:
+        with self._lock:
+            return self.cost_usd
+
+    def record(self, usage: Mapping[str, Any] | None, cost: float = 0.0) -> tuple[int, float]:
+        if isinstance(usage, Mapping):
+            total = _finite_nonneg_int(usage.get("total_tokens"))
+            delta_tokens = total if total is not None else row_input(usage) + row_output(usage)
+        else:
+            delta_tokens = 0
+        if isinstance(cost, bool) or not isinstance(cost, int | float):
+            delta_cost = 0.0
+        else:
+            parsed_cost = float(cost)
+            delta_cost = parsed_cost if math.isfinite(parsed_cost) and parsed_cost > 0 else 0.0
         with self._lock:
             self.calls += 1
             self.tokens += delta_tokens
@@ -122,8 +140,19 @@ def load_cases(path: Path) -> list[dict[str, Any]]:
         if family in families and families[family] != case.get("split"):
             raise ValueError(f"benchmark family {family} crosses search/evaluation splits")
         families[family] = case.get("split")
-        if not all(isinstance(text, str) and text.strip() for text in case.get("followups", [])):
-            raise ValueError("benchmark followups must be non-empty task strings")
+        followups = case.get("followups", [])
+        if not isinstance(followups, list) or not all(
+            isinstance(text, str) and text.strip() for text in followups
+        ):
+            raise ValueError("benchmark followups must be a list of non-empty task strings")
+        if "providers" in case:
+            case_providers = case["providers"]
+            if (
+                not isinstance(case_providers, list)
+                or not case_providers
+                or not all(isinstance(name, str) and name.strip() for name in case_providers)
+            ):
+                raise ValueError("benchmark providers must be a non-empty list of provider names")
         if case.get("split") not in {"train", "val", "test"}:
             raise ValueError("benchmark split must be train, val, or test")
         if not isinstance(case.get("task"), str) or not case["task"].strip():
@@ -226,7 +255,8 @@ def _trace_event_counts(events: list[dict]) -> tuple[EventCounts, int, int, set[
     active: dict[str | None, Any] = {}
     peak_pending = peak_active = 0
     observed_tools: set[str] = set()
-    terminal = {"result", "child_result", "exit", "worker_failed", "worker_terminated", "timeout"}
+    terminal = {"result", "exit", "worker_failed", "worker_terminated", "timeout"}
+    child_terminal = {"child_result", "child_failed", "child_rejected"}
     for event in events:
         kind = event.get("kind", "")
         data = event.get("payload", {})
@@ -246,12 +276,17 @@ def _trace_event_counts(events: list[dict]) -> tuple[EventCounts, int, int, set[
             active[task] = generation
             siblings = Counter(parents[child] for child in active)
             peak_active = max(peak_active, max(siblings.values(), default=0))
+        elif kind in child_terminal:
+            child_id = data.get("child_task_id") or task
+            parent_id = data.get("parent_task_id") or parents.get(child_id) or task
+            if generation is None or active.get(child_id) == generation:
+                active.pop(child_id, None)
+            if isinstance(child_id, str):
+                pending.get(parent_id, set()).discard(child_id)
         elif kind in terminal:
             # A late exit from an older process must not clear a reused task.
             if generation is None or active.get(task) == generation:
                 active.pop(task, None)
-            if kind == "child_result":
-                pending.get(data.get("parent_task_id"), set()).discard(task)
         elif kind == "session_ended":
             active.clear()
     return counts, peak_pending, peak_active, observed_tools
@@ -286,6 +321,11 @@ def _restrict_case_providers(
     contaminate eval measurements.
     """
     case_providers = case.get("providers")
+    if case_providers is not None:
+        if not isinstance(case_providers, list) or not all(
+            isinstance(name, str) and name.strip() for name in case_providers
+        ):
+            raise ValueError("benchmark providers must be a list of provider names")
     if case_providers:
         allowed_names = set(case_providers)
     elif strict_pin and resolved.assigned_provider:
@@ -331,6 +371,7 @@ class _RolloutUsageTracker:
     budget: ExperimentBudget
     events: list[dict] = field(default_factory=list)
     abort_reason: str | None = None
+    budget_exceeded: ExperimentBudgetExceeded | None = None
     rollout_calls: int = 0
     rollout_tokens: int = 0
     rollout_cost: float = 0.0
@@ -356,7 +397,8 @@ class _RolloutUsageTracker:
         self.rollout_cost += delta_cost
         try:
             self.budget.check()
-        except ExperimentBudgetExceeded:
+        except ExperimentBudgetExceeded as exc:
+            self.budget_exceeded = exc
             if self.owner is not None:
                 self.owner.cancel()
 
@@ -492,7 +534,10 @@ def _verify_accepted(case: dict, repo: Path, root: Path, base: str) -> _Accepted
     verify = root / "accepted"
     _git(repo, "worktree", "add", "--quiet", "--detach", str(verify), accepted)
     command = [sys.executable if part == "{python}" else part for part in case["check"]]
-    check_env = dict(os.environ, PYTHONPATH=str(verify / "src"))
+    check_env = build_subprocess_env(
+        {},
+        overrides={"PYTHONPATH": str(verify / "src"), "HOME": str(root)},
+    )
     try:
         check = subprocess.run(
             command,
@@ -604,11 +649,10 @@ def _build_report_row(
                 task_providers.setdefault(event.get("task_id", "unknown"), set()).add(
                     payload.get("provider", "unknown")
                 )
-            usage = payload.get("usage") or {}
-            output_tokens += usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0
-            cached_tokens += (
-                usage.get("cached_tokens", usage.get("cache_read_input_tokens", 0)) or 0
-            )
+            usage = payload.get("usage")
+            if isinstance(usage, Mapping):
+                output_tokens += row_output(usage)
+                cached_tokens += row_cached(usage)
         elif kind in {"child_rejected", "worker_failed", "merge_failed"} or (
             kind == "result" and payload.get("status") == "failed"
         ):
@@ -751,4 +795,6 @@ def run_case(
     )
     budget.append_row(row)
     write_json_report(root / "report.json", row)
+    if tracker.budget_exceeded is not None:
+        raise tracker.budget_exceeded
     return row

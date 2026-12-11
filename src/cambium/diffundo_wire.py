@@ -16,7 +16,7 @@ import os
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, NamedTuple, cast
 from typing import Protocol as TypingProtocol
 from urllib.parse import urlparse
@@ -819,16 +819,23 @@ def codex_usage(completed: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _codex_output(payload: Mapping[str, Any], kind: str) -> Iterator[dict[str, Any]]:
-    response = payload.get("response", {})
-    output = response.get("output", []) if isinstance(response, dict) else []
+    response = payload.get("response")
+    output = response.get("output") if isinstance(response, Mapping) else None
+    if not isinstance(output, list):
+        return iter(())
     return (item for item in output if isinstance(item, dict) and item.get("type") == kind)
 
 
 def _codex_text(item: Mapping[str, Any]) -> str:
+    content = item.get("content")
+    if not isinstance(content, list):
+        return ""
     return "".join(
-        part.get("text", "")
-        for part in item.get("content", [])
-        if isinstance(part, dict) and part.get("type") == "output_text"
+        text
+        for part in content
+        if isinstance(part, Mapping)
+        and part.get("type") == "output_text"
+        and isinstance(text := part.get("text"), str)
     )
 
 
@@ -857,12 +864,19 @@ def _codex_sse_events(stream: str) -> Iterator[dict[str, Any]]:
 
 def _codex_event_error(event: Mapping[str, Any]) -> dict[str, Any] | None:
     """Return the error object of an ``error`` or ``response.failed`` event."""
-    if event.get("type") == "response.failed":
+    event_type = event.get("type")
+    if event_type == "response.failed":
         response = event.get("response")
         error = response.get("error") if isinstance(response, dict) else None
-    else:
-        error = event.get("error")
-    return error if isinstance(error, dict) else None
+        if isinstance(error, dict):
+            return error
+        return dict(event)
+    error = event.get("error")
+    if isinstance(error, dict):
+        return error
+    if event_type == "error":
+        return dict(event)
+    return None
 
 
 def _collect_codex_output(
@@ -912,22 +926,16 @@ def _backfill_codex_output(
         ]
 
 
-def parse_codex_sse(
-    provider: ProviderConfig, stream: str, access_token: str
+def _parse_codex_events(
+    provider: ProviderConfig,
+    events: Iterable[dict[str, Any]],
+    access_token: str,
 ) -> tuple[dict[str, Any], str, ProviderError | None]:
-    """Parse a codex SSE stream into (completed event, assembled text, error).
-
-    Text is assembled from ``response.output_text.delta`` events; the final
-    ``response.completed`` event carries the full response incl. usage. An
-    in-stream ``error`` or ``response.failed`` event short-circuits with a
-    classified ``ProviderError``; a stream that ends without completion is
-    malformed.
-    """
     text_parts: dict[str, list[str]] = {}
     output_items: dict[str, dict[str, Any]] = {}
     completed: dict[str, Any] | None = None
     stream_error: ProviderError | None = None
-    for event in _codex_sse_events(stream):
+    for event in events:
         event_type = event.get("type")
         if event_type == "response.completed":
             completed = event
@@ -957,6 +965,20 @@ def parse_codex_sse(
     if answer is not None:
         text = _codex_text(answer)
     return completed, text, None
+
+
+def parse_codex_sse(
+    provider: ProviderConfig, stream: str, access_token: str
+) -> tuple[dict[str, Any], str, ProviderError | None]:
+    """Parse a codex SSE stream into (completed event, assembled text, error).
+
+    Text is assembled from ``response.output_text.delta`` events; the final
+    ``response.completed`` event carries the full response incl. usage. An
+    in-stream ``error`` or ``response.failed`` event short-circuits with a
+    classified ``ProviderError``; a stream that ends without completion is
+    malformed.
+    """
+    return _parse_codex_events(provider, _codex_sse_events(stream), access_token)
 
 
 def codex_stream_progress(
@@ -1149,16 +1171,25 @@ class _ChatStreamAssembly:
         if index in seen_call_indexes:
             raise _chat_stream_malformed(provider, "has duplicate tool call indexes")
         seen_call_indexes.add(index)
+        raw_type = _optional_stream_str(
+            provider,
+            raw_call,
+            "type",
+            "has an invalid tool call type",
+        )
         call = self.tool_calls.setdefault(
             index,
             {
                 "id": raw_call.get("id"),
-                "type": raw_call.get("type", "function"),
-                "function": {"name": "", "arguments": ""},
+                "type": raw_type or "function",
+                "name_parts": [],
+                "arg_parts": [],
             },
         )
         if raw_call.get("id"):
             call["id"] = raw_call["id"]
+        if raw_type:
+            call["type"] = raw_type
         function = raw_call.get("function")
         if function is None:
             return
@@ -1171,10 +1202,7 @@ class _ChatStreamAssembly:
             "has an invalid tool call name",
         )
         if name:
-            current = str(call["function"].get("name", ""))
-            call["function"]["name"] = (
-                name if not current or name.startswith(current) else current + name
-            )
+            call["name_parts"].append(name)
         arguments = _optional_stream_str(
             provider,
             function,
@@ -1182,7 +1210,7 @@ class _ChatStreamAssembly:
             "has invalid tool call arguments",
         )
         if arguments is not None:
-            call["function"]["arguments"] += arguments
+            call["arg_parts"].append(arguments)
 
     def payload(self) -> dict[str, Any]:
         provider = self.provider
@@ -1203,7 +1231,17 @@ class _ChatStreamAssembly:
         if self.refusal:
             message["refusal"] = self.refusal
         if tool_calls:
-            message["tool_calls"] = [tool_calls[index] for index in sorted(tool_calls)]
+            message["tool_calls"] = [
+                {
+                    "id": tool_calls[index]["id"],
+                    "type": tool_calls[index]["type"] or "function",
+                    "function": {
+                        "name": "".join(tool_calls[index]["name_parts"]),
+                        "arguments": "".join(tool_calls[index]["arg_parts"]),
+                    },
+                }
+                for index in sorted(tool_calls)
+            ]
         payload: dict[str, Any] = {
             "model": self.model or provider.model,
             "choices": [
@@ -1347,7 +1385,9 @@ def _classified_http_failure(
         status,
         redacted_body,
         cause=http_cause,
-        retry_after_s=(parse_retry_after(exc.headers) if status in (403, 429, 503, 529) else None),
+        retry_after_s=(
+            parse_retry_after(exc.headers) if status in (400, 402, 403, 429, 503, 529) else None
+        ),
         account_quota_owner=account_quota_owner(error_body, secret),
     )
     return http_error, http_cause
@@ -1374,7 +1414,12 @@ def _exchange[T](
             outcome = ProviderOutcome.TIMEOUT
         else:
             outcome = ProviderOutcome.ERROR
-        raise ProviderError(provider.name, outcome, f"transport error: {reason}", exc) from exc
+        raise ProviderError(
+            provider.name,
+            outcome,
+            f"transport error: {redact_error_text(str(reason), secret)}",
+            exc,
+        ) from exc
     except TimeoutError as exc:
         raise ProviderError(
             provider.name,
@@ -1384,7 +1429,10 @@ def _exchange[T](
         ) from exc
     except (OSError, ValueError) as exc:
         raise ProviderError(
-            provider.name, ProviderOutcome.ERROR, f"request failed: {exc}", exc
+            provider.name,
+            ProviderOutcome.ERROR,
+            f"request failed: {redact_error_text(str(exc), secret)}",
+            exc,
         ) from exc
     # Raised outside the handler so the URL-bearing HTTPError is not chained
     # as context; the sanitized cause is the only one attached.
@@ -1570,7 +1618,7 @@ class CodexResponsesTransport:
         request = urllib.request.Request(url, data=data, method="POST", headers=headers)
         opener = _fail_closed_opener(scheme)
         start = time.monotonic()
-        stream = _exchange(
+        events = _exchange(
             router,
             provider,
             opener,
@@ -1581,9 +1629,9 @@ class CodexResponsesTransport:
                 response,
                 provider.name,
                 lambda event: codex_stream_progress(event, on_delta),
-            )[0].decode("utf-8"),
+            )[1],
         )
-        payload, text, stream_error = parse_codex_sse(provider, stream, access_token)
+        payload, text, stream_error = _parse_codex_events(provider, events, access_token)
         if stream_error is not None:
             raise stream_error
         return CodexRawResponse(payload, time.monotonic() - start, text)

@@ -264,23 +264,35 @@ def surfaced_error(
 
 def estimated_prompt_tokens(prompt: Any) -> int:
     """Quota reservation estimate: UTF-8 bytes / 4 plus response headroom."""
-    messages = prompt.get("messages", []) if isinstance(prompt, dict) else []
-    return max(
-        1,
-        sum(len(str(message.get("content", "")).encode("utf-8")) for message in messages) // 4
-        + 4096,
+    messages = prompt.get("messages", []) if isinstance(prompt, Mapping) else []
+    if not isinstance(messages, Sequence) or isinstance(messages, str | bytes):
+        messages = []
+    total_bytes = sum(
+        len(str(message.get("content", "")).encode("utf-8"))
+        if isinstance(message, Mapping)
+        else len(str(message).encode("utf-8"))
+        for message in messages
     )
+    return max(1, total_bytes // 4 + 4096)
+
+
+def _first_non_none(mapping: Mapping[str, Any], *keys: str) -> Any:
+    for key in keys:
+        value = mapping.get(key)
+        if value is not None:
+            return value
+    return None
 
 
 def quota_tokens_used(usage: Any, estimated_tokens: int) -> int:
     """Tokens to reconcile: the reported total, its components, else the estimate."""
-    usage = usage if isinstance(usage, dict) else {}
+    usage = usage if isinstance(usage, Mapping) else {}
     total = usage.get("total_tokens")
     if is_finite_real(total) and total >= 0:
         return int(total)
     counts = (
-        usage.get("input_tokens", usage.get("prompt_tokens")),
-        usage.get("output_tokens", usage.get("completion_tokens")),
+        _first_non_none(usage, "input_tokens", "prompt_tokens"),
+        _first_non_none(usage, "output_tokens", "completion_tokens"),
     )
     # A missing total is not missing usage when both components
     # were reported. Cached input remains part of quota consumption.
@@ -352,17 +364,22 @@ class LoopLocal:
                 self._values[loop] = primitive
             return primitive
 
+    def items(self) -> list[tuple[asyncio.AbstractEventLoop, Any]]:
+        with self._guard:
+            return list(self._values.items())
+
 
 class TokenBucket:
     """Leaky token bucket refilled at ``rpm`` tokens per minute (D8f)."""
 
-    __slots__ = ("capacity", "_tokens_per_s", "_tokens", "_last_refill")
+    __slots__ = ("capacity", "_tokens_per_s", "_tokens", "_last_refill", "_lock")
 
     def __init__(self, rpm: int) -> None:
         self.capacity = max(int(rpm), 1)
         self._tokens_per_s = self.capacity / 60.0
         self._tokens = float(self.capacity)
         self._last_refill = time.monotonic()
+        self._lock = threading.Lock()
 
     def _refill(self) -> None:
         now = time.monotonic()
@@ -372,19 +389,22 @@ class TokenBucket:
             self._last_refill = now
 
     def has_token(self) -> bool:
-        self._refill()
-        return self._tokens >= 1.0
+        with self._lock:
+            self._refill()
+            return self._tokens >= 1.0
 
     def seconds_until_token(self) -> float:
-        self._refill()
-        return max(0.0, (1.0 - self._tokens) / self._tokens_per_s)
+        with self._lock:
+            self._refill()
+            return max(0.0, (1.0 - self._tokens) / self._tokens_per_s)
 
     def try_take(self) -> bool:
-        self._refill()
-        if self._tokens >= 1.0:
-            self._tokens -= 1.0
-            return True
-        return False
+        with self._lock:
+            self._refill()
+            if self._tokens >= 1.0:
+                self._tokens -= 1.0
+                return True
+            return False
 
 
 class ProviderRuntime:
@@ -403,12 +423,14 @@ class ProviderRuntime:
     )
 
     def __init__(self, provider: ProviderConfig, window_size: int) -> None:
+        if isinstance(window_size, bool) or not isinstance(window_size, int) or window_size < 1:
+            raise ValueError("breaker_window_size must be a positive integer")
         self.provider = provider
         self.health = HealthState.UNKNOWN
         self.cooldown_until = 0.0
         self.open_until = 0.0
         self.bucket = TokenBucket(provider.rpm)
-        self.lock = LoopLocal(asyncio.Lock)
+        self.lock = threading.Lock()
         self.outcomes: deque[bool] = deque(maxlen=window_size)
         self.probe_in_flight = False
         # An auth failure is quarantined for this credential identity. A
@@ -421,8 +443,7 @@ class ProviderRuntime:
         """Whether the next dispatch is a single probe (COOLDOWN or HALF_OPEN)."""
         return self.health in (HealthState.HALF_OPEN, HealthState.COOLDOWN)
 
-    def release_auth_quarantine(self, credential: CredentialSource | None) -> None:
-        """Re-admit a disabled provider only after its credential changes."""
+    def _release_auth_quarantine_unlocked(self, credential: CredentialSource | None) -> None:
         fingerprint = self.auth_quarantine_fingerprint
         if fingerprint is None or credential_fingerprint(self.provider, credential) == fingerprint:
             return
@@ -432,17 +453,28 @@ class ProviderRuntime:
         self.open_until = 0.0
         self.probe_in_flight = False
 
-    def disabled(self, credential: CredentialSource | None) -> bool:
-        """Whether health is DISABLED after releasing a stale auth quarantine."""
+    def release_auth_quarantine(self, credential: CredentialSource | None) -> None:
+        """Re-admit a disabled provider only after its credential changes."""
+        with self.lock:
+            self._release_auth_quarantine_unlocked(credential)
+
+    def _disabled_unlocked(self, credential: CredentialSource | None) -> bool:
         if self.health is HealthState.DISABLED:
-            self.release_auth_quarantine(credential)
+            self._release_auth_quarantine_unlocked(credential)
         return self.health is HealthState.DISABLED
 
-    def status(
-        self, credential: CredentialSource | None, shared_cooldown_active: Callable[[], bool]
-    ) -> ProviderStatus:
-        """Selection-filter status; the shared cooldown is read only when it matters."""
-        if not self.provider.enabled or self.disabled(credential):
+    def disabled(self, credential: CredentialSource | None) -> bool:
+        """Whether health is DISABLED after releasing a stale auth quarantine."""
+        with self.lock:
+            return self._disabled_unlocked(credential)
+
+    def local_status(self, credential: CredentialSource | None) -> ProviderStatus | None:
+        """Return a definitive local status without querying shared SQLite cooldowns."""
+        with self.lock:
+            return self._local_status_unlocked(credential)
+
+    def _local_status_unlocked(self, credential: CredentialSource | None) -> ProviderStatus | None:
+        if not self.provider.enabled or self._disabled_unlocked(credential):
             return ProviderStatus.DISABLED
         now = time.monotonic()
         if self.health is HealthState.OPEN:
@@ -451,12 +483,33 @@ class ProviderRuntime:
             return ProviderStatus.HALF_OPEN
         if self.health is HealthState.COOLDOWN and self.cooldown_until > now:
             return ProviderStatus.COOLDOWN
+        if self.probing and self.probe_in_flight:
+            return ProviderStatus.HALF_OPEN
+        return None
+
+    def status_unlocked(
+        self, credential: CredentialSource | None, *, shared_cooldown_active: bool = False
+    ) -> ProviderStatus:
+        """Selection-filter status when ``self.lock`` is already held (no I/O)."""
+        local = self._local_status_unlocked(credential)
+        if local is not None:
+            return local
+        if shared_cooldown_active:
+            return ProviderStatus.COOLDOWN
+        return ProviderStatus.AVAILABLE if self.bucket.has_token() else ProviderStatus.RATE_LIMITED
+
+    def status(
+        self, credential: CredentialSource | None, shared_cooldown_active: Callable[[], bool]
+    ) -> ProviderStatus:
+        """Selection-filter status; the shared cooldown is read outside ``self.lock``."""
+        with self.lock:
+            local = self._local_status_unlocked(credential)
+        if local is not None:
+            return local
         if shared_cooldown_active():
             return ProviderStatus.COOLDOWN
-        # An elapsed cooldown admits its probe regardless of the bucket.
-        if self.health is HealthState.COOLDOWN or self.bucket.has_token():
-            return ProviderStatus.AVAILABLE
-        return ProviderStatus.RATE_LIMITED
+        with self.lock:
+            return self.status_unlocked(credential, shared_cooldown_active=False)
 
     def admit(self, now: float, credential: CredentialSource | None) -> bool:
         """Whether health, probe guard and bucket admit a dispatch right now.
@@ -464,17 +517,18 @@ class ProviderRuntime:
         Selection is where an elapsed OPEN interval becomes HALF_OPEN and where
         a changed credential releases an auth quarantine.
         """
-        if self.disabled(credential):
-            return False
-        if self.health is HealthState.OPEN:
-            if self.open_until > now:
+        with self.lock:
+            if self._disabled_unlocked(credential):
                 return False
-            self.health = HealthState.HALF_OPEN
-        if self.health is HealthState.COOLDOWN and self.cooldown_until > now:
-            return False
-        if self.probing and self.probe_in_flight:
-            return False
-        return self.bucket.has_token()
+            if self.health is HealthState.OPEN:
+                if self.open_until > now:
+                    return False
+                self.health = HealthState.HALF_OPEN
+            if self.health is HealthState.COOLDOWN and self.cooldown_until > now:
+                return False
+            if self.probing and self.probe_in_flight:
+                return False
+            return self.bucket.has_token()
 
     def recovery_wait(
         self,
@@ -484,20 +538,21 @@ class ProviderRuntime:
         shared_until: float | None,
     ) -> float:
         """Seconds until every gate (breaker, cooldowns, bucket) clears."""
-        gates = [0.0]
-        if self.health is HealthState.OPEN:
-            gates.append(self.open_until - now)
-        if self.health is HealthState.COOLDOWN:
-            gates.append(self.cooldown_until - now)
-        if persisted_until is not None:
-            gates.append(persisted_until - wall_now)
-        if shared_until is not None:
-            gates.append(shared_until - wall_now)
-        gates.append(self.bucket.seconds_until_token())
-        wait_s = max(gates)
-        if self.probing and self.probe_in_flight:
-            wait_s = max(wait_s, 0.05) if wait_s == 0.0 else min(wait_s, 0.05)
-        return wait_s
+        with self.lock:
+            gates = [0.0]
+            if self.health is HealthState.OPEN:
+                gates.append(self.open_until - now)
+            if self.health is HealthState.COOLDOWN:
+                gates.append(self.cooldown_until - now)
+            if persisted_until is not None:
+                gates.append(persisted_until - wall_now)
+            if shared_until is not None:
+                gates.append(shared_until - wall_now)
+            gates.append(self.bucket.seconds_until_token())
+            wait_s = max(gates)
+            if self.probing and self.probe_in_flight:
+                wait_s = max(wait_s, 0.05) if wait_s == 0.0 else min(wait_s, 0.05)
+            return wait_s
 
     def failure_retry_after(self, reset: float | None) -> float:
         """Effective local cooldown, including failures without a server hint."""
@@ -514,7 +569,7 @@ class ProviderRuntime:
         self, provider: ProviderConfig, admission_deadline: float | None
     ) -> bool:
         """Take the probe guard and one bucket token; returns whether this call probes."""
-        async with self.lock.get():
+        with self.lock:
             ensure_admission(admission_deadline)
             probing = self.probing
             if probing and self.probe_in_flight:
@@ -561,24 +616,29 @@ class ProviderRuntime:
 
     def merge_retry_after(self, source: ProviderRuntime, retry_after_s: float) -> None:
         """Carry a summary lane's Retry-After without double-escalating this health."""
-        if self.health is HealthState.DISABLED:
-            return
-        now = time.monotonic()
-        if source.health is HealthState.OPEN or self.health is HealthState.OPEN:
-            self.health = HealthState.OPEN
-            source_until = source.open_until if source.health is HealthState.OPEN else 0.0
-            self.open_until = max(self.open_until, source_until, now + retry_after_s)
-            return
-        self.health = HealthState.COOLDOWN
-        self.cooldown_until = max(self.cooldown_until, source.cooldown_until, now + retry_after_s)
+        with self.lock:
+            if self.health is HealthState.DISABLED:
+                return
+            now = time.monotonic()
+            if source.health is HealthState.OPEN or self.health is HealthState.OPEN:
+                self.health = HealthState.OPEN
+                source_until = source.open_until if source.health is HealthState.OPEN else 0.0
+                self.open_until = max(self.open_until, source_until, now + retry_after_s)
+                return
+            self.health = HealthState.COOLDOWN
+            self.cooldown_until = max(
+                self.cooldown_until, source.cooldown_until, now + retry_after_s
+            )
 
     def summary_copy(self, provider: ProviderConfig) -> ProviderRuntime:
         """Share admission capacity, not health or probe ownership, with the summary."""
-        target = copy.copy(self)
-        target.provider = provider
-        target.outcomes = self.outcomes.copy()
-        target.probe_in_flight = False
-        return target
+        with self.lock:
+            target = copy.copy(self)
+            target.provider = provider
+            target.outcomes = self.outcomes.copy()
+            target.probe_in_flight = False
+            target.lock = threading.Lock()
+            return target
 
 
 class RetryStep(Enum):
@@ -677,13 +737,14 @@ class PauseTracker:
         return cast(PauseState, self._state.get())
 
     def wake(self) -> None:
-        """Notify a paused dispatch on the running loop that provider state changed."""
-        try:
-            state = self.current()
-        except RuntimeError:
-            return
-        if state.waiters > 0:
-            state.event.set()
+        """Notify paused dispatches across all active event loops."""
+        for loop, state in self._state.items():
+            if state.waiters <= 0 or loop.is_closed():
+                continue
+            try:
+                loop.call_soon_threadsafe(state.event.set)
+            except RuntimeError:
+                pass
 
     async def wait(
         self,
@@ -809,6 +870,12 @@ class SharedQuota:
         except QuotaLedgerError:
             return {}
 
+    async def active_cooldowns_async(self) -> dict[str, ProviderCooldown]:
+        """Offload cross-process cooldown snapshot reads from the event loop."""
+        if self.ledger is None:
+            return {}
+        return await asyncio.to_thread(self.active_cooldowns)
+
     def cooldown_until(self, provider_name: str) -> float | None:
         """Unexpired shared cooldown epoch timestamp for ``provider_name``."""
         if self.ledger is None:
@@ -822,6 +889,12 @@ class SharedQuota:
     def cooldown_active(self, provider_name: str) -> bool:
         until = self.cooldown_until(provider_name)
         return until is not None and until > time.time()
+
+    async def cooldown_active_async(self, provider_name: str) -> bool:
+        """Offload single-provider cooldown reads from the event loop."""
+        if self.ledger is None:
+            return False
+        return await asyncio.to_thread(self.cooldown_active, provider_name)
 
     async def record_cooldown(
         self,
@@ -1162,6 +1235,8 @@ def earliest_recovery(
     persisted_until: Callable[[str], float | None],
     shared_cooldowns: Mapping[str, ProviderCooldown],
     terminal_deaths: frozenset[str],
+    available: Callable[[ProviderConfig], bool] | None = None,
+    satisfies: Callable[[ProviderConfig], bool] | None = None,
 ) -> float | None:
     """Seconds until the earliest lane that could serve this call recovers."""
     now = time.monotonic()
@@ -1174,6 +1249,8 @@ def earliest_recovery(
             or not provider.enabled
             or provider.name in terminal_deaths
             or not serves(provider)
+            or (available is not None and not available(provider))
+            or (satisfies is not None and not satisfies(provider))
             or runtime.disabled(credential)
         ):
             continue

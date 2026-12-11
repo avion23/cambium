@@ -509,13 +509,15 @@ class OAuthStore:
         except AuthStoreError as exc:
             raise OAuthStoreError(str(exc)) from exc
 
-    def _open_directory_locked(self, *, create: bool) -> int:
+    def _open_directory_locked(self, *, create: bool) -> int | None:
         try:
             directory_fd = open_directory(self._path.parent, create=create)
         except AuthStoreError as exc:
             raise OAuthStoreError(str(exc)) from exc
         if directory_fd is None:
-            raise OAuthStoreError("oauth store directory is unavailable")
+            if create:
+                raise OAuthStoreError("oauth store directory is unavailable")
+            return None
         try:
             fcntl.flock(directory_fd, fcntl.LOCK_EX)
         except OSError as exc:
@@ -529,8 +531,11 @@ class OAuthStore:
         return directory_fd
 
     @contextmanager
-    def _locked_directory(self, *, create: bool) -> Iterator[int]:
+    def _locked_directory(self, *, create: bool) -> Iterator[int | None]:
         fd = self._open_directory_locked(create=create)
+        if fd is None:
+            yield None
+            return
         try:
             yield fd
         finally:
@@ -612,9 +617,9 @@ class OAuthStore:
         *,
         expected: OAuthRecord | None,
     ) -> bool:
-        if expected is not None and not self._path.parent.is_dir():
-            return False
         with self._locked_directory(create=expected is None) as directory_fd:
+            if directory_fd is None:
+                return False
             current = self._read_locked_directory(directory_fd)
             if expected is not None:
                 if current.by_provider(doc.provider) != expected:
@@ -635,9 +640,11 @@ class OAuthStore:
     def mark_disabled(self, provider: str) -> None:
         """Durably disable a provider record; raises when no record exists."""
         provider = _validate_provider_id(provider)
-        if not self._path.parent.is_dir():
-            raise OAuthMissingError(f"provider {provider!r} has no oauth credentials to disable")
         with self._locked_directory(create=False) as directory_fd:
+            if directory_fd is None:
+                raise OAuthMissingError(
+                    f"provider {provider!r} has no oauth credentials to disable"
+                )
             current = self._read_locked_directory(directory_fd)
             record = current.by_provider(provider)
             if record is None:
@@ -652,9 +659,9 @@ class OAuthStore:
 
     def remove_provider(self, provider: str) -> bool:
         provider = _validate_provider_id(provider)
-        if not self._path.parent.is_dir():
-            return False
         with self._locked_directory(create=False) as directory_fd:
+            if directory_fd is None:
+                return False
             current = self._read_locked_directory(directory_fd)
             if current.by_provider(provider) is None:
                 return False
@@ -671,6 +678,7 @@ class OAuthStore:
         is already an empty store and is a no-op. Repair never runs implicitly.
         """
         with self._locked_directory(create=True) as directory_fd:
+            assert directory_fd is not None
             try:
                 fd = open_secure_file(directory_fd, self._path.name)
             except FileNotFoundError:
@@ -1099,15 +1107,26 @@ class DeviceFlow:
         while True:
             if cancel is not None and cancel.is_set():
                 raise DeviceFlowCanceled("device flow was canceled")
-            approved = poll_device_token(
-                self._issuer, code.device_auth_id, code.user_code, self._http_timeout_s
-            )
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise DeviceFlowExpired("device code expired before approval")
+            approved = poll_device_token(
+                self._issuer,
+                code.device_auth_id,
+                code.user_code,
+                min(self._http_timeout_s, remaining),
+            )
             if approved is not None:
                 return approved
-            time.sleep(min(code.interval, remaining))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise DeviceFlowExpired("device code expired before approval")
+            wait_s = min(code.interval, remaining)
+            if cancel is not None:
+                if cancel.wait(wait_s):
+                    raise DeviceFlowCanceled("device flow was canceled")
+            else:
+                time.sleep(wait_s)
 
     def exchange(self, approved: AuthorizationCode) -> OAuthDoc:
         access, refresh, expires_in, account_id = exchange_code_for_tokens(
@@ -1371,58 +1390,61 @@ class TokenManager:
             raise InvalidGrantError(f"provider {self._provider!r} is disabled until re-login")
         return record
 
+    def _usable_credentials(
+        self, record: OAuthRecord, rejected: str | None
+    ) -> tuple[str, str | None] | None:
+        if _is_fresh(record.doc, now=self._clock(), margin_s=DEFAULT_REFRESH_MARGIN_S) and (
+            rejected is None or record.doc.access_token != rejected
+        ):
+            return record.doc.access_token, record.doc.account_id
+        return None
+
+    def _refresh_locked_once(
+        self, current: OAuthRecord, rejected: str | None
+    ) -> tuple[str, str | None] | None:
+        try:
+            refreshed = self._refresh(current.doc.refresh_token)
+        except InvalidGrantError:
+            if self._store._mark_disabled_if_current(current):
+                raise
+            return self._usable_credentials(self._active_record(), rejected)
+        refreshed_refresh = refreshed.refresh_token or current.doc.refresh_token
+        account_id = (
+            refreshed.account_id if refreshed.account_id is not None else current.doc.account_id
+        )
+        updated = OAuthDoc(
+            provider=self._provider,
+            access_token=refreshed.access_token,
+            refresh_token=refreshed_refresh,
+            expires_at=self._clock() + refreshed.expires_in,
+            account_id=account_id,
+        )
+        if self._store._save_provider_if_current(updated, current):
+            return updated.access_token, updated.account_id
+        return self._usable_credentials(self._active_record(), rejected)
+
     def ensure_fresh(self, rejected: str | None = None) -> tuple[str, str | None]:
         """Return ``(access_token, account_id)``, refreshing under the provider lock.
 
         ``rejected`` is an access token the caller observed being refused; a
-        stored access token that differs from it is a concurrent rotation and
-        is used without a refresh.
+        stored access token that differs from it and is still fresh is a
+        concurrent rotation and is used without a refresh.
         """
-        fast = self._active_record()
-        if _is_fresh(fast.doc, now=self._clock(), margin_s=DEFAULT_REFRESH_MARGIN_S) and (
-            rejected is None or rejected != fast.doc.access_token
-        ):
-            return fast.doc.access_token, fast.doc.account_id
+        usable = self._usable_credentials(self._active_record(), rejected)
+        if usable is not None:
+            return usable
 
         lock_fd = self._acquire_lock()
         try:
-            current = self._active_record()
-            if rejected is not None and current.doc.access_token != rejected:
-                return current.doc.access_token, current.doc.account_id
-            if rejected is None and _is_fresh(
-                current.doc, now=self._clock(), margin_s=DEFAULT_REFRESH_MARGIN_S
-            ):
-                return current.doc.access_token, current.doc.account_id
-            try:
-                refreshed = self._refresh(current.doc.refresh_token)
-            except InvalidGrantError:
-                if self._store._mark_disabled_if_current(current):
-                    raise
-                latest = self._store.read_provider(self._provider)
-                if latest is None:
-                    raise OAuthMissingError(
-                        f"provider {self._provider!r} has no oauth credentials"
-                    ) from None
-                if latest.disabled:
-                    raise InvalidGrantError(
-                        f"provider {self._provider!r} is disabled until re-login"
-                    ) from None
-                return latest.doc.access_token, latest.doc.account_id
-            refreshed_refresh = refreshed.refresh_token or current.doc.refresh_token
-            account_id = (
-                refreshed.account_id if refreshed.account_id is not None else current.doc.account_id
-            )
-            updated = OAuthDoc(
-                provider=self._provider,
-                access_token=refreshed.access_token,
-                refresh_token=refreshed_refresh,
-                expires_at=self._clock() + refreshed.expires_in,
-                account_id=account_id,
-            )
-            if self._store._save_provider_if_current(updated, current):
-                return updated.access_token, updated.account_id
-            latest = self._active_record()
-            return latest.doc.access_token, latest.doc.account_id
+            for _ in range(2):
+                current = self._active_record()
+                usable = self._usable_credentials(current, rejected)
+                if usable is not None:
+                    return usable
+                resolved = self._refresh_locked_once(current, rejected)
+                if resolved is not None:
+                    return resolved
+            raise RefreshUnavailableError("oauth credentials changed concurrently during refresh")
         finally:
             self._release_lock(lock_fd)
 

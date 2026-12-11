@@ -187,7 +187,7 @@ class ProviderConfig:
     max_in_flight: int | None = None
     billing_mode: BillingMode = BillingMode.METERED
     quota_windows: tuple[QuotaWindowSpec, ...] = ()
-    price_per_1m_cached_in: float = 0.0
+    price_per_1m_cached_in: float | None = None
     cache_capability: CacheCapability = field(default_factory=CacheCapability)
     pricing_known: bool = False
     throughput_hint_tps: float = 0.0
@@ -250,6 +250,15 @@ class ProviderConfig:
             raise ValueError("tokens_per_s must be a finite non-negative number")
         object.__setattr__(self, "tokens_per_s", float(configured_tps))
         object.__setattr__(self, "throughput_hint_tps", float(configured_tps))
+        if self.price_per_1m_cached_in is not None:
+            if (
+                isinstance(self.price_per_1m_cached_in, bool)
+                or not isinstance(self.price_per_1m_cached_in, int | float)
+                or not math.isfinite(float(self.price_per_1m_cached_in))
+                or float(self.price_per_1m_cached_in) < 0
+            ):
+                raise ValueError("price_per_1m_cached_in must be a finite non-negative number")
+            object.__setattr__(self, "price_per_1m_cached_in", float(self.price_per_1m_cached_in))
         object.__setattr__(
             self,
             "_independent_capacity_model",
@@ -446,18 +455,22 @@ def _token_count(value: Any) -> int | None:
     return None
 
 
-def cached_tokens(usage: dict[str, Any] | None) -> int | None:
-    """Return the first valid cached-token count in provider-shape order."""
-    if not isinstance(usage, dict):
-        return None
+def _iter_cached_token_fields(usage: Mapping[str, Any]) -> Iterator[tuple[str, Any]]:
     for details_key in ("prompt_tokens_details", "input_tokens_details"):
         details = usage.get(details_key)
-        if isinstance(details, dict):
-            count = _token_count(details.get("cached_tokens"))
-            if count is not None:
-                return count
-    for key in ("cache_read_input_tokens", "cached_tokens"):
-        count = _token_count(usage.get(key))
+        if isinstance(details, Mapping) and details.get("cached_tokens") is not None:
+            yield f"{details_key}.cached_tokens", details["cached_tokens"]
+    for key in ("cache_read_input_tokens", "cached_input_tokens", "cached_tokens"):
+        if usage.get(key) is not None:
+            yield key, usage[key]
+
+
+def cached_tokens(usage: Mapping[str, Any] | None) -> int | None:
+    """Return the first valid cached-token count in provider-shape order."""
+    if not isinstance(usage, Mapping):
+        return None
+    for _key, value in _iter_cached_token_fields(usage):
+        count = _token_count(value)
         if count is not None:
             return count
     return None
@@ -485,26 +498,21 @@ def estimate_cost(provider: ProviderConfig, usage: dict[str, Any] | None) -> flo
         return 0.0
     prompt = _first_usage_count(usage, "prompt_tokens", "input_tokens")
     completion = _first_usage_count(usage, "completion_tokens", "output_tokens")
-    cached = 0.0
-    raw_cached: tuple[str, Any] | None = None
-    for key in ("cached_tokens", "cached_input_tokens"):
-        if key in usage and usage[key] is not None:
-            raw_cached = (key, usage[key])
-            break
-    if raw_cached is None:
-        details = usage.get("prompt_tokens_details")
-        if (
-            isinstance(details, Mapping)
-            and "cached_tokens" in details
-            and details["cached_tokens"] is not None
-        ):
-            raw_cached = ("prompt_tokens_details.cached_tokens", details["cached_tokens"])
-    if raw_cached is not None:
-        cached = min(_usage_token_count(raw_cached[1], raw_cached[0]), prompt)
-    if provider.price_per_1m_cached_in > 0 and cached > 0:
+    raw_cached = next(_iter_cached_token_fields(usage), None)
+    cached = (
+        min(_usage_token_count(raw_cached[1], raw_cached[0]), prompt)
+        if raw_cached is not None
+        else 0.0
+    )
+    cached_price = (
+        provider.price_per_1m_in
+        if provider.price_per_1m_cached_in is None
+        else provider.price_per_1m_cached_in
+    )
+    if cached > 0:
         return (
             (prompt - cached) / 1_000_000 * provider.price_per_1m_in
-            + cached / 1_000_000 * provider.price_per_1m_cached_in
+            + cached / 1_000_000 * cached_price
             + completion / 1_000_000 * provider.price_per_1m_out
         )
     return (
