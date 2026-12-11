@@ -10,7 +10,6 @@ import asyncio
 import json
 import math
 import os
-import signal
 import subprocess
 import sys
 import time
@@ -31,6 +30,7 @@ from .checkpoints import (
     split_response_chunks,
 )
 from .ipc import MAX_LINE_BYTES, encode_message, write_frame
+from .jsonutil import reject_json_constant
 from .routing import DebtStore, LaneState
 from .supervisor_children import (
     ChildAdmissionHost,
@@ -51,7 +51,9 @@ from .supervisor_wire import (
     bounded_result_string,
     claimed_identity_mismatch,
     ensure_response_state,
+    epoch_checkpoint_path,
     imported_context_epoch,
+    invalid_checkpoint_fields,
     invalid_compaction_notice_fields,
     invalid_context_checkpoint_fields,
     invalid_context_epoch_advanced_fields,
@@ -79,12 +81,14 @@ WORKER_STDIN_LIMIT = MAX_LINE_BYTES
 WORKER_STDOUT_QUEUE_MAXSIZE = max(1, MAX_LINE_BYTES // (256 * 1024))
 OUTBOUND_MESSAGE_TOO_LONG = "outbound_message_too_long"
 STDIN_WRITE_TIMEOUT_S = 5.0
-PONG_DEADLINE_S = 10.0
 
 DEFAULT_MAX_RESTARTS = 3
 EOF_GRACE_S = 5.0
 WORKER_EXIT_WAIT_S = 10.0
 MAX_PARSE_ERRORS = 500
+MAX_PENDING_CHILDREN_PER_GENERATION = 64
+_STDERR_CHUNK_BYTES = 65536
+_STDERR_LINE_BUF_BYTES = 4096
 PROTO_UNKNOWN_REQUEST_ID = "PROTO_UNKNOWN_REQUEST_ID"
 
 
@@ -551,6 +555,111 @@ def build_generation_init_message(
     return init_rid, init_msg
 
 
+def _resolve_admit_wall_deadlines(
+    host: GenerationHost,
+    loop_now: float,
+    wall_budget: float,
+    wall_deadline: float | None,
+    wall_admission_deadline: float | None,
+) -> tuple[float, float]:
+    if wall_deadline is None and wall_admission_deadline is None:
+        admission = loop_now + wall_budget
+        hard = admission + host.wall_stop_grace_s
+    elif wall_deadline is None or wall_admission_deadline is None:
+        raise ValueError("wall admission and hard deadlines must be supplied together")
+    else:
+        admission = wall_admission_deadline
+        hard = wall_deadline
+    if (
+        not math.isfinite(admission)
+        or not math.isfinite(hard)
+        or hard != admission + host.wall_stop_grace_s
+    ):
+        raise ValueError("worker generation wall deadlines are invalid")
+    return admission, hard
+
+
+def _wall_deadline_outcome(
+    loop_now: float, admission_deadline: float, wall_deadline: float
+) -> GenerationOutcome | None:
+    if wall_deadline <= loop_now:
+        return GenerationOutcome(
+            clean=False,
+            fatal=True,
+            reason="wall budget exhausted",
+            timeout_phase="wall",
+        )
+    if admission_deadline <= loop_now:
+        return GenerationOutcome(
+            clean=False,
+            fatal=True,
+            reason="wall admission deadline exhausted",
+            timeout_phase="wall",
+        )
+    return None
+
+
+async def _acquire_generation_process(
+    host: GenerationHost,
+    handle: WorkerHandle,
+    *,
+    task_id: str,
+    generation: int,
+    worktree: Path,
+    cmd: list[str],
+    env: dict[str, str],
+    allow_pool: bool,
+) -> asyncio.subprocess.Process | GenerationOutcome:
+    # Eval-3 ADOPT warm pool: the first generation of a task may pop a
+    # matching idle worker instead of spawning. Restart generations pass
+    # allow_pool=False and always spawn fresh: a restarted task must
+    # never reuse a pooled process (it may have run the same task).
+    pooled = _pool_pop(host, cmd, env) if allow_pool else None
+    if pooled is not None:
+        handle.proc = pooled
+        handle.state = "SPAWNING"
+        try:
+            await host.io.emit(
+                "worker_reused", task_id=task_id, generation=generation, pid=pooled.pid
+            )
+        except BaseException:
+            handle.proc = None
+            await _kill_pooled(host.io, pooled)
+            raise
+        return pooled
+    # Record which provider credential NAMES the worker env carries —
+    # never values. A cascade fallback failing with AUTH_ERROR for a
+    # name absent here is a supervisor injection defect, not a
+    # provider outage; without this the delivery hop is unauditable.
+    await host.io.emit(
+        "spawned",
+        task_id=task_id,
+        generation=generation,
+        worker=" ".join(cmd),
+        provider_env_keys=sorted(
+            key for key in env if key.startswith("CAMBIUM_PROVIDER_") and env[key]
+        ),
+    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=WORKER_STDIN_LIMIT,
+            cwd=str(worktree),
+            env=env,
+            start_new_session=True,
+            pass_fds=(),
+            close_fds=True,
+        )
+    except (FileNotFoundError, OSError, PermissionError) as exc:
+        return GenerationOutcome(clean=False, fatal=True, reason=f"spawn failed: {exc}")
+    handle.proc = proc
+    handle.state = "SPAWNING"
+    return proc
+
+
 async def admit_generation(
     host: GenerationHost,
     spec: dict[str, Any],
@@ -568,37 +677,21 @@ async def admit_generation(
     worktree = Path(spec["worktree_path"])
     generation = handle.generation
     loop = asyncio.get_running_loop()
-    if wall_deadline is None and wall_admission_deadline is None:
-        absolute_admission_deadline = loop.time() + wall_budget
-        absolute_wall_deadline = absolute_admission_deadline + host.wall_stop_grace_s
-    elif wall_deadline is None or wall_admission_deadline is None:
-        raise ValueError("wall admission and hard deadlines must be supplied together")
-    else:
-        absolute_admission_deadline = wall_admission_deadline
-        absolute_wall_deadline = wall_deadline
-    if (
-        not math.isfinite(absolute_admission_deadline)
-        or not math.isfinite(absolute_wall_deadline)
-        or absolute_wall_deadline != absolute_admission_deadline + host.wall_stop_grace_s
-    ):
-        raise ValueError("worker generation wall deadlines are invalid")
-    remaining_wall_budget = absolute_admission_deadline - loop.time()
-    if absolute_wall_deadline <= loop.time():
-        return GenerationOutcome(
-            clean=False,
-            fatal=True,
-            reason="wall budget exhausted",
-            timeout_phase="wall",
-        )
-    if remaining_wall_budget <= 0:
-        return GenerationOutcome(
-            clean=False,
-            fatal=True,
-            reason="wall admission deadline exhausted",
-            timeout_phase="wall",
-        )
+    absolute_admission_deadline, absolute_wall_deadline = _resolve_admit_wall_deadlines(
+        host, loop.time(), wall_budget, wall_deadline, wall_admission_deadline
+    )
+    expired = _wall_deadline_outcome(
+        loop.time(), absolute_admission_deadline, absolute_wall_deadline
+    )
+    if expired is not None:
+        return expired
     cmd = host.worker_command(spec)
-    env = host.worker_env(spec, generation)
+    env = await asyncio.to_thread(host.worker_env, spec, generation)
+    expired = _wall_deadline_outcome(
+        loop.time(), absolute_admission_deadline, absolute_wall_deadline
+    )
+    if expired is not None:
+        return expired
     # Proposals are tagged with this generation and returned with its
     # outcome. They are admitted only by _supervise after the appropriate
     # parent verdict; a restart can therefore never consume stale input.
@@ -619,48 +712,19 @@ async def admit_generation(
             fatal=True,
             reason=OUTBOUND_MESSAGE_TOO_LONG,
         )
-
-    # Eval-3 ADOPT warm pool: the first generation of a task may pop a
-    # matching idle worker instead of spawning. Restart generations pass
-    # allow_pool=False and always spawn fresh: a restarted task must
-    # never reuse a pooled process (it may have run the same task).
-    pooled = _pool_pop(host, cmd, env) if allow_pool else None
-    if pooled is not None:
-        await host.io.emit("worker_reused", task_id=task_id, generation=generation, pid=pooled.pid)
-    if pooled is None:
-        # Record which provider credential NAMES the worker env carries —
-        # never values. A cascade fallback failing with AUTH_ERROR for a
-        # name absent here is a supervisor injection defect, not a
-        # provider outage; without this the delivery hop is unauditable.
-        await host.io.emit(
-            "spawned",
-            task_id=task_id,
-            generation=generation,
-            worker=" ".join(cmd),
-            provider_env_keys=sorted(
-                key for key in env if key.startswith("CAMBIUM_PROVIDER_") and env[key]
-            ),
-        )
-    try:
-        if pooled is not None:
-            proc = pooled
-        else:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                limit=WORKER_STDIN_LIMIT,
-                cwd=str(worktree),
-                env=env,
-                start_new_session=True,
-                pass_fds=(),
-                close_fds=True,
-            )
-    except (FileNotFoundError, OSError, PermissionError) as exc:
-        return GenerationOutcome(clean=False, fatal=True, reason=f"spawn failed: {exc}")
-    handle.proc = proc
-    handle.state = "SPAWNING"
+    proc_or_outcome = await _acquire_generation_process(
+        host,
+        handle,
+        task_id=task_id,
+        generation=generation,
+        worktree=worktree,
+        cmd=cmd,
+        env=env,
+        allow_pool=allow_pool,
+    )
+    if isinstance(proc_or_outcome, GenerationOutcome):
+        return proc_or_outcome
+    proc = proc_or_outcome
     if host.context_reuse and task_id not in host.task_epochs:
         descriptor = spec.get("context_fork")
         if isinstance(descriptor, Mapping):
@@ -686,6 +750,18 @@ async def admit_generation(
     )
 
 
+async def _record_stdout_parse_error(
+    host: GenerationHost, state: GenerationState, proc: asyncio.subprocess.Process, message: str
+) -> bool:
+    state.parse_errors += 1
+    await _emit_generation(host.io, state, "parse_error", message=message[:256])
+    if state.parse_errors > MAX_PARSE_ERRORS:
+        if proc.returncode is None:
+            await host.io.kill_worker(proc)
+        return True
+    return False
+
+
 async def _read_generation_stdout(
     host: GenerationHost, state: GenerationState, stdout: asyncio.StreamReader
 ) -> None:
@@ -696,15 +772,15 @@ async def _read_generation_stdout(
             if not line.strip():
                 continue
             try:
-                msg = json.loads(line)
-            except json.JSONDecodeError as exc:
-                state.parse_errors += 1
-                await _emit_generation(host.io, state, "parse_error", message=str(exc)[:256])
-                if state.parse_errors > MAX_PARSE_ERRORS:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError, OSError):
-                        pass
+                msg = json.loads(
+                    line,
+                    parse_constant=reject_json_constant(
+                        lambda _value: ValueError("non-standard JSON constant")
+                    ),
+                )
+            except (ValueError, RecursionError) as exc:
+                if await _record_stdout_parse_error(host, state, proc, str(exc)):
+                    break
                 continue
             if not isinstance(msg, dict):
                 # A valid JSON line that is not an object cannot be a
@@ -712,18 +788,10 @@ async def _read_generation_stdout(
                 # bound as unparseable lines (agents.md boundary
                 # invariants: framing never fails supervision on
                 # non-object JSON).
-                state.parse_errors += 1
-                await _emit_generation(
-                    host.io,
-                    state,
-                    "parse_error",
-                    message="valid JSON line is not an object",
-                )
-                if state.parse_errors > MAX_PARSE_ERRORS:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError, OSError):
-                        pass
+                if await _record_stdout_parse_error(
+                    host, state, proc, "valid JSON line is not an object"
+                ):
+                    break
                 continue
             await state.messages.put(msg)
     except (ValueError, asyncio.LimitOverrunError) as exc:
@@ -742,14 +810,45 @@ async def _read_generation_stdout(
             await state.messages.put(None)
 
 
+async def _emit_stderr_line(
+    host: GenerationHost, state: GenerationState, raw: bytes | bytearray
+) -> None:
+    line = raw.decode("utf-8", "replace").rstrip("\r\n")
+    if line.strip():
+        state.stderr_tail = line[:512]
+        await _emit_generation(host.io, state, "log", stream="stderr", message=line[:512])
+
+
 async def _read_generation_stderr(
     host: GenerationHost, state: GenerationState, stderr: asyncio.StreamReader
 ) -> None:
-    async for raw in stderr:
-        line = raw.decode("utf-8", "replace").rstrip("\n")
-        if line.strip():
-            state.stderr_tail = line[:512]
-            await _emit_generation(host.io, state, "log", stream="stderr", message=line[:512])
+    buf = bytearray()
+    discarding = False
+    while True:
+        chunk = await stderr.read(_STDERR_CHUNK_BYTES)
+        if not chunk:
+            if buf:
+                await _emit_stderr_line(host, state, buf)
+            return
+        start = 0
+        while True:
+            newline = chunk.find(b"\n", start)
+            if newline == -1:
+                if not discarding:
+                    remaining = _STDERR_LINE_BUF_BYTES - len(buf)
+                    if remaining > 0:
+                        buf.extend(chunk[start : start + remaining])
+                    if len(chunk) - start > remaining:
+                        discarding = True
+                break
+            if not discarding:
+                remaining = _STDERR_LINE_BUF_BYTES - len(buf)
+                if remaining > 0:
+                    buf.extend(chunk[start : min(newline, start + remaining)])
+            await _emit_stderr_line(host, state, buf)
+            buf.clear()
+            discarding = False
+            start = newline + 1
 
 
 async def _start_generation(
@@ -796,97 +895,6 @@ async def _cancel_generation(host: GenerationHost, state: GenerationState) -> No
     await host.io.kill_worker(state.proc)
 
 
-async def _probe_after_eof(host: GenerationHost, state: GenerationState) -> bool:
-    """Require one exact pong before treating an EOF survivor as live."""
-    if state.proc.returncode is not None:
-        return False
-    pong_rid = host.next_rid()
-    pong_deadline = min(state.wall_deadline, state.loop.time() + PONG_DEADLINE_S)
-    ping_msg = {
-        "type": "ping",
-        "request_id": pong_rid,
-        "task_id": state.task_id,
-        "generation": state.generation,
-    }
-    await _emit_generation(host.io, state, "ping", request_id=pong_rid)
-    if encode_message(ping_msg) is None:
-        state.protocol_failure = OUTBOUND_MESSAGE_TOO_LONG
-        await _report_outbound_message_too_long(host, state.task_id, state.generation)
-        await host.io.kill_worker(state.proc)
-        return False
-    if not await host.io.write_json(
-        state.proc,
-        ping_msg,
-        deadline=pong_deadline,
-    ):
-        state.timeout_phase = "pong"
-        await _emit_generation(
-            host.io,
-            state,
-            "protocol",
-            note="missing correlated pong after EOF",
-            expected=pong_rid,
-        )
-        return False
-    while state.loop.time() < pong_deadline:
-        remaining = pong_deadline - state.loop.time()
-        try:
-            response = await asyncio.wait_for(state.messages.get(), remaining)
-        except TimeoutError:
-            break
-        if response is None:
-            break
-        if protocol_version_mismatch(response):
-            state.protocol_failure = "PROTO_VERSION_MISMATCH"
-            await _emit_generation(
-                host.io,
-                state,
-                "protocol",
-                error_type=state.protocol_failure,
-                expected=PROTO,
-                got=response.get("proto"),
-            )
-            return False
-        if response.get("type") != "pong":
-            await _emit_generation(
-                host.io,
-                state,
-                "protocol",
-                note="unexpected message during EOF pong probe",
-                type=response.get("type"),
-            )
-            continue
-        if response.get("request_id") != pong_rid:
-            await _emit_generation(
-                host.io,
-                state,
-                "protocol",
-                note="pong request_id mismatch",
-                expected=pong_rid,
-                got=response.get("request_id"),
-            )
-            continue
-        if claimed_identity_mismatch(response, state.task_id, state.generation) is not None:
-            await _emit_generation(
-                host.io,
-                state,
-                "protocol",
-                note="pong rejected: identity mismatch",
-            )
-            continue
-        await _emit_generation(host.io, state, "pong", request_id=pong_rid)
-        return True
-    state.timeout_phase = "pong"
-    await _emit_generation(
-        host.io,
-        state,
-        "protocol",
-        note="missing correlated pong after EOF",
-        expected=pong_rid,
-    )
-    return False
-
-
 async def _handle_generation_eof(host: GenerationHost, state: GenerationState) -> None:
     # A worker can crash or be cancelled after sending a valid prefix but
     # before its final marker/result. Flush that prefix so replay exposes
@@ -897,8 +905,8 @@ async def _handle_generation_eof(host: GenerationHost, state: GenerationState) -
         await _flush_response_chunks(host.response, state)
     # Stream EOF can race the child watcher. Give an actually exited child
     # one short scheduling window to publish its return code; reserve the
-    # expensive EOF grace/probe for the exceptional case where stdout
-    # closed but the process is still alive.
+    # EOF grace wait for the exceptional case where stdout closed while
+    # the process is still alive.
     if state.proc.returncode is None:
         try:
             await asyncio.wait_for(state.proc.wait(), 0.05)
@@ -906,32 +914,21 @@ async def _handle_generation_eof(host: GenerationHost, state: GenerationState) -
             pass
     if state.proc.returncode is not None:
         return
-    await _emit_generation(host.io, state, "log", message="stdout EOF; grace then poll")
-    await asyncio.sleep(min(EOF_GRACE_S, max(0.0, state.wall_deadline - state.loop.time())))
+    await _emit_generation(host.io, state, "log", message="stdout EOF; waiting for exit")
+    grace = min(EOF_GRACE_S, max(0.0, state.wall_deadline - state.loop.time()))
+    if grace > 0:
+        try:
+            await asyncio.wait_for(state.proc.wait(), grace)
+        except TimeoutError:
+            pass
     if state.proc.returncode is None:
-        probe_ok = await _probe_after_eof(host, state)
-        if probe_ok:
-            try:
-                await asyncio.wait_for(
-                    state.proc.wait(),
-                    min(EOF_GRACE_S, max(0.0, state.wall_deadline - state.loop.time())),
-                )
-            except TimeoutError:
-                await _emit_generation(
-                    host.io,
-                    state,
-                    "log",
-                    message="EOF survivor did not exit after correlated pong",
-                )
-                await host.io.kill_worker(state.proc)
-        else:
-            await _emit_generation(
-                host.io,
-                state,
-                "log",
-                message="EOF survivor has no correlated pong; killing process group",
-            )
-            await host.io.kill_worker(state.proc)
+        await _emit_generation(
+            host.io,
+            state,
+            "log",
+            message="EOF survivor did not exit within grace period; killing process group",
+        )
+        await host.io.kill_worker(state.proc)
 
 
 async def _check_generation_deadline(host: GenerationHost, state: GenerationState) -> bool:
@@ -1470,16 +1467,39 @@ async def _handle_context_checkpoint_message(
             expected_generation=state.generation,
         )
         return
-    host.task_epochs[state.task_id] = dict(msg)
+    request_id = msg.get("request_id")
+    if request_id is not None and state.run_rid is not None and request_id != state.run_rid:
+        await _emit_generation(
+            host.io,
+            state,
+            "protocol",
+            note="context_checkpoint rejected: request_id mismatch",
+            expected=state.run_rid,
+            got=request_id,
+        )
+        return
+    try:
+        epoch_checkpoint_path(host.session_dir, state.task_id, msg["checkpoint_ref"])
+    except ValueError:
+        await _emit_generation(
+            host.io,
+            state,
+            "protocol",
+            note="context_checkpoint rejected: invalid checkpoint_ref",
+            fields=["checkpoint_ref"],
+        )
+        return
     await _emit_generation(
         host.io,
         state,
         "context_checkpoint",
+        request_id=request_id,
         epoch=msg.get("epoch"),
         turn=msg.get("turn"),
         checkpoint_ref=msg.get("checkpoint_ref"),
         cache_key=msg.get("cache_key"),
     )
+    host.task_epochs[state.task_id] = dict(msg)
 
 
 async def _handle_context_epoch_advanced_message(
@@ -1641,8 +1661,19 @@ async def _handle_propose_child_message(
     # Buffered until the parent's terminal envelope arrives; admission then
     # validates the revision against the session tree (build_tree over the
     # accumulated tasks list).
+    existing = host.pending_children.setdefault(state.task_id, [])
+    gen_count = sum(1 for entry_gen, _ in existing if entry_gen == state.generation)
+    if gen_count >= MAX_PENDING_CHILDREN_PER_GENERATION:
+        await _emit_generation(
+            host.io,
+            state,
+            "protocol",
+            note="propose_child rejected: pending child buffer limit exceeded",
+            child_task_id=msg.get("child_task_id"),
+        )
+        return
     msg = {**msg, "_parent_budget": proposal_parent_budget(state)}
-    host.pending_children.setdefault(state.task_id, []).append((state.generation, msg))
+    existing.append((state.generation, msg))
 
 
 async def _handle_reuse_ready_message(
@@ -1673,7 +1704,9 @@ async def _handle_exit_message(
 ) -> bool:
     state.exit_reason = msg.get("reason")
     state.handle.exit_reason = state.exit_reason
-    await _emit_generation(host.io, state, "exit", reason=state.exit_reason)
+    await _emit_generation(
+        host.io, state, "exit", request_id=state.run_rid, reason=state.exit_reason
+    )
     return True
 
 
@@ -1711,13 +1744,30 @@ async def _handle_heartbeat_message(
 
 
 async def handle_checkpoint_message(
-    emit: Callable[..., Awaitable[None]], state: GenerationState, msg: dict[str, Any]
+    emit: Callable[..., Awaitable[None]],
+    state: GenerationState,
+    msg: dict[str, Any],
+    *,
+    session_dir: Path | None = None,
 ) -> None:
+    invalid = invalid_checkpoint_fields(msg, session_dir)
+    if invalid:
+        await emit(
+            "protocol",
+            task_id=state.task_id,
+            generation=state.generation,
+            note="checkpoint rejected: invalid field(s)",
+            fields=invalid,
+        )
+        return
+    checkpoint_turn = cast(int, msg["turn"])
+    if hasattr(state, "turn") and type(state.turn) is int:
+        state.turn = max(state.turn, checkpoint_turn)
     await emit(
         "checkpoint",
         task_id=state.task_id,
-        turn=msg.get("turn"),
-        state_ref=msg.get("state_ref"),
+        turn=checkpoint_turn,
+        state_ref=msg["state_ref"],
         generation=state.generation,
         commits_so_far=msg.get("commits_so_far"),
     )
@@ -1751,7 +1801,9 @@ async def _handle_usage_event_message(
             fields=invalid_fields,
         )
         return
-    state.sandbox_failure_reason = sandbox_usage_reason(msg.get("failure_reason"))
+    sandbox_reason = sandbox_usage_reason(msg.get("failure_reason"))
+    if sandbox_reason is not None:
+        state.sandbox_failure_reason = sandbox_reason
     forwarded = {field: msg[field] for field in USAGE_EVENT_FORWARD_FIELDS if field in msg}
     await _emit_generation(host.io, state, "usage_event", **forwarded)
     # Count the lane that actually served a coding/child task, promoting a
@@ -1777,7 +1829,10 @@ async def _handle_usage_event_message(
         if (not provider_changed or genuine_fallback) and (
             provider_changed or not spec.get("_lane_reserved")
         ):
-            providers = load_providers(provider_config_path(os.environ, spec))
+            env_source = (
+                state.env if isinstance(getattr(state, "env", None), Mapping) else os.environ
+            )
+            providers = load_providers(provider_config_path(env_source, spec))
             configured = next((p for p in providers if p.name == served), None)
             if configured is not None:
                 release_lane(host.lanes, spec)
@@ -2015,7 +2070,7 @@ async def _handle_generation_lifecycle_message(
         await _handle_heartbeat_message(host, state, msg)
         return False
     if mtype == "checkpoint":
-        await handle_checkpoint_message(host.io.emit, state, msg)
+        await handle_checkpoint_message(host.io.emit, state, msg, session_dir=host.session_dir)
         return False
     return None
 
@@ -2029,7 +2084,7 @@ async def _handle_generation_event_message(
         return False
     if isinstance(mtype, str) and mtype in TOOL_LIFECYCLE_KINDS:
         await handle_tool_lifecycle_message(host.io, state, msg)
-        return False
+        return state.protocol_failure is not None
     if mtype in ("tool_event", "tool_output_delta", "pong"):
         await handle_tool_or_pong_message(host.io.emit, state, msg)
         return False
@@ -2177,16 +2232,30 @@ async def _finalize_generation(host: GenerationHost, state: GenerationState) -> 
         and _response_completion_error(state, state.envelope.get("status")) is None
     )
     protocol_failed = state.protocol_failure is not None or state.protocol_reason is not None
-    if state.reuse_ready and not state.message_too_long and not protocol_failed:
+    if (
+        state.reuse_ready
+        and not state.message_too_long
+        and not protocol_failed
+        and terminal_verdict
+    ):
         # The worker stays alive and owns no task state; the handle no
         # longer owns the process (the pool does). The generation verdict
-        # is clean exactly when the terminal envelope is correlated.
+        # is clean because terminal_verdict verified the correlated envelope.
         await _pool_return(host, state.proc, state.cmd, state.env)
         state.handle.proc = None
+        reuse_reason = (
+            worker_failure_reason(
+                dict(state.envelope) if state.envelope is not None else None,
+                None,
+                state.stderr_tail,
+            )
+            if state.envelope is not None and state.envelope.get("status") != "succeeded"
+            else None
+        )
         return GenerationOutcome(
-            clean=terminal_verdict,
+            clean=True,
             fatal=False,
-            reason=None,
+            reason=reuse_reason,
             exit_code=None,
             exit_reason=None,
             envelope=state.envelope,
@@ -2194,6 +2263,8 @@ async def _finalize_generation(host: GenerationHost, state: GenerationState) -> 
             reuse_ready=True,
             proposals=generation_proposals,
         )
+    if state.keep_alive and state.proc.returncode is None:
+        await _kill_pooled(host.io, state.proc)
     exit_code = state.proc.returncode
     state.handle.exit_code = exit_code
     state.handle.state = "EXITED"
@@ -2285,6 +2356,7 @@ async def drive_generation(
         await _start_generation(host, state, ready_timeout)
         await _drive_generation_loop(host, state)
     except asyncio.CancelledError:
+        state.keep_alive = False
         try:
             await host.io.kill_worker(state.proc)
         except BaseException:

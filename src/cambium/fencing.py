@@ -64,7 +64,7 @@ def process_is_alive(pid: int) -> bool:
     if os.name == "posix":
         proc_stat = Path("/proc") / str(pid) / "stat"
         try:
-            stat = proc_stat.read_text(encoding="ascii")
+            stat = proc_stat.read_text(encoding="utf-8", errors="replace")
             state = stat.rsplit(")", 1)[1].split(maxsplit=1)[0]
         except (FileNotFoundError, PermissionError, OSError, UnicodeError, IndexError):
             state = ""

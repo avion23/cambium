@@ -114,6 +114,7 @@ from .supervisor_children import (
     complete_child,
     emit_provider_infeasible,
     reject_child_proposals,
+    session_spec,
     strict_envelope,
 )
 from .supervisor_generation import (
@@ -335,6 +336,7 @@ class _Runtime:
         self._primary_worktree_states: dict[str, dict[str, Any]] = {}
         # Dynamic child admission state (implementation-plan step 2).
         self._session_tasks: list[dict[str, Any]] = []
+        self._planned_task_ids: frozenset[str] = frozenset()
         # Each proposal is tagged with the generation that emitted it. A
         # proposal must never cross a restart boundary, and rejected terminal
         # envelopes must explicitly reject rather than silently dropping it.
@@ -684,7 +686,7 @@ class _Runtime:
 
     def plan_result(self) -> PlanResult:
         results: list[TaskResult] = []
-        planned = {spec["task_id"] for spec in self._session_tasks}
+        planned = self._planned_task_ids
         for task_id, result in self._results.items():
             salvage_ref = self._salvage_refs.get(task_id)
             if salvage_ref is not None and result.salvage_ref != salvage_ref:
@@ -1070,6 +1072,7 @@ class _Runtime:
         multi-root plan has no single session tree: proposals are then
         rejected with the build_tree root-count reason.
         """
+        self._planned_task_ids = frozenset(spec["task_id"] for spec in specs)
         self._session_tasks = [
             {
                 "task_id": spec["task_id"],
@@ -1079,6 +1082,10 @@ class _Runtime:
             }
             for spec in specs
         ]
+
+    def session_spec(self, task_id: str) -> dict[str, Any] | None:
+        """Return the canonical spec registered for ``task_id``, if any."""
+        return session_spec(self._session_tasks, task_id)
 
     def _child_results_for_resume(
         self,
@@ -1771,13 +1778,6 @@ class _Runtime:
             )
             return False
         if not await assert_parent_join_invariant(self._merge_host(), spec, child_ids, generation):
-            await reject_child_proposals(
-                self._child_host(),
-                task_id,
-                outcome.proposals,
-                reason="ParentJoinInvariantFailed",
-                message="parent worktree was not at the accepted child integration head",
-            )
             self._record_failure(task_id, "join_invariant_failed", restarts, worker_summary)
             return False
         envelope = cast(dict[str, Any], outcome.envelope)
@@ -1788,6 +1788,8 @@ class _Runtime:
             epoch=envelope.get("epoch"),
             rejection_feedback=rejection_feedback,
         )
+        if leased_lane is not None:
+            await await_reacquire_lane(self._child_host(), spec, admission_deadline)
         # This critical lifecycle event is the last durable barrier before the
         # next worker spawn.  A store failure raises and the resume is not
         # attempted.
@@ -1800,8 +1802,16 @@ class _Runtime:
             child_count=len(child_ids),
             workspace_changed=resume_payload["workspace_changed"],
         )
-        if leased_lane is not None:
-            await await_reacquire_lane(self._child_host(), spec, deadline)
+        prior_checkpoint = self._latest_turn_checkpoint(spec)
+        prior_turn = prior_checkpoint[1]["turn"] if prior_checkpoint is not None else -1
+        epoch_record = self._task_epochs.get(task_id)
+        epoch_turn = epoch_record.get("turn") if isinstance(epoch_record, dict) else None
+        envelope_turn = envelope.get("turn")
+        spec["_delegate_resume_min_turn"] = max(
+            prior_turn,
+            epoch_turn if type(epoch_turn) is int else -1,
+            envelope_turn if type(envelope_turn) is int else -1,
+        )
         spec["resume"] = resume_payload
         spec.pop("context_fork", None)
         return True
@@ -2177,6 +2187,8 @@ class _Runtime:
             )
             self._record_failure(task_id, lifecycle_reason, restarts, worker_summary)
             return False, generation, restarts
+        if admission_deadline is None:
+            raise RuntimeError("automatic restart lost the task admission deadline")
         restarts += 1
         delay = random.uniform(0.0, min(RESTART_MAX_DELAY_S, RESTART_BASE_DELAY_S * 2**restarts))
         await self.emit(
@@ -2189,11 +2201,12 @@ class _Runtime:
             reason=reason,
         )
         # Backoff consumes the original admission window. Never let an automatic
-        # restart turn it into a fresh provider budget.
-        await asyncio.sleep(delay)
-        if admission_deadline is None:
-            raise RuntimeError("automatic restart lost the task admission deadline")
-        if admission_deadline <= time.monotonic():
+        # restart turn it into a fresh provider budget or sleep past D.
+        remaining = admission_deadline - time.monotonic()
+        sleep_s = min(delay, max(0.0, remaining))
+        if sleep_s > 0:
+            await asyncio.sleep(sleep_s)
+        if delay >= remaining or admission_deadline <= time.monotonic():
             detail = _wall_timeout_detail(wall_budget, admission_deadline, restarts)
             await self._finish_wall_timeout(
                 spec,
@@ -2204,22 +2217,35 @@ class _Runtime:
                 detail=detail,
             )
             return False, generation, restarts
+        current_resume = spec.get("resume")
+        delegate_epoch_resume = (
+            isinstance(current_resume, dict)
+            and isinstance(current_resume.get("checkpoint_ref"), str)
+            and Path(current_resume["checkpoint_ref"]).name.startswith("epoch-")
+        )
         resume_payload = await self._checkpoint_resume_payload(spec)
+        if delegate_epoch_resume and resume_payload is not None:
+            min_turn = spec.get("_delegate_resume_min_turn")
+            if type(min_turn) is not int or resume_payload["epoch"] <= min_turn:
+                resume_payload = None
         if resume_payload is not None:
             spec["resume"] = resume_payload
             spec["_turn_resume_ref"] = resume_payload["checkpoint_ref"]
             generation = await reuse_worktree(self._worktree_host(), spec, generation + 1)
         else:
             turn_resume_ref = spec.pop("_turn_resume_ref", None)
-            current_resume = spec.get("resume")
             if (
                 isinstance(turn_resume_ref, str)
                 and isinstance(current_resume, dict)
                 and current_resume.get("checkpoint_ref") == turn_resume_ref
             ):
                 spec.pop("resume", None)
+            if spec.get("_resolver_child"):
+                await self._git(worktree, "merge", "--abort", check=False)
+                spec["_resolver_prepared"] = False
             generation = await self._recover_worktree(spec, generation + 1)
         if spec.get("_resolver_child"):
+            spec["_resolver_prepared"] = False
             await prepare_resolver_worktree(self._merge_host(), spec)
         return True, generation, restarts
 
@@ -2469,7 +2495,9 @@ class _Runtime:
         await handle_tool_or_pong_message(self.emit, state, msg)
 
     async def _handle_checkpoint_message(self, state: GenerationState, msg: dict[str, Any]) -> None:
-        await handle_checkpoint_message(self.emit, state, msg)
+        await handle_checkpoint_message(
+            self.emit, state, msg, session_dir=getattr(self, "_session_dir", None)
+        )
 
     async def _handle_tool_lifecycle_message(
         self, state: GenerationState, msg: dict[str, Any]
@@ -2668,7 +2696,9 @@ async def _dispatch_static_waves(
             break
         wave_specs: list[dict[str, Any]] = []
         for node in ready_nodes:
-            spec = dict(node.spec)
+            spec = runtime.session_spec(node.task_id)
+            if spec is None:
+                spec = dict(node.spec)
             parent_id = node.parent_task_id
             envelope = runtime.task_envelopes.get(parent_id) if parent_id else None
             spec["parent_envelope"] = strict_parent_envelope(envelope, parent_id)

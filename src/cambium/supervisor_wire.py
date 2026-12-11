@@ -40,6 +40,7 @@ PROTO = 1
 DEFAULT_WALL_BUDGET_S = 18_000.0
 DEFAULT_MAX_TURNS = 2_000
 DEFAULT_MAX_TOKENS = 10_000_000
+_DEFAULT_CHILD_MAX_RESTARTS = 3
 
 # Finish responses are transported as bounded ``response_chunk`` frames.  The
 # worker's per-generation ingress cap is also the response cap; this cumulative
@@ -305,6 +306,18 @@ def batch_rejection_feedback(
     return cap_utf8(text, MAX_REJECTION_FEEDBACK_CHARS)
 
 
+def _effective_turn_limit(spec: Mapping[str, Any]) -> int:
+    budget_window = spec.get("_budget_window")
+    if isinstance(budget_window, Mapping):
+        window_limit = budget_window.get("turn_limit")
+        if type(window_limit) is int and window_limit >= 0:
+            return window_limit
+    configured_turns = spec.get("max_turns", DEFAULT_MAX_TURNS)
+    if type(configured_turns) is not int or configured_turns < 0:
+        return DEFAULT_MAX_TURNS
+    return configured_turns
+
+
 def validate_child_budget_fields(spec: Mapping[str, Any]) -> None:
     """Validate optional model-requested child budget fields at admission."""
     max_turns = spec.get("max_turns")
@@ -313,31 +326,45 @@ def validate_child_budget_fields(spec: Mapping[str, Any]) -> None:
     max_wall_s = spec.get("max_wall_s")
     if "max_wall_s" in spec and (type(max_wall_s) is not int or max_wall_s < 30):
         raise ValueError("child max_wall_s must be an integer >= 30")
+    max_tokens = spec.get("max_tokens")
+    if "max_tokens" in spec and (type(max_tokens) is not int or max_tokens < 0):
+        raise ValueError("child max_tokens must be an integer >= 0")
+    max_restarts = spec.get("max_restarts")
+    if "max_restarts" in spec and (type(max_restarts) is not int or max_restarts < 0):
+        raise ValueError("child max_restarts must be an integer >= 0")
 
 
 def parent_budget_limits(
     parent_spec: Mapping[str, Any], proposal: Mapping[str, Any]
 ) -> dict[str, int | float | None]:
-    """Return the parent's remaining turn and wall budgets for one proposal.
+    """Return the parent's remaining turn, wall, token, and restart budgets.
 
-    ``None`` represents an unlimited turn budget; zero remains a distinct,
-    exhausted finite budget in proposal snapshots.
+    ``None`` represents an unlimited turn or token budget; zero remains a
+    distinct, exhausted finite budget in proposal snapshots.
     """
-    configured_turns = parent_spec.get("max_turns", DEFAULT_MAX_TURNS)
-    if type(configured_turns) is not int or configured_turns < 0:
-        configured_turns = DEFAULT_MAX_TURNS
+    configured_turns = _effective_turn_limit(parent_spec)
     configured_wall = cfg_float(
         parent_spec, "max_wall_s", "CAMBIUM_WALL_BUDGET_S", DEFAULT_WALL_BUDGET_S
     )
+    configured_tokens = parent_spec.get("max_tokens", DEFAULT_MAX_TOKENS)
+    if type(configured_tokens) is not int or configured_tokens < 0:
+        configured_tokens = DEFAULT_MAX_TOKENS
+    configured_restarts = parent_spec.get("max_restarts", _DEFAULT_CHILD_MAX_RESTARTS)
+    if type(configured_restarts) is not int or configured_restarts < 0:
+        configured_restarts = _DEFAULT_CHILD_MAX_RESTARTS
     limits: dict[str, int | float | None] = {
         "max_turns": configured_turns if configured_turns > 0 else None,
         "max_wall_s": max(0.0, configured_wall),
+        "max_tokens": configured_tokens if configured_tokens > 0 else None,
+        "max_restarts": configured_restarts,
     }
     snapshot = proposal.get("_parent_budget")
     if isinstance(snapshot, dict):
-        for field_name in limits:
+        for field_name in ("max_turns", "max_wall_s", "max_tokens", "max_restarts"):
+            if field_name not in snapshot:
+                continue
             value = snapshot.get(field_name)
-            if field_name == "max_turns" and value is None:
+            if field_name in ("max_turns", "max_tokens") and value is None:
                 limits[field_name] = None
             elif (
                 isinstance(value, int | float)
@@ -349,39 +376,65 @@ def parent_budget_limits(
     return limits
 
 
+def _clamp_requested_child_budget(
+    field_name: str, value: int, limit: int | float | None
+) -> int | float:
+    if field_name == "max_restarts":
+        assert limit is not None
+        return min(value, int(limit))
+    if field_name in ("max_turns", "max_tokens") and limit is None:
+        return value
+    if limit is None or limit < 1:
+        raise ValueError(f"child {field_name} has no remaining parent budget")
+    return limit if field_name in ("max_turns", "max_tokens") and value == 0 else min(value, limit)
+
+
+def _clamp_omitted_child_budgets(
+    child_spec: dict[str, Any], limits: Mapping[str, int | float | None]
+) -> None:
+    if "max_turns" not in child_spec:
+        turn_limit = limits["max_turns"]
+        if turn_limit is not None:
+            if turn_limit < 1:
+                raise ValueError("child max_turns has no remaining parent budget")
+            child_spec["max_turns"] = int(turn_limit)
+    if "max_wall_s" not in child_spec:
+        wall_limit = limits["max_wall_s"]
+        if wall_limit is not None:
+            if wall_limit <= 0:
+                raise ValueError("child max_wall_s has no remaining parent budget")
+            child_spec["max_wall_s"] = wall_limit
+
+
 def prepare_child_budget(
     parent_spec: Mapping[str, Any], proposal: dict[str, Any]
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """Clamp requested child budgets and return the admission decision."""
+    """Clamp requested and omitted child budgets and return the admission decision."""
     raw_spec = proposal.get("spec")
     if not isinstance(raw_spec, dict):
         return proposal, None
     validate_child_budget_fields(raw_spec)
     requested = {
         field_name: raw_spec[field_name]
-        for field_name in ("max_turns", "max_wall_s")
+        for field_name in ("max_turns", "max_wall_s", "max_tokens", "max_restarts")
         if field_name in raw_spec
     }
     prepared = dict(proposal)
     prepared.pop("_parent_budget", None)
-    if not requested:
-        return prepared, None
 
     limits = parent_budget_limits(parent_spec, proposal)
     admitted: dict[str, int | float] = {}
     clamped: list[str] = []
     for field_name, value in requested.items():
-        limit = limits[field_name]
-        if field_name == "max_turns" and limit is None:
-            admitted[field_name] = value
-            continue
-        if limit is None or limit < 1:
-            raise ValueError(f"child {field_name} has no remaining parent budget")
-        effective = limit if field_name == "max_turns" and value == 0 else min(value, limit)
+        effective = _clamp_requested_child_budget(field_name, value, limits[field_name])
         if effective != value:
             clamped.append(field_name)
         admitted[field_name] = effective
-    prepared["spec"] = {**raw_spec, **admitted}
+    merged_spec = {**raw_spec, **admitted}
+    _clamp_omitted_child_budgets(merged_spec, limits)
+    prepared["spec"] = merged_spec
+    if not requested:
+        return prepared, None
     return prepared, {
         "requested": requested,
         "admitted": admitted,
@@ -396,9 +449,7 @@ def proposal_parent_budget(state: Any) -> dict[str, int | float | None]:
     ``None`` represents an unlimited turn budget; finite exhaustion is retained
     as zero so child admission can distinguish it from unlimited.
     """
-    configured_turns = state.spec.get("max_turns", DEFAULT_MAX_TURNS)
-    if type(configured_turns) is not int or configured_turns < 0:
-        configured_turns = DEFAULT_MAX_TURNS
+    configured_turns = _effective_turn_limit(state.spec)
     if configured_turns == 0:
         remaining_turns = None
     else:
@@ -515,8 +566,55 @@ def invalid_context_checkpoint_fields(msg: dict[str, Any]) -> list[str]:
     if not isinstance(cache_key, dict):
         return ["cache_key"]
     invalid = _invalid_fields(msg, ("epoch", "turn"), _positive_int)
-    invalid.extend(_invalid_fields(msg, ("checkpoint_ref",), _nonempty_string))
+    if (
+        "request_id" in msg
+        and msg["request_id"] is not None
+        and not _nonempty_string(msg["request_id"])
+    ):
+        invalid.append("request_id")
+    checkpoint_ref = msg.get("checkpoint_ref")
+    if not _nonempty_string(checkpoint_ref):
+        invalid.append("checkpoint_ref")
+    else:
+        try:
+            validate_checkpoint_ref_shape(cast(str, checkpoint_ref))
+        except ValueError:
+            invalid.append("checkpoint_ref")
     invalid.extend(_invalid_cache_key_fields(cache_key))
+    return invalid
+
+
+def _valid_checkpoint_state_ref(state_ref: Any, session_dir: Path | None) -> bool:
+    if type(state_ref) is not str or not state_ref or "\x00" in state_ref:
+        return False
+    ref_path = Path(state_ref)
+    if ".." in ref_path.parts:
+        return False
+    if session_dir is None:
+        return True
+    checkpoint_root = (Path(session_dir).resolve() / ".cambium" / "checkpoints").resolve()
+    candidate = ref_path if ref_path.is_absolute() else checkpoint_root / ref_path
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return False
+    if not resolved.is_relative_to(checkpoint_root):
+        return False
+    if candidate.is_symlink():
+        return False
+    return True
+
+
+def invalid_checkpoint_fields(msg: Mapping[str, Any], session_dir: Path | None) -> list[str]:
+    """Return turn-checkpoint wire fields whose values fail validation."""
+    invalid: list[str] = []
+    if not _nonnegative_int(msg.get("turn")):
+        invalid.append("turn")
+    if not _valid_checkpoint_state_ref(msg.get("state_ref"), session_dir):
+        invalid.append("state_ref")
+    if "commits_so_far" in msg and msg["commits_so_far"] is not None:
+        if not _string_list(msg["commits_so_far"]):
+            invalid.append("commits_so_far")
     return invalid
 
 
@@ -1271,6 +1369,39 @@ def _invalid_usage_scalars(msg: Mapping[str, Any]) -> list[str]:
     return invalid
 
 
+_QUOTA_WINDOW_INT_FIELDS = (
+    "allowance_tokens",
+    "used_tokens",
+    "allowance_requests",
+    "used_requests",
+)
+_QUOTA_WINDOW_OPT_INT_FIELDS = ("remaining_tokens", "remaining_requests")
+
+
+def _valid_quota_window(item: Any) -> bool:
+    if not isinstance(item, dict) or set(item) - _QUOTA_WINDOW_ALLOWED_FIELDS:
+        return False
+    if not (_nonempty_string(item.get("provider")) and _nonempty_string(item.get("name"))):
+        return False
+    if "reset_at" in item and not _finite_nonnegative_number(item["reset_at"]):
+        return False
+    if "reserve_fraction" in item:
+        rf = item["reserve_fraction"]
+        if not (_finite_nonnegative_number(rf) and rf <= 1.0):
+            return False
+    if any(
+        field_name in item and not _nonnegative_int(item[field_name])
+        for field_name in _QUOTA_WINDOW_INT_FIELDS
+    ):
+        return False
+    return not any(
+        field_name in item
+        and item[field_name] is not None
+        and not _nonnegative_int(item[field_name])
+        for field_name in _QUOTA_WINDOW_OPT_INT_FIELDS
+    )
+
+
 def _invalid_usage_structured_fields(msg: Mapping[str, Any]) -> list[str]:
     invalid: list[str] = []
     sha256 = msg.get("situation_frame_sha256")
@@ -1290,13 +1421,7 @@ def _invalid_usage_structured_fields(msg: Mapping[str, Any]) -> list[str]:
     if "quota_windows" in msg and (
         not isinstance(quota_windows, list)
         or len(quota_windows) > 16
-        or any(
-            not isinstance(item, dict)
-            or set(item) - _QUOTA_WINDOW_ALLOWED_FIELDS
-            or not isinstance(item.get("provider"), str)
-            or not isinstance(item.get("name"), str)
-            for item in quota_windows
-        )
+        or any(not _valid_quota_window(item) for item in quota_windows)
     ):
         invalid.append("quota_windows")
     usage = msg.get("usage")
@@ -1336,9 +1461,13 @@ def redacted_provider_metadata(value: Any) -> dict[str, Any] | None:
     provider = value.get("provider")
     model = value.get("model")
     latency = value.get("latency_s")
-    if not isinstance(provider, str) or not isinstance(model, str):
+    if type(provider) is not str or type(model) is not str:
         return None
-    if isinstance(latency, bool) or not isinstance(latency, int | float):
+    if (
+        isinstance(latency, bool)
+        or not isinstance(latency, int | float)
+        or not math.isfinite(latency)
+    ):
         return None
     usage = value.get("usage")
     if not isinstance(usage, dict):

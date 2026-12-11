@@ -112,6 +112,8 @@ def status_line_is_fence(line: str) -> bool:
     """
     if len(line) < 4 or line[2] != " ":
         return False
+    if line[:2] not in {"??", "!!"}:
+        return False
     path = line[3:].strip()
     if path == ".cambium" or path.startswith(".cambium/"):
         return True
@@ -123,7 +125,7 @@ def porcelain_path(line: str) -> str:
     if len(line) < 4 or line[2] != " ":
         return ""
     path = line[3:].strip()
-    if line[:2] in {"R ", "C "} and " -> " in path:
+    if line[0] in {"R", "C"} and " -> " in path:
         path = path.rsplit(" -> ", 1)[-1]
     return path.strip('"')[:MAX_ENVELOPE_FIELD_CHARS]
 
@@ -132,7 +134,7 @@ def discard_cache_artifacts(worktree: Path, status_lines: Sequence[str]) -> None
     """Delete only cache paths Git just reported inside ``worktree``."""
     root = worktree.resolve()
     for line in status_lines:
-        if len(line) < 4 or line[2] != " ":
+        if len(line) < 4 or line[2] != " " or line[:2] not in {"??", "!!"}:
             continue
         relative = line[3:].strip()
         if not is_cache_artifact_path(relative):
@@ -495,12 +497,14 @@ async def worktree_history_guard(
     repo: Path,
     worktree: Path,
     branch: str,
-    base_commit: str,
+    base_commit: Any,
     *,
     allow_missing_branch: bool = False,
     base_is_published: bool = True,
 ) -> str | None:
     """Return why destructive cleanup is unsafe, failing closed on Git errors."""
+    if not isinstance(base_commit, str) or not base_commit:
+        return "history_unknown"
     try:
         base_result = await host.git(
             repo, "rev-parse", "--verify", f"{base_commit}^{{commit}}", check=False
@@ -1381,6 +1385,7 @@ async def _remove_worktree_and_branch(
 ) -> None:
     task_id = spec["task_id"]
     fence_dir = worktree / ".cambium"
+    saved_generation = read_generation(worktree) if fence_dir.is_dir() else 0
     if fence_dir.is_dir():
         shutil.rmtree(fence_dir, ignore_errors=True)
     if not force:
@@ -1392,6 +1397,11 @@ async def _remove_worktree_and_branch(
     )
     removed = await host.git(repo, *remove_args, check=False)
     if removed.returncode != 0:
+        if saved_generation > 0 and worktree.is_dir():
+            try:
+                await asyncio.to_thread(write_generation, worktree, saved_generation)
+            except (OSError, RuntimeError, ValueError):
+                pass
         await _emit_cleanup_deferred(host, task_id, "remove_failed", deferred)
         return
     if branch != "main":
@@ -1579,6 +1589,61 @@ async def _cleanup_unregistered_orphan(
     await host.git(repo, "branch", "-D", spec["branch"], check=False)
 
 
+def _cleanly_suspended_task_ids(events: Sequence[Mapping[str, Any]]) -> set[str]:
+    """Return tasks whose latest durable lifecycle state is a clean pause."""
+    pause_reasons = {"compaction", "turn_limit", "token_budget", "wall_clock"}
+    clear_kinds = {
+        "task_assigned",
+        "spawned",
+        "worker_failed",
+        "task_failed",
+        "merge_committed",
+        "worktree_pruned",
+    }
+    suspended: set[str] = set()
+    for event in events:
+        kind = event.get("kind")
+        task_id = event.get("task_id")
+        payload = event.get("payload")
+        if isinstance(task_id, str):
+            if kind in {"compaction_paused", "task_suspended"}:
+                suspended.add(task_id)
+            elif (
+                kind == "result"
+                and isinstance(payload, Mapping)
+                and payload.get("status") == "suspended"
+                and payload.get("response_valid") is not False
+                and payload.get("suspension_reason") in pause_reasons
+                and isinstance(payload.get("checkpoint_ref"), str)
+            ):
+                suspended.add(task_id)
+            elif kind in clear_kinds:
+                suspended.discard(task_id)
+        if kind == "session_ended" and isinstance(payload, Mapping):
+            results = payload.get("results")
+            if isinstance(results, Mapping):
+                for tid, status in results.items():
+                    if isinstance(tid, str) and status == "succeeded":
+                        suspended.discard(tid)
+    return suspended
+
+
+async def _orphan_reclaim_spec(host: WorktreeHost, spec: Mapping[str, Any]) -> dict[str, Any]:
+    """Build an isolated copy for orphan cleanup with ``base_commit`` resolved."""
+    orphan_spec = dict(spec)
+    if orphan_spec.get("base_commit") is None:
+        base = await host.git_stdout(
+            Path(orphan_spec["repo"]),
+            "rev-parse",
+            "--verify",
+            "refs/heads/main^{commit}",
+            check=False,
+        )
+        if base:
+            orphan_spec["base_commit"] = base
+    return orphan_spec
+
+
 async def reclaim_orphaned_worktrees(
     host: WorktreeHost, specs: Sequence[dict[str, Any]], owner_pid: int | None
 ) -> None:
@@ -1586,6 +1651,7 @@ async def reclaim_orphaned_worktrees(
     if owner_pid is None or process_is_alive(owner_pid):
         return
     events = await asyncio.to_thread(host.store.events_after, 0)
+    suspended_tasks = _cleanly_suspended_task_ids(events)
     last_session_end = max(
         (
             event["seq"]
@@ -1604,6 +1670,8 @@ async def reclaim_orphaned_worktrees(
 
     for spec in specs:
         task_id = spec["task_id"]
+        if task_id in suspended_tasks:
+            continue
         history = task_events.get(task_id, [])
         worktree = Path(spec["worktree_path"]).resolve()
         if not history and not worktree.exists():
@@ -1630,7 +1698,8 @@ async def reclaim_orphaned_worktrees(
             terminated_event_seqs=terminated_seqs[-MAX_ENVELOPE_ITEMS:],
             terminated_event_count=len(terminated_seqs),
         )
-        await prune_worktree(host, spec, force=True)
+        orphan_spec = await _orphan_reclaim_spec(host, spec)
+        await prune_worktree(host, orphan_spec, force=True)
         if worktree.exists():
             salvage_generation = max(generations, default=1) or 1
-            await _cleanup_unregistered_orphan(host, spec, worktree, salvage_generation)
+            await _cleanup_unregistered_orphan(host, orphan_spec, worktree, salvage_generation)

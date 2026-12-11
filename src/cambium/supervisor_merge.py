@@ -344,9 +344,9 @@ async def assert_parent_join_invariant(
 ) -> bool:
     """Require the parent worktree to be at the accepted child head.
 
-    Resolver publication performs a non-consuming check immediately
-    before its ref update, then consumes the newly accepted head after the
-    update.  Existing suspend/resume callers retain the consuming default.
+    Resolver publication performs non-consuming checks around its ref update
+    so the suspended parent's resume barrier still verifies and consumes the
+    accepted head before spawning the resumed generation.
     """
     parent_task_id = parent_spec["task_id"]
     integration_head = host.accepted_integration_heads.get(parent_task_id)
@@ -500,6 +500,7 @@ def build_resolver_spec(
             "parent_envelope": parent_envelope,
             "resolver_child_enabled": False,
             "resolver_max_attempts": 0,
+            "max_restarts": 0,
             "resolver_attempt": attempt,
             "resolver_integration_head": integration_head,
             "resolver_conflict_task_id": task_id,
@@ -726,7 +727,11 @@ async def _try_publish_resolver_attempt(
     )
     if merged is not None:
         if parent_spec is not None and not await assert_parent_join_invariant(
-            host, parent_spec, [spec["task_id"], resolver_task_id], handle.generation
+            host,
+            parent_spec,
+            [spec["task_id"], resolver_task_id],
+            handle.generation,
+            consume=False,
         ):
             await _fail_resolver_join_invariant(
                 host,
@@ -909,7 +914,8 @@ async def resolve_merge_conflict(
         await _cleanup_resolver_worktree(host, resolver_spec)
         if explicit_unresolvable:
             host.resolver_failures[spec["task_id"]] = "resolver_unresolvable"
-        elif attempt == max_attempts:
+            return None
+        if attempt == max_attempts:
             host.resolver_failures[spec["task_id"]] = "resolver_attempts_exhausted"
     return None
 
@@ -989,6 +995,9 @@ async def _ff_and_verify_parent_worktree(
     source_head: str,
     staging_tip: str,
 ) -> None:
+    current_source_head = await git_commit(host.git_stdout, repo, branch_ref)
+    if current_source_head != source_head:
+        raise RuntimeError("child source branch changed before integration was accepted")
     advanced = await host.git(
         parent_worktree, "merge", "--ff-only", "--no-edit", staging_tip, check=False
     )
@@ -1000,9 +1009,6 @@ async def _ff_and_verify_parent_worktree(
     integrity = await host.worker_success_integrity(parent_spec, parent_worktree)
     if integrity is not None:
         raise RuntimeError(f"parent integration postcondition failed: {integrity}")
-    current_source_head = await git_commit(host.git_stdout, repo, branch_ref)
-    if current_source_head != source_head:
-        raise RuntimeError("child source branch changed before integration was accepted")
 
 
 async def _integrate_child_into_suspended_parent(
@@ -1239,9 +1245,6 @@ async def merge_task(host: MergeHost, spec: dict[str, Any], handle: Any) -> str 
             primary_snapshot = await snapshot_primary_worktree(host.worktree_host, repo)
             await asyncio.to_thread(seq.publish_merge, repo, staging_tip, current_main)
             ref_published = True
-            source_head_after_publish = await git_commit(host.git_stdout, repo, branch_ref)
-            if source_head_after_publish != source_head:
-                raise RuntimeError("task source branch changed before publication was accepted")
             await host.emit(
                 "merge_committed",
                 task_id=task_id,
@@ -1299,15 +1302,20 @@ async def merge_task(host: MergeHost, spec: dict[str, Any], handle: Any) -> str 
         ValueError,
         subprocess.SubprocessError,
     ) as exc:
-        await host.emit(
-            "merge_failed",
-            task_id=task_id,
-            merge_error=exc.__class__.__name__,
-            message=str(exc)[:512],
-            generation=handle.generation,
-            internal=True,
-        )
-        return None
+        merge_failure_payload: dict[str, Any] = {
+            "merge_error": exc.__class__.__name__,
+            "message": str(exc)[:512],
+            "generation": handle.generation,
+            "internal": True,
+        }
+        if committed_persisted:
+            # The merge ref and durable commit event already landed. Surface
+            # the observer failure as a recoverable diagnostic instead of
+            # rejecting an already-published artifact.
+            merge_failure_payload["recoverable"] = True
+        await host.emit("merge_failed", task_id=task_id, **merge_failure_payload)
+        if not committed_persisted:
+            return None
     # Cleanup cannot revoke a published, durably recorded artifact.
     if merge_failed or (cleanup_failed and not committed_persisted):
         return None

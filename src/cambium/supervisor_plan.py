@@ -404,6 +404,12 @@ def require_oauth_document(provider: str, oauth_store: OAuthStore | None) -> Non
         )
 
 
+def _merged_provider_env(provider_environment: Mapping[str, str] | None) -> Mapping[str, str]:
+    if provider_environment is None:
+        return os.environ
+    return {**os.environ, **provider_environment}
+
+
 def validate_provider_environment(
     specs: Sequence[Mapping[str, Any]],
     provider_environment: Mapping[str, str] | None,
@@ -411,14 +417,13 @@ def validate_provider_environment(
     oauth_store: OAuthStore | None = None,
 ) -> None:
     """Validate every non-missing value a declared provider key can forward."""
+    merged_env = _merged_provider_env(provider_environment)
     for spec in specs:
         for key in provider_env_keys(spec):
             value = provider_environment_value(key, provider_environment)
             if value is not None:
                 validate_provider_credential(value)
-        for provider in sorted(
-            codex_oauth_provider_names(spec, provider_environment or os.environ)
-        ):
+        for provider in sorted(codex_oauth_provider_names(spec, merged_env)):
             require_oauth_document(provider, oauth_store)
 
 
@@ -484,6 +489,10 @@ def worker_environment(
     source = dict(os.environ)
     allowed_provider_keys = set(provider_env_keys(spec))
     if provider_environment is not None:
+        for name in ("CAMBIUM_PROVIDERS", "CAMBIUM_CODEX_CLIENT_ID"):
+            value = provider_environment.get(name)
+            if value is not None:
+                source[name] = value
         for name in allowed_provider_keys:
             value = provider_environment.get(name)
             if value is not None:
@@ -978,7 +987,9 @@ def resolve_model_candidates(
         or not candidates
     ):
         return False
-    raw_providers = load_providers(provider_config_path(os.environ, spec))
+    raw_providers = load_providers(
+        provider_config_path(_merged_provider_env(provider_environment), spec)
+    )
     authorized = _authorized_provider_names(spec, raw_providers)
     providers, authorized = _filter_feasible_providers(
         spec, raw_providers, authorized, provider_environment, oauth_store
@@ -1156,6 +1167,8 @@ def fork_cache_compatible_supervisor(
     child_spec_data: dict[str, Any],
     epoch: Mapping[str, Any],
     authorized_providers: frozenset[str],
+    *,
+    provider_environment: Mapping[str, str] | None = None,
 ) -> tuple[bool, str | None]:
     """Compare the active provider boundary before pinning an exact child."""
     compatible, reason = fork_cache_compatible(child_spec_data, epoch, authorized_providers)
@@ -1184,7 +1197,7 @@ def fork_cache_compatible_supervisor(
         if provider not in provider_names:
             return False, "epoch provider is not an active child candidate"
 
-    config_path = provider_config_path(os.environ, child_spec_data)
+    config_path = provider_config_path(_merged_provider_env(provider_environment), child_spec_data)
     try:
         configured = next(
             item for item in load_providers(Path(config_path)) if item.name == provider
@@ -1727,10 +1740,17 @@ def build_session_result(
 ) -> Result:
     """Construct the canonical root result for one finished session."""
     session_dir = Path(session_dir)
-    results = list(runtime.plan_result().results)
+    all_results = list(runtime.plan_result().results)
+    planned_results = [result for result in all_results if not result.is_dynamic_child]
+    results = planned_results or all_results
     ended_at = time.time()
+    single_envelope: dict[str, Any] | None = runtime.last_envelope
+    if len(results) == 1 and isinstance(getattr(runtime, "task_envelopes", None), Mapping):
+        candidate_envelope = runtime.task_envelopes.get(results[0].task_id)
+        if isinstance(candidate_envelope, dict):
+            single_envelope = candidate_envelope
     status, failure_reason, envelope, task_result, task_progress = _aggregate_session_status(
-        results, runtime.last_envelope, cancelled=cancelled
+        results, single_envelope, cancelled=cancelled
     )
     (
         commits,
@@ -1746,7 +1766,7 @@ def build_session_result(
             results, runtime.task_envelopes
         )
     files_changed, summary = _apply_stale_worktree_notes(
-        results, runtime.primary_worktree_states, files_changed, summary
+        all_results, runtime.primary_worktree_states, files_changed, summary
     )
     if len(results) == 1 and task_result is not None:
         commits, files_changed, unified_diff, diff_truncated = _apply_single_task_overrides(
@@ -1806,12 +1826,15 @@ def has_dependencies(spec: Mapping[str, Any]) -> bool:
 
 def resolve_width(max_width: int | None, plan: dict[str, Any] | list[dict[str, Any]]) -> int:
     """Resolve the per-wave dispatch width: parameter, then plan field, then default."""
-    if isinstance(max_width, int) and not isinstance(max_width, bool) and max_width > 0:
+    if max_width is not None:
+        if type(max_width) is not int or max_width <= 0:
+            raise ValueError("max_width must be a positive integer")
         return max_width
-    if isinstance(plan, dict):
-        field = plan.get("max_width")
-        if isinstance(field, int) and not isinstance(field, bool) and field > 0:
-            return field
+    if isinstance(plan, dict) and "max_width" in plan and plan["max_width"] is not None:
+        field = plan["max_width"]
+        if type(field) is not int or field <= 0:
+            raise ValueError("plan max_width must be a positive integer")
+        return field
     return MAX_WIDTH
 
 
