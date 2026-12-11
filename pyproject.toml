@@ -35,6 +35,17 @@ dev = [
     "pytest-xdist>=3.6",
 ]
 
+# PEP 735 default dev group so bare `uv run pytest/ruff/mypy` provisions locked
+# dev tools in fresh clones/worktrees instead of falling back to ambient PATH.
+[dependency-groups]
+dev = [
+    "pytest>=9",
+    "ruff>=0.12,<0.15",
+    "mypy>=1.14",
+    "dspy>=3.3.0,<3.4",
+    "pytest-xdist>=3.6",
+]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]

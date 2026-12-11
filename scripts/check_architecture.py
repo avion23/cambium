@@ -56,13 +56,47 @@ UPWARD_RULES: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
         frozenset({"worker"}),
     ),
     (frozenset({"interactive_state"}), frozenset({"interactive", "oneshot"})),
+    (
+        frozenset({"event_replay"}),
+        frozenset(
+            {
+                "supervisor",
+                "worker",
+                "cli",
+                "oneshot",
+                "interactive",
+                "eval_harness",
+                "observability",
+                "doctor",
+                "benchmark",
+                "prompt_optimize",
+            }
+        ),
+    ),
+    (
+        frozenset({"stats"}),
+        frozenset(
+            {
+                "worker",
+                "cli",
+                "oneshot",
+                "interactive",
+                "eval_harness",
+                "observability",
+                "doctor",
+                "benchmark",
+                "prompt_optimize",
+            }
+        ),
+    ),
 )
 # worker_config is the spawn contract (AgentConfig, envelope limits) both sides
 # share; every other worker* module is worker-process implementation.
 SHARED_WORKER_CONTRACT = "worker_config"
 # Entry points that may pull in frontends; every other top-level module is headless core.
 FRONTEND_ENTRYPOINTS = frozenset({f"{PACKAGE}.cli", f"{PACKAGE}.__main__"})
-FORBIDDEN_IN_CORE = (f"{PACKAGE}.ui", "dspy")
+DSPY_LAZY_MODULES = frozenset({f"{PACKAGE}.lm", f"{PACKAGE}.prompt_optimize"})
+UI_PACKAGE = f"{PACKAGE}.ui"
 
 _NOQA_C901_RE = re.compile(r"#\s*noqa\b[^\n]*\bC901\b")
 # String literals that close on their own line, removed before looking for a comment.
@@ -79,10 +113,12 @@ _LEX_SPAN_RE = re.compile(
 )
 _STRIP_COMMENT_RE = re.compile(r'("(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|#[^\n]*)')
 _DYN_IMPORT_RE = re.compile(
-    r"""\b(?:import_module|__import__|_import_or_fail)\(\s*['"]([\w.]+)['"]"""
+    r"""\b(?:import_module|__import__|_import_or_fail)\(\s*(?:name\s*=\s*)?['"]([\w.]+)['"]""",
+    re.S,
 )
 _TYPE_CHECKING_RE = re.compile(r"if\s+(?:typing\.)?TYPE_CHECKING\s*:")
 _DEF_RE = re.compile(r"(?:async\s+def|def|class)\s+(\w+)")
+_ALL_AUG_RE = re.compile(r"__all__\s*\+=\s*")
 _TARGET_RE = re.compile(r"(\w+(?:\s*,\s*\w+)*)\s*,?\s*(?::[^=]*)?(?<![=!<>+\-*/%&|^@])=(?!=)")
 _IMPORT_RE = re.compile(r"import\s+(.+)", re.S)
 _FROM_RE = re.compile(r"from\s+(\.*)([\w.]*)\s+import\s+(.+)", re.S)
@@ -169,18 +205,32 @@ class _LineCounter:
         return self.line
 
 
-def _triple_quoted_lines(source: str, count: int) -> bytearray:
-    """Mark lines inside a triple-quoted string, ignoring quotes in comments or 1-line strings."""
+def _scan_lex(source: str, count: int) -> tuple[bytearray, list[int], dict[int, int]]:
+    """Mark triple-quoted interiors, real # noqa: C901 lines, and opening triple-quote columns."""
     inside = bytearray(count)
-    if '"""' not in source and "'''" not in source:
-        return inside
+    noqa: list[int] = []
+    triple_starts: dict[int, int] = {}
+    has_triple = '"""' in source or "'''" in source
+    has_c901 = "C901" in source
+    if not has_triple and not has_c901:
+        return inside, noqa, triple_starts
     line_of = _LineCounter(source)
     for match in _LEX_SPAN_RE.finditer(source):
         span = match.group(0)
         if span[:3] in _TRIPLE_QUOTES and match.end() > match.start():
             first, last = line_of(match.start()), line_of(match.end() - 1)
-            inside[first + 1 : last + 1] = b"\x01" * (last - first)
-    return inside
+            if last > first:
+                inside[first + 1 : last + 1] = b"\x01" * (last - first)
+                line_start = source.rfind("\n", 0, match.start()) + 1
+                triple_starts.setdefault(first, match.start() - line_start)
+        elif has_c901 and span[0] == "#" and "C901" in span and _NOQA_C901_RE.search(span):
+            noqa.append(line_of(match.start()) + 1)
+    return inside, noqa, triple_starts
+
+
+def _triple_quoted_lines(source: str, count: int) -> bytearray:
+    """Mark lines inside a triple-quoted string, ignoring quotes in comments or 1-line strings."""
+    return _scan_lex(source, count)[0]
 
 
 def _strip_line_comment(line: str) -> str:
@@ -197,26 +247,38 @@ def _line_indices(source: str, needle: str) -> set[int]:
     return found
 
 
-def _balanced(text: str) -> bool:
-    return sum(map(text.count, "([{")) <= sum(map(text.count, ")]}"))
+def _bracket_delta(line: str) -> int:
+    code = _strip_line_comment(line) if "#" in line else line
+    if '"' in code or "'" in code:
+        code = _LINE_STRINGS_RE.sub("", code)
+        if '"""' in code:
+            code = code.split('"""', 1)[0]
+        if "'''" in code:
+            code = code.split("'''", 1)[0]
+    return sum(map(code.count, "([{")) - sum(map(code.count, ")]}"))
 
 
-def _statement(lines: list[str], index: int, indent: int) -> str:
+def _statement(lines: list[str], index: int, indent: int, inside: bytearray | None = None) -> str:
     """Text of the statement starting at line index (indented by indent)."""
-    first = lines[index].split("#", 1)[0]
+    first = _strip_line_comment(lines[index])
     if first.rstrip().endswith("\\"):
         end = index
         while end + 1 < len(lines) and lines[end].rstrip().endswith("\\"):
             end += 1
         return " ".join(line.rstrip().rstrip("\\") for line in lines[index : end + 1])
-    if _balanced(first):
+    depth = _bracket_delta(lines[index])
+    if depth <= 0:
         return first
     end = index + 1
     while end < len(lines):
         line = lines[end]
-        text = line.lstrip()
-        if text.startswith(_CLOSERS) and len(line) - len(text) <= indent:
-            break
+        if inside is None or not inside[end]:
+            depth += _bracket_delta(line)
+            if depth <= 0:
+                break
+            text = line.lstrip()
+            if text.startswith(_CLOSERS) and len(line) - len(text) <= indent:
+                break
         end += 1
     return "\n".join(lines[index : end + 1])
 
@@ -252,10 +314,10 @@ def _context(lines: list[str], inside: bytearray, index: int) -> Context:
             text, outer = _header(lines, index)
             if outer >= indent:
                 continue
-        if text.startswith(("def ", "async def ", "class ")):
-            return Context.NESTED
         if _TYPE_CHECKING_RE.match(text):
-            context = Context.TYPE_ONLY
+            return Context.TYPE_ONLY
+        if text.startswith(("def ", "async def ", "class ")):
+            context = Context.NESTED
         indent = outer
     return context
 
@@ -278,8 +340,8 @@ def _resolve(module: Module, level: int, base: str) -> str:
     if level == 0:
         return base
     parts = (module.name if module.is_package else module.name.rpartition(".")[0]).split(".")
-    anchor = ".".join(parts[: len(parts) - (level - 1)])
-    return f"{anchor}.{base}" if base else anchor
+    anchor = ".".join(parts[: max(0, len(parts) - (level - 1))])
+    return f"{anchor}.{base}" if anchor and base else (base or anchor)
 
 
 def _scan_import(module: Module, line: int, context: Context, text: str, modules: set[str]):
@@ -310,48 +372,79 @@ def _scan_import(module: Module, line: int, context: Context, text: str, modules
                 module.defined.add(bound.split(".")[0])
 
 
-def _scan_definition(module: Module, lines: list[str], index: int) -> None:
+def _scan_definition(
+    module: Module, lines: list[str], index: int, inside: bytearray | None = None
+) -> None:
     """Record a column-0 definition; keep the text of table-like statements."""
     text = lines[index]
     if match := _DEF_RE.match(text):
         module.defined.add(match.group(1))
         module.has_getattr |= match.group(1) == "__getattr__"
         return
+    if _ALL_AUG_RE.match(text):
+        module.defined.add("__all__")
+        statement = _statement(lines, index, 0, inside)
+        previous = module.tables.get("__all__")
+        module.tables["__all__"] = statement if previous is None else f"{previous}\n{statement}"
+        return
     if not (match := _TARGET_RE.match(text)):
         return
     targets = [name.strip() for name in match.group(1).split(",")]
     module.defined.update(targets)
-    if len(targets) == 1 and (targets[0] == "__all__" or "[" in text or "{" in text):
-        statement = _statement(lines, index, 0)
+    if len(targets) == 1 and (targets[0] == "__all__" or "[" in text or "{" in text or "(" in text):
+        statement = _statement(lines, index, 0, inside)
         previous = module.tables.get(targets[0])
         module.tables[targets[0]] = statement if previous is None else f"{previous}\n{statement}"
 
 
-def _scan_dynamic_imports(module: Module, source: str, lines: list[str], inside: bytearray) -> None:
+def _resolve_dynamic_target(module: Module, raw: str) -> str:
+    stripped = raw.lstrip(".")
+    level = len(raw) - len(stripped)
+    return _resolve(module, level, stripped) if level else raw
+
+
+def _scan_dynamic_imports(
+    module: Module,
+    source: str,
+    lines: list[str],
+    inside: bytearray,
+    triple_starts: dict[int, int],
+) -> None:
     dyn_lines: set[int] = set()
     for needle in ("import_module", "__import__", "_import_or_fail"):
         if needle in source:
             dyn_lines |= _line_indices(source, needle)
+    seen: set[tuple[int, str]] = set()
     for index in sorted(dyn_lines):
         if inside[index]:
             continue
-        code = _strip_line_comment(lines[index])
+        indent = len(lines[index]) - len(lines[index].lstrip())
+        statement = _statement(lines, index, indent, inside)
+        stmt_lines = statement.split("\n")
+        cleaned = []
+        for offset, raw_line in enumerate(stmt_lines):
+            cut = triple_starts.get(index + offset)
+            if cut is not None:
+                raw_line = raw_line[:cut]
+            cleaned.append(_strip_line_comment(raw_line))
+        code = "\n".join(cleaned)
         for match in _DYN_IMPORT_RE.finditer(code):
-            target = match.group(1)
+            line_no = index + 1 + code.count("\n", 0, match.start())
+            target = _resolve_dynamic_target(module, match.group(1))
+            if (line_no, target) in seen:
+                continue
+            seen.add((line_no, target))
             internal = _is_internal(target)
-            context = _context(lines, inside, index)
+            context = _context(lines, inside, line_no - 1)
             module.dynamic_imports.append(
-                Import(index + 1, context, target if internal else target.split(".")[0], internal)
+                Import(line_no, context, target if internal else target.split(".")[0], internal)
             )
 
 
 def scan_module(module: Module, source: str, modules: set[str]) -> None:
     lines = source.split("\n")
-    inside = _triple_quoted_lines(source, len(lines))
-    for index in sorted(_line_indices(source, "C901")):
-        code = _LINE_STRINGS_RE.sub("", lines[index])
-        if not inside[index] and _NOQA_C901_RE.search(code):
-            module.noqa.append(index + 1)
+    inside, noqa, triple_starts = _scan_lex(source, len(lines))
+    module.noqa.extend(noqa)
     import_lines = _line_indices(source, "import ")
     for index in sorted(import_lines):
         line = lines[index]
@@ -359,12 +452,12 @@ def scan_module(module: Module, source: str, modules: set[str]) -> None:
         if inside[index] or not text.startswith(("import ", "from ")):
             continue
         context = Context.RUNTIME if text is line else _context(lines, inside, index)
-        statement = _statement(lines, index, len(line) - len(text)).lstrip()
+        statement = _statement(lines, index, len(line) - len(text), inside).lstrip()
         _scan_import(module, index + 1, context, statement, modules)
-    _scan_dynamic_imports(module, source, lines, inside)
+    _scan_dynamic_imports(module, source, lines, inside, triple_starts)
     for index, line in enumerate(lines):
         if line[:1] in _IDENTIFIER_START and not inside[index] and index not in import_lines:
-            _scan_definition(module, lines, index)
+            _scan_definition(module, lines, index, inside)
 
 
 def _python_files(directory: str) -> list[str]:
@@ -426,7 +519,11 @@ def _short(name: str) -> str:
 
 
 def _is_core(name: str) -> bool:
-    return (name == PACKAGE or name.count(".") == 1) and name not in FRONTEND_ENTRYPOINTS
+    return (
+        (name == PACKAGE or name.count(".") == 1)
+        and name not in FRONTEND_ENTRYPOINTS
+        and not _under(name, UI_PACKAGE)
+    )
 
 
 def _under(target: str, prefix: str) -> bool:
@@ -437,14 +534,25 @@ def _rel(path: str, root: str) -> str:
     return os.path.relpath(path, root)
 
 
+def _core_isolation_errors(module: Module, imp: Import, where: str) -> list[str]:
+    if not _is_core(module.name) or imp.context is Context.TYPE_ONLY:
+        return []
+    errors: list[str] = []
+    if _under(imp.target, UI_PACKAGE):
+        scope = " at top level" if imp.context is Context.RUNTIME else ""
+        errors.append(f"{where}:{imp.line}: headless core imports {UI_PACKAGE}{scope}")
+    if _under(imp.target, "dspy"):
+        if imp.context is Context.RUNTIME:
+            errors.append(f"{where}:{imp.line}: headless core imports dspy at top level")
+        elif module.name not in DSPY_LAZY_MODULES:
+            errors.append(
+                f"{where}:{imp.line}: headless core imports dspy outside lm/prompt_optimize"
+            )
+    return errors
+
+
 def _layer_errors(module: Module, imp: Import, where: str) -> list[str]:
-    errors = []
-    if _is_core(module.name) and imp.context is Context.RUNTIME:
-        errors += [
-            f"{where}:{imp.line}: headless core imports {banned} at top level"
-            for banned in FORBIDDEN_IN_CORE
-            if _under(imp.target, banned)
-        ]
+    errors = _core_isolation_errors(module, imp, where)
     if not imp.internal or imp.context is Context.TYPE_ONLY:
         return errors
     source, target = _short(module.name), _short(imp.target)

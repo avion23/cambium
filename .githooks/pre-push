@@ -33,12 +33,17 @@ fi
 
 PYTHON=/usr/bin/python3
 [ -x "$PYTHON" ] || PYTHON=$(command -v python3 2>/dev/null) || PYTHON=
-MYPY=$(command -v mypy 2>/dev/null) || MYPY=
-if [ -z "$MYPY" ] && [ -x "${HOME:-/nonexistent}/.local/bin/mypy" ]; then
-    MYPY="$HOME/.local/bin/mypy"
+MYPY=
+if [ -x "$REPO_ROOT/.venv/bin/mypy" ]; then
+    MYPY="$REPO_ROOT/.venv/bin/mypy"
+else
+    MYPY=$(command -v mypy 2>/dev/null) || MYPY=
+    if [ -z "$MYPY" ] && [ -x "${HOME:-/nonexistent}/.local/bin/mypy" ]; then
+        MYPY="$HOME/.local/bin/mypy"
+    fi
 fi
 [ -z "$PYTHON" ] && echo "pre-push: python3 not found; architecture check skipped" >&2
-[ -z "$MYPY" ] && echo "pre-push: mypy not found on PATH or in ~/.local/bin; type check skipped" >&2
+[ -z "$MYPY" ] && echo "pre-push: mypy not found in .venv, on PATH, or in ~/.local/bin; type check skipped" >&2
 
 HEAD_SHA=$(git rev-parse --verify HEAD 2>/dev/null) || HEAD_SHA=
 CLEAN_HEAD=0
@@ -51,12 +56,17 @@ fi
 
 check_tree() {
     tree_root=$1
+    arch_pid=
     if [ -n "$PYTHON" ] && [ -f "$tree_root/scripts/check_architecture.py" ]; then
-        "$PYTHON" -S "$tree_root/scripts/check_architecture.py" --root "$tree_root" || status=1
+        "$PYTHON" -S "$tree_root/scripts/check_architecture.py" --root "$tree_root" &
+        arch_pid=$!
     fi
     if [ -n "$MYPY" ] && [ -d "$tree_root/src/cambium" ] && [ -f "$tree_root/pyproject.toml" ]; then
         "$MYPY" --config-file "$tree_root/pyproject.toml" \
             --cache-dir "$REPO_ROOT/.mypy_cache" "$tree_root/src/cambium" || status=1
+    fi
+    if [ -n "$arch_pid" ]; then
+        wait "$arch_pid" || status=1
     fi
 }
 

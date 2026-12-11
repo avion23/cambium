@@ -63,8 +63,8 @@ from cambium.diffundo import (
     Protocol,
     ProviderConfig,
     ProviderTier,
-    _codex_request_body,
 )
+from cambium.diffundo_wire import codex_request_body
 from cambium.merge import MergeSequencer
 from cambium.prompts import CODING_AGENT
 from cambium.schemas import TOOL_SCHEMAS, validate_tool_call
@@ -98,17 +98,17 @@ class Measurement:
     """One set of samples, represented in the declared unit."""
 
     name: str
-    samples_ms: tuple[float, ...]
+    samples: tuple[float, ...]
     load: str
     unit: str = "ms/op"
 
     def _ordered_samples(self) -> list[float]:
-        if not self.samples_ms:
+        if not self.samples:
             raise ValueError(f"measurement {self.name!r} has no samples")
-        return sorted(self.samples_ms)
+        return sorted(self.samples)
 
     @property
-    def median_ms(self) -> float:
+    def median(self) -> float:
         ordered = self._ordered_samples()
         middle = len(ordered) // 2
         if len(ordered) % 2:
@@ -116,12 +116,12 @@ class Measurement:
         return (ordered[middle - 1] + ordered[middle]) / 2.0
 
     @property
-    def mean_ms(self) -> float:
+    def mean(self) -> float:
         samples = self._ordered_samples()
         return sum(samples) / len(samples)
 
     @property
-    def p95_ms(self) -> float:
+    def p95(self) -> float:
         ordered = self._ordered_samples()
         rank = max(1, (len(ordered) * 95 + 99) // 100)
         return ordered[rank - 1]
@@ -129,10 +129,10 @@ class Measurement:
     def as_json(self) -> dict[str, Any]:
         return {
             "name": self.name,
-            "samples": len(self.samples_ms),
-            "median_ms": self.median_ms,
-            "p95_ms": self.p95_ms,
-            "mean_ms": self.mean_ms,
+            "samples": len(self.samples),
+            "median": self.median,
+            "p95": self.p95,
+            "mean": self.mean,
             "unit": self.unit,
             "load": self.load,
         }
@@ -1063,7 +1063,7 @@ def _cprofile_hot_paths(prompt: dict[str, Any], schema: dict[str, Any], snapshot
     with _terminal_size_provider(fixed_size):
         profile.enable()
         for _ in range(100):
-            _codex_request_body(provider, prompt)
+            codex_request_body(provider, prompt)
             canonical_json_bytes(_checkpoint_fixture(prompt))
             validate_tool_call(schema, call)
             _tui_draw(timeline, snapshot, transcript)
@@ -1076,9 +1076,9 @@ def _cprofile_hot_paths(prompt: dict[str, Any], schema: dict[str, Any], snapshot
 
 def _format_measurement(measurement: Measurement) -> str:
     return (
-        f"{measurement.name:<52} {len(measurement.samples_ms):>3}  "
-        f"{measurement.median_ms:>9.3f}  {measurement.p95_ms:>9.3f}  "
-        f"{measurement.mean_ms:>9.3f}  {measurement.unit:<8} {measurement.load}"
+        f"{measurement.name:<52} {len(measurement.samples):>3}  "
+        f"{measurement.median:>9.3f}  {measurement.p95:>9.3f}  "
+        f"{measurement.mean:>9.3f}  {measurement.unit:<8} {measurement.load}"
     )
 
 

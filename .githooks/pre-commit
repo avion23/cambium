@@ -57,12 +57,17 @@ if [ -n "$ARCH_INPUTS" ]; then
 fi
 
 if [ -n "$STAGED_PY" ]; then
-    RUFF=$(command -v ruff 2>/dev/null) || RUFF=
-    if [ -z "$RUFF" ] && [ -x "${HOME:-/nonexistent}/.local/bin/ruff" ]; then
-        RUFF="$HOME/.local/bin/ruff"
+    RUFF=
+    if [ -x "$REPO_ROOT/.venv/bin/ruff" ]; then
+        RUFF="$REPO_ROOT/.venv/bin/ruff"
+    else
+        RUFF=$(command -v ruff 2>/dev/null) || RUFF=
+        if [ -z "$RUFF" ] && [ -x "${HOME:-/nonexistent}/.local/bin/ruff" ]; then
+            RUFF="$HOME/.local/bin/ruff"
+        fi
     fi
     if [ -z "$RUFF" ]; then
-        echo "pre-commit: ruff not found on PATH or in ~/.local/bin; lint skipped" >&2
+        echo "pre-commit: ruff not found in .venv, on PATH, or in ~/.local/bin; lint skipped" >&2
     else
         OLD_IFS=$IFS
         IFS=$NL

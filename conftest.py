@@ -26,24 +26,58 @@ _PROVIDER_TIMING_FILES = frozenset(
     }
 )
 
+# Longest-processing-time (LPT) scheduling priority for xdist workers.
+# Heavy wall-clock/subprocess modules sit alphabetically late (e.g.
+# test_worker_provider.py accounts for >50% of cumulative suite time); starting
+# them at t=0 eliminates idle-worker tail latency without adding contention.
+_LPT_FILE_PRIORITY: dict[str, int] = {
+    "tests/scenarios/test_worker_provider.py": 0,
+    "tests/scenarios/test_diffundo.py": 1,
+    "tests/scenarios/test_architecture_invariants.py": 2,
+    "tests/scenarios/test_supervisor_salvage.py": 3,
+    "tests/scenarios/test_worker_agent_loop.py": 4,
+    "tests/scenarios/test_lm.py": 5,
+    "tests/scenarios/test_retry_control_laws.py": 6,
+    "tests/scenarios/test_eval_harness.py": 7,
+}
+_LPT_TEST_PRIORITY: dict[str, int] = {
+    "test_wall_cancellation_wins_before_hard_deadline": 0,
+    "test_wall_grace_accepts_late_finish_or_checkpoints_accepted_write": 1,
+    "test_explicit_budget_resume_keeps_window_across_restart_and_reallocates": 2,
+    "test_wall_hard_deadline_times_out_without_resumable_checkpoint": 3,
+    "test_turn_limit_pause_resumes_without_repeating_final_write": 4,
+    "test_compaction_pause_preserves_workspace_and_explicit_resume": 5,
+}
+_DEFAULT_PRIORITY = 100
+
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    """Keep provider deadline scenarios together under xdist loadgroup.
+    """Keep provider deadline scenarios together and schedule slow tests first.
 
-    These modules use deliberately short call budgets and assert the typed
-    Retry-After outcome.  Running their functions in one worker avoids making
-    the assertion depend on another worker's CPU scheduling while retaining
-    parallel execution for the rest of the suite.
+    Provider-timing modules use deliberately short call budgets and assert the
+    typed Retry-After outcome.  Running their functions in one worker avoids
+    making the assertion depend on another worker's CPU scheduling while
+    retaining parallel execution for the rest of the suite.
+
+    Sorting items deterministically by LPT priority before xdist distributes
+    them starts the longest wall-clock tests immediately so fast tests pack
+    into the tail gaps.
     """
 
     repository_root = Path(__file__).resolve().parent
+    priorities: dict[str, tuple[int, int]] = {}
     for item in items:
         try:
             relative_path = Path(item.path).resolve().relative_to(repository_root).as_posix()
         except ValueError:
-            continue
+            relative_path = ""
         if relative_path in _PROVIDER_TIMING_FILES:
             item.add_marker(pytest.mark.xdist_group("provider-timing"))
+        file_rank = _LPT_FILE_PRIORITY.get(relative_path, _DEFAULT_PRIORITY)
+        base_name = item.name.split("[", 1)[0]
+        test_rank = _LPT_TEST_PRIORITY.get(base_name, _DEFAULT_PRIORITY)
+        priorities[item.nodeid] = (file_rank, test_rank)
+    items.sort(key=lambda item: priorities[item.nodeid])
 
 
 @pytest.fixture(autouse=True)

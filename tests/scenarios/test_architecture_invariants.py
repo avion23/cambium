@@ -58,31 +58,47 @@ def test_real_repository_passes() -> None:
     assert checker.check(ROOT) == []
 
 
+def _is_type_checking_test(test: ast.expr) -> bool:
+    if isinstance(test, ast.Name):
+        return test.id == "TYPE_CHECKING"
+    if isinstance(test, ast.Attribute):
+        return test.attr == "TYPE_CHECKING"
+    return "TYPE_CHECKING" in ast.unparse(test)
+
+
+def _child_stmt_blocks(stmt: ast.stmt, context: str) -> list[tuple[list[ast.stmt], str]]:
+    if isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+        return [(stmt.body, "type_only" if context == "type_only" else "nested")]
+    if isinstance(stmt, ast.If):
+        body_ctx = "type_only" if _is_type_checking_test(stmt.test) else context
+        return [(stmt.body, body_ctx), (stmt.orelse, context)]
+    if isinstance(stmt, ast.For | ast.AsyncFor | ast.While):
+        return [(stmt.body, context), (stmt.orelse, context)]
+    if isinstance(stmt, ast.With | ast.AsyncWith):
+        return [(stmt.body, context)]
+    if isinstance(stmt, ast.Try | ast.TryStar):
+        blocks = [(stmt.body, context), *[(h.body, context) for h in stmt.handlers]]
+        return [*blocks, (stmt.orelse, context), (stmt.finalbody, context)]
+    if isinstance(stmt, ast.Match):
+        return [(case.body, context) for case in stmt.cases]
+    return []
+
+
 def _ast_imports(module) -> set[tuple]:
     """Ground truth for the line scanner: (line, context, target, name) from a full AST."""
     tree = ast.parse(Path(module.path).read_text(encoding="utf-8"))
     found: set[tuple] = set()
-
-    def visit(node: ast.AST, context: str) -> None:
-        for child in ast.iter_child_nodes(node):
-            inner = context
-            if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
-                inner = "nested"
-            elif (
-                isinstance(node, ast.If)
-                and context == "runtime"
-                and "TYPE_CHECKING" in ast.unparse(node.test)
-                and child in node.body
-            ):
-                inner = "type_only"
-            if isinstance(child, ast.ImportFrom):
-                base = checker._resolve(module, child.level, child.module or "")
-                found.update((child.lineno, inner, base, alias.name) for alias in child.names)
-            elif isinstance(child, ast.Import):
-                found.update((child.lineno, inner, alias.name, None) for alias in child.names)
-            visit(child, inner)
-
-    visit(tree, "runtime")
+    stack: list[tuple[list[ast.stmt], str]] = [(tree.body, "runtime")]
+    while stack:
+        stmts, context = stack.pop()
+        for stmt in stmts:
+            if isinstance(stmt, ast.ImportFrom):
+                base = checker._resolve(module, stmt.level, stmt.module or "")
+                found.update((stmt.lineno, context, base, alias.name) for alias in stmt.names)
+            elif isinstance(stmt, ast.Import):
+                found.update((stmt.lineno, context, alias.name, None) for alias in stmt.names)
+            else:
+                stack.extend(_child_stmt_blocks(stmt, context))
     return found
 
 
@@ -165,6 +181,12 @@ def test_cross_module_private_import_is_reported(tmp_path: Path) -> None:
         ("diffundo_wire", "diffundo"),
         ("worker_actions", "worker"),
         ("interactive_state", "oneshot"),
+        ("event_replay", "supervisor"),
+        ("event_replay", "worker"),
+        ("event_replay", "cli"),
+        ("stats", "worker"),
+        ("stats", "oneshot"),
+        ("stats", "interactive"),
     ],
 )
 def test_lower_layer_importing_its_coordinator_is_reported(
@@ -199,12 +221,18 @@ def test_supervisor_and_worker_layers_stay_apart(tmp_path: Path) -> None:
     assert not any("worker_config" in error for error in errors)
 
 
-def test_headless_core_must_not_import_ui_or_dspy_at_top_level(tmp_path: Path) -> None:
+def test_headless_core_must_not_import_ui_or_dspy(tmp_path: Path) -> None:
     errors = _violations(
         tmp_path,
         {
             "src/cambium/core.py": "from .ui import view\nimport dspy\n",
-            "src/cambium/lazy.py": "def run():\n    from .ui.view import show\n\n    return show\n",
+            "src/cambium/lazy_ui.py": (
+                "def run():\n    from .ui.view import show\n\n    return show\n"
+            ),
+            "src/cambium/lazy_dspy.py": "def run():\n    import dspy\n\n    return dspy\n",
+            "src/cambium/lm.py": "def _load():\n    import dspy\n\n    return dspy\n",
+            "src/cambium/prompt_optimize.py": ("def _opt():\n    import dspy\n\n    return dspy\n"),
+            "src/cambium/ui/__init__.py": "from .view import show\n\n__all__ = ['show']\n",
             "src/cambium/cli.py": "from .ui import view\n",
         },
         runtime=False,
@@ -212,7 +240,54 @@ def test_headless_core_must_not_import_ui_or_dspy_at_top_level(tmp_path: Path) -
     assert sorted(errors) == [
         "src/cambium/core.py:1: headless core imports cambium.ui at top level",
         "src/cambium/core.py:2: headless core imports dspy at top level",
+        "src/cambium/lazy_dspy.py:2: headless core imports dspy outside lm/prompt_optimize",
+        "src/cambium/lazy_ui.py:2: headless core imports cambium.ui",
     ]
+
+
+def test_multiline_and_relative_dynamic_imports_are_enforced(tmp_path: Path) -> None:
+    errors = _violations(
+        tmp_path,
+        {
+            "src/cambium/supervisor.py": "VALUE = 1\n",
+            "src/cambium/event_replay.py": (
+                "import importlib\n\n\n"
+                "def load_all():\n"
+                "    importlib.import_module(\n"
+                '        ".ui.view",\n'
+                "        package=__package__,\n"
+                "    )\n"
+                "    importlib.import_module(\n"
+                '        ".supervisor")\n'
+            ),
+            "src/cambium/doc_only.py": (
+                '"""Example: import_module("cambium.ui.view")\nMore docstring lines.\n"""\n'
+            ),
+        },
+        runtime=False,
+    )
+    assert sorted(errors) == [
+        "src/cambium/event_replay.py:5: headless core imports cambium.ui",
+        "src/cambium/event_replay.py:9: event_replay imports its coordinator supervisor",
+    ]
+
+
+def test_class_inside_type_checking_stays_type_only(tmp_path: Path) -> None:
+    errors = _violations(
+        tmp_path,
+        {
+            "src/cambium/alpha.py": (
+                "from typing import TYPE_CHECKING\n\n"
+                "if TYPE_CHECKING:\n"
+                "    class _Stub:\n"
+                "        from .ui import view\n\n"
+                "    def _fn():\n"
+                "        import dspy\n"
+            )
+        },
+        runtime=False,
+    )
+    assert errors == []
 
 
 def test_fresh_import_probe_reports_loaded_frontends(tmp_path: Path) -> None:
@@ -271,12 +346,60 @@ def test_noqa_c901_is_reported_but_not_inside_strings(tmp_path: Path) -> None:
         tmp_path,
         {
             "src/cambium/alpha.py": (
-                '"""Never write # noqa: C901 here."""\n\n\ndef f():  # noqa: C901\n    return 1\n'
+                '"""Never write # noqa: C901 here."""\n\n'
+                '"""Opening line with # noqa: C901\n'
+                'and closing line.\n"""\n\n\n'
+                "def f():  # noqa: C901\n    return 1\n\n\n"
+                'S = """multiline\n"""  # noqa: C901\n'
             )
         },
         runtime=False,
     )
-    assert errors == ["src/cambium/alpha.py:4: noqa C901 suppression (refactor under the limit)"]
+    assert errors == [
+        "src/cambium/alpha.py:8: noqa C901 suppression (refactor under the limit)",
+        "src/cambium/alpha.py:13: noqa C901 suppression (refactor under the limit)",
+    ]
+
+
+def test_tool_schema_tuple_table_and_all_augmented_assignment(tmp_path: Path) -> None:
+    errors = _violations(
+        tmp_path,
+        {
+            "src/cambium/schemas.py": (
+                'TOOL_SCHEMAS = (\n    {"name": "read"},\n    {"name": "write"},\n)\n'
+            ),
+            "src/cambium/tools.py": 'TOOL_DISPATCH = {\n    "read": None,\n}\n',
+            "src/cambium/alpha.py": (
+                'DEFINED = 1\n__all__ = ["DEFINED"]\n__all__ += ["ALSO_MISSING"]\n'
+            ),
+        },
+        runtime=False,
+    )
+    assert sorted(errors) == [
+        "src/cambium/alpha.py: __all__ lists undefined 'ALSO_MISSING'",
+        "tools.py: schema tools without a dispatcher: write",
+    ]
+
+
+def test_profile_overhead_json_uses_unit_neutral_fields() -> None:
+    spec = importlib.util.spec_from_file_location(
+        "profile_overhead_check", ROOT / "scripts" / "profile_overhead.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+
+    sample = module.Measurement("mem", (1024.0, 2048.0), "fixture", unit="bytes/session")
+    payload = sample.as_json()
+    assert payload["unit"] == "bytes/session"
+    assert payload["median"] == 1536.0
+    assert payload["mean"] == 1536.0
+    assert payload["p95"] == 2048.0
+    for stale_key in ("median_ms", "p95_ms", "mean_ms"):
+        assert stale_key not in payload
+    assert "codex_request_body" in vars(module)
+    assert "_codex_request_body" not in vars(module)
 
 
 def test_tool_schema_dispatch_bijection(tmp_path: Path) -> None:
