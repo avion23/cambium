@@ -7,7 +7,7 @@ import math
 import random
 import subprocess
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,11 +44,16 @@ _BOOTSTRAP_RESAMPLES = 2000
 _BOOTSTRAP_SEED = 0
 
 
-def _finite_non_neg_float(value: Any) -> float | None:
+def _finite_float(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
     parsed = float(value)
-    return parsed if math.isfinite(parsed) and parsed >= 0 else None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _finite_non_neg_float(value: Any) -> float | None:
+    parsed = _finite_float(value)
+    return parsed if parsed is not None and parsed >= 0 else None
 
 
 def _non_neg_int(value: Any) -> int | None:
@@ -93,6 +98,7 @@ class _SessionAccumulator:
     providers: set[str] = field(default_factory=set)
     models: set[str] = field(default_factory=set)
     turn_rows: list[dict[str, Any]] = field(default_factory=list)
+    task_states: dict[str, str] = field(default_factory=dict)
 
 
 def _record_timestamp_and_turn(
@@ -115,7 +121,7 @@ def _record_usage(acc: _SessionAccumulator, payload: Mapping[str, Any]) -> None:
     usage = payload.get("usage")
     usage_map = usage if isinstance(usage, Mapping) else {}
     row_in = row_input(usage_map)
-    row_cached = stats_row_cached(usage_map)
+    row_cached = min(stats_row_cached(usage_map), row_in)
     row_out = row_output(usage_map)
     acc.input_tokens += row_in
     acc.cached_tokens += row_cached
@@ -185,6 +191,67 @@ def _record_tool(acc: _SessionAccumulator, payload: Mapping[str, Any]) -> None:
             acc.seen_reads.add(sig)
 
 
+def _normalize_task_status(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    if value == "succeeded":
+        return "succeeded"
+    if value == "suspended":
+        return "suspended"
+    if value in {"failed", "cancelled", "rejected", "timeout", "unresolvable"}:
+        return "failed"
+    return None
+
+
+def _event_task_id(event: Mapping[str, Any], payload: Mapping[str, Any]) -> str:
+    for candidate in (event.get("task_id"), payload.get("task_id")):
+        if isinstance(candidate, str) and candidate:
+            return candidate
+    return "__default__"
+
+
+_DIRECT_TASK_STATES: dict[str, str] = {
+    "task_suspended": "suspended",
+    "task_succeeded": "succeeded",
+    "task_failed": "failed",
+    "worker_failed": "failed",
+}
+
+
+def _apply_session_ended_states(task_states: dict[str, str], payload: Mapping[str, Any]) -> None:
+    results = payload.get("results")
+    if not isinstance(results, Mapping):
+        return
+    for raw_tid, raw_status in results.items():
+        if isinstance(raw_tid, str) and raw_tid:
+            if (status := _normalize_task_status(raw_status)) is not None:
+                task_states[raw_tid] = status
+
+
+def _record_task_state(
+    acc: _SessionAccumulator, event: Mapping[str, Any], kind: str, payload: Mapping[str, Any]
+) -> None:
+    if kind == "session_ended":
+        _apply_session_ended_states(acc.task_states, payload)
+        return
+    task_id = _event_task_id(event, payload)
+    if direct := _DIRECT_TASK_STATES.get(kind):
+        acc.task_states[task_id] = direct
+    elif kind in {"task_assigned", "task_started", "run_task"}:
+        acc.task_states.setdefault(task_id, "running")
+    elif kind == "context_resume" and acc.task_states.get(task_id) == "suspended":
+        acc.task_states[task_id] = "running"
+    elif kind == "merge_failed":
+        recoverable = payload.get("internal") is True and payload.get("recoverable") is True
+        if not recoverable and acc.task_states.get(task_id) != "failed":
+            acc.task_states[task_id] = "merge_failed"
+    elif kind in {"merge_committed", "resolver_succeeded"}:
+        if acc.task_states.get(task_id) == "merge_failed":
+            acc.task_states[task_id] = "succeeded"
+    elif kind == "result" and (status := _normalize_task_status(payload.get("status"))) is not None:
+        acc.task_states[task_id] = status
+
+
 def _resolve_session_status(
     counts: EventCounts, tasks_succeeded: int, tasks_failed: int, tasks_suspended: int
 ) -> str:
@@ -192,7 +259,7 @@ def _resolve_session_status(
         return "empty"
     if tasks_failed or counts.last_session_status in {"failed", "cancelled"}:
         return "failed"
-    if tasks_suspended and counts.last_session_status != "succeeded":
+    if tasks_suspended or counts.last_session_status == "suspended":
         return "suspended"
     if (
         tasks_succeeded
@@ -216,6 +283,7 @@ def inspect_session(session_dir: Path | str) -> dict[str, Any]:
             payload: Mapping[str, Any] = raw_payload if isinstance(raw_payload, Mapping) else {}
             counts.observe(kind, payload)
             _record_timestamp_and_turn(acc, event, payload)
+            _record_task_state(acc, event, kind, payload)
             if kind == "usage_event":
                 _record_usage(acc, payload)
             elif kind == "tool_event":
@@ -226,12 +294,13 @@ def inspect_session(session_dir: Path | str) -> dict[str, Any]:
     else:
         wall_s = acc.total_latency_s
     effective_tokens_d10 = 10 * acc.input_tokens + 10 * acc.output_tokens - 9 * acc.cached_tokens
-    kinds, statuses = counts.kinds, counts.result_statuses
+    kinds = counts.kinds
     tasks_started = kinds["task_assigned"] or kinds["task_started"] or kinds["run_task"]
-    tasks_succeeded = kinds["task_succeeded"] + statuses["succeeded"]
-    tasks_failed = sum(kinds[k] for k in ("task_failed", "worker_failed", "merge_failed"))
-    tasks_failed += statuses["failed"] + statuses["cancelled"]
-    tasks_suspended = kinds["task_suspended"] + statuses["suspended"]
+    tasks_succeeded = sum(1 for state in acc.task_states.values() if state == "succeeded")
+    tasks_failed = sum(
+        1 for state in acc.task_states.values() if state in {"failed", "merge_failed"}
+    )
+    tasks_suspended = sum(1 for state in acc.task_states.values() if state == "suspended")
     agent_calls = kinds["usage_event"] - counts.summary_calls
     return {
         "session_dir": str(resolved),
@@ -292,11 +361,13 @@ def inspect_session(session_dir: Path | str) -> dict[str, Any]:
 
 
 def _fmt_pct(value: float | None) -> str:
-    return "n/a" if value is None else f"{value * 100:.1f}%"
+    parsed = _finite_float(value)
+    return "n/a" if parsed is None else f"{parsed * 100:.1f}%"
 
 
 def _fmt_float(value: float | None, digits: int = 1) -> str:
-    return "n/a" if value is None else f"{value:.{digits}f}"
+    parsed = _finite_float(value)
+    return "n/a" if parsed is None else f"{parsed:.{digits}f}"
 
 
 def _format_turn_table(turn_rows: Sequence[Mapping[str, Any]]) -> list[str]:
@@ -399,7 +470,7 @@ def _git_status(cwd: Path | None = None) -> tuple[str | None, bool | None]:
 
 
 def _median_or_none(values: Sequence[float | int | None]) -> float | None:
-    clean = [float(v) for v in values if v is not None]
+    clean = [parsed for v in values if (parsed := _finite_float(v)) is not None]
     return median(clean) if clean else None
 
 
@@ -598,6 +669,21 @@ def resolve_eval_budget(
     )
 
 
+def _positive_option(args: Any, name: str, flag: str, default: int = 1) -> int:
+    raw = getattr(args, name, default)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"{flag} must be positive")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{flag} must be positive") from exc
+    if value < 1:
+        raise ValueError(f"{flag} must be positive")
+    return value
+
+
 def run_eval(args: Any) -> int:
     """Run selected benchmark cases through Cambium and write summary.json."""
     suite_path = Path(getattr(args, "suite", None) or DEFAULT_EVAL_SUITE)
@@ -607,10 +693,8 @@ def run_eval(args: Any) -> int:
         getattr(args, "case", ()) or (),
         getattr(args, "category", ()) or (),
     )
-    repeats = int(getattr(args, "repeats", 1) or 1)
-    concurrency = int(getattr(args, "concurrency", 1) or 1)
-    if concurrency < 1:
-        raise ValueError("--concurrency must be positive")
+    repeats = _positive_option(args, "repeats", "--repeats")
+    concurrency = _positive_option(args, "concurrency", "--concurrency")
     provider = getattr(args, "provider", None)
     model = getattr(args, "model", None)
     reasoning_effort = getattr(args, "reasoning_effort", None)
@@ -730,13 +814,21 @@ def _compare_sessions(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, A
     )
     deltas: dict[str, Any] = {}
     for key in keys:
-        bv, cv = base.get(key), cand.get(key)
-        deltas[key] = None if bv is None or cv is None else cv - bv
-    base_d = base.get("effective_tokens_d")
-    cand_d = cand.get("effective_tokens_d")
-    deltas["delta_d_pct"] = (
-        ((cand_d - base_d) / base_d * 100.0) if base_d and cand_d is not None else None
-    )
+        bv_raw, cv_raw = base.get(key), cand.get(key)
+        bv, cv = _finite_float(bv_raw), _finite_float(cv_raw)
+        if bv is None or cv is None:
+            deltas[key] = None
+        elif (
+            isinstance(bv_raw, int)
+            and isinstance(cv_raw, int)
+            and not isinstance(bv_raw, bool)
+            and not isinstance(cv_raw, bool)
+        ):
+            deltas[key] = cv_raw - bv_raw
+        else:
+            diff = cv - bv
+            deltas[key] = diff if math.isfinite(diff) else None
+    deltas["delta_d_pct"] = _rel_pct(base.get("effective_tokens_d"), cand.get("effective_tokens_d"))
 
     base_rank = _STATUS_RANK.get(str(base.get("status")), 0)
     cand_rank = _STATUS_RANK.get(str(cand.get("status")), 0)
@@ -773,42 +865,59 @@ def _extract_case_map(summary: Mapping[str, Any]) -> dict[str, Mapping[str, Any]
 
 
 def _rel_pct(base_val: float | int | None, cand_val: float | int | None) -> float | None:
-    if base_val is None or cand_val is None or base_val <= 0:
+    bv = _finite_float(base_val)
+    cv = _finite_float(cand_val)
+    if bv is None or cv is None or bv <= 0:
         return None
-    return (float(cand_val) - float(base_val)) / float(base_val) * 100.0
+    delta = (cv - bv) / bv * 100.0
+    return delta if math.isfinite(delta) else None
 
 
-def _paired_trial_observations(
-    base_case: Mapping[str, Any], cand_case: Mapping[str, Any]
-) -> tuple[list[float], list[float], list[float]]:
-    b_trials, c_trials = base_case.get("trials"), cand_case.get("trials")
-    pairs: Iterable[tuple[Any, Any]]
-    if isinstance(b_trials, list) and isinstance(c_trials, list) and b_trials and c_trials:
-        pairs, prefix = zip(b_trials, c_trials, strict=False), ""
-    else:
-        pairs, prefix = [(base_case, cand_case)], "median_"
-    d_pcts: list[float] = []
-    wall_pcts: list[float] = []
-    cache_pps: list[float] = []
-    for bt, ct in pairs:
-        if not isinstance(bt, Mapping) or not isinstance(ct, Mapping):
-            continue
-        for key, values in (("effective_tokens_d", d_pcts), ("wall_s", wall_pcts)):
-            delta = _rel_pct(bt.get(prefix + key), ct.get(prefix + key))
-            if delta is not None:
-                values.append(delta)
-        bc, cc = bt.get(prefix + "cache_hit_rate"), ct.get(prefix + "cache_hit_rate")
-        if bc is not None and cc is not None:
-            cache_pps.append((float(cc) - float(bc)) * 100.0)
-    return d_pcts, wall_pcts, cache_pps
+def _case_metric_samples(case: Mapping[str, Any], key: str) -> tuple[float, ...]:
+    """Return sorted finite per-trial samples (or the scalar case median), invariant to order."""
+    trials = case.get("trials")
+    if isinstance(trials, list) and trials:
+        samples = [
+            parsed
+            for trial in trials
+            if isinstance(trial, Mapping) and (parsed := _finite_float(trial.get(key))) is not None
+        ]
+        if samples:
+            return tuple(sorted(samples))
+    scalar = _finite_float(case.get("median_" + key))
+    return (scalar,) if scalar is not None else ()
 
 
-def _bootstrap_median_ci(values: Sequence[float]) -> tuple[float, float]:
-    rng = random.Random(_BOOTSTRAP_SEED)
+def _resample_median(rng: random.Random, values: tuple[float, ...]) -> float:
     n = len(values)
-    medians = [
-        median(values[rng.randrange(n)] for _ in range(n)) for _ in range(_BOOTSTRAP_RESAMPLES)
-    ]
+    if n == 1:
+        return values[0]
+    return median(values[rng.randrange(n)] for _ in range(n))
+
+
+def _bootstrap_case_median_ci(
+    case_d_samples: Sequence[tuple[tuple[float, ...], tuple[float, ...]]],
+) -> tuple[float | None, float | None]:
+    """Hierarchical case-level bootstrap CI, strictly invariant to trial permutation."""
+    rng = random.Random(_BOOTSTRAP_SEED)
+    n_cases = len(case_d_samples)
+    medians: list[float] = []
+    for _ in range(_BOOTSTRAP_RESAMPLES):
+        chosen = (
+            [case_d_samples[rng.randrange(n_cases)] for _ in range(n_cases)]
+            if n_cases >= 3
+            else case_d_samples
+        )
+        deltas = [
+            delta
+            for b_vals, c_vals in chosen
+            if (delta := _rel_pct(_resample_median(rng, b_vals), _resample_median(rng, c_vals)))
+            is not None
+        ]
+        if deltas:
+            medians.append(median(deltas))
+    if not medians:
+        return None, None
     return percentile(medians, 0.025), percentile(medians, 0.975)
 
 
@@ -820,10 +929,12 @@ def _eval_verdict(
     ci_lower: float | None,
     ci_upper: float | None,
 ) -> str:
-    if cand_pass_rate < base_pass_rate:
-        return "WORSE (quality regression)"
-    if cand_pass_rate > base_pass_rate:
-        return "BETTER (quality gain)"
+    if not math.isclose(cand_pass_rate, base_pass_rate, rel_tol=0.0, abs_tol=1e-12):
+        return (
+            "WORSE (quality regression)"
+            if cand_pass_rate < base_pass_rate
+            else "BETTER (quality gain)"
+        )
     if paired_observations < 3:
         return LOW_N_VERDICT
     if median_delta_d_pct is not None and ci_upper is not None:
@@ -833,6 +944,54 @@ def _eval_verdict(
         if median_delta_d_pct >= 10.0 and ci_lower > 0:
             return "WORSE (efficiency regression)"
     return "INCONCLUSIVE (within noise)"
+
+
+def _build_case_comparison_row(
+    cid: str,
+    bc: Mapping[str, Any],
+    cc: Mapping[str, Any],
+    b_d: tuple[float, ...],
+    c_d: tuple[float, ...],
+    b_wall: tuple[float, ...],
+    c_wall: tuple[float, ...],
+    b_cache: tuple[float, ...],
+    c_cache: tuple[float, ...],
+) -> dict[str, Any]:
+    base_wall = median(b_wall) if b_wall else None
+    cand_wall = median(c_wall) if c_wall else None
+    base_d_val = median(b_d) if b_d else None
+    cand_d_val = median(c_d) if c_d else None
+    base_cache_val = median(b_cache) if b_cache else None
+    cand_cache_val = median(c_cache) if c_cache else None
+    delta_cache_pp = (
+        (cand_cache_val - base_cache_val) * 100.0
+        if base_cache_val is not None and cand_cache_val is not None
+        else None
+    )
+    return {
+        "case_id": cid,
+        "base_passed": int(bc.get("passed", 0)),
+        "base_total": int(bc.get("total", 0)),
+        "cand_passed": int(cc.get("passed", 0)),
+        "cand_total": int(cc.get("total", 0)),
+        "base_wall_s": base_wall,
+        "cand_wall_s": cand_wall,
+        "delta_wall_s_pct": _rel_pct(base_wall, cand_wall),
+        "base_calls": _finite_float(bc.get("median_calls")),
+        "cand_calls": _finite_float(cc.get("median_calls")),
+        "base_d": base_d_val,
+        "cand_d": cand_d_val,
+        "delta_d_pct": _rel_pct(base_d_val, cand_d_val),
+        "base_cache_hit_rate": base_cache_val,
+        "cand_cache_hit_rate": cand_cache_val,
+        "delta_cache_hit_rate_pp": (
+            delta_cache_pp if delta_cache_pp is not None and math.isfinite(delta_cache_pp) else None
+        ),
+        "base_folds_succeeded": int(bc.get("total_folds_succeeded", 0)),
+        "cand_folds_succeeded": int(cc.get("total_folds_succeeded", 0)),
+        "base_invalid_actions": int(bc.get("total_invalid_actions", 0)),
+        "cand_invalid_actions": int(cc.get("total_invalid_actions", 0)),
+    }
 
 
 def _compare_evals(
@@ -845,68 +1004,61 @@ def _compare_evals(
         raise ValueError("baseline and candidate have no shared case_ids")
 
     case_rows: list[dict[str, Any]] = []
-    paired_d_pcts: list[float] = []
-    paired_wall_pcts: list[float] = []
-    paired_cache_pps: list[float] = []
-    base_passed_sum = 0
-    base_total_sum = 0
-    cand_passed_sum = 0
-    cand_total_sum = 0
+    case_d_samples: list[tuple[tuple[float, ...], tuple[float, ...]]] = []
+    case_d_deltas: list[float] = []
+    case_wall_deltas: list[float] = []
+    case_cache_deltas: list[float] = []
+    base_case_rates: list[float] = []
+    cand_case_rates: list[float] = []
+    base_passed_sum = base_total_sum = cand_passed_sum = cand_total_sum = 0
 
     for cid in shared_ids:
         bc, cc = base_cases[cid], cand_cases[cid]
-        bp, bt = int(bc.get("passed", 0)), int(bc.get("total", 0))
-        cp, ct = int(cc.get("passed", 0)), int(cc.get("total", 0))
+        b_d, c_d = (
+            _case_metric_samples(bc, "effective_tokens_d"),
+            _case_metric_samples(cc, "effective_tokens_d"),
+        )
+        b_wall, c_wall = (
+            _case_metric_samples(bc, "wall_s"),
+            _case_metric_samples(cc, "wall_s"),
+        )
+        b_cache, c_cache = (
+            _case_metric_samples(bc, "cache_hit_rate"),
+            _case_metric_samples(cc, "cache_hit_rate"),
+        )
+        row = _build_case_comparison_row(cid, bc, cc, b_d, c_d, b_wall, c_wall, b_cache, c_cache)
+        case_rows.append(row)
+        bp, bt, cp, ct = (
+            row["base_passed"],
+            row["base_total"],
+            row["cand_passed"],
+            row["cand_total"],
+        )
         base_passed_sum += bp
         base_total_sum += bt
         cand_passed_sum += cp
         cand_total_sum += ct
+        if bt > 0 and ct > 0:
+            base_case_rates.append(bp / bt)
+            cand_case_rates.append(cp / ct)
+        if row["delta_d_pct"] is not None:
+            case_d_samples.append((b_d, c_d))
+            case_d_deltas.append(row["delta_d_pct"])
+        if row["delta_wall_s_pct"] is not None:
+            case_wall_deltas.append(row["delta_wall_s_pct"])
+        if row["delta_cache_hit_rate_pp"] is not None:
+            case_cache_deltas.append(row["delta_cache_hit_rate_pp"])
 
-        d_pcts, wall_pcts, cache_pps = _paired_trial_observations(bc, cc)
-        paired_d_pcts.extend(d_pcts)
-        paired_wall_pcts.extend(wall_pcts)
-        paired_cache_pps.extend(cache_pps)
-
-        b_cache, c_cache = bc.get("median_cache_hit_rate"), cc.get("median_cache_hit_rate")
-        case_rows.append(
-            {
-                "case_id": cid,
-                "base_passed": bp,
-                "base_total": bt,
-                "cand_passed": cp,
-                "cand_total": ct,
-                "base_wall_s": bc.get("median_wall_s"),
-                "cand_wall_s": cc.get("median_wall_s"),
-                "delta_wall_s_pct": _rel_pct(bc.get("median_wall_s"), cc.get("median_wall_s")),
-                "base_calls": bc.get("median_calls"),
-                "cand_calls": cc.get("median_calls"),
-                "base_d": bc.get("median_effective_tokens_d"),
-                "cand_d": cc.get("median_effective_tokens_d"),
-                "delta_d_pct": _rel_pct(
-                    bc.get("median_effective_tokens_d"),
-                    cc.get("median_effective_tokens_d"),
-                ),
-                "base_cache_hit_rate": b_cache,
-                "cand_cache_hit_rate": c_cache,
-                "delta_cache_hit_rate_pp": (
-                    (float(c_cache) - float(b_cache)) * 100.0
-                    if b_cache is not None and c_cache is not None
-                    else None
-                ),
-                "base_folds_succeeded": int(bc.get("total_folds_succeeded", 0)),
-                "cand_folds_succeeded": int(cc.get("total_folds_succeeded", 0)),
-                "base_invalid_actions": int(bc.get("total_invalid_actions", 0)),
-                "cand_invalid_actions": int(cc.get("total_invalid_actions", 0)),
-            }
-        )
-
-    base_pass_rate = base_passed_sum / base_total_sum if base_total_sum else 0.0
-    cand_pass_rate = cand_passed_sum / cand_total_sum if cand_total_sum else 0.0
-    paired_obs = len(paired_d_pcts)
-    med_d_pct = median(paired_d_pcts) if paired_d_pcts else None
-    med_wall_pct = median(paired_wall_pcts) if paired_wall_pcts else None
-    delta_cache_pp = median(paired_cache_pps) if paired_cache_pps else None
-    ci_lower, ci_upper = _bootstrap_median_ci(paired_d_pcts) if paired_obs >= 3 else (None, None)
+    # Equal-case-weight macro-average prevents Simpson's paradox under unbalanced repeats.
+    base_pass_rate = sum(base_case_rates) / len(base_case_rates) if base_case_rates else 0.0
+    cand_pass_rate = sum(cand_case_rates) / len(cand_case_rates) if cand_case_rates else 0.0
+    paired_obs = sum(min(len(b_vals), len(c_vals)) for b_vals, c_vals in case_d_samples)
+    med_d_pct = median(case_d_deltas) if case_d_deltas else None
+    med_wall_pct = median(case_wall_deltas) if case_wall_deltas else None
+    delta_cache_pp = median(case_cache_deltas) if case_cache_deltas else None
+    ci_lower, ci_upper = (
+        _bootstrap_case_median_ci(case_d_samples) if paired_obs >= 3 else (None, None)
+    )
     verdict = _eval_verdict(
         base_pass_rate,
         cand_pass_rate,
@@ -949,7 +1101,8 @@ def compare_runs(baseline_path: Path | str, candidate_path: Path | str) -> dict[
 
 
 def _fmt_signed_pct(value: float | None) -> str:
-    return "n/a" if value is None else f"{value:+.1f}%"
+    parsed = _finite_float(value)
+    return "n/a" if parsed is None else f"{parsed:+.1f}%"
 
 
 def format_comparison(report: Mapping[str, Any]) -> str:

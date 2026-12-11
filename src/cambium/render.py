@@ -331,7 +331,12 @@ def _append_result_metrics(parts: list[str], record: Mapping[str, Any]) -> None:
         if isinstance(items, list | tuple) and items:
             parts.append(f"{label}={len(items)}")
     metric = record.get("metric_score")
-    if isinstance(metric, int | float) and not isinstance(metric, bool) and metric != 0:
+    if (
+        isinstance(metric, int | float)
+        and not isinstance(metric, bool)
+        and math.isfinite(metric)
+        and metric != 0
+    ):
         parts.append(f"metric={metric:g}")
     merge_sha = record.get("merge_sha")
     if isinstance(merge_sha, str) and merge_sha:
@@ -466,18 +471,24 @@ def _stats_cost_usd(stats: Any) -> float:
     return 0.0
 
 
+def _breakdown_entries(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return tuple(value.items())
+    return value or ()
+
+
 def _usage_breakdown_parts(breakdown: Any) -> tuple[Any, Any, Any]:
     if is_dataclass(breakdown) and not isinstance(breakdown, type):
         return (
             getattr(breakdown, "total", None),
-            getattr(breakdown, "by_task", ()),
-            getattr(breakdown, "by_provider", ()),
+            _breakdown_entries(getattr(breakdown, "by_task", ())),
+            _breakdown_entries(getattr(breakdown, "by_provider", ())),
         )
     if isinstance(breakdown, Mapping):
         return (
             breakdown.get("total"),
-            breakdown.get("by_task") or (),
-            breakdown.get("by_provider") or (),
+            _breakdown_entries(breakdown.get("by_task")),
+            _breakdown_entries(breakdown.get("by_provider")),
         )
     raise TypeError(
         "render_usage_breakdown requires a cambium.stats.UsageBreakdown "
@@ -514,10 +525,13 @@ def _scalar(value: Any) -> str:
         return _sanitize_field(value)
     if isinstance(value, bool):
         return str(value)
-    if isinstance(value, float) and math.isfinite(value):
-        return f"{value:g}"
+    if isinstance(value, float):
+        return f"{value:g}" if math.isfinite(value) else "?"
     if isinstance(value, list | tuple | dict):
-        return _dumps(value)
+        try:
+            return _dumps(value)
+        except (TypeError, ValueError):
+            return _sanitize_field(repr(value))
     return _sanitize_field(str(value))
 
 
@@ -548,7 +562,9 @@ def _format_tool_event(payload: Mapping[str, Any], stream: Any = None) -> str:
     duration = payload.get("duration_ms")
     duration_text = (
         f"{duration}ms"
-        if isinstance(duration, int | float) and not isinstance(duration, bool)
+        if isinstance(duration, int | float)
+        and not isinstance(duration, bool)
+        and math.isfinite(duration)
         else "?"
     )
     status = (

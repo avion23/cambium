@@ -42,7 +42,7 @@ class SafeArgumentParser(argparse.ArgumentParser):
     ) -> tuple[Any, list[str]]:
         if args is not None:
             args = list(args)
-            if "--" in args and self.prog.endswith(" run"):
+            if "--" in args and self.prog.endswith(" auth run"):
                 self.error("invalid command arguments")
         return super().parse_known_args(args, namespace)
 
@@ -118,7 +118,13 @@ def task_provider_argument(explicit: str | None) -> str | None:
     """Use the task-provider environment default when the CLI flag is absent."""
     if explicit is not None:
         return explicit
-    return os.environ.get("CAMBIUM_TASK_PROVIDER") or None
+    env_value = os.environ.get("CAMBIUM_TASK_PROVIDER")
+    if not env_value:
+        return None
+    try:
+        return agent_provider_argument(env_value)
+    except argparse.ArgumentTypeError as exc:
+        raise ValueError(f"CAMBIUM_TASK_PROVIDER is invalid: {exc}") from exc
 
 
 def positive_int(value: str, *, allow_zero: bool = False) -> int:
@@ -127,7 +133,8 @@ def positive_int(value: str, *, allow_zero: bool = False) -> int:
     except ValueError:
         parsed = None
     if parsed is None or parsed < (0 if allow_zero else 1):
-        raise argparse.ArgumentTypeError("must be a positive integer")
+        label = "a non-negative integer" if allow_zero else "a positive integer"
+        raise argparse.ArgumentTypeError(f"must be {label}")
     return parsed
 
 
