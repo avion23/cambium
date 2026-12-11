@@ -223,6 +223,10 @@ _QUARANTINE_SECRET_KEY_RE = re.compile(r"(?:key|token|secret|credential)", re.IG
 _QUARANTINE_LONG_ALNUM_RE = re.compile(r"[A-Za-z0-9]{60,}")
 _QUARANTINE_SECRET_PREFIXES = ("sk-", "ghp_", "AKIA")
 _QUARANTINE_MARKER_RE = re.compile(r"<(?:redacted:\d+|oversized: \d+ bytes)>")
+_QUARANTINE_URL_CREDENTIAL_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s@]+)@")
+_QUARANTINE_EMBEDDED_SECRET_RE = re.compile(
+    r"(?:(?:sk-|ghp_|AKIA)[A-Za-z0-9._-]*|[A-Za-z0-9]{60,})"
+)
 
 
 def is_loopback_host(hostname: str) -> bool:
@@ -273,6 +277,14 @@ def _quarantine_byte_length(value: str) -> int:
     return len(value.encode("utf-8", errors="surrogatepass"))
 
 
+def _redact_embedded_secrets(value: str) -> str:
+    redacted = _QUARANTINE_URL_CREDENTIAL_RE.sub(r"\1<redacted>@", value)
+    return _QUARANTINE_EMBEDDED_SECRET_RE.sub(
+        lambda match: f"<redacted:{_quarantine_byte_length(match.group(0))}>",
+        redacted,
+    )
+
+
 def _quarantine_string(value: str, key: str | None) -> str:
     if _QUARANTINE_MARKER_RE.fullmatch(value) is not None:
         return value
@@ -282,7 +294,14 @@ def _quarantine_string(value: str, key: str | None) -> str:
     )
     if secret_key or secret_shape:
         return f"<redacted:{_quarantine_byte_length(value)}>"
-    return value
+    return _redact_embedded_secrets(value)
+
+
+def _sanitize_quarantine_reason(reason: str) -> str:
+    sanitized = _redact_embedded_secrets(reason)
+    if _quarantine_byte_length(sanitized) > MAX_QUARANTINE_RECORD_BYTES:
+        return f"<oversized: {_quarantine_byte_length(sanitized)} bytes>"
+    return sanitized
 
 
 def _quarantine_size_hint(value: object) -> int:
@@ -413,7 +432,7 @@ def _bounded_quarantine_entry(entry: object) -> object:
 def _quarantine_record(entry: object, reason: str) -> dict[str, object]:
     return {
         "entry": _bounded_quarantine_entry(entry),
-        "reason": reason,
+        "reason": _sanitize_quarantine_reason(reason),
         "quarantined_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
     }
 
@@ -478,11 +497,12 @@ def _read_quarantine_sidecar(path: Path) -> tuple[list[object], bool]:
 
 
 def _sanitize_record_dict(item: dict[str, object]) -> dict[str, object]:
-    return (
-        {**item, "entry": _bounded_quarantine_entry(item["entry"])}
-        if "entry" in item
-        else dict(item)
-    )
+    updated = dict(item)
+    if "entry" in updated:
+        updated["entry"] = _bounded_quarantine_entry(updated["entry"])
+    if isinstance(reason := updated.get("reason"), str):
+        updated["reason"] = _sanitize_quarantine_reason(reason)
+    return updated
 
 
 def _append_quarantine(source: Path, records: Sequence[dict[str, object]]) -> Path | None:
@@ -757,11 +777,8 @@ def _parse_cache_capability(raw: Mapping[str, object], location: str) -> CacheCa
         raise _error(f"{location}.cache_capability", str(exc)) from exc
 
 
-def _resolve_provider_cache_capability(raw: dict[str, object], location: str) -> CacheCapability:
-    # Preserve legacy ``price_per_1m_cached_in`` as the effective cache-read
-    # tariff when no explicit ``cache_read_price`` was supplied in the cache block.
-    cache_capability = _parse_cache_capability(raw, location)
-    has_explicit_read_price = (
+def _has_explicit_cache_read_price(raw: Mapping[str, object]) -> bool:
+    return (
         "cache_read_price" in raw
         or "cache_read_price_per_1m" in raw
         or any(
@@ -770,17 +787,38 @@ def _resolve_provider_cache_capability(raw: dict[str, object], location: str) ->
             for key in ("cache_capability", "cache_capabilities", "cache")
         )
     )
-    if "price_per_1m_cached_in" not in raw or has_explicit_read_price:
-        return cache_capability
+
+
+def _resolve_provider_cache_capability(
+    raw: dict[str, object], location: str
+) -> tuple[CacheCapability, bool]:
+    # Preserve legacy ``price_per_1m_cached_in`` as the effective cache-read
+    # tariff when no explicit ``cache_read_price`` was supplied in the cache block,
+    # and reject conflicting declarations when both are supplied.
+    cache_capability = _parse_cache_capability(raw, location)
+    has_explicit_read_price = _has_explicit_cache_read_price(raw)
+    if "price_per_1m_cached_in" not in raw:
+        return cache_capability, has_explicit_read_price
+    cached_in = _require_number(
+        raw["price_per_1m_cached_in"], f"{location}.price_per_1m_cached_in", nonnegative=True
+    )
+    if has_explicit_read_price:
+        if cached_in != cache_capability.cache_read_price:
+            raise _error(
+                location,
+                "price_per_1m_cached_in and cache_read_price must agree when both are declared",
+            )
+        return cache_capability, True
     try:
-        return CacheCapability(
-            minimum_cacheable_tokens=cache_capability.minimum_cacheable_tokens,
-            cache_ttl_s=cache_capability.cache_ttl_s,
-            cache_granularity_tokens=cache_capability.cache_granularity_tokens,
-            cache_read_price=_require_number(
-                raw["price_per_1m_cached_in"], f"{location}.price_per_1m_cached_in"
+        return (
+            CacheCapability(
+                minimum_cacheable_tokens=cache_capability.minimum_cacheable_tokens,
+                cache_ttl_s=cache_capability.cache_ttl_s,
+                cache_granularity_tokens=cache_capability.cache_granularity_tokens,
+                cache_read_price=cached_in,
+                cache_write_price=cache_capability.cache_write_price,
             ),
-            cache_write_price=cache_capability.cache_write_price,
+            False,
         )
     except ValueError as exc:
         raise _error(f"{location}.price_per_1m_cached_in", str(exc)) from exc
@@ -886,22 +924,35 @@ def _paired_positive_int(
     return legacy, canonical
 
 
-def _validate_pricing(raw: dict[str, object], legacy_price: float, location: str) -> dict[str, Any]:
+def _validate_pricing(
+    raw: dict[str, object],
+    legacy_price: float,
+    location: str,
+    *,
+    cache_capability: CacheCapability,
+    has_explicit_read_price: bool,
+) -> dict[str, Any]:
     price_in = _require_number(
         raw.get("price_per_1m_in", legacy_price), f"{location}.price_per_1m_in", nonnegative=True
     )
-    price_cached = _require_number(
-        raw.get("price_per_1m_cached_in", price_in),
-        f"{location}.price_per_1m_cached_in",
-        nonnegative=True,
-    )
+    if "price_per_1m_cached_in" in raw:
+        price_cached = _require_number(
+            raw["price_per_1m_cached_in"],
+            f"{location}.price_per_1m_cached_in",
+            nonnegative=True,
+        )
+    elif has_explicit_read_price:
+        price_cached = cache_capability.cache_read_price
+    else:
+        price_cached = price_in
     price_out = _require_number(
         raw.get("price_per_1m_out", legacy_price), f"{location}.price_per_1m_out", nonnegative=True
     )
     pricing_known = _require_bool(
         raw.get(
             "pricing_known",
-            any(
+            has_explicit_read_price
+            or any(
                 k in raw
                 for k in ("price", "price_per_1m_in", "price_per_1m_cached_in", "price_per_1m_out")
             ),
@@ -1023,9 +1074,18 @@ def _validate_provider_mapping(raw: object, index: int) -> dict[str, Any]:
     result["quota_windows"] = _parse_quota_windows(
         raw.get("quota_windows", []), f"{location}.quota_windows"
     )
-    result.update(_validate_pricing(raw, result["price"], location))
+    cache_capability, has_explicit_read_price = _resolve_provider_cache_capability(raw, location)
+    result["cache_capability"] = cache_capability
+    result.update(
+        _validate_pricing(
+            raw,
+            result["price"],
+            location,
+            cache_capability=cache_capability,
+            has_explicit_read_price=has_explicit_read_price,
+        )
+    )
     result.update(_validate_throughput_and_strings(raw, values, result["protocol"], location))
-    result["cache_capability"] = _resolve_provider_cache_capability(raw, location)
     return result
 
 

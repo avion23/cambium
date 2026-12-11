@@ -308,6 +308,12 @@ class Diffundo:
         requirements: Mapping[str, Any] | None = None,
         quota_ledger: QuotaLedger | None = None,
     ) -> None:
+        if (
+            isinstance(breaker_window_size, bool)
+            or not isinstance(breaker_window_size, int)
+            or breaker_window_size < 1
+        ):
+            raise ValueError("breaker_window_size must be a positive integer")
         self._providers = tuple(providers)
         self._task_id = task_id if task_id else f"task-{uuid.uuid4().hex[:12]}"
         # Per-router transport seam; requirements validate at the routing boundary.
@@ -393,6 +399,8 @@ class Diffundo:
         probe-admission races are excluded and observer errors never affect routing.
         """
         validate_prompt_structure(prompt)
+        if budget_usd is not None and (not is_finite_real(budget_usd) or float(budget_usd) < 0):
+            raise ValueError("budget_usd must be a finite non-negative number")
         if admission_deadline is not None and not is_finite_real(admission_deadline):
             raise ValueError("admission_deadline must be a finite monotonic timestamp")
         ensure_admission(admission_deadline)
@@ -484,13 +492,13 @@ class Diffundo:
                 if effective_model != provider.model:
                     result = replace(result, model=effective_model)
             except ProviderError as exc:
-                if self._candidate_failed(cascade, provider, effective_model, exc, pending):
+                if await self._candidate_failed(cascade, provider, effective_model, exc, pending):
                     probe_rejected = True
                 continue
             return self._candidate_succeeded(cascade, provider, result), probe_rejected
         return None, probe_rejected
 
-    def _candidate_failed(
+    async def _candidate_failed(
         self,
         cascade: CascadeState,
         provider: ProviderConfig,
@@ -543,7 +551,7 @@ class Diffundo:
         cascade.tried.append(provider.name)
         cascade.last_error = exc
         if plan.queue_fallback:
-            self._extend_pinned_fallback(cascade, provider, pending)
+            await self._extend_pinned_fallback(cascade, provider, pending)
         if (
             exc.budget_exhausted
             and time.monotonic() >= cascade.deadline
@@ -552,7 +560,7 @@ class Diffundo:
             raise self._cascade_failed(cascade) from exc
         return False
 
-    def _extend_pinned_fallback(
+    async def _extend_pinned_fallback(
         self,
         cascade: CascadeState,
         provider: ProviderConfig,
@@ -563,10 +571,12 @@ class Diffundo:
         existing = {item.name for item in pending}
         if existing:
             cascade.fallback_triggered = True
+        shared_cooldowns = await self._quota.active_cooldowns_async()
         fallback_candidates = self._real_death_fallback_candidates(
             cascade.tier,
             request=cascade.request,
             excluded={*cascade.tried, *existing},
+            shared_cooldowns=shared_cooldowns,
         )
         if fallback_candidates:
             pending.extend(fallback_candidates)
@@ -709,6 +719,17 @@ class Diffundo:
             self._credential_source, lambda: self._quota.cooldown_active(name)
         )
 
+    async def _status_async(self, name: str) -> ProviderStatus:
+        """Async selection-filter status keeping SQLite reads off the event loop."""
+        runtime = self._runtime(name)
+        local = runtime.local_status(self._credential_source)
+        if local is not None:
+            return local
+        if await self._quota.cooldown_active_async(name):
+            return ProviderStatus.COOLDOWN
+        with runtime.lock:
+            return runtime.status_unlocked(self._credential_source, shared_cooldown_active=False)
+
     # -- candidate selection ------------------------------------------------- #
 
     @property
@@ -808,6 +829,9 @@ class Diffundo:
 
         lease = self._provider_lease
         if lease is None:
+            self._opencode_session_id = f"cambium-{uuid.uuid4().hex}"
+            self._codex_session_id = str(uuid.uuid4())
+            self._cache_identity_owner = None
             return
         configured = find_lane(self._providers, lease.provider, lease.model, self._pinned_provider)
         if configured is None:
@@ -929,12 +953,14 @@ class Diffundo:
         allow_model_substitution: bool = False,
         *,
         request: Any | None = None,
+        shared_cooldowns: Mapping[str, ProviderCooldown] | None = None,
     ) -> list[ProviderConfig]:
+        cooldowns = self._quota.active_cooldowns() if shared_cooldowns is None else shared_cooldowns
         pins = self._lane_pins()
         candidates = pin_lane_filter(
-            self._candidates_unleased(tier, model, request=request),
+            self._candidates_unleased(tier, model, request=request, shared_cooldowns=cooldowns),
             pins,
-            self._pinned_provider_is_waiting,
+            lambda: self._pinned_provider_is_waiting(shared_cooldowns=cooldowns),
         )
         return model_lane_filter(
             candidates,
@@ -956,7 +982,17 @@ class Diffundo:
             return value
         return None
 
-    def _pinned_provider_is_waiting(self) -> bool:
+    def _shared_cooldown_active(
+        self, provider_name: str, shared_cooldowns: Mapping[str, ProviderCooldown] | None
+    ) -> bool:
+        if shared_cooldowns is None:
+            return self._quota.cooldown_active(provider_name)
+        entry = shared_cooldowns.get(provider_name)
+        return entry is not None and entry.cooldown_until > time.time()
+
+    def _pinned_provider_is_waiting(
+        self, *, shared_cooldowns: Mapping[str, ProviderCooldown] | None = None
+    ) -> bool:
         """Whether the explicit provider pin is only temporarily unavailable."""
         if self._pinned_provider is None:
             return False
@@ -964,14 +1000,33 @@ class Diffundo:
             return False
         if self._persisted_retry_until(self._pinned_provider) is not None:
             return True
-        if self._quota.cooldown_active(self._pinned_provider):
+        if self._shared_cooldown_active(self._pinned_provider, shared_cooldowns):
             return True
-        return self.status(self._pinned_provider) in {
+        status = self._runtime(self._pinned_provider).status(
+            self._credential_source,
+            lambda: self._shared_cooldown_active(self._pinned_provider or "", shared_cooldowns),
+        )
+        return status in {
             ProviderStatus.OPEN,
             ProviderStatus.COOLDOWN,
             ProviderStatus.HALF_OPEN,
             ProviderStatus.RATE_LIMITED,
         }
+
+    @staticmethod
+    def _request_satisfies(
+        provider: ProviderConfig, request: Any | None, override_provider: str | None
+    ) -> bool:
+        if request is None:
+            return True
+        from .routing import provider_satisfies_request
+
+        effective_request = request
+        if provider.name == override_provider and (
+            request.lease is None or request.lease.provider == provider.name
+        ):
+            effective_request = replace(request, model="", lease=None)
+        return provider_satisfies_request(provider, effective_request)
 
     def _candidates_unleased(
         self,
@@ -979,6 +1034,7 @@ class Diffundo:
         model: str | None,
         *,
         request: Any | None = None,
+        shared_cooldowns: Mapping[str, ProviderCooldown] | None = None,
     ) -> list[ProviderConfig]:
         """Tier-matching, capability-filtered, health/bucket-eligible providers,
         sorted by priority ascending, refined by measured quality within an
@@ -991,30 +1047,20 @@ class Diffundo:
         provider-global opt-in is true. If no provider declares the pinned
         model, the pin is a configuration error and no candidate is returned.
         """
-        from .routing import provider_exclusion_reason, provider_satisfies_request
+        from .routing import provider_exclusion_reason
 
         wall_now = time.time()
-        shared_cooldowns = self._quota.active_cooldowns()
+        cooldowns = self._quota.active_cooldowns() if shared_cooldowns is None else shared_cooldowns
         routing_debt = dict(self._debt) if self._debt is not None else None
         override_provider = self._lane_pins().override_provider
 
         def available(provider: ProviderConfig) -> bool:
-            shared = shared_cooldowns.get(provider.name)
+            shared = cooldowns.get(provider.name)
             return (
-                provider_exclusion_reason(provider, routing_debt) is None
+                provider_exclusion_reason(provider, routing_debt, now=wall_now) is None
                 and self._persisted_retry_until(provider.name) is None
                 and (shared is None or shared.cooldown_until <= wall_now)
             )
-
-        def satisfies(provider: ProviderConfig) -> bool:
-            if request is None:
-                return True
-            effective_request = request
-            if provider.name == override_provider and (
-                request.lease is None or request.lease.provider == provider.name
-            ):
-                effective_request = replace(request, model="", lease=None)
-            return provider_satisfies_request(provider, effective_request)
 
         return select_lanes(
             self._runtimes,
@@ -1022,7 +1068,9 @@ class Diffundo:
             model,
             override_provider=override_provider,
             available=available,
-            satisfies=satisfies,
+            satisfies=lambda provider: self._request_satisfies(
+                provider, request, override_provider
+            ),
             credential=self._credential_source,
             terminal_deaths=self._terminal_death_providers,
             order=lambda candidates: order_by_quality(
@@ -1039,15 +1087,17 @@ class Diffundo:
         *,
         request: Any,
         excluded: set[str],
+        shared_cooldowns: Mapping[str, ProviderCooldown] | None = None,
     ) -> list[ProviderConfig]:
         """Return enabled substitutes, same tier first, then other tiers."""
         tiers = [tier, *(candidate for candidate in ProviderTier if candidate is not tier)]
         result: list[ProviderConfig] = []
         seen = set(excluded)
         candidate_request = relaxed_request(request)
+        cooldowns = self._quota.active_cooldowns() if shared_cooldowns is None else shared_cooldowns
         for candidate_tier in tiers:
             for provider in self._candidates_unleased(
-                candidate_tier, None, request=candidate_request
+                candidate_tier, None, request=candidate_request, shared_cooldowns=cooldowns
             ):
                 if provider.name in seen:
                     continue
@@ -1080,7 +1130,16 @@ class Diffundo:
         cascade.fallback_triggered = True
         return candidates
 
-    def _next_recovery_delay(self, cascade: CascadeState) -> float | None:
+    def _next_recovery_delay(
+        self,
+        cascade: CascadeState,
+        *,
+        shared_cooldowns: Mapping[str, ProviderCooldown] | None = None,
+    ) -> float | None:
+        from .routing import provider_exclusion_reason
+
+        cooldowns = self._quota.active_cooldowns() if shared_cooldowns is None else shared_cooldowns
+        routing_debt = dict(self._debt) if self._debt is not None else None
         pins = self._lane_pins()
         return earliest_recovery(
             self._runtimes,
@@ -1090,27 +1149,64 @@ class Diffundo:
                 cascade.selection_model,
                 cascade.allow_model_substitution,
                 pins,
-                self._pinned_provider_is_waiting,
+                lambda: self._pinned_provider_is_waiting(shared_cooldowns=cooldowns),
             ),
             credential=self._credential_source,
             persisted_until=self._persisted_retry_until,
-            shared_cooldowns=self._quota.active_cooldowns(),
+            shared_cooldowns=cooldowns,
             terminal_deaths=self._terminal_death_providers,
+            available=lambda provider: provider_exclusion_reason(provider, routing_debt) is None,
+            satisfies=lambda provider: self._request_satisfies(
+                provider, cascade.request, pins.override_provider
+            ),
         )
 
     async def _await_candidates(self, cascade: CascadeState) -> list[ProviderConfig]:
-        return await self._pauses.tracker(cascade.tier).await_ready(
-            lambda: self._candidates(
-                cascade.tier,
-                cascade.selection_model,
-                allow_model_substitution=cascade.allow_model_substitution,
-                request=cascade.request,
-            ),
-            pause_timeout_s=self._pause_timeout_s,
-            deadline=cascade.deadline,
-            admission_deadline=cascade.admission_deadline,
-            next_delay=lambda: self._next_recovery_delay(cascade),
-        )
+        tracker = self._pauses.tracker(cascade.tier)
+        state = tracker.current()
+        paused_total = 0.0
+        state.waiters += 1
+        try:
+            while True:
+                state.event.clear()
+                now = time.monotonic()
+                ensure_admission(cascade.admission_deadline)
+                if now >= cascade.deadline:
+                    return []
+                shared_cooldowns = await self._quota.active_cooldowns_async()
+                candidates = self._candidates(
+                    cascade.tier,
+                    cascade.selection_model,
+                    allow_model_substitution=cascade.allow_model_substitution,
+                    request=cascade.request,
+                    shared_cooldowns=shared_cooldowns,
+                )
+                if candidates:
+                    return candidates
+                if paused_total >= self._pause_timeout_s:
+                    return []
+                hint = self._next_recovery_delay(cascade, shared_cooldowns=shared_cooldowns)
+                if hint is None:
+                    return []
+                admission_end = (
+                    cascade.deadline
+                    if cascade.admission_deadline is None
+                    else min(cascade.deadline, cascade.admission_deadline)
+                )
+                max_wait = min(self._pause_timeout_s - paused_total, admission_end - now)
+                if max_wait <= 0:
+                    return []
+                sleep_s = min(max_wait, max(hint, 0.01))
+                wait_start = time.monotonic()
+                try:
+                    await asyncio.wait_for(state.event.wait(), timeout=sleep_s)
+                except TimeoutError:
+                    pass
+                paused_total += time.monotonic() - wait_start
+        finally:
+            state.waiters -= 1
+            if state.waiters == 0:
+                state.event.clear()
 
     # -- provider attempt ---------------------------------------------------- #
 
@@ -1210,11 +1306,11 @@ class Diffundo:
                     if step is RetryStep.STOP:
                         break
                     continue
-                async with runtime.lock.get():
+                with runtime.lock:
                     runtime.record_success()
-                    self._pauses.wake(provider.tier)
-                    request_rate_status = self.status(provider.name).value
+                self._pauses.wake(provider.tier)
                 await self._quota.clear_cooldown(provider.name, as_of=state.started_wall)
+                request_rate_status = (await self._status_async(provider.name)).value
                 return replace(result, request_rate_status=request_rate_status)
             await self._raise_attempt_failure(provider, runtime, state)
         except asyncio.CancelledError:
@@ -1223,16 +1319,18 @@ class Diffundo:
                 ProviderOutcome.RATE_LIMITED,
                 ProviderOutcome.QUOTA,
             ):
-                self._record_failure(
-                    provider,
-                    retry_after_s=state.last_retry_after,
-                    outcome=last_exc.outcome,
-                    fallback_delay_s=state.prev_backoff_delay,
-                )
+                with runtime.lock:
+                    self._record_failure(
+                        provider,
+                        retry_after_s=state.last_retry_after,
+                        outcome=last_exc.outcome,
+                        fallback_delay_s=state.prev_backoff_delay,
+                    )
             raise
         finally:
             if owns_probe:
-                runtime.probe_in_flight = False
+                with runtime.lock:
+                    runtime.probe_in_flight = False
                 self._pauses.wake(provider.tier)
 
     async def _post_attempt(
@@ -1281,15 +1379,17 @@ class Diffundo:
     ) -> RetryStep:
         """Decide whether one failed request is retried on the same provider."""
         state.last_exc = exc
-        admission_deadline = state.admission_deadline
-        if admission_deadline is not None and time.monotonic() >= admission_deadline:
-            return RetryStep.STOP
         state.note_evidence(exc)
+        admission_deadline = state.admission_deadline
+        admission_expired = (
+            admission_deadline is not None and time.monotonic() >= admission_deadline
+        )
 
         # Attempt one bounded OAuth token refresh on mid-session 401
         # before disabling/quarantining Codex.
         if (
-            exc.outcome is ProviderOutcome.AUTH_ERROR
+            not admission_expired
+            and exc.outcome is ProviderOutcome.AUTH_ERROR
             and exc.http_status == 401
             and provider.auth is AuthMode.CODEX_CHATGPT
             and self._credential_refresh is not None
@@ -1299,16 +1399,16 @@ class Diffundo:
             if await self._refresh_codex_credential(provider.name):
                 return RetryStep.RETRY
 
-        if exc.outcome in REQUEST_LEVEL_OUTCOMES:
-            return RetryStep.STOP
         if exc.outcome in (ProviderOutcome.AUTH_ERROR, ProviderOutcome.CONFIG_ERROR):
-            async with runtime.lock.get():
+            with runtime.lock:
                 runtime.health = HealthState.DISABLED
                 runtime.auth_quarantine_fingerprint = (
                     credential_fingerprint(provider, self._credential_source)
                     if exc.outcome is ProviderOutcome.AUTH_ERROR
                     else None
                 )
+            return RetryStep.STOP
+        if admission_expired or exc.outcome in REQUEST_LEVEL_OUTCOMES:
             return RetryStep.STOP
         if exc.outcome is ProviderOutcome.QUOTA:
             # Exhausted quota/billing must never sleep inline in the
@@ -1387,7 +1487,7 @@ class Diffundo:
         """Sleep one retry delay, never past the admission or call deadline."""
         admission_deadline = state.admission_deadline
         if admission_deadline is not None and (admission_deadline - time.monotonic()) <= delay:
-            async with runtime.lock.get():
+            with runtime.lock:
                 self._record_failure(
                     provider,
                     retry_after_s=state.last_retry_after,
@@ -1427,10 +1527,10 @@ class Diffundo:
             raise budget_timeout(provider)
         retry_after = state.last_retry_after if budget_exhausted else last_exc.retry_after_s
         if last_exc.outcome in COOLDOWN_EXEMPT_OUTCOMES:
-            request_rate_status = self.status(provider.name).value
+            request_rate_status = (await self._status_async(provider.name)).value
         else:
-            async with runtime.lock.get():
-                request_rate_status = self._record_failure(
+            with runtime.lock:
+                self._record_failure(
                     provider,
                     retry_after_s=retry_after,
                     outcome=last_exc.outcome,
@@ -1446,6 +1546,7 @@ class Diffundo:
                     reason=last_exc.outcome.value,
                     reset_at=reset_at(retry_after),
                 )
+            request_rate_status = (await self._status_async(provider.name)).value
         raise surfaced_error(
             provider,
             last_exc,
@@ -1648,7 +1749,7 @@ class Diffundo:
         )
         if retry_after is not None and self._summary_parent is not None:
             self._summary_parent.merge_summary_retry_after(provider, retry_after, runtime)
-        return self.status(provider.name).value
+        return runtime.status_unlocked(self._credential_source).value
 
     # -- helpers ------------------------------------------------------------- #
 

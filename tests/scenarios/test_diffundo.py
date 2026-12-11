@@ -737,6 +737,7 @@ def test_summary_call_preserves_session_id_on_same_provider_and_mints_on_fallbac
         primary_provider="codex-a",
         credential_source=CredentialSource("tok"),
         pause_timeout_s=0.01,
+        retry_base_delay_s=0.0,
     )
     seen_calls: list[tuple[str, str]] = []
     fail_primary_summary = [False]

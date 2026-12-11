@@ -702,7 +702,7 @@ def scrub_environment(base: Mapping[str, str] | None = None) -> dict[str, str]:
 def read_stdin_key(stream: TextIO | None = None) -> str:
     """Read one key from stdin, removing only the conventional line ending."""
     source: Any = sys.stdin if stream is None else stream
-    raw = getattr(source, "buffer", source).read(MAX_API_KEY_BYTES + 2)
+    raw = getattr(source, "buffer", source).read(MAX_API_KEY_BYTES + 3)
     if isinstance(raw, str):
         try:
             raw = raw.encode("utf-8")

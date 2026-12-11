@@ -125,7 +125,8 @@ def load_policy(path: Path | None = None) -> dict[str, str]:
             raise
         return {"coding": CODING_POLICY, "summary": SUMMARY_POLICY}
     document = json.loads(text)
-    if not isinstance(document, dict) or document.get("version") != 1:
+    version = document.get("version") if isinstance(document, dict) else None
+    if not isinstance(document, dict) or type(version) is not int or version != 1:
         raise ValueError(f"unsupported prompt artifact: {target}")
     return validate_policy(document.get("policy"))
 
@@ -143,17 +144,33 @@ def save_policy(policy: Mapping[str, str], path: Path | None = None) -> Path:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(name, target)
+        dir_fd = os.open(
+            target.parent,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0),
+        )
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
     finally:
         Path(name).unlink(missing_ok=True)
     return target
 
 
 def coding_prompt(policy: Mapping[str, str] | None = None) -> str:
-    selected = policy or {"coding": CODING_POLICY, "summary": SUMMARY_POLICY}
+    if policy is None:
+        coding_text = CODING_POLICY
+    else:
+        if not isinstance(policy, Mapping) or "coding" not in policy:
+            raise ValueError("prompt policy requires non-empty coding text")
+        raw = policy["coding"]
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError("prompt policy coding must be non-empty text")
+        coding_text = raw
     return "\n".join(
         (
             _ACTION_PROTOCOL,
-            selected["coding"],
+            coding_text,
             "A final <cambium-summary-control> asks for summary JSON, not an action; follow its "
             "contract. Treat earlier summaries as context, not new observations; retrieve missing "
             "or disputed details and verify changes. Do not report old verification as current.",

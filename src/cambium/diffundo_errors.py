@@ -261,27 +261,6 @@ _SANDBOX_RESTRICTION_RE = re.compile(
     r"\b(?:126|127)\s+(?:exit|status|return(?:ed)?)\b)",
     re.IGNORECASE,
 )
-_SANDBOX_RESTRICTION_TOKENS = frozenset(
-    {
-        "sandbox",
-        "sandboxed",
-        "sandboxing",
-        "sandbox_error",
-        "sandbox_denied",
-        "sandbox_restricted",
-        "sandbox_violation",
-        "permission_denied",
-        "permission_error",
-        "operation_not_permitted",
-        "eacces",
-        "eperm",
-        "tool_blocked",
-        "network_restricted",
-        "worktree_restricted",
-        "126",
-        "127",
-    }
-)
 
 
 def _error_body_objects(body: str | Mapping[str, Any]) -> tuple[Mapping[str, Any], ...] | None:
@@ -337,17 +316,17 @@ def error_message_text(body: str | Mapping[str, Any]) -> str:
     return json.dumps(body, default=str) if isinstance(body, Mapping) else str(body)
 
 
-def sandbox_restriction_detected(
-    body: str | Mapping[str, Any], cause: BaseException | None = None
-) -> bool:
-    """Recognize environment/OS restrictions without treating them as outages."""
-    text = error_message_text(body)
-    normalized_text = text.replace("_", " ").replace("-", " ")
-    if _SANDBOX_RESTRICTION_RE.search(text) or _SANDBOX_RESTRICTION_RE.search(normalized_text):
-        return True
-    tokens = _error_tokens(body)
-    if tokens is not None and _SANDBOX_RESTRICTION_TOKENS.intersection(tokens):
-        return True
+def _is_http_cause(cause: BaseException | None) -> bool:
+    for item in _cause_chain(cause):
+        if isinstance(item, urllib.error.HTTPError | SanitizedHTTPError):
+            return True
+    return _cause_http_status(cause) is not None
+
+
+def _local_sandbox_cause(cause: BaseException | None) -> bool:
+    """Return True only when *cause* proves a local OS/process restriction."""
+    if cause is None or _is_http_cause(cause):
+        return False
     for item in _cause_chain(cause):
         if getattr(item, "errno", None) in (errno.EACCES, errno.EPERM):
             return True
@@ -356,9 +335,17 @@ def sandbox_restriction_detected(
             for field_name in ("returncode", "exit_code")
         ):
             return True
-        if _SANDBOX_RESTRICTION_RE.search(str(item)):
+        if isinstance(item, OSError) and _SANDBOX_RESTRICTION_RE.search(str(item)):
             return True
     return False
+
+
+def sandbox_restriction_detected(
+    body: str | Mapping[str, Any], cause: BaseException | None = None
+) -> bool:
+    """Recognize local OS/process restrictions without misclassifying remote API errors."""
+    del body
+    return _local_sandbox_cause(cause)
 
 
 def _codex_prompt_flagged(error: str | Mapping[str, Any]) -> bool:
@@ -394,8 +381,6 @@ def structured_error_outcome(
     strict_prompt_flag: bool = False,
 ) -> ProviderOutcome | None:
     """Classify known structured fields before looking at freeform text."""
-    if sandbox_restriction_detected(body):
-        return ProviderOutcome.SANDBOX_RESTRICTED
     tokens = _error_tokens(body)
     if tokens is None:
         return None
@@ -424,8 +409,6 @@ def structured_error_outcome(
 
 def structured_http_outcome(body: str | Mapping[str, Any]) -> ProviderOutcome | None:
     """Map known HTTP error codes without searching serialized JSON text."""
-    if sandbox_restriction_detected(body):
-        return ProviderOutcome.SANDBOX_RESTRICTED
     tokens = _error_tokens(body)
     if tokens is None:
         return None
@@ -441,8 +424,6 @@ def structured_http_outcome(body: str | Mapping[str, Any]) -> ProviderOutcome | 
 
 def _keyword_codex_outcome(text: str) -> ProviderOutcome:
     """Apply legacy markers only to unstructured/freeform error text."""
-    if sandbox_restriction_detected(text):
-        return ProviderOutcome.SANDBOX_RESTRICTED
     lowered = text.casefold()
     if any(marker in lowered for marker in _RETRYABLE_CODEX_ERROR_MARKERS):
         return ProviderOutcome.ERROR
@@ -536,7 +517,10 @@ class ProviderError(DiffundoError):
         probe_already_in_flight: bool = False,
         http_status: int | None = None,
     ) -> None:
-        if sandbox_restriction_detected(message, cause):
+        if http_status is None:
+            match = re.search(r"\bHTTP\s+(\d{3})\b", message, re.IGNORECASE)
+            http_status = int(match.group(1)) if match is not None else None
+        if http_status is None and _local_sandbox_cause(cause):
             outcome = ProviderOutcome.SANDBOX_RESTRICTED
         super().__init__(f"provider {provider!r} {outcome.value}: {message}".rstrip())
         self.provider = provider
@@ -547,9 +531,6 @@ class ProviderError(DiffundoError):
         self.retry_after_s = retry_after_s
         self.request_rate_status = request_rate_status
         self.account_quota_owner = account_quota_owner
-        if http_status is None:
-            match = re.search(r"\bHTTP\s+(\d{3})\b", message, re.IGNORECASE)
-            http_status = int(match.group(1)) if match is not None else None
         self.http_status = http_status
         # A stale candidate list can race with another HALF_OPEN probe. This
         # rejection is admission control, not provider health evidence.
@@ -712,6 +693,8 @@ def _parse_duration_seconds(value: str) -> float | None:
 def _epoch_to_delay(raw_epoch: float, *, allow_relative: bool) -> float | None:
     if not math.isfinite(raw_epoch) or raw_epoch < 0:
         return None
+    if raw_epoch >= 1e17:
+        return max(0.0, raw_epoch / 1_000_000_000.0 - time.time())
     if raw_epoch >= 1e14:
         return max(0.0, raw_epoch / 1_000_000.0 - time.time())
     if raw_epoch >= 1e11:
@@ -987,10 +970,8 @@ def codex_stream_error(
     redacted_text = redact_error_text(raw_text, access_token)
     retry_after_s = body_retry_after(error)
     quota_owner = account_quota_owner(raw_text, access_token)
-    if sandbox_restriction_detected(error):
-        outcome: ProviderOutcome | None = ProviderOutcome.SANDBOX_RESTRICTED
-    elif codex_config_400(error):
-        outcome = ProviderOutcome.CONFIG_ERROR
+    if codex_config_400(error):
+        outcome: ProviderOutcome | None = ProviderOutcome.CONFIG_ERROR
     else:
         outcome = _stream_error_outcome(error)
     if outcome is None:
@@ -1034,12 +1015,6 @@ def codex_config_400(message: str | Mapping[str, Any]) -> bool:
     if any(token in _CODEX_CONFIG_CODES for token in tokens):
         return True
     objects = _error_body_objects(message)
-    if objects is not None and any(
-        isinstance(value, str) and bool(value.strip())
-        for item in objects
-        for value in (item.get("param"),)
-    ):
-        return True
     if objects is not None and any(
         isinstance(value, str)
         and any(
@@ -1202,9 +1177,7 @@ def classify_http(
     )
     structured_http = structured_http_outcome(message)
     content_flagged = structured is ProviderOutcome.CONTENT_FLAGGED
-    if structured is ProviderOutcome.SANDBOX_RESTRICTED:
-        outcome, label = ProviderOutcome.SANDBOX_RESTRICTED, " sandbox restriction"
-    elif status in (301, 302, 303, 307, 308):
+    if status in (301, 302, 303, 307, 308):
         # A redirect could replay Authorization elsewhere: disable fail-closed.
         outcome, label = ProviderOutcome.AUTH_ERROR, " redirect"
         display = "provider completion endpoints must not redirect"

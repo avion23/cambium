@@ -33,6 +33,7 @@ except ImportError:  # pragma: no cover - exercised on Windows
     fcntl = None
 
 from .diffundo import ProviderTier
+from .provider_scheduler import usable_allowance
 from .selection import DEFAULT_WEIGHTS, QualityWeights, order_candidates
 
 # Placeholder weekly-equivalent token window per provider when no measured
@@ -146,6 +147,7 @@ class ProviderDebt:
     tokens_per_s_total: float = 0.0
     tokens_per_s_count: int = 0
     last_seen: float | None = None
+    last_success_at: float | None = None
     disable_reason: str | None = None
     disable_at: float | None = None
     retry_at: float | None = None
@@ -183,6 +185,7 @@ class ProviderDebt:
         else:
             self.disable_reason = None
             self.disable_at = None
+            self.last_success_at = timestamp
 
         retry_after = _finite_non_negative(event.get("retry_after_s"))
         if failure_present and (
@@ -248,6 +251,7 @@ def _debt_from_mapping(entry: Mapping[str, Any]) -> ProviderDebt:
         debt.tokens_per_s_count = 1
     debt.retry_at = _finite_non_negative(entry.get("retry_at"))
     debt.last_seen = _finite_float(entry.get("last_seen"))
+    debt.last_success_at = _finite_float(entry.get("last_success_at"))
     disable_reason = entry.get("disable_reason")
     if isinstance(disable_reason, str) and disable_reason:
         debt.disable_reason = disable_reason
@@ -270,10 +274,13 @@ def _merge_retry_at(
     if base.retry_at is None:
         return None
     same_as_baseline = (baseline.retry_at if baseline is not None else None) == base.retry_at
-    if local_successes > 0 and local.last_seen is not None:
-        if same_as_baseline and (base.last_seen is None or local.last_seen > base.last_seen):
+    local_success_ts = (
+        local.last_success_at if local.last_success_at is not None else local.last_seen
+    )
+    if local_successes > 0 and local_success_ts is not None:
+        if same_as_baseline and (base.last_seen is None or local_success_ts > base.last_seen):
             return None
-        if local.last_seen >= base.retry_at:
+        if local_success_ts >= base.retry_at:
             return None
     return base.retry_at
 
@@ -301,19 +308,21 @@ def _merge_quarantine_fields(
         )
         base_cleared_newer = (
             base.disable_reason is None
-            and base.last_seen is not None
+            and base.last_success_at is not None
             and local.disable_at is not None
-            and local.disable_at < base.last_seen
-            and (baseline_reason is not None or base.failed_requests < base.requests)
+            and local.disable_at < base.last_success_at
         )
         if not base_superseded and not base_cleared_newer:
             return {"disable_reason": local.disable_reason, "disable_at": local.disable_at}
     elif local.disable_reason is None and local_successes > 0:
+        local_success_ts = (
+            local.last_success_at if local.last_success_at is not None else local.last_seen
+        )
         base_quarantine_newer = (
             base.disable_reason is not None
             and base.disable_at is not None
-            and local.last_seen is not None
-            and local.last_seen < base.disable_at
+            and local_success_ts is not None
+            and local_success_ts < base.disable_at
         )
         if not base_quarantine_newer:
             return {"disable_reason": None, "disable_at": None}
@@ -393,6 +402,12 @@ class DebtStore:
         if local.last_seen is not None and (last_seen is None or local.last_seen > last_seen):
             last_seen = local.last_seen
         updates["last_seen"] = last_seen
+        last_success_at = base.last_success_at
+        if local.last_success_at is not None and (
+            last_success_at is None or local.last_success_at > last_success_at
+        ):
+            last_success_at = local.last_success_at
+        updates["last_success_at"] = last_success_at
         updates["retry_at"] = _merge_retry_at(base, local, baseline, local_successes)
         merged = replace(base, **updates)
         if merged.tokens_per_s_count > 0 and merged.tokens_per_s_total >= 0:
@@ -483,6 +498,8 @@ class DebtStore:
                 providers: dict[str, dict[str, Any]] = {}
                 for name, debt in sorted(debts.items()):
                     entry = {key: getattr(debt, key) for key in _DEBT_SERIALIZED_FIELDS}
+                    if debt.last_success_at is not None:
+                        entry["last_success_at"] = debt.last_success_at
                     if debt.retry_at is not None:
                         entry["retry_at"] = debt.retry_at
                     if debt.disable_reason is not None:
@@ -562,13 +579,15 @@ def provider_is_quarantined(
     return _active_quarantine_class(debt.get(provider_name), now=now) is not None
 
 
-def provider_exclusion_reason(provider: Any, debt: Mapping[str, Any] | None) -> str | None:
+def provider_exclusion_reason(
+    provider: Any, debt: Mapping[str, Any] | None, *, now: float | None = None
+) -> str | None:
     """Explain the durable admission exclusions shared by every selector."""
     if not getattr(provider, "enabled", True):
         return "provider config has enabled=false"
     if debt is None:
         return None
-    classification = _active_quarantine_class(debt.get(provider.name))
+    classification = _active_quarantine_class(debt.get(provider.name), now=now)
     return f"active {classification} quarantine" if classification is not None else None
 
 
@@ -614,7 +633,7 @@ def quota_status(
         ):
             if allowance <= 0:
                 continue
-            usable = math.floor(allowance * (1.0 - window.reserve_fraction))
+            usable = usable_allowance(allowance, window.reserve_fraction)
             fraction = used / usable if usable > 0 else 1.0
             fractions.append(fraction)
             if fraction >= 1.0:
@@ -799,31 +818,50 @@ class LaneState:
             or getattr(provider, "max_in_flight", None) is not None
         ):
             return
-        rate = float(getattr(provider, "requests_per_minute", getattr(provider, "rpm", 60)))
+        raw_rate = getattr(provider, "requests_per_minute", None)
+        if raw_rate is None:
+            raw_rate = getattr(provider, "rpm", None)
+        parsed_rate = _finite_float(raw_rate)
+        rate = (
+            parsed_rate
+            if parsed_rate is not None and parsed_rate > 0
+            else float(self.rpm_allowance)
+        )
         max_in_flight = int(getattr(provider, "max_in_flight", None) or 1)
         object.__setattr__(self, "requests_per_minute", rate)
         object.__setattr__(self, "max_in_flight", max_in_flight)
         self._enable_request_slots(rate)
 
-    def _consume_request_slots(self, count: int = 1) -> None:
+    def _consume_request_slots(
+        self,
+        count: int = 1,
+        *,
+        retry_after_count: int = 0,
+        now: float | None = None,
+    ) -> None:
         if self.request_slots is None or count <= 0:
             return
-        self._refill_request_slots()
+        self._refill_request_slots(now=now, retry_after_count=retry_after_count)
         object.__setattr__(self, "request_slots", max(0.0, self.request_slots - count))
 
-    def _refill_request_slots(self, now: float | None = None) -> None:
+    def _refill_request_slots(self, now: float | None = None, retry_after_count: int = 0) -> None:
         if self.request_slots is None or self.requests_per_minute is None:
             return
         timestamp = time.monotonic() if now is None else float(now)
+        cap = float(self.effective_request_slot_cap(retry_after_count))
         started = self._request_slots_updated_at
         if started is None:
+            object.__setattr__(self, "request_slots", min(cap, self.request_slots))
             object.__setattr__(self, "_request_slots_updated_at", timestamp)
             return
         elapsed = max(0.0, timestamp - started)
         if elapsed <= 0:
+            if self.request_slots > cap:
+                object.__setattr__(self, "request_slots", cap)
             return
-        replenished = self.request_slots + elapsed * self.requests_per_minute / 60.0
-        object.__setattr__(self, "request_slots", min(self.requests_per_minute, replenished))
+        rate = self.effective_request_rate(retry_after_count)
+        replenished = self.request_slots + elapsed * rate / 60.0
+        object.__setattr__(self, "request_slots", min(cap, replenished))
         object.__setattr__(self, "_request_slots_updated_at", timestamp)
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -845,7 +883,7 @@ class LaneState:
     def has_request_slot(self, retry_after_count: int = 0, *, now: float | None = None) -> bool:
         if self.request_slots is None:
             return True
-        self._refill_request_slots(now)
+        self._refill_request_slots(now=now, retry_after_count=retry_after_count)
         cap = self.effective_request_slot_cap(retry_after_count)
         if self.request_slots > cap:
             object.__setattr__(self, "request_slots", float(cap))
@@ -876,7 +914,7 @@ class LaneState:
     def reserve(self, retry_after_count: int = 0, *, now: float | None = None) -> bool:
         if not self.can_admit(retry_after_count, now=now):
             return False
-        self._consume_request_slots()
+        self._consume_request_slots(retry_after_count=retry_after_count, now=now)
         object.__setattr__(self, "in_flight", self.in_flight + 1)
         return True
 
@@ -907,10 +945,12 @@ def _resource_rank(
     debt: Mapping[str, ProviderDebt] | None,
     lanes: Mapping[str, LaneState],
     quota_windows: Sequence[Any],
+    *,
+    now: float | None = None,
 ) -> tuple[float, int, float, int]:
     lane = lanes.get(provider.name)
     current = debt.get(provider.name) if debt is not None else None
-    measured, _blocked, reset = quota_status(provider.name, quota_windows)
+    measured, _blocked, reset = quota_status(provider.name, quota_windows, now=now)
     return (
         measured if measured is not None else _normalized_utilization(provider, debt),
         lane.in_flight if lane is not None else 0,
@@ -926,6 +966,7 @@ def select_lane(
     lanes: Mapping[str, LaneState],
     *,
     quota_windows: Sequence[Any] = (),
+    now: float | None = None,
 ) -> tuple[str, str]:
     """Max-min admission pick over per-provider lanes.
 
@@ -940,15 +981,16 @@ def select_lane(
     serving: list[tuple[int, Any]] = []
     matching = False
     model_matches: list[Any] = []
+    timestamp = time.time() if now is None else now
     for index, provider in enumerate(providers):
         model = getattr(provider, "model", "")
         if not (isinstance(model, str) and model in candidates):
             continue
         model_matches.append(provider)
-        if provider_exclusion_reason(provider, debt) is not None:
+        if provider_exclusion_reason(provider, debt, now=timestamp) is not None:
             continue
         matching = True
-        if _is_temporarily_blocked(provider.name, debt, quota_windows, time.time()):
+        if _is_temporarily_blocked(provider.name, debt, quota_windows, timestamp):
             continue
         if not _lane_allows(provider, debt, lanes):
             continue
@@ -957,7 +999,7 @@ def select_lane(
         exclusions = [
             f"{p.name}: {reason}"
             for p in model_matches
-            if (reason := provider_exclusion_reason(p, debt)) is not None
+            if (reason := provider_exclusion_reason(p, debt, now=timestamp)) is not None
         ]
         details = "; excluded " + ", ".join(exclusions) if exclusions else ""
         raise ValueError(
@@ -970,7 +1012,10 @@ def select_lane(
         )
     _, winner = min(
         serving,
-        key=lambda item: (*_resource_rank(item[1], debt, lanes, quota_windows), item[0]),
+        key=lambda item: (
+            *_resource_rank(item[1], debt, lanes, quota_windows, now=timestamp),
+            item[0],
+        ),
     )
     return winner.name, winner.model
 
@@ -1015,6 +1060,8 @@ def provider_satisfies_request(provider: Any, request: RoutingRequest) -> bool:
     if request.quality == "high" and getattr(provider, "tier", None) is not ProviderTier.STRONG:
         return False
     if not context_window_satisfies(provider, request.required_context_tokens):
+        return False
+    if request.needs_native_tools and not getattr(provider, "supports_native_tools", False):
         return False
     if request.needs_python_tool and not getattr(provider, "supports_python_tool", False):
         return False
@@ -1062,15 +1109,17 @@ def score_providers(
     *,
     requirements: Mapping[str, Any] | None = None,
     quota_windows: Sequence[Any] = (),
+    now: float | None = None,
 ) -> list[tuple[str, str, float]]:
     """Capability-constrained scoring of providers serving a candidate model.
 
     Enforces strict hard capability filters (``quality == "high"`` requires
     ``ProviderTier.STRONG``; ``min_context_window`` requires an explicit
-    ``context_window >= min_context_window``; Python-tool and billing flags
-    filter strictly; unknown keys raise ``ValueError``), then orders eligible
-    providers via ``cambium.selection.order_candidates`` (with live observed
-    quota resource ordering taking precedence and quality breaking ties).
+    ``context_window >= min_context_window``; native-tool, Python-tool, and
+    billing flags filter strictly; unknown keys raise ``ValueError``), then
+    orders eligible providers via ``cambium.selection.order_candidates`` (with
+    live observed quota resource ordering taking precedence and quality
+    breaking ties).
     """
     requirements = validate_requirements(requirements)
     candidates = tuple(candidates)
@@ -1089,12 +1138,12 @@ def score_providers(
     eligible: list[Any] = []
     capability_matches = 0
     exclusions: list[str] = []
-    timestamp = time.time()
+    timestamp = time.time() if now is None else now
     for provider in providers:
         model = getattr(provider, "model", "")
         if not (isinstance(model, str) and model in candidates):
             continue
-        reason = provider_exclusion_reason(provider, debt)
+        reason = provider_exclusion_reason(provider, debt, now=timestamp)
         if reason is not None:
             exclusions.append(f"{provider.name}: {reason}")
             continue
@@ -1126,7 +1175,7 @@ def score_providers(
         debt=debt,
         incumbent=None,
         rotation_offset=0,
-        now=time.time(),
+        now=timestamp,
         weights=DEFAULT_WEIGHTS,
     )
     if any(
@@ -1134,7 +1183,9 @@ def score_providers(
         for provider in ordered
     ):
         ordered.sort(
-            key=lambda provider: _resource_rank(provider, debt, lanes or {}, quota_windows)
+            key=lambda provider: _resource_rank(
+                provider, debt, lanes or {}, quota_windows, now=timestamp
+            )
         )
     return [(provider.name, provider.model, float(rank)) for rank, provider in enumerate(ordered)]
 

@@ -32,6 +32,7 @@ from .diffundo import (
     ProviderTier,
 )
 
+from .jsonutil import reject_json_constant
 from .provider_config import AuthMode, Protocol
 
 # isort: on
@@ -92,6 +93,8 @@ _CALL_FIELDS = frozenset(
         "callbacks",
     }
 )
+_COPY_FIELDS = _CONSTRUCTOR_FIELDS | frozenset(_GENERATION_FIELDS) | _CACHE_FIELDS
+_PAYLOAD_FIELDS = frozenset({"prompt", "messages", "tools", "response_format"})
 _SECRET_MARKERS = frozenset(
     {
         "apikey",
@@ -379,7 +382,7 @@ class _CambiumLMMixin(_DspyLMType):
     def copy(self, /, *args: Any, **kwargs: Any) -> Any:
         """Copy this LM without bypassing the Diffundo credential boundary."""
         _require_exact_str_keys(kwargs)
-        _reject_unknown_keyword_keys(kwargs, _CONSTRUCTOR_FIELDS)
+        _reject_unknown_keyword_keys(kwargs, _COPY_FIELDS)
         if args:
             raise TypeError("CambiumLM.copy accepts keyword arguments only")
         overrides = dict(kwargs)
@@ -454,6 +457,24 @@ class _CambiumLMMixin(_DspyLMType):
         return cls(**constructor_state)
 
     @staticmethod
+    def _validate_serialized_base_url(name: Any, base_url: Any) -> str:
+        if type(base_url) is not str:
+            raise TypeError(f"provider {name!r} base_url must be an exact builtin string")
+        parsed_base_url = urlparse(base_url)
+        if (
+            parsed_base_url.username is not None
+            or parsed_base_url.password is not None
+            or parsed_base_url.query
+            or parsed_base_url.fragment
+        ):
+            raise ValueError(
+                f"provider {name!r} base_url must not contain URL credentials, "
+                "query parameters, or a fragment; provider credentials belong in the "
+                "environment (api_key_env)"
+            )
+        return base_url
+
+    @staticmethod
     def _serialize_diffundo(diffundo: Any) -> str | None:
         """Return a JSON reconstruction plan for a real Diffundo, else None."""
         if not isinstance(diffundo, Diffundo):
@@ -461,23 +482,9 @@ class _CambiumLMMixin(_DspyLMType):
         snapshot = diffundo.router_config_snapshot()
         serialized_providers = []
         for provider in snapshot.providers:
-            base_url = provider.base_url
-            if type(base_url) is not str:
-                raise TypeError(
-                    f"provider {provider.name!r} base_url must be an exact builtin string"
-                )
-            parsed_base_url = urlparse(base_url)
-            if (
-                parsed_base_url.username is not None
-                or parsed_base_url.password is not None
-                or parsed_base_url.query
-                or parsed_base_url.fragment
-            ):
-                raise ValueError(
-                    f"provider {provider.name!r} base_url must not contain URL credentials, "
-                    "query parameters, or a fragment; provider credentials belong in the "
-                    "environment (api_key_env)"
-                )
+            base_url = _CambiumLMMixin._validate_serialized_base_url(
+                provider.name, provider.base_url
+            )
             serialized_providers.append(
                 {
                     "name": provider.name,
@@ -492,6 +499,7 @@ class _CambiumLMMixin(_DspyLMType):
                     "priority": provider.priority,
                     "cooldown_s": provider.cooldown_s,
                     "price_per_1m_in": provider.price_per_1m_in,
+                    "price_per_1m_cached_in": provider.price_per_1m_cached_in,
                     "price_per_1m_out": provider.price_per_1m_out,
                     "auth": provider.auth.value,
                     "protocol": provider.protocol.value,
@@ -509,24 +517,36 @@ class _CambiumLMMixin(_DspyLMType):
                 "retry_base_delay_s": snapshot.retry_base_delay_s,
             },
             sort_keys=True,
+            allow_nan=False,
         )
 
     @classmethod
     def _deserialize_diffundo(cls, payload: str) -> Any | None:
         """Rebuild a Diffundo from a :meth:`_serialize_diffundo` payload."""
         try:
-            data = json.loads(payload)
+            data = json.loads(
+                payload,
+                parse_constant=reject_json_constant(
+                    lambda _value: ValueError("serialized Diffundo state contains non-finite JSON")
+                ),
+            )
         except (TypeError, ValueError) as exc:
             raise RuntimeError("invalid serialized Diffundo state") from exc
+        if not isinstance(data, dict):
+            raise RuntimeError("invalid serialized Diffundo state: root must be an object")
         raw_providers = data.get("providers")
-        if not isinstance(raw_providers, list):
+        if not isinstance(raw_providers, list) or not all(
+            isinstance(provider, dict) for provider in raw_providers
+        ):
             raise RuntimeError("invalid serialized Diffundo state: providers missing")
         try:
             providers = [
                 ProviderConfig(
                     name=provider["name"],
                     tier=ProviderTier(provider["tier"]),
-                    base_url=provider["base_url"],
+                    base_url=cls._validate_serialized_base_url(
+                        provider["name"], provider["base_url"]
+                    ),
                     api_key_env=provider["api_key_env"],
                     timeout_s=provider["timeout_s"],
                     max_retries=provider["max_retries"],
@@ -536,6 +556,7 @@ class _CambiumLMMixin(_DspyLMType):
                     priority=provider["priority"],
                     cooldown_s=provider["cooldown_s"],
                     price_per_1m_in=provider["price_per_1m_in"],
+                    price_per_1m_cached_in=provider.get("price_per_1m_cached_in"),
                     price_per_1m_out=provider["price_per_1m_out"],
                     auth=AuthMode(provider.get("auth", AuthMode.API_KEY.value)),
                     protocol=Protocol(provider.get("protocol", Protocol.CHAT_COMPLETIONS.value)),
@@ -560,14 +581,20 @@ class _CambiumLMMixin(_DspyLMType):
         kwargs: Mapping[str, Any], *, json_safe_snapshot: bool = False
     ) -> dict[str, Any]:
         _require_exact_str_keys(kwargs)
-        forbidden = sorted(key for key in kwargs if key in _FORBIDDEN_FIELDS)
-        if forbidden:
-            raise ValueError(f"CambiumLM does not accept {', '.join(forbidden)}")
-        frozen_kwargs = _freeze(kwargs, json_safe=json_safe_snapshot)
+        filtered: dict[str, Any] = {}
+        for key, value in kwargs.items():
+            if key in _FORBIDDEN_FIELDS:
+                if key == "callbacks" and isinstance(value, list | tuple) and len(value) == 0:
+                    continue
+                raise ValueError(f"CambiumLM does not accept {key}")
+            filtered[key] = value
+        frozen_kwargs = _freeze(filtered, json_safe=json_safe_snapshot)
         safe = {
             key: value for key, value in frozen_kwargs.items() if key not in _NON_FORWARDABLE_FIELDS
         }
-        pending: list[Any] = [safe]
+        pending: list[Any] = [
+            {key: value for key, value in safe.items() if key not in _PAYLOAD_FIELDS}
+        ]
         while pending:
             value = pending.pop()
             if isinstance(value, Mapping):
@@ -616,7 +643,7 @@ class _CambiumLMMixin(_DspyLMType):
         if request.tools:
             prompt["tools"] = [self._tool(tool) for tool in request.tools]
 
-        prompt = self._safe_kwargs(prompt, json_safe_snapshot=True)
+        prompt = _freeze(prompt, json_safe=True)
         model = self._validate_model(self._provider_model)
         budget_usd = self._validate_budget(self._budget_usd)
         if isinstance(extensions, Mapping):
@@ -660,7 +687,7 @@ class _CambiumLMMixin(_DspyLMType):
                     "type": "function",
                     "function": {
                         "name": part.name,
-                        "arguments": json.dumps(part.args),
+                        "arguments": json.dumps(part.args, allow_nan=False),
                     },
                 }
                 for part in tool_calls

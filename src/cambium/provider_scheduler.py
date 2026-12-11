@@ -21,11 +21,13 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import asdict, dataclass
+from decimal import ROUND_FLOOR, Decimal
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
 _RESERVATION_RETENTION_S = 24 * 60 * 60
+_MAX_SQLITE_INT = (1 << 63) - 1
 _QUOTA_SNAPSHOT_SQL = (
     "SELECT provider,name,reset_at,allowance_tokens,used_tokens,"
     "allowance_requests,used_requests,reserve_fraction FROM quota_windows"
@@ -246,11 +248,21 @@ class QuotaWindowSpec:
     def __post_init__(self) -> None:
         if not self.name:
             raise ValueError("quota window name must be non-empty")
-        if not math.isfinite(self.duration_s) or self.duration_s <= 0:
+        if (
+            isinstance(self.duration_s, bool)
+            or not isinstance(self.duration_s, int | float)
+            or not math.isfinite(self.duration_s)
+            or self.duration_s <= 0
+        ):
             raise ValueError("quota window duration_s must be positive and finite")
-        if self.token_allowance < 0 or self.request_allowance < 0:
-            raise ValueError("quota allowances must be non-negative")
-        if not math.isfinite(self.reserve_fraction) or not 0 <= self.reserve_fraction < 1:
+        _require_nonneg_int64(self.token_allowance, "token_allowance")
+        _require_nonneg_int64(self.request_allowance, "request_allowance")
+        if (
+            isinstance(self.reserve_fraction, bool)
+            or not isinstance(self.reserve_fraction, int | float)
+            or not math.isfinite(self.reserve_fraction)
+            or not 0 <= self.reserve_fraction < 1
+        ):
             raise ValueError("quota reserve_fraction must be in [0, 1)")
         if self.token_allowance == 0 and self.request_allowance == 0:
             raise ValueError("a quota window must constrain tokens or requests")
@@ -375,10 +387,32 @@ def _row_to_cooldown(row: tuple[Any, ...]) -> ProviderCooldown:
 
 
 def _finite_timestamp(now: float | None, label: str) -> float:
+    if now is not None and (isinstance(now, bool) or not isinstance(now, int | float)):
+        raise ValueError(f"{label} must be finite")
     timestamp = time.time() if now is None else float(now)
     if not math.isfinite(timestamp):
         raise ValueError(f"{label} must be finite")
     return timestamp
+
+
+def _require_nonneg_int64(value: Any, label: str) -> int:
+    if type(value) is not int or value < 0 or value > _MAX_SQLITE_INT:
+        raise ValueError(f"{label} must be an integer in [0, 2**63)")
+    return value
+
+
+def usable_allowance(allowance: int, reserve_fraction: float) -> int:
+    """Return usable allowance after reserve_fraction using exact Decimal arithmetic."""
+    if allowance <= 0:
+        return 0
+    if not math.isfinite(reserve_fraction) or reserve_fraction >= 1.0:
+        return 0
+    if reserve_fraction <= 0.0:
+        return allowance
+    usable = (Decimal(allowance) * (Decimal(1) - Decimal(str(reserve_fraction)))).to_integral_value(
+        rounding=ROUND_FLOOR
+    )
+    return max(0, int(usable))
 
 
 class QuotaLedger:
@@ -391,11 +425,14 @@ class QuotaLedger:
 
     def __init__(self, path: str | Path | None = None) -> None:
         self.path = _state_path() if path is None else Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        try:
-            os.chmod(self.path.parent, 0o700)
-        except OSError:
-            pass
+        parent = self.path.parent
+        created_parent = not parent.exists()
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if created_parent:
+            try:
+                os.chmod(parent, 0o700)
+            except OSError:
+                pass
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
@@ -403,9 +440,6 @@ class QuotaLedger:
             self.path, timeout=_SQLITE_CONNECT_TIMEOUT_S, isolation_level=None
         )
         connection.execute("PRAGMA busy_timeout=0")
-        journal_mode = connection.execute("PRAGMA journal_mode=WAL").fetchone()[0]
-        if str(journal_mode).lower() != "wal":
-            raise QuotaLedgerError(f"SQLite did not enable WAL mode: {journal_mode!r}")
         connection.execute("PRAGMA synchronous=FULL")
         return connection
 
@@ -517,11 +551,22 @@ class QuotaLedger:
 
     def _initialize(self) -> None:
         def initialize(connection: sqlite3.Connection) -> None:
-            for statement in _SCHEMA_DDL:
-                connection.execute(statement)
-            self._prune_reconciled(connection, time.time() - _RESERVATION_RETENTION_S)
+            journal_mode = connection.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+            if str(journal_mode).lower() != "wal":
+                raise QuotaLedgerError(f"SQLite did not enable WAL mode: {journal_mode!r}")
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                for statement in _SCHEMA_DDL:
+                    connection.execute(statement)
+                now = time.time()
+                self._prune_reservations(connection, now - _RESERVATION_RETENTION_S, now)
+                connection.commit()
+            except BaseException:
+                if connection.in_transaction:
+                    connection.rollback()
+                raise
 
-        self._run_transaction("initialization", initialize)
+        self._run_with_retry("initialization", initialize)
         try:
             os.chmod(self.path, 0o600)
         except OSError:
@@ -532,14 +577,17 @@ class QuotaLedger:
         return (math.floor(now / duration_s) + 1) * duration_s
 
     @staticmethod
-    def _prune_reconciled(connection: sqlite3.Connection, before: float) -> None:
+    def _prune_reservations(connection: sqlite3.Connection, before: float, now: float) -> None:
         connection.execute(
-            "DELETE FROM quota_reservation_windows WHERE reservation_id IN ("
+            "DELETE FROM quota_reservation_windows WHERE reset_at <= ? OR reservation_id IN ("
             "SELECT reservation_id FROM quota_reservations WHERE reconciled=1 AND created_at < ?)",
-            (before,),
+            (now, before),
         )
         connection.execute(
-            "DELETE FROM quota_reservations WHERE reconciled=1 AND created_at < ?",
+            "DELETE FROM quota_reservations WHERE (reconciled=1 AND created_at < ?) "
+            "OR (reconciled=0 AND NOT EXISTS ("
+            "SELECT 1 FROM quota_reservation_windows AS w "
+            "WHERE w.reservation_id=quota_reservations.reservation_id))",
             (before,),
         )
 
@@ -557,15 +605,15 @@ class QuotaLedger:
         """Atomically reserve every configured window or reserve none of them."""
         if not provider:
             raise ValueError("provider must be non-empty")
+        _require_nonneg_int64(estimated_tokens, "estimated_tokens")
+        _require_nonneg_int64(requests, "requests")
         if not windows:
             return None
-        if estimated_tokens < 0 or requests < 0:
-            raise ValueError("quota reservation values must be non-negative")
         timestamp = _finite_timestamp(now, "quota reservation time")
         reservation_id = uuid.uuid4().hex
 
         def reserve_transaction(connection: sqlite3.Connection) -> QuotaReservation | None:
-            self._prune_reconciled(connection, timestamp - _RESERVATION_RETENTION_S)
+            self._prune_reservations(connection, timestamp - _RESERVATION_RETENTION_S, timestamp)
             normalized: list[tuple[QuotaWindowSpec, float, int, int]] = []
             for spec in windows:
                 row = connection.execute(
@@ -578,8 +626,8 @@ class QuotaLedger:
                     used_tokens, used_requests = 0, 0
                 else:
                     reset_at, used_tokens, used_requests = float(row[0]), int(row[1]), int(row[2])
-                token_cap = math.floor(spec.token_allowance * (1.0 - spec.reserve_fraction))
-                request_cap = math.floor(spec.request_allowance * (1.0 - spec.reserve_fraction))
+                token_cap = usable_allowance(spec.token_allowance, spec.reserve_fraction)
+                request_cap = usable_allowance(spec.request_allowance, spec.reserve_fraction)
                 if (spec.token_allowance and used_tokens + estimated_tokens > token_cap) or (
                     spec.request_allowance and used_requests + requests > request_cap
                 ):
@@ -631,12 +679,9 @@ class QuotaLedger:
         now: float | None = None,
     ) -> None:
         """Replace reserved usage exactly once; retain requests unless specified."""
-        if actual_tokens < 0:
-            raise ValueError("actual_tokens must be non-negative")
-        if actual_requests is not None and (
-            type(actual_requests) is not int or actual_requests < 0
-        ):
-            raise ValueError("actual_requests must be a non-negative integer")
+        _require_nonneg_int64(actual_tokens, "actual_tokens")
+        if actual_requests is not None:
+            _require_nonneg_int64(actual_requests, "actual_requests")
         timestamp = _finite_timestamp(now, "quota reconciliation time")
 
         def reconcile_transaction(connection: sqlite3.Connection) -> None:
@@ -677,7 +722,7 @@ class QuotaLedger:
                 "UPDATE quota_reservations SET reconciled=1 WHERE reservation_id=?",
                 (reservation.reservation_id,),
             )
-            self._prune_reconciled(connection, timestamp - _RESERVATION_RETENTION_S)
+            self._prune_reservations(connection, timestamp - _RESERVATION_RETENTION_S, timestamp)
 
         self._run_transaction("reconcile", reconcile_transaction)
 
@@ -695,21 +740,26 @@ class QuotaLedger:
         now: float | None = None,
     ) -> None:
         """Replace a window with trusted provider/header/dashboard evidence."""
-        timestamp = time.time() if now is None else float(now)
+        timestamp = _finite_timestamp(now, "quota observation time")
         if not provider or not name:
             raise ValueError("provider and quota window name must be non-empty")
-        if not all(math.isfinite(value) for value in (timestamp, reset_at, reserve_fraction)):
+        for label, value in (("reset_at", reset_at), ("reserve_fraction", reserve_fraction)):
+            if isinstance(value, bool) or not isinstance(value, int | float):
+                raise ValueError(f"quota observation {label} must be finite")
+        if not all(
+            math.isfinite(float(value)) for value in (timestamp, reset_at, reserve_fraction)
+        ):
             raise ValueError("quota observation values must be finite")
-        if reset_at <= timestamp:
-            return
-        if allowance_tokens < 0 or allowance_requests < 0:
-            raise ValueError("quota allowances must be non-negative")
-        if remaining_tokens is not None and remaining_tokens < 0:
-            raise ValueError("remaining_tokens must be non-negative")
-        if remaining_requests is not None and remaining_requests < 0:
-            raise ValueError("remaining_requests must be non-negative")
+        _require_nonneg_int64(allowance_tokens, "allowance_tokens")
+        _require_nonneg_int64(allowance_requests, "allowance_requests")
+        if remaining_tokens is not None:
+            _require_nonneg_int64(remaining_tokens, "remaining_tokens")
+        if remaining_requests is not None:
+            _require_nonneg_int64(remaining_requests, "remaining_requests")
         if not 0 <= reserve_fraction < 1:
             raise ValueError("reserve_fraction must be in [0, 1)")
+        if reset_at <= timestamp:
+            return
         observed_tokens = (
             0 if remaining_tokens is None else max(0, allowance_tokens - remaining_tokens)
         )
@@ -718,7 +768,7 @@ class QuotaLedger:
         )
 
         def observe_transaction(connection: sqlite3.Connection) -> None:
-            self._prune_reconciled(connection, timestamp - _RESERVATION_RETENTION_S)
+            self._prune_reservations(connection, timestamp - _RESERVATION_RETENTION_S, timestamp)
             pending = connection.execute(
                 "SELECT COALESCE(SUM(reservation.estimated_tokens),0), "
                 "COALESCE(SUM(reservation.requests),0) "
@@ -791,7 +841,12 @@ class QuotaLedger:
                 "cooldown_until=MAX(provider_cooldowns.cooldown_until,excluded.cooldown_until), "
                 "reason=CASE WHEN excluded.cooldown_until>=provider_cooldowns.cooldown_until "
                 "THEN excluded.reason ELSE provider_cooldowns.reason END, "
-                "reset_at=CASE WHEN excluded.reset_at IS NOT NULL AND ("
+                "reset_at=CASE "
+                "WHEN provider_cooldowns.cooldown_until<=excluded.updated_at "
+                "OR (provider_cooldowns.reset_at IS NOT NULL AND "
+                "provider_cooldowns.reset_at<=excluded.updated_at) "
+                "THEN excluded.reset_at "
+                "WHEN excluded.reset_at IS NOT NULL AND ("
                 "provider_cooldowns.reset_at IS NULL OR "
                 "excluded.reset_at>=provider_cooldowns.reset_at) "
                 "THEN excluded.reset_at ELSE provider_cooldowns.reset_at END, "
@@ -905,4 +960,5 @@ __all__ = [
     "QuotaWindowSpec",
     "quota_snapshot_json",
     "read_quota_snapshots",
+    "usable_allowance",
 ]

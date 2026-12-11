@@ -22,6 +22,8 @@ class QualityWeights:
     latency_slo_s: float = 10.0
     latency_weight: float = 1.0
     cache_weight: float = 0.1
+    throughput_weight: float = 0.1
+    throughput_reference_tps: float = 100.0
     stale_after_s: float = 24.0 * 3600.0
 
 
@@ -103,14 +105,20 @@ def quality_score(
     cache_hits = _bounded_int(_field(entry, "cache_hit_count", 0), cache_reports)
     cache_fraction = cache_hits / cache_reports if cache_reports else 0.0
     # ``tokens_per_s`` is folded by routing.ProviderDebt from the existing
-    # usage-event output-token and latency fields.  Keep it in the final
-    # tie-break dimension so configured priority, failure/SLO evidence, and
-    # equal-cost ordering retain their existing precedence while equal
-    # candidates prefer the measured-faster provider.  Missing evidence is
-    # neutral (zero) and therefore cannot demote a provider by itself.
+    # usage-event output-token and latency fields. Normalize it into a
+    # dimensionless [0, 1) ratio so throughput breaks ties on the same scale as
+    # latency and cache hit rate rather than swamping them with raw token/s
+    # scalars. Missing evidence is neutral (zero).
     throughput = _number(_field(entry, "tokens_per_s", 0.0))
+    throughput_ratio = (
+        throughput / (throughput + weights.throughput_reference_tps)
+        if weights.throughput_reference_tps > 0 and throughput > 0
+        else 0.0
+    )
     tie_break = (
-        weights.latency_weight * latency_ratio - weights.cache_weight * cache_fraction - throughput
+        weights.latency_weight * latency_ratio
+        - weights.cache_weight * cache_fraction
+        - weights.throughput_weight * throughput_ratio
     )
     return (failure_probability, slo_miss, expected_cost, tie_break)
 
@@ -123,21 +131,7 @@ def _quality_entry(
     weights: QualityWeights,
 ) -> QualityScore | None:
     entry = debt.get(candidate.name) if debt else None
-    measured = quality_score(entry, now=now, weights=weights)
-    if measured is not None:
-        return measured
-
-    # A declared hint is only a fallback for providers without fresh usage
-    # evidence. Observed DebtStore evidence always wins and remains the source
-    # of truth for measured routing quality.
-    hint = _number(_field(candidate, "tokens_per_s", _field(candidate, "throughput_hint_tps", 0.0)))
-    if hint <= 0:
-        return None
-    return quality_score(
-        {"requests": 1, "last_seen": now, "tokens_per_s": hint},
-        now=now,
-        weights=weights,
-    )
+    return quality_score(entry, now=now, weights=weights)
 
 
 def order_candidates[T: Candidate](
