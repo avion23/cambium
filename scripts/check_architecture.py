@@ -57,26 +57,10 @@ UPWARD_RULES: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
     ),
     (frozenset({"interactive_state"}), frozenset({"interactive", "oneshot"})),
     (
-        frozenset({"event_replay"}),
+        frozenset({"event_replay", "stats"}),
         frozenset(
             {
                 "supervisor",
-                "worker",
-                "cli",
-                "oneshot",
-                "interactive",
-                "eval_harness",
-                "observability",
-                "doctor",
-                "benchmark",
-                "prompt_optimize",
-            }
-        ),
-    ),
-    (
-        frozenset({"stats"}),
-        frozenset(
-            {
                 "worker",
                 "cli",
                 "oneshot",

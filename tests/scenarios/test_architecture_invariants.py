@@ -184,6 +184,7 @@ def test_cross_module_private_import_is_reported(tmp_path: Path) -> None:
         ("event_replay", "supervisor"),
         ("event_replay", "worker"),
         ("event_replay", "cli"),
+        ("stats", "supervisor"),
         ("stats", "worker"),
         ("stats", "oneshot"),
         ("stats", "interactive"),
