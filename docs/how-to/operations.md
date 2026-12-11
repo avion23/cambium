@@ -16,7 +16,8 @@ uv run cambium --help
 ```
 
 Production: install one immutable wheel built from a clean release checkout;
-never run production from a source tree. Requires Python 3.12+.
+never run production from a source tree. Requires Python 3.12+, `uv`, and
+Git >= 2.40 (checked by `cambium doctor`).
 
 ```sh
 python -m venv .venv && . .venv/bin/activate
@@ -125,7 +126,7 @@ cambium run \
   --repo "$CANARY_ROOT/repo" \
   --session-dir "$CANARY_ROOT/session" \
   --provider codex:gpt-5.6-luna \
-  --max-wall-s 120 --max-tokens 4000 --max-turns 6 --max-workers 1 \
+  --max-wall-s 120 --max-tokens 4000 --max-turns 6 \
   --json \
   "Read README.md and report its title. Do not modify files."
 ```
@@ -156,7 +157,7 @@ cambium doctor --session-dir "$S"
 | Interactive | `cambium tui --repo .` (`--continue [SESSION]` to reconnect) |
 | Static plan | `cambium supervisor --session-dir DIR --plan plan.json` |
 | Live view | `cambium monitor SESSION` (`--once --json` for a snapshot) |
-| Quota | `cambium quota status` (read-only); `cambium quota observe` (writes) |
+| Quota | `cambium quota status` (read-only); `cambium quota observe PROVIDER WINDOW --reset-in-s SECONDS` (writes) |
 
 Unpinned runs use every enabled provider with usable credentials. `run` and
 `tui` accept `--model MODEL`, `--model PROVIDER/MODEL`,
@@ -183,10 +184,10 @@ Minimal static plan; flat entries are independent roots, not children:
 
 | Outcome | Root status | Exit | Recovery |
 | --- | --- | --- | --- |
-| Success | `succeeded` | 0 | None |
+| Success | `done` | 0 | None |
 | Turn / token / wall budget reached | `suspended` | 5 | `cambium session resume SESSION` |
 | CAST fold paused (`compaction_paused`) | `suspended` | 5 | `cambium session resume SESSION` |
-| Hard wall deadline `H = D + 120 s` exceeded | `failed` (timeout) | 3 | Not resumable; rerun |
+| Hard wall deadline `H = D + 120 s` exceeded | `timeout` | 3 | Not resumable; rerun |
 
 Budget defaults: 2,000 turns, 10,000,000 tokens, 18,000 wall seconds.
 `task_suspended` carries the checkpoint reference and the exact resume command.
@@ -198,10 +199,6 @@ Salvage: a dirty or inconsistent worktree is captured as a bounded artifact
 (`worktree_salvaged`) before recovery or cleanup; the root result carries
 `salvage_ref` and a diff capped at 1,000,000 bytes. A failed cleanup is
 retained (`worktree_cleanup_deferred`), not forced.
-
-Publication: a worker makes at most one fenced commit per generation; the
-supervisor validates it against the actual worktree before advancing the ref.
-A read-only success keeps `HEAD == base`.
 
 ## 8. Monitor
 
