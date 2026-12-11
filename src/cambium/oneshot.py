@@ -256,7 +256,7 @@ def _reject_nested_ephemeral(repo: Path) -> None:
         return
     roots = (
         os.environ["CAMBIUM_SESSION_ID"],
-        os.environ.get("CAMBIUM_SESSION_DIR") or "/home/ubuntu/.cambium",
+        os.environ.get("CAMBIUM_SESSION_DIR") or str(Path.home() / ".cambium"),
     )
     if any(repo.is_relative_to(Path(root).expanduser().resolve()) for root in roots):
         raise ValueError(
