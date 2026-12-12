@@ -96,7 +96,7 @@ from .merge import run_git
 from .oauth import (
     OAuthStore,
 )
-from .results import EXIT_CODES, SUSPENSION_REASONS, write_result
+from .results import BUDGET_SUSPENSION_REASONS, EXIT_CODES, SUSPENSION_REASONS, write_result
 from .routing import (
     DebtStore,
     LaneState,
@@ -816,7 +816,10 @@ class _Runtime:
             or type(budget_window.get("turn_limit")) is not int
             or budget_window["turn_limit"] <= 0
             or turn != budget_window["turn_limit"]
-            or checkpoint.get("suspension_reason") not in (None, "compaction", "turn_limit")
+            or (
+                checkpoint.get("suspension_reason") is not None
+                and checkpoint.get("suspension_reason") not in SUSPENSION_REASONS
+            )
         ):
             return False
         if window is None:
@@ -857,7 +860,7 @@ class _Runtime:
             or (checkpoint[1].get("generation") != generation and not stale_exhausted)
             or (
                 checkpoint[1].get("suspension_reason") != suspension_reason
-                and not (stale_exhausted and suspension_reason == "turn_limit")
+                and not (stale_exhausted and suspension_reason in BUDGET_SUSPENSION_REASONS)
             )
             or (expected_turn is not None and checkpoint[1].get("turn") != expected_turn)
         ):
