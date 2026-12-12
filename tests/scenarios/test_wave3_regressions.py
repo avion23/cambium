@@ -800,7 +800,7 @@ def test_epoch_checkpoint_redaction_reachable_and_symlink_safe(tmp_path: Path) -
     cp_root.mkdir(parents=True, exist_ok=True)
     os.mkfifo(fifo_target)
     with pytest.raises(cp_mod.ContextForkError):
-        cp_mod._publish_epoch_checkpoint(fifo_target, "{}")
+        cp_mod.publish_immutable_checkpoint(fifo_target, "{}")
 
     # worker_situation_state marks redacted epoch checkpoints as lineage="semantic".
     sit = worker_context.worker_situation_state(
@@ -932,34 +932,28 @@ def test_rolling_fold_preserves_kept_tail_and_k0_rollover_mints_cache_id(tmp_pat
     router = _ScriptedRouter(
         [], summary_responses=[summary_json], provider="codex", model="gpt-5-codex"
     )
+    env = worker_context.CompactionEnv(
+        config=cfg,
+        router=router,  # type: ignore[arg-type]
+        tier=ProviderTier.BALANCED,
+        model="gpt-5-codex",
+        writer=None,
+        progress=worker.AgentProgress(),
+        run_request_id="req-1",
+        tools=tools,
+        absolute_wall_deadline=time.time() + 60.0,
+        admission_deadline=time.monotonic() + 60.0,
+        wall_deadline=time.monotonic() + 60.0,
+        provider_compat={"codex": ("codex_responses", "medium")},
+        provider_boundaries={"codex": codex_boundary},
+    )
     folded, failure, new_state = asyncio.run(
         worker_context.bound_context_continuation(
             turn=4,
+            env=env,
             state=state,
+            commits_so_far=[],
             force=False,
-            config=cfg,
-            router=router,  # type: ignore[arg-type]
-            tier=ProviderTier.BALANCED,
-            model="gpt-5-codex",
-            writer=None,
-            progress=worker.AgentProgress(),
-            run_request_id="req-1",
-            outcome={"commits_so_far": []},
-            tools=tools,
-            budget_usd=None,
-            absolute_wall_deadline=time.time() + 60.0,
-            admission_deadline=time.monotonic() + 60.0,
-            wall_deadline=time.monotonic() + 60.0,
-            inherited_redacted=False,
-            usage_fork_of=None,
-            no_progress_actions=0,
-            code_changed=False,
-            verified_after_change=False,
-            verification_failed=False,
-            provider_compat={"codex": ("codex_responses", "medium")},
-            provider_boundaries={"codex": codex_boundary},
-            finalization_cap=None,
-            soft_cap=None,
             last_turn_checkpoint=3,
         )
     )

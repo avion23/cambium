@@ -19,7 +19,7 @@ from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from enum import IntEnum, StrEnum
 from pathlib import Path
-from typing import Any, assert_never, cast
+from typing import Any, cast
 
 from cambium.auth import oauth_env_suffix, scrub_environment
 from cambium.branch_state import Usage
@@ -31,6 +31,7 @@ from cambium.checkpoints import (
     budget_window_descriptor,
     provider_boundary_supports_cache_identity,
     validate_checkpoint_ref_shape,
+    validate_exact_keys,
     validate_provider_boundary,
     validate_turn_checkpoint_ref_shape,
 )
@@ -44,7 +45,12 @@ from cambium.diffundo import (
 )
 from cambium.fencing import read_generation, validate_worker_generation
 from cambium.prompts import validate_policy
-from cambium.provider_config import AuthMode, Protocol, load_providers
+from cambium.provider_config import (
+    AuthMode,
+    Protocol,
+    load_providers,
+    normalize_protocol_reasoning_effort,
+)
 
 PROTO = 1
 HEARTBEAT_INTERVAL_S = 1.0
@@ -190,25 +196,6 @@ _ROUTING_REQUIREMENT_KEYS = frozenset(
 )
 
 
-def _validate_exact_keys(
-    value: dict[str, Any],
-    expected: frozenset[str],
-    label: str,
-    exc_type: type[Exception],
-) -> None:
-    if set(value) == expected:
-        return
-    missing = sorted(expected - set(value))
-    unknown = sorted(set(value) - expected)
-    details: list[str] = []
-    if missing:
-        details.append(f"missing keys: {missing}")
-    if unknown:
-        details.append(f"unknown keys: {unknown}")
-    suffix = f" ({'; '.join(details)})" if details else ""
-    raise exc_type(f"{label} has an invalid key set{suffix}")
-
-
 def resume_checkpoint_kind(checkpoint_ref: str) -> str:
     """Return whether a resume reference names an epoch or turn checkpoint."""
     try:
@@ -279,7 +266,7 @@ def validate_context_fork(value: Any) -> dict[str, Any] | None:
         return None
     if not isinstance(value, dict):
         raise ContextForkError("context_fork must be an object")
-    _validate_exact_keys(value, _FORK_DESCRIPTOR_KEYS, "context_fork", ContextForkError)
+    validate_exact_keys(value, _FORK_DESCRIPTOR_KEYS, "context_fork", ContextForkError)
     checkpoint_ref = value.get("checkpoint_ref")
     if not isinstance(checkpoint_ref, str) or not checkpoint_ref:
         raise ContextForkError("context_fork 'checkpoint_ref' must be a non-empty string")
@@ -394,7 +381,7 @@ def validate_resume(value: Any) -> dict[str, Any] | None:
         return None
     if not isinstance(value, dict):
         raise ContextForkError("resume must be an object")
-    _validate_exact_keys(value, _RESUME_KEYS, "resume", ContextForkError)
+    validate_exact_keys(value, _RESUME_KEYS, "resume", ContextForkError)
     checkpoint_ref = value.get("checkpoint_ref")
     if not isinstance(checkpoint_ref, str) or not checkpoint_ref:
         raise ContextForkError("resume 'checkpoint_ref' must be a non-empty string")
@@ -513,7 +500,7 @@ def validate_parent_envelope(value: Any) -> dict[str, Any] | None:
         return None
     if not isinstance(value, dict):
         raise ParentEnvelopeError(f"parent_envelope must be an object, got {type(value).__name__}")
-    _validate_exact_keys(value, _ENVELOPE_KEYS, "parent_envelope", ParentEnvelopeError)
+    validate_exact_keys(value, _ENVELOPE_KEYS, "parent_envelope", ParentEnvelopeError)
     parent_task_id = value["parent_task_id"]
     if parent_task_id is not None and not (type(parent_task_id) is str and parent_task_id):
         raise ParentEnvelopeError("parent_envelope 'parent_task_id' must be a string or null")
@@ -815,18 +802,8 @@ def apply_fanout_reasoning_effort(
 
 
 def protocol_reasoning_effort(protocol: Protocol, effort: str) -> str:
-    """Map a fanout reasoning effort onto what ``protocol`` accepts.
-
-    ``xhigh`` is Codex-specific; chat_completions endpoints reject it with
-    HTTP 400, so those providers get ``high`` instead.
-    """
-    match protocol:
-        case Protocol.CODEX_RESPONSES:
-            return effort
-        case Protocol.CHAT_COMPLETIONS:
-            return "high" if effort.casefold() == "xhigh" else effort
-        case _:
-            assert_never(protocol)
+    """Map a fanout reasoning effort onto what ``protocol`` accepts."""
+    return normalize_protocol_reasoning_effort(protocol, effort)
 
 
 def provider_router(

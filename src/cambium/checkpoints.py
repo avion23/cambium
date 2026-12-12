@@ -69,8 +69,8 @@ _EPOCH_REF_RE = re.compile(
     r"(?P<persisted>[0-9a-f]{16})\.json\Z"
 )
 _TURN_REF_RE = re.compile(r"turn-(?P<turn>[0-9]{3,})\.json\Z")
-_OBSERVATION_HEADER_RE = re.compile(r"\Atool (?P<name>[a-z_]+) ok=(?P<ok>True|False)\n")
-_FENCED_ACTION_RE = re.compile(r"^```[A-Za-z0-9_-]*\r?\n(.*)\r?\n?```\s*$", re.DOTALL)
+OBSERVATION_HEADER_RE = re.compile(r"\Atool (?P<name>[a-z_]+) ok=(?P<ok>True|False)\n")
+FENCED_ACTION_RE = re.compile(r"^```[A-Za-z0-9_-]*\r?\n(.*)\r?\n?```\s*$", re.DOTALL)
 
 _PROVIDER_BOUNDARY_KEYS = frozenset(
     {
@@ -169,7 +169,8 @@ _TURN_CHECKPOINT_OPTIONAL_KEYS = frozenset(
         "budget_window",
     }
 )
-_SUSPENSION_REASONS = frozenset({"compaction", "token_budget", "turn_limit", "wall_clock"})
+BUDGET_SUSPENSION_REASONS = frozenset({"token_budget", "turn_limit", "wall_clock"})
+SUSPENSION_REASONS = frozenset({"compaction"}) | BUDGET_SUSPENSION_REASONS
 
 
 class ContextForkError(ValueError):
@@ -294,9 +295,7 @@ def join_checkpoint_payload(data: dict[str, Any]) -> dict[str, Any]:
 
 def checkpoint_address(payload: Mapping[str, Any]) -> str:
     """Return the short address for a payload with its ref removed."""
-    normalized = copy.deepcopy(dict(payload))
-    normalized["checkpoint_ref"] = ""
-    return sha256_hex(canonical_json_bytes(normalized))[:16]
+    return sha256_hex(canonical_json_bytes({**payload, "checkpoint_ref": ""}))[:16]
 
 
 def atomic_json_write(path: Path, content: str) -> None:
@@ -426,19 +425,30 @@ def workspace_hash(worktree: Path | str | None) -> str | None:
     return digest.hexdigest()
 
 
+def validate_exact_keys(
+    value: Mapping[str, Any],
+    expected: frozenset[str],
+    label: str,
+    exc_type: type[Exception],
+) -> None:
+    """Require ``value`` to carry ``expected`` keys with no omissions or extras."""
+    if set(value) == expected:
+        return
+    missing = sorted(expected - set(value))
+    unknown = sorted(set(value) - expected)
+    details: list[str] = []
+    if missing:
+        details.append(f"missing keys: {missing}")
+    if unknown:
+        details.append(f"unknown keys: {unknown}")
+    suffix = f" ({'; '.join(details)})" if details else ""
+    raise exc_type(f"{label} has an invalid key set{suffix}")
+
+
 def _validate_boundary_keys(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ContextForkError("provider_boundary must be an object")
-    if set(value) != _PROVIDER_BOUNDARY_KEYS:
-        missing = sorted(_PROVIDER_BOUNDARY_KEYS - set(value))
-        unknown = sorted(set(value) - _PROVIDER_BOUNDARY_KEYS)
-        details: list[str] = []
-        if missing:
-            details.append(f"missing keys: {missing}")
-        if unknown:
-            details.append(f"unknown keys: {unknown}")
-        suffix = f" ({'; '.join(details)})" if details else ""
-        raise ContextForkError("provider_boundary has an invalid key set" + suffix)
+    validate_exact_keys(value, _PROVIDER_BOUNDARY_KEYS, "provider_boundary", ContextForkError)
     return value
 
 
@@ -628,7 +638,7 @@ def context_message(value: Any, location: str, *, enforce_cap: bool = True) -> d
         raise ContextForkError(f"checkpoint {location}.content must be a string")
     if enforce_cap:
         cap = MAX_OBSERVATION_BYTES
-        if _OBSERVATION_HEADER_RE.match(content) and content.endswith("\n... [truncated]"):
+        if OBSERVATION_HEADER_RE.match(content) and content.endswith("\n... [truncated]"):
             cap += len(b"\n... [truncated]")
         if len(content.encode("utf-8")) > cap:
             raise ContextForkError(f"checkpoint {location}.content exceeds the field cap")
@@ -742,13 +752,14 @@ def exposed_tool_schemas(shell_permission: bool) -> list[dict[str, Any]]:
     return schemas
 
 
+def tools_sha256(tools: Sequence[Mapping[str, Any]]) -> str:
+    """Return the canonical SHA-256 digest of one tool-schema sequence."""
+    return sha256_hex(json.dumps(tools, sort_keys=True).encode("utf-8"))
+
+
 def provider_task_tools_hash(*, shell_permission: bool = True) -> str:
     """Return the canonical tools-JSON hash for provider tasks."""
-    return sha256_hex(
-        json.dumps(exposed_tool_schemas(shell_permission=shell_permission), sort_keys=True).encode(
-            "utf-8"
-        )
-    )
+    return tools_sha256(exposed_tool_schemas(shell_permission=shell_permission))
 
 
 def _child_shell_permission(child_spec: Mapping[str, Any]) -> bool:
@@ -925,7 +936,7 @@ def _render_fitted_content(
         return json.dumps(
             map_action_prose(action, bound), ensure_ascii=False, separators=(",", ":")
         )
-    if match := _OBSERVATION_HEADER_RE.match(content):
+    if match := OBSERVATION_HEADER_RE.match(content):
         return match[0] + bound(content[match.end() :])
     if content.startswith("<cambium-task>\nTask: ") and content.endswith("\n</cambium-task>"):
         return task_message(
@@ -945,7 +956,7 @@ def fit_checkpoint_message(message: dict[str, Any]) -> dict[str, Any]:
     action = _decode_assistant_json(content) if message.get("role") == "assistant" else None
     if len(content.encode("utf-8")) <= limit:
         return context_message(message, "projected message")
-    if _OBSERVATION_HEADER_RE.match(content) and content.endswith("\n... [truncated]"):
+    if OBSERVATION_HEADER_RE.match(content) and content.endswith("\n... [truncated]"):
         if len(content.encode("utf-8")) <= limit + len(b"\n... [truncated]"):
             return context_message(message, "projected message")
     marker = "…[truncated]"
@@ -973,38 +984,43 @@ def fit_checkpoint_messages(messages: Sequence[Mapping[str, Any]]) -> list[dict[
     ]
 
 
-def _extract_delegate_child_task_ids(messages: Sequence[Mapping[str, Any]]) -> list[str]:
+def _decode_json_lenient(text: str) -> Any:
+    for strict in (True, False):
+        try:
+            return json.loads(text, strict=strict)
+        except (ValueError, RecursionError):
+            continue
+    return None
+
+
+def _parse_delegate_message_calls(message: Mapping[str, Any]) -> list[Any]:
+    if message.get("role") != "assistant" or not isinstance(message.get("content"), str):
+        return []
+    text = message["content"].strip()
+    if not text or len(text.encode("utf-8")) > MAX_RESPONSE_TOTAL_BYTES:
+        return []
+    if fence := FENCED_ACTION_RE.match(text):
+        text = fence.group(1)
+    parsed = _decode_json_lenient(text)
+    if isinstance(parsed, list) and len(parsed) == 1:
+        parsed = parsed[0]
+    if not isinstance(parsed, dict) or parsed.get("type") not in (None, "tool_call"):
+        return []
+    raw_calls = parsed.get("calls") if "calls" in parsed else [parsed]
+    return raw_calls if isinstance(raw_calls, list) else []
+
+
+def extract_delegate_child_task_ids(messages: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Recover proposed child task ids from assistant delegate actions."""
     child_ids: list[str] = []
     for message in messages:
-        if message.get("role") != "assistant" or not isinstance(message.get("content"), str):
-            continue
-        text = message["content"].strip()
-        if not text or len(text.encode("utf-8")) > MAX_RESPONSE_TOTAL_BYTES:
-            continue
-        if fence := _FENCED_ACTION_RE.match(text):
-            text = fence.group(1)
-        try:
-            parsed = json.loads(text)
-        except (ValueError, RecursionError):
-            try:
-                parsed = json.loads(text, strict=False)
-            except (ValueError, RecursionError):
-                continue
-        if isinstance(parsed, list) and len(parsed) == 1:
-            parsed = parsed[0]
-        if not isinstance(parsed, dict) or parsed.get("type") not in (None, "tool_call"):
-            continue
-        raw_calls = parsed.get("calls") if "calls" in parsed else [parsed]
-        if not isinstance(raw_calls, list):
-            continue
-        for call in raw_calls:
+        for call in _parse_delegate_message_calls(message):
             if not isinstance(call, dict) or call.get("name") != "delegate":
                 continue
             arguments = call.get("arguments")
-            if isinstance(arguments, dict):
-                child_task_id = arguments.get("child_task_id")
-                if isinstance(child_task_id, str) and child_task_id:
-                    child_ids.append(child_task_id)
+            child_task_id = arguments.get("child_task_id") if isinstance(arguments, dict) else None
+            if isinstance(child_task_id, str) and child_task_id:
+                child_ids.append(child_task_id)
     return child_ids
 
 
@@ -1060,7 +1076,7 @@ def _validate_epoch_write_children(
     full_messages: list[dict[str, Any]],
 ) -> list[str]:
     if admitted_child_task_ids is None:
-        resolved = _extract_delegate_child_task_ids(full_messages)
+        resolved = extract_delegate_child_task_ids(full_messages)
     elif isinstance(admitted_child_task_ids, str) or any(
         not isinstance(child_id, str) or not child_id for child_id in admitted_child_task_ids
     ):
@@ -1108,7 +1124,8 @@ def _apply_checkpoint_redaction(
     return payload, CacheKeyDescriptor(**redacted_key)
 
 
-def _publish_epoch_checkpoint(path: Path, content: str) -> None:
+def publish_immutable_checkpoint(path: Path, content: str) -> None:
+    """Publish one immutable content-addressed artifact; tolerate identical re-publish."""
     try:
         create_epoch_checkpoint(path, content)
     except ContextForkError as exc:
@@ -1232,7 +1249,7 @@ def write_epoch_checkpoint(
     checkpoint_ref = f"{safe_task}/{prefix}-{address_persisted}.json"
     payload["checkpoint_ref"] = checkpoint_ref
     path = config.checkpoint_root / safe_task / f"{prefix}-{address_persisted}.json"
-    _publish_epoch_checkpoint(
+    publish_immutable_checkpoint(
         path, json.dumps(split_checkpoint_payload(payload), sort_keys=True, indent=2)
     )
     return replace(
@@ -1632,7 +1649,7 @@ def _validate_turn_header(data: Any, config: Any, ref_turn: int) -> tuple[bool, 
     suspension_reason = data.get("suspension_reason")
     if "suspension_reason" in data and (
         not isinstance(suspension_reason, str)
-        or suspension_reason not in _SUSPENSION_REASONS
+        or suspension_reason not in SUSPENSION_REASONS
         or (suspension_reason == "compaction" and not compaction_deferred)
     ):
         raise ContextForkError("checkpoint suspension_reason invalid")
@@ -1700,29 +1717,37 @@ def load_turn_checkpoint(config: Any, checkpoint_ref: str) -> dict[str, Any]:
 
 
 __all__ = [
+    "BUDGET_SUSPENSION_REASONS",
     "CHECKPOINT_EPOCH_SCHEMA",
     "CHECKPOINT_SCHEMA",
     "CacheKeyDescriptor",
     "ContextCheckpoint",
     "ContextForkError",
+    "FENCED_ACTION_RE",
     "INSPECTION_GIT_OPS",
+    "OBSERVATION_HEADER_RE",
     "SHA256_HEX_RE",
+    "SUSPENSION_REASONS",
     "cap_utf8",
-    "invalid_cache_key_fields",
-    "load_epoch_checkpoint_data",
-    "epoch_checkpoint_path",
-    "read_checkpoint_json",
     "checkpoint_path",
+    "epoch_checkpoint_path",
+    "extract_delegate_child_task_ids",
     "fork_cache_compatible",
+    "invalid_cache_key_fields",
     "load_epoch_checkpoint",
+    "load_epoch_checkpoint_data",
     "load_turn_checkpoint",
     "new_cache_identity_for_boundary",
     "provider_boundary",
     "provider_boundary_supports_cache_identity",
+    "publish_immutable_checkpoint",
+    "read_checkpoint_json",
     "safe_task_id",
     "split_response_chunks",
+    "tools_sha256",
     "validate_checkpoint_ref_shape",
     "validate_epoch_checkpoint_data",
+    "validate_exact_keys",
     "validate_provider_boundary",
     "workspace_hash",
     "write_epoch_checkpoint",

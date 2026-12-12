@@ -18,18 +18,19 @@ from dataclasses import replace
 from typing import Any
 
 from cambium.checkpoints import (
+    FENCED_ACTION_RE,
     INSPECTION_GIT_OPS,
     MAX_OBSERVATION_BYTES,
     MAX_RESPONSE_TOTAL_BYTES,
     MAX_TOOL_CALLS_PER_BATCH,
+    OBSERVATION_HEADER_RE,
     ContextCheckpoint,
     ContextForkError,
     canonical_json_bytes,
     cap_utf8,
     load_epoch_checkpoint,
-    messages_sha256,
-    sha256_hex,
     task_message,
+    tools_sha256,
 )
 from cambium.checkpoints import (
     exposed_tool_schemas as _checkpoint_exposed_tool_schemas,
@@ -171,8 +172,6 @@ _PROSE_JSON_ACTION_MARKERS = (
 )
 _STRICT_ACTION_DECODER = json.JSONDecoder()
 _LENIENT_ACTION_DECODER = json.JSONDecoder(strict=False)
-_FENCED_ACTION_RE = re.compile(r"^```[A-Za-z0-9_-]*\r?\n(.*)\r?\n?```\s*$", re.DOTALL)
-_OBSERVATION_HEADER_RE = re.compile(r"\Atool (?P<name>[a-z_]+) ok=(?P<ok>True|False)\n")
 
 _READ_RESULT_HEADER_RE = re.compile(r"(?m)^--- [^\r\n]* ---\r?\n")
 _READ_WINDOW_RE = re.compile(
@@ -436,7 +435,7 @@ def _decode_single_action_object(content: str) -> dict[str, Any]:
         raise ValueError("empty agent action")
     if len(text.encode("utf-8")) > MAX_RESPONSE_TOTAL_BYTES:
         raise ValueError("agent action exceeds the response resource limit")
-    fence = _FENCED_ACTION_RE.match(text)
+    fence = FENCED_ACTION_RE.match(text)
     if fence:
         text = fence.group(1)
     try:
@@ -1044,30 +1043,13 @@ def transcript_chars(transcript: Sequence[dict[str, Any]]) -> int:
     return total
 
 
-def _plan_message(transcript: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Return the transcript entry carrying a valid ``plan`` action, or ``None``."""
-    for message in transcript:
-        if message.get("role") != "assistant":
-            continue
-        content = message.get("content")
-        if not isinstance(content, str):
-            continue
-        try:
-            parsed = json.loads(content)
-        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
-            continue
-        if isinstance(parsed, dict) and parsed.get("type") == "plan":
-            return message
-    return None
-
-
 def _dropped_marker(dropped: int) -> dict[str, str]:
     """The counted omission marker for dropped whole turns."""
     return {
         "role": "user",
         "content": (
             f"[prior context: {dropped} earlier message(s) dropped to bound the "
-            "transcript; only the plan and the most recent turns are retained]"
+            "transcript; only the most recent turns are retained]"
         ),
     }
 
@@ -1090,7 +1072,7 @@ def _bound_observation(content: str, limit: int) -> str:
     """Bound one wrapped tool observation to ``limit`` chars."""
     if len(content) <= limit:
         return content
-    match = _OBSERVATION_HEADER_RE.match(content)
+    match = OBSERVATION_HEADER_RE.match(content)
     if match is None:
         return content
     header = match.group(0)
@@ -1119,7 +1101,7 @@ def _newest_observation(
             if (
                 message.get("role") == "user"
                 and isinstance(content, str)
-                and _OBSERVATION_HEADER_RE.match(content) is not None
+                and OBSERVATION_HEADER_RE.match(content) is not None
             ):
                 return group_index, message_index, message
     return None
@@ -1127,20 +1109,17 @@ def _newest_observation(
 
 def _fit_turns_to_budget(
     *,
-    plan: dict[str, Any] | None,
     tail: list[dict[str, Any]],
     dropped: int,
     budget: int,
     measure: Callable[[list[dict[str, Any]]], int],
     drop_head: bool = False,
 ) -> list[dict[str, Any]]:
-    """Assemble ``plan`` + counted marker + ``tail`` within ``budget``."""
+    """Assemble counted omission marker + ``tail`` within ``budget``."""
     groups = _turn_groups(tail)
-    head = [plan] if plan is not None else []
 
     def assemble() -> list[dict[str, Any]]:
         return [
-            *head,
             _dropped_marker(dropped),
             *(message for group in groups for message in group),
         ]
@@ -1151,13 +1130,7 @@ def _fit_turns_to_budget(
         if overflow <= 0:
             return assembled
         if not groups:
-            if not drop_head:
-                return assembled
-            if head:
-                dropped += 1
-                head.pop(0)
-                continue
-            return []
+            return [] if drop_head else assembled
         newest = _newest_observation(groups)
         if newest is not None and newest[0] == 0:
             _, _, observation = newest
@@ -1185,15 +1158,11 @@ def summarize_transcript(
     if measure(transcript) <= budget and (max_messages is None or len(transcript) <= max_messages):
         return list(transcript)
     tail = transcript[-(keep_turns * 2) :] if keep_turns > 0 else []
-    plan = _plan_message(transcript)
-    tail = [message for message in tail if message is not plan]
     if max_messages is not None:
-        reserved = (1 if plan is not None else 0) + 1
-        tail_capacity = max(0, max_messages - reserved)
+        tail_capacity = max(0, max_messages - 1)
         tail = tail[-tail_capacity:] if tail_capacity else []
-    dropped = len(transcript) - len(tail) - (1 if plan is not None else 0)
+    dropped = len(transcript) - len(tail)
     fitted = _fit_turns_to_budget(
-        plan=plan,
         tail=tail,
         dropped=dropped,
         budget=budget,
@@ -1201,16 +1170,7 @@ def summarize_transcript(
         drop_head=drop_head,
     )
     if max_messages is not None and len(fitted) > max_messages:
-        # The plan outranks the marker under an extreme message-count guard.
-        marker_index = next(
-            (
-                index
-                for index, message in enumerate(fitted)
-                if "prior context" in str(message.get("content", ""))
-            ),
-            None,
-        )
-        del fitted[marker_index if marker_index is not None else -1]
+        del fitted[0]
     return fitted
 
 
@@ -1319,9 +1279,14 @@ def fork_prompt(
     base_messages: list[dict[str, Any]] | tuple[dict[str, Any], ...],
     continuation: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None = None,
+    *,
+    copy_messages: bool = True,
 ) -> dict[str, Any]:
     """Build each forked-session turn from an immutable base message list."""
-    messages = [*copy.deepcopy(base_messages), *copy.deepcopy(continuation)]
+    if copy_messages:
+        messages = [*copy.deepcopy(base_messages), *copy.deepcopy(continuation)]
+    else:
+        messages = [*base_messages, *continuation]
     _ensure_user_tail(messages)
     prompt: dict[str, Any] = {"messages": messages}
     if tools is not None:
@@ -1332,25 +1297,10 @@ def fork_prompt(
 def _check_fork_descriptor_compatibility(
     checkpoint: ContextCheckpoint,
     descriptor: Mapping[str, Any],
-    tools_sha256: str,
+    tools_digest: str,
     model: str,
 ) -> str | None:
     cache_key = checkpoint.cache_key
-    artifact_fields: dict[str, Any] = {
-        "provider": cache_key.provider,
-        "model": cache_key.model,
-        "cache_identity": cache_key.cache_identity,
-        "protocol": cache_key.protocol,
-        "system_sha256": sha256_hex(
-            str(checkpoint.provider_messages[0]["content"]).encode("utf-8")
-        ),
-        "tools_sha256": cache_key.tools_sha256,
-        "prefix_sha256": messages_sha256(checkpoint.provider_messages),
-        "suffix_sha256": messages_sha256(checkpoint.continuation_suffix),
-        "full_sha256": messages_sha256(checkpoint.full_messages),
-        "prefix_bytes": prompt_prefix_bytes({"messages": checkpoint.provider_messages}) or 0,
-        "provider_boundary": cache_key.provider_boundary,
-    }
     for field in (
         "provider",
         "model",
@@ -1368,11 +1318,11 @@ def _check_fork_descriptor_compatibility(
             descriptor_value = descriptor.get(
                 "protocol", descriptor["provider_boundary"].get("protocol")
             )
-        if descriptor_value != artifact_fields[field]:
+        if descriptor_value != getattr(cache_key, field):
             return f"fork descriptor {field} mismatch"
-    if descriptor.get("cache_identity") != artifact_fields["cache_identity"]:
+    if descriptor.get("cache_identity") != cache_key.cache_identity:
         return "fork descriptor cache_identity mismatch"
-    if descriptor["tools_sha256"] != tools_sha256:
+    if descriptor["tools_sha256"] != tools_digest:
         return "tool schema mismatch"
     if cache_key.model != model or descriptor["model"] != model:
         return "model mismatch"
@@ -1383,19 +1333,10 @@ def _verify_forked_prompt_integrity(
     checkpoint: ContextCheckpoint, forked: dict[str, Any]
 ) -> str | None:
     try:
-        if prompt_prefix_bytes({"messages": checkpoint.provider_messages}) != (
-            checkpoint.cache_key.prefix_bytes
-        ):
-            return "prefix byte mismatch"
-        if messages_sha256(checkpoint.provider_messages) != checkpoint.cache_key.prefix_sha256:
-            return "prefix hash mismatch"
-        if messages_sha256(checkpoint.continuation_suffix) != checkpoint.cache_key.suffix_sha256:
-            return "suffix hash mismatch"
-        if messages_sha256(checkpoint.full_messages) != checkpoint.cache_key.full_sha256:
-            return "full checkpoint hash mismatch"
-        if messages_sha256(forked["messages"]) == checkpoint.cache_key.full_sha256:
+        full_messages = checkpoint.full_messages
+        if len(forked["messages"]) <= len(full_messages):
             return "fork full hash unexpectedly equals checkpoint hash"
-        if forked["messages"][: len(checkpoint.full_messages)] != checkpoint.full_messages:
+        if forked["messages"][: len(full_messages)] != full_messages:
             return "fork base message mismatch"
         validate_prompt_structure(forked)
     except Exception as exc:
@@ -1405,28 +1346,29 @@ def _verify_forked_prompt_integrity(
 
 def resolve_fork_prefix(
     config: AgentConfig, tools: list[dict[str, Any]], model: str
-) -> tuple[list[dict[str, Any]] | None, str | None]:
-    """Resolve the forked prefix messages, or a durable skip reason."""
+) -> tuple[ContextCheckpoint | None, dict[str, Any] | None, str | None]:
+    """Resolve the validated fork checkpoint and child task message, or a skip reason."""
     if config.context_fork is None:
-        return None, None
+        return None, None, None
     descriptor = config.context_fork
     try:
         checkpoint = load_epoch_checkpoint(
             config, descriptor["checkpoint_ref"], expect_task_id=False
         )
     except ContextForkError as exc:
-        return None, str(exc)
+        return None, None, str(exc)
     if checkpoint.cache_key.redacted:
-        return None, "checkpoint redacted"
-    tools_sha256 = sha256_hex(json.dumps(tools, sort_keys=True).encode("utf-8"))
-    mismatch = _check_fork_descriptor_compatibility(checkpoint, descriptor, tools_sha256, model)
+        return None, None, "checkpoint redacted"
+    mismatch = _check_fork_descriptor_compatibility(
+        checkpoint, descriptor, tools_sha256(tools), model
+    )
     if mismatch is not None:
-        return None, mismatch
+        return None, None, mismatch
     forked = build_forked_prompt(checkpoint, child_task_lines(config.task, config.parent_envelope))
     integrity_error = _verify_forked_prompt_integrity(checkpoint, forked)
     if integrity_error is not None:
-        return None, integrity_error
-    return forked["messages"], None
+        return None, None, integrity_error
+    return checkpoint, forked["messages"][-1], None
 
 
 def build_agent_prompt(
@@ -2129,6 +2071,49 @@ class ProgressDetector:
         self.no_progress_actions = 0 if novel else self.no_progress_actions + 1
         self._recent_signatures.append(signature)
 
+    @staticmethod
+    def _parse_restore_assistant_message(
+        content: str,
+    ) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
+        try:
+            action = parse_agent_action(content)
+        except ValueError:
+            return progress_signature(content), {}, []
+        signature = progress_signature(None, action=action)
+        try:
+            tool_calls = normalize_tool_calls(action)
+        except ValueError:
+            tool_calls = []
+        return signature, action, tool_calls
+
+    @staticmethod
+    def _collect_restore_tool_results(
+        messages: Sequence[Mapping[str, Any]],
+        start: int,
+        tool_calls: Sequence[Mapping[str, Any]],
+    ) -> tuple[list[tuple[Mapping[str, Any], bool, str]], int]:
+        result_index = start
+        tool_results: list[tuple[Mapping[str, Any], bool, str]] = []
+        for call in tool_calls:
+            if result_index >= len(messages):
+                break
+            observation = messages[result_index]
+            observation_content = observation.get("content")
+            if observation.get("role") != "user" or not isinstance(observation_content, str):
+                break
+            match = OBSERVATION_HEADER_RE.match(observation_content)
+            if match is None or match.group("name") != call.get("name"):
+                break
+            result_index += 1
+            tool_results.append(
+                (
+                    call,
+                    match.group("ok") == "True",
+                    observation_content[match.end() :],
+                )
+            )
+        return tool_results, result_index
+
     def restore(self, messages: Sequence[Mapping[str, Any]]) -> None:
         """Replay the same ordered result transitions from a checkpoint transcript."""
         self.clear_read_evidence()
@@ -2140,52 +2125,19 @@ class ProgressDetector:
         while index < len(messages):
             message = messages[index]
             index += 1
-            if message.get("role") == "user":
+            role = message.get("role")
+            if role == "user":
                 if message.get("content") in REPLAY_CONTROL_MESSAGES:
                     self._repeat_warning_sent = True
                 continue
-            if message.get("role") != "assistant":
-                continue
             content = message.get("content")
-            if not isinstance(content, str):
+            if role != "assistant" or not isinstance(content, str):
                 continue
-            try:
-                action = parse_agent_action(content)
-            except ValueError:
-                signature = progress_signature(content)
-                tool_calls: list[dict[str, Any]] = []
-                action = {}
-            else:
-                signature = progress_signature(None, action=action)
-                try:
-                    tool_calls = normalize_tool_calls(action)
-                except ValueError:
-                    tool_calls = []
+            signature, action, tool_calls = self._parse_restore_assistant_message(content)
             if signature:
                 self._recent_signatures.append(signature)
             if not tool_calls or action.get("type") != "tool_call":
                 continue
-
-            result_index = index
-            tool_results: list[tuple[Mapping[str, Any], bool, str]] = []
-            for call in tool_calls:
-                if result_index >= len(messages):
-                    break
-                observation = messages[result_index]
-                observation_content = observation.get("content")
-                if observation.get("role") != "user" or not isinstance(observation_content, str):
-                    break
-                match = _OBSERVATION_HEADER_RE.match(observation_content)
-                if match is None or match.group("name") != call.get("name"):
-                    break
-                result_index += 1
-                tool_results.append(
-                    (
-                        call,
-                        match.group("ok") == "True",
-                        observation_content[match.end() :],
-                    )
-                )
+            tool_results, index = self._collect_restore_tool_results(messages, index, tool_calls)
             self._record_tool_results(tool_results)
             self.repeated_evidence = False
-            index = result_index

@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import json
 import logging
 import os
 import subprocess
@@ -21,8 +19,11 @@ from cambium.checkpoints import (
     MAX_ENVELOPE_ITEMS,
     MAX_RESPONSE_CHUNKS,
     MAX_RESPONSE_TOTAL_BYTES,
+    SUSPENSION_REASONS,
     ContextCheckpoint,
+    canonical_json_bytes,
     cap_utf8,
+    sha256_hex,
     split_response_chunks,
     write_epoch_checkpoint,
 )
@@ -183,17 +184,13 @@ def _tool_lifecycle_identity(
         "generation": config.generation,
         "turn": turn,
     }
-    batch_id = hashlib.sha256(
-        json.dumps(batch_identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+    batch_id = sha256_hex(canonical_json_bytes(batch_identity))
     tool_identity = {
         **batch_identity,
         "batch_index": batch_index,
         "tool": name,
     }
-    tool_id = hashlib.sha256(
-        json.dumps(tool_identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+    tool_id = sha256_hex(canonical_json_bytes(tool_identity))
     return batch_id, tool_id
 
 
@@ -648,6 +645,53 @@ def finalize_worktree(
         return outcome
 
 
+def _build_heartbeat_message(
+    *,
+    task_id: str,
+    generation: int,
+    progress: HeartbeatProgress | None,
+    tool: str | None,
+    published_phase: str | None,
+    published_revision: int,
+    published_tail: str | None,
+    provider: str | None,
+    model: str | None,
+    cache_hit: bool | None,
+) -> dict[str, Any]:
+    heartbeat: dict[str, Any] = {
+        "type": "heartbeat",
+        "task_id": task_id,
+        "generation": generation,
+        "turn": progress.turn if progress is not None else 0,
+        "tool": tool,
+        "status": progress.status if progress is not None else "working",
+        "monotonic_ms": _monotonic_ms(),
+    }
+    if published_phase is not None:
+        heartbeat["phase"] = published_phase
+        heartbeat["phase_revision"] = published_revision
+        if published_tail:
+            heartbeat["tail"] = published_tail
+    if provider:
+        heartbeat["provider"] = provider
+    if model:
+        heartbeat["model"] = model
+    if type(cache_hit) is bool:
+        heartbeat["provider_cache_hit"] = cache_hit
+    return heartbeat
+
+
+async def _drain_heartbeat(writer: asyncio.StreamWriter) -> bool:
+    try:
+        # The only guarded drain: a backpressured transport pauses the heartbeat
+        # at most once for this bound, then the loop keeps writing without
+        # waiting. Never inside a tool's timeout path.
+        await asyncio.wait_for(writer.drain(), _HEARTBEAT_DRAIN_TIMEOUT_S)
+    except (TimeoutError, OSError, ConnectionError):
+        return False
+    return True
+
+
 async def _heartbeat_loop(
     writer: asyncio.StreamWriter,
     task_id: str,
@@ -673,13 +717,12 @@ async def _heartbeat_loop(
         if progress is not None:
             phase, tail, revision, provider, model, cache_hit = progress.phase_snapshot()
             visible_progress = (phase, tail, provider, model, cache_hit, tool)
-            changed = visible_progress != published_progress
             repeated_phase_due = (
                 phase is not None
                 and revision > published_revision
                 and now - last_phase_emit >= PHASE_HEARTBEAT_INTERVAL_S
             )
-            progress_due = changed or repeated_phase_due
+            progress_due = visible_progress != published_progress or repeated_phase_due
             if progress_due:
                 published_progress = visible_progress
                 published_phase, published_tail = phase, tail
@@ -688,38 +731,21 @@ async def _heartbeat_loop(
         if not heartbeat_due and not progress_due:
             await asyncio.sleep(min(0.05, next_heartbeat - now))
             continue
-        turn = progress.turn if progress is not None else 0
-        status = progress.status if progress is not None else "working"
-        heartbeat: dict[str, Any] = {
-            "type": "heartbeat",
-            "task_id": task_id,
-            "generation": generation,
-            "turn": turn,
-            "tool": tool,
-            "status": status,
-            "monotonic_ms": _monotonic_ms(),
-        }
-        if published_phase is not None:
-            heartbeat["phase"] = published_phase
-            heartbeat["phase_revision"] = published_revision
-            if published_tail:
-                heartbeat["tail"] = published_tail
-        if provider:
-            heartbeat["provider"] = provider
-        if model:
-            heartbeat["model"] = model
-        if type(cache_hit) is bool:
-            heartbeat["provider_cache_hit"] = cache_hit
+        heartbeat = _build_heartbeat_message(
+            task_id=task_id,
+            generation=generation,
+            progress=progress,
+            tool=tool,
+            published_phase=published_phase,
+            published_revision=published_revision,
+            published_tail=published_tail,
+            provider=provider,
+            model=model,
+            cache_hit=cache_hit,
+        )
         write_message(writer, heartbeat)
-        try:
-            if drain_ok:
-                # The only guarded drain: a backpressured transport pauses
-                # the heartbeat at most once for this bound, then the loop
-                # keeps writing without waiting. Never inside a tool's
-                # timeout path.
-                await asyncio.wait_for(writer.drain(), _HEARTBEAT_DRAIN_TIMEOUT_S)
-        except (TimeoutError, OSError, ConnectionError):
-            drain_ok = False
+        if drain_ok:
+            drain_ok = await _drain_heartbeat(writer)
         if heartbeat_due:
             next_heartbeat = time.monotonic() + interval_s
         if stop.is_set():
@@ -914,12 +940,7 @@ async def _emit_result_envelope(writer: asyncio.StreamWriter, outcome: dict[str,
         for field in ("epoch", "checkpoint_ref"):
             if outcome.get(field) is not None:
                 envelope[field] = outcome[field]
-        if outcome.get("suspension_reason") in {
-            "compaction",
-            "turn_limit",
-            "token_budget",
-            "wall_clock",
-        }:
+        if outcome.get("suspension_reason") in SUSPENSION_REASONS:
             envelope["suspension_reason"] = outcome["suspension_reason"]
     salvage_ref = outcome.get("salvage_ref")
     if isinstance(salvage_ref, str) and salvage_ref:
