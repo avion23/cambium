@@ -316,7 +316,7 @@ def new_transport_cache_identity(provider: ProviderConfig) -> str:
     """Mint a cache/session identity only for transports that expose one."""
     if provider.auth is AuthMode.CODEX_CHATGPT:
         return str(uuid.uuid4())
-    if is_opencode_destination(provider.base_url):
+    if is_opencode_destination(provider.base_url) or provider.supports_prompt_cache_key:
         return f"cambium-{uuid.uuid4().hex}"
     return ""
 
@@ -607,6 +607,8 @@ class ProviderRuntime:
 
     def merge_retry_after(self, source: ProviderRuntime, retry_after_s: float) -> None:
         """Carry a summary lane's Retry-After without double-escalating this health."""
+        if not (is_finite_real(retry_after_s) and float(retry_after_s) > 0):
+            return
         with self.lock:
             if self.health is HealthState.DISABLED:
                 return

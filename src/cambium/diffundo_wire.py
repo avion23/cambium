@@ -45,6 +45,7 @@ from .diffundo_types import (
     is_opencode_destination,
     prompt_prefix_bytes,
     provider_cache_hit,
+    summary_reasoning_effort,
     tool_call_arguments,
     tool_call_name,
 )
@@ -688,6 +689,7 @@ def _codex_agent_tools(tools: list[dict[str, Any]]) -> bool:
 
 _EPHEMERAL_CACHE_CONTROL: Mapping[str, str] = {"type": "ephemeral"}
 _MAX_ANTHROPIC_CACHE_BREAKPOINTS = 4
+_UNCACHEABLE_BLOCK_TYPES = frozenset({"thinking", "redacted_thinking"})
 
 
 def supports_anthropic_cache_control(provider: ProviderConfig, *, model: str | None = None) -> bool:
@@ -696,9 +698,21 @@ def supports_anthropic_cache_control(provider: ProviderConfig, *, model: str | N
         return False
     if provider.supports_cache_control:
         return True
-    hostname = (urlsplit(provider.base_url).hostname or "").casefold()
+    try:
+        hostname = (urlsplit(provider.base_url).hostname or "").casefold()
+    except ValueError:
+        hostname = ""
     effective_model = (model or provider.model or "").casefold()
     return "anthropic" in hostname or "claude" in effective_model
+
+
+def _count_cache_control(node: Any) -> int:
+    if isinstance(node, Mapping):
+        here = 1 if "cache_control" in node else 0
+        return here + sum(_count_cache_control(value) for value in node.values())
+    if isinstance(node, list):
+        return sum(_count_cache_control(item) for item in node)
+    return 0
 
 
 def _is_summary_entry_message(message: Any) -> bool:
@@ -715,9 +729,11 @@ def _is_summary_entry_message(message: Any) -> bool:
 
 
 def _mark_message_cache_control(message: Mapping[str, Any]) -> dict[str, Any] | None:
+    if _count_cache_control(message) > 0:
+        return None
     content = message.get("content")
     if isinstance(content, str):
-        if not content:
+        if not content.strip():
             return None
         return {
             **message,
@@ -730,8 +746,15 @@ def _mark_message_cache_control(message: Mapping[str, Any]) -> dict[str, Any] | 
             block = content[index]
             if not isinstance(block, Mapping):
                 continue
-            if block.get("type") == "text" and not block.get("text"):
+            block_type = block.get("type")
+            if not isinstance(block_type, str) or not block_type.strip():
                 continue
+            if block_type in _UNCACHEABLE_BLOCK_TYPES:
+                continue
+            if block_type == "text":
+                text = block.get("text")
+                if not isinstance(text, str) or not text.strip():
+                    continue
             copied_blocks = list(content)
             copied_blocks[index] = {**block, "cache_control": dict(_EPHEMERAL_CACHE_CONTROL)}
             return {**message, "content": copied_blocks}
@@ -758,8 +781,9 @@ def _inject_message_breakpoints(messages: list[Any], remaining: int) -> list[Any
         return True
 
     first = copied[0]
+    system_marked = False
     if isinstance(first, Mapping) and first.get("role") in {"system", "developer"}:
-        _try_mark(0)
+        system_marked = _try_mark(0) or _count_cache_control(first) > 0
 
     last_summary_idx = max(
         (idx for idx in range(1, len(copied)) if _is_summary_entry_message(copied[idx])),
@@ -768,7 +792,7 @@ def _inject_message_breakpoints(messages: list[Any], remaining: int) -> list[Any
     if last_summary_idx is not None:
         _try_mark(last_summary_idx)
 
-    floor_idx = last_summary_idx if last_summary_idx is not None else 0
+    floor_idx = last_summary_idx if last_summary_idx is not None else (0 if system_marked else -1)
     for idx in range(len(copied) - 2, floor_idx, -1):
         if _try_mark(idx):
             break
@@ -778,9 +802,19 @@ def _inject_message_breakpoints(messages: list[Any], remaining: int) -> list[Any
 def inject_anthropic_cache_control(body: Mapping[str, Any]) -> dict[str, Any]:
     """Return a copy of ``body`` with up to 4 ephemeral Anthropic cache_control breakpoints."""
     result = dict(body)
-    remaining = _MAX_ANTHROPIC_CACHE_BREAKPOINTS
+    existing = _count_cache_control(result.get("tools")) + _count_cache_control(
+        result.get("messages")
+    )
+    remaining = max(0, _MAX_ANTHROPIC_CACHE_BREAKPOINTS - existing)
+    if remaining == 0:
+        return result
     tools = result.get("tools")
-    if isinstance(tools, list) and tools and isinstance(tools[-1], Mapping):
+    if (
+        isinstance(tools, list)
+        and tools
+        and isinstance(tools[-1], Mapping)
+        and "cache_control" not in tools[-1]
+    ):
         copied_tools = list(tools)
         copied_tools[-1] = {**tools[-1], "cache_control": dict(_EPHEMERAL_CACHE_CONTROL)}
         result["tools"] = copied_tools
@@ -849,16 +883,17 @@ def codex_request_body(
                 body["tool_choice"] = prompt["tool_choice"]
     if provider.reasoning_effort:
         body["reasoning"] = {"effort": provider.reasoning_effort}
-    if summary_low_effort and (provider.reasoning_effort or "").strip().casefold() not in {
-        "none",
-        "minimal",
-        "low",
-    }:
-        low_reasoning = {"effort": "low"}
-        if body["input"]:
-            body["input"].insert(-1, {"type": "configuration_update", "reasoning": low_reasoning})
-        else:
-            body["reasoning"] = low_reasoning
+    if summary_low_effort:
+        capped = summary_reasoning_effort(provider.reasoning_effort)
+        configured = (provider.reasoning_effort or "").strip().casefold()
+        if capped is None or capped != configured:
+            low_reasoning = {"effort": capped or "low"}
+            if body["input"]:
+                body["input"].insert(
+                    -1, {"type": "configuration_update", "reasoning": low_reasoning}
+                )
+            else:
+                body["reasoning"] = low_reasoning
     if (
         provider.supports_prompt_cache_key
         and isinstance(prompt_cache_key, str)

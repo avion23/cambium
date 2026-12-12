@@ -126,12 +126,12 @@ def test_benchmark_trace_and_report_preserve_rollover_and_usage(tmp_path: Path) 
     )
     assert row["passed"]
     assert row["calls"] == 2
-    assert row["tokens"] == 180
+    assert row["tokens"] == 200
     assert row["output_tokens"] == 30
     assert row["cached_tokens"] == 60
     assert row["task_providers"] == {"root": ["primary"], "a": ["secondary"]}
     assert row["summary_calls"] == row["rollovers"] == 1
-    assert row["score"] == 0.9 + 0.1 / (1 + 1 + 180 / 10000 + 2 / 10 + 26 / 1000)
+    assert row["score"] == 0.9 + 0.1 / (1 + 1 + 200 / 10000 + 2 / 10 + 26 / 1000)
     _write_events(tmp_path / "session" / ".cambium" / "events.db", events)
     metrics = inspect_session(tmp_path / "session")
     # Call 1 (inclusive): 10*60 + 40 + 10*20 = 840.

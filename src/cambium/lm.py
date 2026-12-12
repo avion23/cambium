@@ -24,6 +24,7 @@ if sysconfig.get_config_var("Py_GIL_DISABLED") or os.environ.get("Py_GIL_DISABLE
 # isort: off
 from .diffundo import (
     DEFAULT_PAUSE_TIMEOUT_S,
+    CacheCapability,
     CallResult,
     Diffundo,
     ProviderConfig,
@@ -35,6 +36,7 @@ from .diffundo import (
 
 from .jsonutil import reject_json_constant
 from .provider_config import AuthMode, Protocol
+from .stats import usage_breakdown
 
 # isort: on
 
@@ -505,6 +507,19 @@ class _CambiumLMMixin(_DspyLMType):
                     "auth": provider.auth.value,
                     "protocol": provider.protocol.value,
                     "reasoning_effort": provider.reasoning_effort,
+                    "supports_cache_control": provider.supports_cache_control,
+                    "supports_prompt_cache_key": provider.supports_prompt_cache_key,
+                    "cache_capability": {
+                        "minimum_cacheable_tokens": (
+                            provider.cache_capability.minimum_cacheable_tokens
+                        ),
+                        "cache_ttl_s": provider.cache_capability.cache_ttl_s,
+                        "cache_granularity_tokens": (
+                            provider.cache_capability.cache_granularity_tokens
+                        ),
+                        "cache_read_price": provider.cache_capability.cache_read_price,
+                        "cache_write_price": provider.cache_capability.cache_write_price,
+                    },
                 }
             )
         return json.dumps(
@@ -541,30 +556,49 @@ class _CambiumLMMixin(_DspyLMType):
         ):
             raise RuntimeError("invalid serialized Diffundo state: providers missing")
         try:
-            providers = [
-                ProviderConfig(
-                    name=provider["name"],
-                    tier=ProviderTier(provider["tier"]),
-                    base_url=cls._validate_serialized_base_url(
-                        provider["name"], provider["base_url"]
-                    ),
-                    api_key_env=provider["api_key_env"],
-                    timeout_s=provider["timeout_s"],
-                    max_retries=provider["max_retries"],
-                    rpm=provider["rpm"],
-                    enabled=provider["enabled"],
-                    model=provider["model"],
-                    priority=provider["priority"],
-                    cooldown_s=provider["cooldown_s"],
-                    price_per_1m_in=provider["price_per_1m_in"],
-                    price_per_1m_cached_in=provider.get("price_per_1m_cached_in"),
-                    price_per_1m_out=provider["price_per_1m_out"],
-                    auth=AuthMode(provider.get("auth", AuthMode.API_KEY.value)),
-                    protocol=Protocol(provider.get("protocol", Protocol.CHAT_COMPLETIONS.value)),
-                    reasoning_effort=provider.get("reasoning_effort"),
+            providers = []
+            for provider in raw_providers:
+                supports_cache_control = provider.get("supports_cache_control", False)
+                supports_prompt_cache_key = provider.get("supports_prompt_cache_key", False)
+                if type(supports_cache_control) is not bool:
+                    raise TypeError("provider supports_cache_control must be a boolean")
+                if type(supports_prompt_cache_key) is not bool:
+                    raise TypeError("provider supports_prompt_cache_key must be a boolean")
+                raw_cache_cap = provider.get("cache_capability")
+                if raw_cache_cap is None:
+                    cache_capability = CacheCapability()
+                elif isinstance(raw_cache_cap, Mapping):
+                    cache_capability = CacheCapability.from_mapping(raw_cache_cap)
+                else:
+                    raise TypeError("provider cache_capability must be an object")
+                providers.append(
+                    ProviderConfig(
+                        name=provider["name"],
+                        tier=ProviderTier(provider["tier"]),
+                        base_url=cls._validate_serialized_base_url(
+                            provider["name"], provider["base_url"]
+                        ),
+                        api_key_env=provider["api_key_env"],
+                        timeout_s=provider["timeout_s"],
+                        max_retries=provider["max_retries"],
+                        rpm=provider["rpm"],
+                        enabled=provider["enabled"],
+                        model=provider["model"],
+                        priority=provider["priority"],
+                        cooldown_s=provider["cooldown_s"],
+                        price_per_1m_in=provider["price_per_1m_in"],
+                        price_per_1m_cached_in=provider.get("price_per_1m_cached_in"),
+                        price_per_1m_out=provider["price_per_1m_out"],
+                        auth=AuthMode(provider.get("auth", AuthMode.API_KEY.value)),
+                        protocol=Protocol(
+                            provider.get("protocol", Protocol.CHAT_COMPLETIONS.value)
+                        ),
+                        reasoning_effort=provider.get("reasoning_effort"),
+                        supports_cache_control=supports_cache_control,
+                        supports_prompt_cache_key=supports_prompt_cache_key,
+                        cache_capability=cache_capability,
+                    )
                 )
-                for provider in raw_providers
-            ]
             return Diffundo(
                 providers,
                 call_budget_s=data.get("call_budget_s", 60.0),
@@ -733,6 +767,23 @@ class _CambiumLMMixin(_DspyLMType):
         return rendered
 
     @staticmethod
+    def _normalized_lm_usage(usage: Mapping[str, Any] | None) -> dict[str, Any] | None:
+        if not isinstance(usage, Mapping):
+            return None
+        breakdown = usage_breakdown(usage)
+        if not breakdown.disjoint:
+            return dict(usage)
+        normalized = dict(usage)
+        normalized["input_tokens"] = breakdown.total_input
+        normalized["prompt_tokens"] = breakdown.total_input
+        normalized["output_tokens"] = breakdown.output
+        normalized["completion_tokens"] = breakdown.output
+        normalized["total_tokens"] = breakdown.total_tokens
+        normalized["cache_read_tokens"] = breakdown.cache_read
+        normalized["cache_write_tokens"] = breakdown.cache_write
+        return normalized
+
+    @staticmethod
     def _response(result: CallResult) -> Any:
         dspy = _load_dspy()
         parts: list[Any] = []
@@ -745,7 +796,7 @@ class _CambiumLMMixin(_DspyLMType):
         return dspy.LMResponse(
             model=result.model,
             outputs=[{"parts": parts}],
-            usage=result.usage,
+            usage=_CambiumLMMixin._normalized_lm_usage(result.usage),
             cost=result.estimated_cost_usd,
             cache_hit=(
                 bool(result.provider_cache_hit) if result.provider_cache_hit is not None else False

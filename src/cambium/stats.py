@@ -110,12 +110,20 @@ def usage_breakdown(usage: Mapping[str, Any] | None) -> TokenUsageBreakdown:
     explicit_total = reported_total(usage)
     anthropic_read = _first_count(usage, ("cache_read_input_tokens",))
     anthropic_write = reported_cache_creation(usage)
-    disjoint = (
-        anthropic_read is not None or anthropic_write is not None
-    ) and not _has_inclusive_cache_fields(usage)
+    has_inclusive = _has_inclusive_cache_fields(usage)
+    has_anthropic = anthropic_read is not None or anthropic_write is not None
+    disjoint = has_anthropic and (
+        not has_inclusive
+        or anthropic_write is not None
+        or (anthropic_read is not None and anthropic_read > raw_input)
+    )
     if disjoint:
         uncached_input = raw_input
-        cache_read = anthropic_read or 0
+        cache_read = (
+            anthropic_read
+            if anthropic_read is not None
+            else (0 if anthropic_write is not None else (reported_cached(usage) or 0))
+        )
         cache_write = anthropic_write or 0
         total_input = uncached_input + cache_read + cache_write
         cache_known = True
@@ -123,9 +131,9 @@ def usage_breakdown(usage: Mapping[str, Any] | None) -> TokenUsageBreakdown:
         raw_cached = reported_cached(usage)
         cache_known = raw_cached is not None
         cache_read = min(raw_cached or 0, raw_input)
-        cache_write = 0
+        cache_write = anthropic_write or 0
         uncached_input = max(0, raw_input - cache_read)
-        total_input = raw_input
+        total_input = uncached_input + cache_read + cache_write
     total_tokens = explicit_total if explicit_total is not None else total_input + output
     return TokenUsageBreakdown(
         uncached_input=uncached_input,
@@ -200,11 +208,12 @@ class _Accumulator:
         """Fold one usage_event payload; later rows win the model/provider label."""
         raw_usage = payload.get("usage")
         usage: Mapping[str, Any] = raw_usage if isinstance(raw_usage, Mapping) else {}
-        total = row_total(usage)
+        breakdown = usage_breakdown(usage)
+        total = breakdown.total_tokens
         self.calls += 1
-        self.input_tokens += row_input(usage)
-        self.output_tokens += row_output(usage)
-        self.cached_tokens += row_cached(usage)
+        self.input_tokens += breakdown.total_input
+        self.output_tokens += breakdown.output
+        self.cached_tokens += breakdown.cache_read
         self.total_tokens += total
         cost = payload.get("estimated_cost_usd")
         if not isinstance(cost, bool) and isinstance(cost, int | float) and math.isfinite(cost):

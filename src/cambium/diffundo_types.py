@@ -502,6 +502,12 @@ def estimate_cost(provider: ProviderConfig, usage: dict[str, Any] | None) -> flo
     cached_raw_count = (
         _usage_token_count(raw_cached[1], raw_cached[0]) if raw_cached is not None else 0.0
     )
+    cache_read_raw = usage.get("cache_read_input_tokens")
+    cache_read_raw_count = (
+        _usage_token_count(cache_read_raw, "cache_read_input_tokens")
+        if cache_read_raw is not None
+        else 0.0
+    )
     cache_creation_raw = usage.get("cache_creation_input_tokens")
     cache_write_raw_count = (
         _usage_token_count(cache_creation_raw, "cache_creation_input_tokens")
@@ -525,9 +531,7 @@ def estimate_cost(provider: ProviderConfig, usage: dict[str, Any] | None) -> flo
     )
     if breakdown.disjoint:
         uncached_in = prompt
-        cache_read = _usage_token_count(
-            usage.get("cache_read_input_tokens"), "cache_read_input_tokens"
-        )
+        cache_read = cache_read_raw_count
         cache_write = cache_write_raw_count
     else:
         cache_read = min(cached_raw_count, prompt)

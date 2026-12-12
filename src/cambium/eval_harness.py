@@ -272,8 +272,8 @@ def _resolve_session_status(
 def _scan_store(acc: _SessionAccumulator, counts: EventCounts, store_path: Path) -> None:
     """Fold one event store into ``acc``, bounding wall time strictly to that store."""
     mono_count = 0
-    min_mono_ms: float | None = None
-    max_mono_ms: float | None = None
+    prev_mono: float | None = None
+    wall_ms = 0.0
     store_latency_s = 0.0
     for page in iter_event_pages(store_path):
         for event in page:
@@ -285,8 +285,9 @@ def _scan_store(acc: _SessionAccumulator, counts: EventCounts, store_path: Path)
             mono = finite_nonnegative(event.get("monotonic_ms"))
             if mono is not None:
                 mono_count += 1
-                min_mono_ms = mono if min_mono_ms is None else min(min_mono_ms, mono)
-                max_mono_ms = mono if max_mono_ms is None else max(max_mono_ms, mono)
+                if prev_mono is not None and mono >= prev_mono:
+                    wall_ms += mono - prev_mono
+                prev_mono = mono
             turn = _non_neg_int(payload.get("turn"))
             if turn is not None and turn > acc.max_turn:
                 acc.max_turn = turn
@@ -295,8 +296,8 @@ def _scan_store(acc: _SessionAccumulator, counts: EventCounts, store_path: Path)
                 store_latency_s += _record_usage(acc, payload)
             elif kind == "tool_event":
                 _record_tool(acc, payload)
-    if mono_count >= 2 and min_mono_ms is not None and max_mono_ms is not None:
-        acc.wall_s += max(0.0, (max_mono_ms - min_mono_ms) / 1000.0)
+    if mono_count >= 2:
+        acc.wall_s += wall_ms / 1000.0
     else:
         acc.wall_s += store_latency_s
 
@@ -1224,11 +1225,16 @@ def format_comparison(report: Mapping[str, Any]) -> str:
             f"{row['case_id']:<24} {pass_col:>11} {wall_col:>14} "
             f"{d_col:>18} {_fmt_signed_pct(row.get('delta_d_pct')):>8} {pp_col:>8}"
         )
-    ci_str = (
-        f"[{report['ci_lower']:+.1f}%, {report['ci_upper']:+.1f}%]"
-        if report.get("ci_lower") is not None and report.get("ci_upper") is not None
-        else "n/a (need >=3 paired obs)"
-    )
+    if report.get("ci_lower") is not None and report.get("ci_upper") is not None:
+        ci_str = f"[{report['ci_lower']:+.1f}%, {report['ci_upper']:+.1f}%]"
+    elif (
+        report.get("paired_observations", 0) >= 3
+        and report.get("min_case_repeats") is not None
+        and report["min_case_repeats"] < 3
+    ):
+        ci_str = "n/a (need >=3 repeats/case)"
+    else:
+        ci_str = "n/a (need >=3 paired obs)"
     pp_agg = report.get("delta_cache_hit_rate_pp")
     pp_agg_str = "n/a" if pp_agg is None else f"{pp_agg:+.1f}pp"
     lines.extend(

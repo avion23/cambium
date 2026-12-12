@@ -610,32 +610,35 @@ def parse_summary_message(message: Mapping[str, Any]) -> SummaryEntry | None:
         return None
     try:
         decoded = json.loads(payload)
-    except (json.JSONDecodeError, RecursionError):
+    except (json.JSONDecodeError, RecursionError, ValueError):
         return None
     return _entry_from_mapping(decoded)
 
 
-_SEMANTIC_ID_RE = re.compile(
-    r"^\s*(?:\[([DFOV])(\d+)\]|([DFOV])(\d+)(?=$|[\s:_.,;)\]-]))",
-    re.IGNORECASE,
+_SEMANTIC_PREFIX_RES: Mapping[str, re.Pattern[str]] = {
+    prefix: re.compile(
+        rf"^\s*(?:\[({prefix})(\d+)\]|({prefix})(\d+)(?=$|[\s:_,;)\]-]|\.(?!\d)))",
+        re.IGNORECASE,
+    )
+    for prefix in ("D", "F", "O", "V")
+}
+_K0_SEMANTIC_SPEC: tuple[tuple[str, str, str | None, str | None], ...] = (
+    ("decisions", "decisions_added", "decisions_superseded", "D"),
+    ("facts", "facts_added", "facts_invalidated", "F"),
+    ("constraints", "relevant_failed_approaches", None, None),
+    ("files_and_symbols_changed", "files_and_symbols_changed", None, None),
+    ("verification_state", "verification_results", "verification_invalidated", "V"),
+    ("open_work", "open_items", "open_items_resolved", "O"),
 )
-_K0_SEMANTIC_SPEC: tuple[tuple[str, str, str | None], ...] = (
-    ("decisions", "decisions_added", "decisions_superseded"),
-    ("facts", "facts_added", "facts_invalidated"),
-    ("constraints", "relevant_failed_approaches", None),
-    ("files_and_symbols_changed", "files_and_symbols_changed", None),
-    ("verification_state", "verification_results", "verification_invalidated"),
-    ("open_work", "open_items", "open_items_resolved"),
-)
-_LABELED_SUMMARY_FIELDS: tuple[str, ...] = (
-    "decisions_added",
-    "decisions_superseded",
-    "facts_added",
-    "facts_invalidated",
-    "open_items",
-    "open_items_resolved",
-    "verification_results",
-    "verification_invalidated",
+_LABELED_SUMMARY_FIELDS: tuple[tuple[str, str], ...] = (
+    ("decisions_added", "D"),
+    ("decisions_superseded", "D"),
+    ("facts_added", "F"),
+    ("facts_invalidated", "F"),
+    ("open_items", "O"),
+    ("open_items_resolved", "O"),
+    ("verification_results", "V"),
+    ("verification_invalidated", "V"),
 )
 
 
@@ -737,25 +740,25 @@ def summary_trunk_tokens(
     return estimate_message_tokens(trunk)
 
 
-def _semantic_item_key(item: str) -> str:
+def _semantic_item_key(item: str, prefix: str) -> str:
     stripped = item.strip()
-    match = _SEMANTIC_ID_RE.match(stripped)
+    match = _SEMANTIC_PREFIX_RES[prefix].match(stripped)
     if match is None:
         return stripped
-    prefix = match.group(1) or match.group(3)
+    matched_prefix = match.group(1) or match.group(3)
     digits = match.group(2) or match.group(4)
-    return f"{prefix.upper()}{int(digits)}"
+    return f"{matched_prefix.upper()}{int(digits)}"
 
 
 def _next_semantic_labels(entries: Sequence[SummaryEntry]) -> str:
     highest = {"D": 0, "F": 0, "O": 0, "V": 0}
     for entry in entries:
-        for field in _LABELED_SUMMARY_FIELDS:
+        for field, prefix in _LABELED_SUMMARY_FIELDS:
+            pattern = _SEMANTIC_PREFIX_RES[prefix]
             for item in getattr(entry, field):
-                match = _SEMANTIC_ID_RE.match(item.strip())
+                match = pattern.match(item.strip())
                 if match is None:
                     continue
-                prefix = (match.group(1) or match.group(3)).upper()
                 number = int(match.group(2) or match.group(4))
                 if number > highest[prefix]:
                     highest[prefix] = number
@@ -763,22 +766,26 @@ def _next_semantic_labels(entries: Sequence[SummaryEntry]) -> str:
 
 
 def _fold_semantic_field(
-    entries: Sequence[SummaryEntry], added_field: str, invalidated_field: str | None
+    entries: Sequence[SummaryEntry],
+    added_field: str,
+    invalidated_field: str | None,
+    prefix: str | None = None,
 ) -> tuple[str, ...]:
     active: dict[str, str] = {}
     for entry in entries:
-        if invalidated_field is not None:
+        if invalidated_field is not None and prefix is not None:
             for item in getattr(entry, invalidated_field):
-                active.pop(_semantic_item_key(item), None)
+                active.pop(_semantic_item_key(item, prefix), None)
             for item in getattr(entry, added_field):
-                key = _semantic_item_key(item)
+                key = _semantic_item_key(item, prefix)
                 active.pop(key, None)
                 active[key] = item
         else:
             for item in getattr(entry, added_field):
                 cleaned = item.strip()
                 if cleaned:
-                    active.setdefault(cleaned, cleaned)
+                    active.pop(cleaned, None)
+                    active[cleaned] = cleaned
     return tuple(active.values())
 
 
@@ -815,8 +822,8 @@ def _compile_k0_state(
     normalized: tuple[SummaryEntry, ...],
 ) -> tuple[dict[str, tuple[str, ...]], tuple[str, ...], K0Projection]:
     full_fields = {
-        name: _fold_semantic_field(normalized, added, invalidated)
-        for name, added, invalidated in _K0_SEMANTIC_SPEC
+        name: _fold_semantic_field(normalized, added, invalidated, prefix)
+        for name, added, invalidated, prefix in _K0_SEMANTIC_SPEC
     }
     full_verbatim, bounded_verbatim = _fold_verbatim(normalized)
     bounded = {k: v[-SUMMARY_MAX_ITEMS:] for k, v in full_fields.items()}
@@ -866,7 +873,7 @@ def k0_entry(
     active = projection if projection is not None else computed
 
     loss_notes: list[str] = []
-    for name, _, _ in _K0_SEMANTIC_SPEC:
+    for name, _, _, _ in _K0_SEMANTIC_SPEC:
         omitted = len(full_fields[name]) - len(getattr(active, name))
         if omitted > 0:
             loss_notes.append(f"{name}: omitted {omitted} older active item(s)")
@@ -905,7 +912,7 @@ def k0_entry(
     base_entry = _validated_entry_from_mapping(entry_mapping(entry))
     fitted = _fit_entry_size(base_entry, prefer_newest=True)
     previous_notes: list[str] = []
-    for _ in range(8):
+    for _ in range(32):
         fit_loss_notes = _k0_fit_loss_notes(base_entry, fitted)
         if fit_loss_notes == previous_notes:
             break
@@ -1072,7 +1079,7 @@ def parse_summary_response(
     try:
         try:
             decoded = json.loads(content)
-        except (json.JSONDecodeError, RecursionError) as exc:
+        except (json.JSONDecodeError, RecursionError, ValueError) as exc:
             raise SummaryTrunkError("summary response must be exactly one JSON object") from exc
         if not isinstance(decoded, dict):
             raise SummaryTrunkError("summary response must be exactly one JSON object")

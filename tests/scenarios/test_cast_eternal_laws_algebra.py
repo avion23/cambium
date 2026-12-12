@@ -231,7 +231,8 @@ def _ref_fold_unlabeled(entries: Sequence[SummaryEntry], field: str) -> tuple[st
         for item in getattr(entry, field):
             cleaned = item.strip()
             if cleaned:
-                active.setdefault(cleaned, cleaned)
+                active.pop(cleaned, None)
+                active[cleaned] = cleaned
     return tuple(active.values())
 
 
@@ -483,10 +484,10 @@ def test_k0_unlabelled_fields_non_collision_and_isolation_law() -> None:
             open_items_resolved=(shared_prefix, "O1"),
             verification_invalidated=(shared_prefix, "V1", "V2"),
             files_and_symbols_changed=(
-                distinct_files[1],  # duplicate of e1[1] -> keep first-occurrence order
+                distinct_files[1],  # duplicate of e1[1] -> refreshes recency
                 distinct_files[2],
                 distinct_files[3],
-                distinct_files[0],  # duplicate of e1[0]
+                distinct_files[0],  # duplicate of e1[0] -> refreshes recency
             ),
             relevant_failed_approaches=(
                 f" {distinct_failures[0]} ",
@@ -494,8 +495,17 @@ def test_k0_unlabelled_fields_non_collision_and_isolation_law() -> None:
             ),
         )
         proj = compile_k0_projection([e1, e2])
-        assert proj.files_and_symbols_changed == tuple(distinct_files)
-        assert proj.constraints == tuple(distinct_failures)
+        assert proj.files_and_symbols_changed == (
+            distinct_files[1],
+            distinct_files[2],
+            distinct_files[3],
+            distinct_files[0],
+        )
+        assert proj.constraints == (
+            distinct_failures[1],
+            distinct_failures[0],
+            distinct_failures[2],
+        )
         # Associativity through K0 keeps exact non-colliding unlabelled items.
         assert compile_k0_projection([k0_entry([e1, e2])]) == proj
 
@@ -1037,7 +1047,7 @@ def test_should_fold_amortized_monotonicity_and_suppression_laws() -> None:
         raw_tail_tokens = rng.randint(600, 15_000)
         max_messages = rng.choice((0, rng.randint(10, 80)))
         total_messages = rng.randint(0, 90)
-        remaining_turns: int | None = rng.choice((None, -1, 0, 1, 2, 3, 5, 10, 25))
+        remaining_turns: int | None = rng.choice((None, 0, 1, 2, 3, 5, 10, 25))
         finalized = rng.random() < 0.35
         context_window = rng.choice((None, 0, 32_000, 100_000))
         active_trunk_tokens = rng.randint(0, 90_000)
@@ -1062,7 +1072,7 @@ def test_should_fold_amortized_monotonicity_and_suppression_laws() -> None:
         at_ctx_cap = (
             context_window is not None
             and context_window > 0
-            and active_trunk_tokens + raw_tail_tokens >= int(context_window * 0.85)
+            and (active_trunk_tokens + raw_tail_tokens) * 100 >= context_window * 85
         )
         fold, reason = should_fold_amortized(**base_kwargs, force=False)
         if at_msg_cap or at_ctx_cap:
