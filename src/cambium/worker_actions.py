@@ -15,7 +15,7 @@ import shlex
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from typing import Any, TypeGuard
+from typing import Any
 
 from cambium.checkpoints import (
     INSPECTION_GIT_OPS,
@@ -50,6 +50,11 @@ from cambium.schemas import (
     TOOL_SCHEMAS,
     validate_tool_call,
 )
+from cambium.stats import reported_cached as usage_cached_tokens
+from cambium.stats import reported_input as usage_prompt_tokens
+from cambium.stats import reported_output as usage_completion_tokens
+from cambium.stats import reported_total
+from cambium.stats import valid_usage_count as valid_usage_count
 from cambium.summary_trunk import (
     SUMMARY_CONTROL_CLOSE,
     SUMMARY_CONTROL_OPEN,
@@ -715,15 +720,6 @@ def provider_call_failure_reason(exc: BaseException) -> str:
 # ---------------------------------------------------------------------------
 
 
-def valid_usage_count(value: Any) -> TypeGuard[int | float]:
-    """Return whether a provider token count is finite and non-negative."""
-    if isinstance(value, bool):
-        return False
-    if isinstance(value, int):
-        return value >= 0
-    return isinstance(value, float) and math.isfinite(value) and value >= 0
-
-
 def invalid_usage_fields(usage: dict[str, Any] | None) -> tuple[str, ...]:
     """Return recognized provider usage fields with unsafe numeric values.
 
@@ -751,30 +747,6 @@ def usage_counts(usage: dict[str, Any] | None) -> dict[str, int | float]:
     }
 
 
-def _first_usage_count(usage: dict[str, Any] | None, *keys: str) -> int | None:
-    if isinstance(usage, dict):
-        for key in keys:
-            value = usage.get(key)
-            if valid_usage_count(value):
-                return int(value)
-    return None
-
-
-def usage_prompt_tokens(usage: dict[str, Any] | None) -> int | None:
-    """Return one completion's prompt-side token count, or ``None``."""
-    return _first_usage_count(usage, "prompt_tokens", "input_tokens")
-
-
-def usage_completion_tokens(usage: dict[str, Any] | None) -> int | None:
-    """Return one completion's output-side token count, or ``None``."""
-    return _first_usage_count(usage, "completion_tokens", "output_tokens")
-
-
-def usage_cached_tokens(usage: dict[str, Any] | None) -> int | None:
-    """Return provider-reported cached prompt tokens, when available."""
-    return _first_usage_count(usage, "cached_tokens")
-
-
 def usage_error(usage: dict[str, Any] | None) -> str | None:
     if invalid_usage_fields(usage):
         return "usage contains invalid token counts"
@@ -789,13 +761,13 @@ def usage_total(usage: dict[str, Any] | None) -> int | None:
         return None
     if invalid_usage_fields(usage):
         return None
-    total = usage.get("total_tokens")
-    if valid_usage_count(total):
-        return int(total)
-    inputs = usage.get("input_tokens", usage.get("prompt_tokens"))
-    outputs = usage.get("output_tokens", usage.get("completion_tokens"))
-    if valid_usage_count(inputs) and valid_usage_count(outputs):
-        return int(inputs) + int(outputs)
+    total = reported_total(usage)
+    if total is not None:
+        return total
+    inputs = usage_prompt_tokens(usage)
+    outputs = usage_completion_tokens(usage)
+    if inputs is not None and outputs is not None:
+        return inputs + outputs
     return None
 
 

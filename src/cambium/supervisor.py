@@ -92,6 +92,7 @@ from .event_replay import (
 from .event_replay import (
     snapshot_event_positions as snapshot_event_positions,
 )
+from .merge import run_git
 from .oauth import (
     OAuthStore,
 )
@@ -208,7 +209,6 @@ from .supervisor_worktree import (
     ensure_worktree,
     git_commit,
     git_status,
-    git_sync,
     kill_worker,
     kill_worktree_process_groups,
     prune_worktree,
@@ -743,7 +743,7 @@ class _Runtime:
     async def _git(
         self, path: Path, *args: str, check: bool = True
     ) -> subprocess.CompletedProcess[str]:
-        return await asyncio.to_thread(git_sync, path, args, check)
+        return await asyncio.to_thread(run_git, path, *args, check=check)
 
     async def _git_stdout(self, path: Path, *args: str, check: bool = True) -> str | None:
         result = await self._git(path, *args, check=check)

@@ -115,6 +115,14 @@ _LEGACY_CACHE_KEY_FIELDS = frozenset(
     }
 )
 _CACHE_KEY_FIELDS = _LEGACY_CACHE_KEY_FIELDS | {"cache_identity"}
+_CACHE_KEY_INT_FIELDS = ("prefix_bytes", "message_count")
+_CACHE_KEY_DIGEST_FIELDS = (
+    "system_sha256",
+    "tools_sha256",
+    "prefix_sha256",
+    "suffix_sha256",
+    "full_sha256",
+)
 _EPOCH_CHECKPOINT_KEYS = frozenset(
     {
         "schema",
@@ -1316,31 +1324,80 @@ def _validate_epoch_messages(
     return provider_messages, continuation_suffix, list(admitted_raw)
 
 
+def _invalid_cache_key_strings(cache_key: Mapping[str, Any]) -> list[str]:
+    invalid: list[str] = []
+    for field_name in ("provider", "model", "cache_identity", "protocol", "reasoning_effort"):
+        if field_name not in cache_key:
+            invalid.append(f"cache_key.{field_name}")
+            continue
+        value = cache_key.get(field_name)
+        if field_name in ("provider", "reasoning_effort"):
+            valid = value is None or (isinstance(value, str) and bool(value))
+        else:
+            valid = isinstance(value, str) and (field_name == "cache_identity" or bool(value))
+        if not valid:
+            invalid.append(f"cache_key.{field_name}")
+    return invalid
+
+
+def _invalid_cache_key_boundary(cache_key: Mapping[str, Any]) -> list[str]:
+    if "provider_boundary" not in cache_key:
+        return ["cache_key.provider_boundary"]
+    try:
+        boundary = validate_provider_boundary(cache_key["provider_boundary"])
+    except ValueError:
+        return ["cache_key.provider_boundary"]
+    if not cache_key.get("cache_identity") and provider_boundary_supports_cache_identity(boundary):
+        return ["cache_key.cache_identity"]
+    return []
+
+
+def _invalid_cache_key_values(cache_key: Mapping[str, Any]) -> list[str]:
+    invalid: list[str] = []
+    for field_name in _CACHE_KEY_INT_FIELDS:
+        if not is_non_negative_int(cache_key.get(field_name)):
+            invalid.append(f"cache_key.{field_name}")
+    invalid.extend(_invalid_cache_key_strings(cache_key))
+    for field_name in _CACHE_KEY_DIGEST_FIELDS:
+        value = cache_key.get(field_name)
+        if (
+            field_name not in cache_key
+            or not isinstance(value, str)
+            or not SHA256_HEX_RE.match(value)
+        ):
+            invalid.append(f"cache_key.{field_name}")
+    if type(cache_key.get("redacted")) is not bool:
+        invalid.append("cache_key.redacted")
+    return invalid
+
+
+def invalid_cache_key_fields(cache_key: Mapping[str, Any]) -> list[str]:
+    """Return malformed current-schema cache fields in wire rejection order."""
+    return [
+        *(f"cache_key.{key}" for key in sorted(set(cache_key) - _CACHE_KEY_FIELDS, key=str)),
+        *_invalid_cache_key_values(cache_key),
+        *_invalid_cache_key_boundary(cache_key),
+    ]
+
+
 def _validate_epoch_cache_key_fields(
     cache_key: Mapping[str, Any],
     schema: int,
 ) -> CacheKeyDescriptor:
-    provider = cache_key.get("provider")
     cache_identity = cache_key["cache_identity"] if schema == CHECKPOINT_EPOCH_SCHEMA else ""
-    if provider is not None and (not isinstance(provider, str) or not provider):
-        raise ContextForkError("checkpoint cache_key provider invalid")
-    if not isinstance(cache_identity, str):
-        raise ContextForkError("checkpoint cache_key cache_identity invalid")
-    for key in ("model", "protocol"):
-        if not isinstance(cache_key.get(key), str) or not cache_key[key]:
+    invalid = _invalid_cache_key_values({**cache_key, "cache_identity": cache_identity})
+    for key in (
+        "provider",
+        "cache_identity",
+        "model",
+        "protocol",
+        "reasoning_effort",
+        *_CACHE_KEY_DIGEST_FIELDS,
+        *_CACHE_KEY_INT_FIELDS,
+        "redacted",
+    ):
+        if f"cache_key.{key}" in invalid:
             raise ContextForkError(f"checkpoint cache_key {key} invalid")
-    reasoning = cache_key.get("reasoning_effort")
-    if reasoning is not None and (not isinstance(reasoning, str) or not reasoning):
-        raise ContextForkError("checkpoint cache_key reasoning_effort invalid")
-    for key in ("system_sha256", "tools_sha256", "prefix_sha256", "suffix_sha256", "full_sha256"):
-        digest = cache_key.get(key)
-        if not isinstance(digest, str) or SHA256_HEX_RE.fullmatch(digest) is None:
-            raise ContextForkError(f"checkpoint cache_key {key} invalid")
-    for key in ("prefix_bytes", "message_count"):
-        if not is_non_negative_int(cache_key.get(key)):
-            raise ContextForkError(f"checkpoint cache_key {key} invalid")
-    if type(cache_key.get("redacted")) is not bool:
-        raise ContextForkError("checkpoint cache_key redacted invalid")
     boundary = validate_provider_boundary(cache_key.get("provider_boundary"))
     if (
         schema == CHECKPOINT_EPOCH_SCHEMA
@@ -1435,7 +1492,8 @@ def validate_epoch_checkpoint_data(
     )
 
 
-def _read_checkpoint_json(root: Path, checkpoint_ref: str) -> Any:
+def checkpoint_path(root: Path, checkpoint_ref: str) -> Path:
+    """Resolve a checkpoint path without traversing symlinks or leaving its root."""
     resolved_root = root.resolve()
     relative = Path(checkpoint_ref)
     current = resolved_root
@@ -1444,8 +1502,12 @@ def _read_checkpoint_json(root: Path, checkpoint_ref: str) -> Any:
         if current.is_symlink():
             raise ContextForkError("checkpoint path is a symlink")
     path = resolved_root / relative
-    if not path.is_relative_to(resolved_root):
+    if ".." in relative.parts or not path.is_relative_to(resolved_root):
         raise ContextForkError("checkpoint_ref escapes the checkpoint root")
+    return path
+
+
+def _read_checkpoint_file(path: Path) -> Any:
     try:
         if path.stat().st_size > MAX_LINE_BYTES * 4:
             raise ContextForkError("checkpoint exceeds the size cap")
@@ -1466,6 +1528,40 @@ def _read_checkpoint_json(root: Path, checkpoint_ref: str) -> Any:
         raise ContextForkError(f"checkpoint unreadable: {exc.__class__.__name__}") from exc
 
 
+def read_checkpoint_json(root: Path, checkpoint_ref: str) -> Any:
+    """Read bounded strict JSON from a symlink-free, root-contained checkpoint."""
+    return _read_checkpoint_file(checkpoint_path(root, checkpoint_ref))
+
+
+def epoch_checkpoint_path(session_dir: Path, task_id: str, checkpoint_ref: str) -> Path:
+    """Return one session-owned epoch checkpoint path after strict validation."""
+    try:
+        task_component, _epoch, _address_pre, _address_persisted = validate_checkpoint_ref_shape(
+            checkpoint_ref
+        )
+    except ValueError as exc:
+        raise ValueError("invalid checkpoint_ref path") from exc
+    if task_component != safe_task_id(task_id):
+        raise ValueError("checkpoint_ref task mismatch")
+
+    root = Path(session_dir).resolve() / ".cambium" / "checkpoints"
+    return checkpoint_path(root, checkpoint_ref)
+
+
+def load_epoch_checkpoint_data(
+    session_dir: Path, task_id: str, checkpoint_ref: str
+) -> dict[str, Any]:
+    """Load one epoch checkpoint JSON document with duplicate/NaN rejection."""
+    path = epoch_checkpoint_path(session_dir, task_id, checkpoint_ref)
+    try:
+        data = _read_checkpoint_file(path)
+    except (OSError, ValueError) as exc:
+        raise ValueError("checkpoint unreadable") from exc
+    if not isinstance(data, dict):
+        raise ValueError("checkpoint is not an object")
+    return data
+
+
 def load_epoch_checkpoint(
     config: Any, checkpoint_ref: str, *, expect_task_id: bool
 ) -> ContextCheckpoint:
@@ -1478,7 +1574,7 @@ def load_epoch_checkpoint(
     task_component, _ref_epoch, _pre, _persisted = validate_checkpoint_ref_shape(checkpoint_ref)
     if expect_task_id and task_component != safe_task_id(config.task_id):
         raise ContextForkError("invalid checkpoint_ref path")
-    data = _read_checkpoint_json(root, checkpoint_ref)
+    data = read_checkpoint_json(root, checkpoint_ref)
     return validate_epoch_checkpoint_data(
         data,
         checkpoint_ref,
@@ -1610,7 +1706,7 @@ def load_turn_checkpoint(config: Any, checkpoint_ref: str) -> dict[str, Any]:
     task_component, ref_turn = validate_turn_checkpoint_ref_shape(checkpoint_ref)
     if task_component != safe_task_id(config.task_id):
         raise ContextForkError("invalid checkpoint_ref path")
-    data = _read_checkpoint_json(root, checkpoint_ref)
+    data = read_checkpoint_json(root, checkpoint_ref)
     compaction_deferred, suspension_reason = _validate_turn_header(data, config, ref_turn)
     state = {"turn": ref_turn, **_validate_turn_body(data, compaction_deferred, suspension_reason)}
     if suspension_reason is not None:
@@ -1629,6 +1725,11 @@ __all__ = [
     "INSPECTION_GIT_OPS",
     "SHA256_HEX_RE",
     "cap_utf8",
+    "invalid_cache_key_fields",
+    "load_epoch_checkpoint_data",
+    "epoch_checkpoint_path",
+    "read_checkpoint_json",
+    "checkpoint_path",
     "fork_cache_compatible",
     "load_epoch_checkpoint",
     "load_turn_checkpoint",

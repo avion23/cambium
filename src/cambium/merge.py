@@ -166,6 +166,35 @@ class GitError(RuntimeError):
         super().__init__(message)
 
 
+def run_git(
+    cwd: str | Path,
+    *args: str,
+    check: bool = True,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run Git with the strict subprocess environment; failures raise ``GitError``."""
+    trusted_overrides: dict[str, str] = {
+        key: env[key]
+        for key in ("GIT_EDITOR", "GIT_SEQUENCE_EDITOR")
+        if env is not None and key in env
+    }
+    try:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            env=build_subprocess_env(worktree=Path(cwd), overrides=trusted_overrides),
+            start_new_session=True,
+        )
+    except OSError as exc:
+        # e.g. the repo path is a file, not a directory (NotADirectoryError)
+        raise GitError(Path(cwd), list(args), cause=f"{type(exc).__name__}: {exc}") from exc
+    if check and result.returncode != 0:
+        raise GitError(Path(cwd), list(args), result)
+    return result
+
+
 def _parse_conflicts(rebase_output: str) -> list[str]:
     """Best-effort conflict path extraction from ``git rebase`` output.
 
@@ -300,14 +329,14 @@ class MergeSequencer:
 
     def _artifact_bytes(self, path: Path) -> int:
         total = self._allocated_bytes(path)
-        git_dir = self._run(path, "rev-parse", "--path-format=absolute", "--git-dir").stdout.strip()
+        git_dir = run_git(path, "rev-parse", "--path-format=absolute", "--git-dir").stdout.strip()
         admin = Path(git_dir)
         if admin.exists() and not admin.is_relative_to(path):
             total += self._allocated_bytes(admin)
         return total
 
     def _in_progress(self, worktree_path: Path) -> bool:
-        result = self._run(worktree_path, "rev-parse", *_IN_PROGRESS_GIT_PATH_ARGS, check=False)
+        result = run_git(worktree_path, "rev-parse", *_IN_PROGRESS_GIT_PATH_ARGS, check=False)
         if result.returncode != 0:
             return False
         return any(
@@ -317,7 +346,7 @@ class MergeSequencer:
         )
 
     def _dirty_reasons(self, worktree_path: Path) -> list[str]:
-        status_result = self._run(
+        status_result = run_git(
             worktree_path,
             "status",
             "--porcelain=v1",
@@ -357,7 +386,7 @@ class MergeSequencer:
         ]
 
     def _registered_paths(self, repo: Path) -> set[Path]:
-        result = self._run(repo, "worktree", "list", "--porcelain", "-z")
+        result = run_git(repo, "worktree", "list", "--porcelain", "-z")
         return {
             Path(field.removeprefix("worktree ")).resolve()
             for field in result.stdout.split("\0")
@@ -366,9 +395,7 @@ class MergeSequencer:
 
     def _owning_repo(self, entry: Path) -> Path:
         common_dir = Path(
-            self._run(
-                entry, "rev-parse", "--path-format=absolute", "--git-common-dir"
-            ).stdout.strip()
+            run_git(entry, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
         ).resolve()
         if not common_dir.is_absolute() or not common_dir.is_dir():
             raise StagingCleanupError("quarantine worktree owner is not a repository")
@@ -378,13 +405,13 @@ class MergeSequencer:
 
     def _staging_branch_for_worktree(self, worktree_path: Path) -> str:
         """Return the staging branch checked out or being rebased in ``worktree_path``."""
-        branch = self._run(
+        branch = run_git(
             worktree_path, "symbolic-ref", "--quiet", "--short", "HEAD", check=False
         ).stdout.strip()
         if branch:
             return branch
         for marker in ("rebase-merge/head-name", "rebase-apply/head-name"):
-            result = self._run(
+            result = run_git(
                 worktree_path,
                 "rev-parse",
                 "--path-format=absolute",
@@ -418,13 +445,13 @@ class MergeSequencer:
     def _delete_quarantine_entry(self, entry: Path) -> None:
         common_dir = self._owning_repo(entry)
         branch = self._staging_branch_for_worktree(entry)
-        result = self._run(common_dir, "worktree", "remove", "--force", str(entry), check=False)
+        result = run_git(common_dir, "worktree", "remove", "--force", str(entry), check=False)
         if result.returncode != 0:
             raise StagingCleanupError("cannot prune registered quarantine worktree")
         if branch.startswith("cambium-merge/"):
             suffix = branch.removeprefix("cambium-merge/")
-            self._run(common_dir, "branch", "-D", branch, check=False)
-            self._run(
+            run_git(common_dir, "branch", "-D", branch, check=False)
+            run_git(
                 common_dir,
                 "update-ref",
                 "-d",
@@ -512,7 +539,7 @@ class MergeSequencer:
             raise StagingCleanupError(
                 "quarantine containment failed and staging could not be restored"
             ) from exc
-        repaired = self._run(repo, "worktree", "repair", str(worktree_path), check=False)
+        repaired = run_git(repo, "worktree", "repair", str(worktree_path), check=False)
         if repaired.returncode != 0:
             raise StagingCleanupError(
                 "quarantine containment failed and staging could not be restored"
@@ -531,7 +558,7 @@ class MergeSequencer:
         chain: tuple[tuple[int, str, int], ...],
     ) -> tuple[int, int]:
         anchored_destination = Path(f"/proc/{os.getpid()}/fd/{task_fd}/{destination_name}")
-        result = self._run(
+        result = run_git(
             repo, "worktree", "move", str(worktree_path), str(anchored_destination), check=False
         )
         if result.returncode != 0:
@@ -664,36 +691,8 @@ class MergeSequencer:
 
     # -- git plumbing -------------------------------------------------------
 
-    def _run(
-        self,
-        cwd: str | Path,
-        *args: str,
-        check: bool = True,
-        env: dict[str, str] | None = None,
-    ) -> subprocess.CompletedProcess[str]:
-        trusted_overrides: dict[str, str] = {
-            key: env[key]
-            for key in ("GIT_EDITOR", "GIT_SEQUENCE_EDITOR")
-            if env is not None and key in env
-        }
-        try:
-            result = subprocess.run(
-                ["git", *args],
-                cwd=str(cwd),
-                capture_output=True,
-                text=True,
-                env=build_subprocess_env(worktree=Path(cwd), overrides=trusted_overrides),
-                start_new_session=True,
-            )
-        except OSError as exc:
-            # e.g. the repo path is a file, not a directory (NotADirectoryError)
-            raise GitError(Path(cwd), list(args), cause=f"{type(exc).__name__}: {exc}") from exc
-        if check and result.returncode != 0:
-            raise GitError(Path(cwd), list(args), result)
-        return result
-
     def _rev_parse(self, cwd: str | Path, rev: str) -> str:
-        result = self._run(cwd, "rev-parse", "--verify", f"{rev}^{{commit}}", check=True)
+        result = run_git(cwd, "rev-parse", "--verify", f"{rev}^{{commit}}", check=True)
         return result.stdout.strip()
 
     def _is_registered_worktree(self, repo: Path, worktree_path: Path) -> bool:
@@ -711,7 +710,7 @@ class MergeSequencer:
             return self._rev_parse(repo, f"refs/heads/{branch}")
         except GitError:
             pass
-        self._run(repo, "fetch", "origin", branch, check=False)
+        run_git(repo, "fetch", "origin", branch, check=False)
         try:
             return self._rev_parse(repo, f"refs/remotes/origin/{branch}")
         except GitError:
@@ -730,7 +729,7 @@ class MergeSequencer:
         containing spaces is reported intact (porcelain v1 without ``-z`` would
         C-quote it as ``UU "my file.txt"``).
         """
-        status = self._run(
+        status = run_git(
             worktree_path,
             "status",
             "--porcelain=v1",
@@ -754,7 +753,7 @@ class MergeSequencer:
             ("diff", "--no-ext-diff", "--no-color", "--binary", "--"),
             ("diff", "--cached", "--no-ext-diff", "--no-color", "--binary", "--"),
         ):
-            result = self._run(worktree_path, *args, check=False)
+            result = run_git(worktree_path, *args, check=False)
             if result.returncode == 0 and result.stdout:
                 return _bounded_conflict_evidence(result.stdout)
         return _bounded_conflict_evidence(rebase_output)
@@ -799,18 +798,18 @@ class MergeSequencer:
             self._clear_staging_state()
 
         # Fresh throwaway worktree on a new staging branch at the worker tip.
-        self._run(repo, "update-ref", staging_ref, worker_tip, check=True)
+        run_git(repo, "update-ref", staging_ref, worker_tip, check=True)
         try:
-            self._run(repo, "worktree", "add", "-B", staging_branch, str(worktree_path), worker_tip)
+            run_git(repo, "worktree", "add", "-B", staging_branch, str(worktree_path), worker_tip)
         except GitError:
-            self._run(repo, "update-ref", "-d", staging_ref, check=False)
+            run_git(repo, "update-ref", "-d", staging_ref, check=False)
             raise
 
         self._worktree_path = worktree_path
         self._staging_branch = staging_branch
         self._staging_ref = staging_ref
 
-        rebase = self._run(
+        rebase = run_git(
             worktree_path,
             "rebase",
             base_tip,
@@ -833,7 +832,7 @@ class MergeSequencer:
 
         staging_tip = self._rev_parse(worktree_path, "HEAD")
         # Capture BEFORE any worktree removal (dangling-commit finding F11).
-        self._run(repo, "update-ref", staging_ref, staging_tip, check=True)
+        run_git(repo, "update-ref", staging_ref, staging_tip, check=True)
         return staging_tip
 
     def _check_quarantine(self) -> None:
@@ -859,11 +858,11 @@ class MergeSequencer:
         raise StagingCleanupError("dirty staging was quarantined before publish")
 
     def _main_exists(self, repo: Path) -> bool:
-        result = self._run(repo, "rev-parse", "--verify", MAIN_REF, check=False)
+        result = run_git(repo, "rev-parse", "--verify", MAIN_REF, check=False)
         return result.returncode == 0
 
     def _is_ancestor(self, repo: Path, ancestor: str, descendant: str) -> bool:
-        result = self._run(repo, "merge-base", "--is-ancestor", ancestor, descendant, check=False)
+        result = run_git(repo, "merge-base", "--is-ancestor", ancestor, descendant, check=False)
         if result.returncode == 0:
             return True
         if result.returncode == 1:
@@ -930,7 +929,7 @@ class MergeSequencer:
         self._update_main(repo, new_tip_commit, expected_old)
 
     def _update_main(self, repo: Path, new_tip_commit: str, expected_old: str) -> None:
-        result = self._run(repo, "update-ref", MAIN_REF, new_tip_commit, expected_old, check=False)
+        result = run_git(repo, "update-ref", MAIN_REF, new_tip_commit, expected_old, check=False)
         if result.returncode == 0:
             return
 
@@ -1127,7 +1126,7 @@ class MergeSequencer:
     def _remove_clean_staging(self, repo: Path, worktree_path: Path) -> None:
         if self._dirty_reasons(worktree_path):
             raise StagingCleanupError("refusing to remove dirty staging worktree")
-        removed = self._run(repo, "worktree", "remove", str(worktree_path), check=False)
+        removed = run_git(repo, "worktree", "remove", str(worktree_path), check=False)
         if removed.returncode != 0:
             raise StagingCleanupError("cannot remove clean staging worktree")
 
@@ -1138,7 +1137,7 @@ class MergeSequencer:
                 ("branch", "branch", "-D", self._staging_branch),
                 ("ref", "update-ref", "-d", self._staging_ref),
             )
-            if ref is not None and self._run(repo, command, flag, ref, check=False).returncode
+            if ref is not None and run_git(repo, command, flag, ref, check=False).returncode
         ]
         if failures:
             raise StagingCleanupError("cannot remove staging " + " and ".join(failures))

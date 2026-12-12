@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
+
+INPUT_TOKEN_FIELDS = ("input_tokens", "prompt_tokens")
+OUTPUT_TOKEN_FIELDS = ("output_tokens", "completion_tokens")
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,43 +37,62 @@ class UsageBreakdown:
     total: UsageStats
 
 
-def _count(value: Any) -> int | None:
-    """A finite, non-negative, non-bool number as an int; a negative or corrupt
-    counter must never subtract from a total."""
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return None
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
-    return int(value) if value >= 0 else None
+def valid_usage_count(value: Any) -> TypeGuard[int | float]:
+    """Accept finite, non-negative, non-bool numbers; token projections truncate fractions."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return value >= 0
+    return isinstance(value, float) and math.isfinite(value) and value >= 0
 
 
-def _first_count(usage: Mapping[str, Any], keys: Iterable[str]) -> int | None:
+def _first_count(usage: Mapping[str, Any] | None, keys: Iterable[str]) -> int | None:
+    if not isinstance(usage, Mapping):
+        return None
     for key in keys:
-        value = _count(usage.get(key))
-        if value is not None:
-            return value
+        value = usage.get(key)
+        if valid_usage_count(value):
+            return int(value)
     return None
 
 
-def reported_input(usage: Mapping[str, Any]) -> int | None:
-    """Provider-reported input tokens, or None when the provider reported none."""
-    return _first_count(usage, ("input_tokens", "prompt_tokens"))
+def reported_input(usage: Mapping[str, Any] | None) -> int | None:
+    """First valid input_tokens / prompt_tokens count, preserving explicit zero."""
+    return _first_count(usage, INPUT_TOKEN_FIELDS)
 
 
-def reported_cached(usage: Mapping[str, Any]) -> int | None:
-    """Provider-reported cache-read tokens, or None when the provider reported none.
+def reported_output(usage: Mapping[str, Any] | None) -> int | None:
+    """First valid output_tokens / completion_tokens count, preserving explicit zero."""
+    return _first_count(usage, OUTPUT_TOKEN_FIELDS)
 
-    OpenAI-compatible APIs report the value either directly or below prompt /
-    input token details; Anthropic-style usage reports ``cache_read_input_tokens``.
-    The first valid representation wins because adapters may expose both the
-    raw nested field and a normalized top-level alias for the same tokens.
-    """
+
+def reported_total(usage: Mapping[str, Any] | None) -> int | None:
+    """Explicit provider total, or None; never infer a total from an explicit zero."""
+    return _first_count(usage, ("total_tokens",))
+
+
+def cached_token_fields(usage: Mapping[str, Any]) -> Iterator[tuple[str, Any]]:
+    """Present cache counters in provider-shape order, before numeric validation."""
     for details_key in ("prompt_tokens_details", "input_tokens_details"):
         details = usage.get(details_key)
-        value = _count(details.get("cached_tokens")) if isinstance(details, Mapping) else None
-        if value is not None:
-            return value
-    return _first_count(usage, ("cache_read_input_tokens", "cached_tokens"))
+        if isinstance(details, Mapping) and details.get("cached_tokens") is not None:
+            yield f"{details_key}.cached_tokens", details["cached_tokens"]
+    for key in ("cache_read_input_tokens", "cached_input_tokens", "cached_tokens"):
+        if usage.get(key) is not None:
+            yield key, usage[key]
+
+
+def reported_cached(usage: Mapping[str, Any] | None) -> int | None:
+    """First valid cache count: prompt details, input details, then top-level aliases.
+
+    Nested provider evidence precedes normalized aliases; explicit zero is evidence.
+    """
+    if not isinstance(usage, Mapping):
+        return None
+    for _key, value in cached_token_fields(usage):
+        if valid_usage_count(value):
+            return int(value)
+    return None
 
 
 def row_input(usage: Mapping[str, Any]) -> int:
@@ -78,11 +100,17 @@ def row_input(usage: Mapping[str, Any]) -> int:
 
 
 def row_output(usage: Mapping[str, Any]) -> int:
-    return _first_count(usage, ("output_tokens", "completion_tokens")) or 0
+    return reported_output(usage) or 0
 
 
 def row_cached(usage: Mapping[str, Any]) -> int:
     return reported_cached(usage) or 0
+
+
+def row_total(usage: Mapping[str, Any]) -> int:
+    """Recorded total, or the sum of available input/output counts for display."""
+    total = reported_total(usage)
+    return row_input(usage) + row_output(usage) if total is None else total
 
 
 @dataclass(slots=True)
@@ -104,23 +132,21 @@ class _Accumulator:
         """Fold one usage_event payload; later rows win the model/provider label."""
         raw_usage = payload.get("usage")
         usage: Mapping[str, Any] = raw_usage if isinstance(raw_usage, Mapping) else {}
-        row_total = _first_count(usage, ("total_tokens",))
-        if row_total is None:
-            row_total = row_input(usage) + row_output(usage)
+        total = row_total(usage)
         self.calls += 1
         self.input_tokens += row_input(usage)
         self.output_tokens += row_output(usage)
         self.cached_tokens += row_cached(usage)
-        self.total_tokens += row_total
+        self.total_tokens += total
         cost = payload.get("estimated_cost_usd")
         if not isinstance(cost, bool) and isinstance(cost, int | float) and math.isfinite(cost):
             self.estimated_cost_usd += max(0.0, float(cost))
         turn = payload.get("turn")
         if isinstance(turn, int) and not isinstance(turn, bool) and turn >= 0:
             if self.turns is None or turn > self.turns:
-                self.turns, self.last_turn_tokens = turn, row_total
+                self.turns, self.last_turn_tokens = turn, total
             elif turn == self.turns:
-                self.last_turn_tokens += row_total
+                self.last_turn_tokens += total
         for name in ("model", "provider"):
             value = payload.get(name)
             if isinstance(value, str) and value:
@@ -220,15 +246,22 @@ def percentile(values: Sequence[float], quantile: float) -> float:
 
 
 __all__ = [
+    "INPUT_TOKEN_FIELDS",
+    "OUTPUT_TOKEN_FIELDS",
     "UsageBreakdown",
     "UsageStats",
+    "cached_token_fields",
     "percentile",
     "reported_cached",
     "reported_input",
+    "reported_output",
+    "reported_total",
     "row_cached",
     "row_input",
     "row_output",
+    "row_total",
     "session_usage_breakdown",
     "session_usage_stats",
     "usage_breakdown_from_events",
+    "valid_usage_count",
 ]
