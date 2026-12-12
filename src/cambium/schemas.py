@@ -227,16 +227,33 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "branch_history",
         "description": (
-            "Read recorded branches, tools or transcript without rerunning them. Start with "
-            "branches or tools; reopen a tool by ref. Page durable large output as exact, "
-            "hash-verified bytes with output_offset/output_limit. transcript needs task_id; offset "
-            "is zero-based; limit is at most 64 rows."
+            "Read recorded branches, tools, checkpoints, rollovers or transcript without rerunning "
+            "them. Start with branches, tools, checkpoints or rollovers; reopen a tool by ref or "
+            "select a transcript checkpoint by ref/checkpoint_ref, turn, epoch, event_id or "
+            "session. Page durable large output as exact, hash-verified bytes with "
+            "output_offset/output_limit. transcript needs task_id; offset is zero-based; limit is "
+            "at most 64 rows."
         ),
         "parameters": _parameters(
             {
-                "action": {"type": "string", "enum": ["branches", "tools", "tool", "transcript"]},
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "branches",
+                        "tools",
+                        "tool",
+                        "transcript",
+                        "checkpoints",
+                        "rollovers",
+                    ],
+                },
                 "task_id": {"type": "string", "minLength": 1},
+                "session": {"type": "string", "minLength": 1},
                 "ref": {"type": "string", "minLength": 1},
+                "checkpoint_ref": {"type": "string", "minLength": 1},
+                "turn": {"type": "integer", "minimum": 1},
+                "epoch": {"type": "integer", "minimum": 1},
+                "event_id": {"type": "integer", "minimum": 1},
                 "offset": {"type": "integer", "minimum": 0},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 64},
                 "output_offset": {"type": "integer", "minimum": 0},
@@ -258,7 +275,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "child_task_id": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Stable id for the proposed child task.",
+                    "pattern": r"^\S+$",
+                    "description": "Stable non-whitespace id for the proposed child task.",
                 },
                 "kind": {
                     "type": "string",

@@ -29,11 +29,11 @@ Apply these rules to every runtime, CAST, or prompt hillclimb:
 
 1. **Cache-adjusted token metric:** measure total token work as:
    ```text
-   D = I + O − 0.9 × R
+   D = U + 0.1 × R + 1.3 × W + O
    ```
-   where `I` is input tokens, `O` is output tokens, and `R` is provider-reported cached read tokens (when absent, cache credit remains `UNKNOWN`, not inferred).
+   where `U` is uncached input tokens, `R` is provider-reported cache-read tokens, `W` is cache-write (`cache_creation_input_tokens`) tokens, and `O` is output tokens, decomposed via `stats.usage_breakdown` (`TokenUsageBreakdown`). When cache usage is absent, cache credit remains `UNKNOWN`, not inferred.
 2. **Minimum evidence bar for efficiency claims:** no single-run A/B (`n = 1`) resolves a cost change below roughly ±46%. Declare an efficiency win only with either:
-   - **`n >= 3` paired repeats** compared on **medians and confidence intervals**, or
+   - **`min_case_repeats >= 3` paired repeats per case** (and at least 3 paired observations overall) compared on **medians and confidence intervals**, or
    - a **deterministic mechanism on an unchanged request set** (bytes provably removed from every request of a kind, e.g., stripping unused tool schemas from tool-less summary calls).
 3. **Symmetric skepticism:** apply the same statistical standard to cost wins, cost regressions, and stochastic single-run quality failures (use a single pre-registered confirmatory repeat rather than accepting/rejecting on one noisy run).
 4. **Per-attempt accounting with explicit unknowns:** timed-out or killed attempts may lack usage receipts; record them explicitly as unknown rather than fabricating totals.

@@ -46,6 +46,7 @@ from .routing import (
     LaneState,
     ProviderDebt,
     RoutingRequest,
+    provider_exclusion_reason,
     provider_satisfies_request,
     quota_status,
     resolve_assignment,
@@ -936,8 +937,9 @@ def _record_alternative_lane_evidence(
 ) -> None:
     alternate_matches = [
         provider
-        for provider in _matching_capability_providers(
-            providers, candidates, pinned_tier, requirements
+        for provider in _eligible_providers(
+            _matching_capability_providers(providers, candidates, pinned_tier, requirements),
+            debt,
         )
         if provider.name != assigned_provider
     ]
@@ -960,15 +962,21 @@ def _record_alternative_lane_evidence(
         spec["_alternative_lane_available"] = True
 
 
+def _eligible_providers(providers: Sequence[Any], debt: Mapping[str, Any] | None) -> list[Any]:
+    return [provider for provider in providers if provider_exclusion_reason(provider, debt) is None]
+
+
 def _derive_spread_candidates(
     providers: Sequence[Any],
     pinned_tier: str | None,
     fallback_model: Any,
+    debt: Mapping[str, Any] | None = None,
 ) -> tuple[list[str], str | None]:
     """Derive model candidates from feasible providers for spread without explicit candidates."""
+    eligible = _eligible_providers(providers, debt)
     models = [
         provider.model
-        for provider in providers
+        for provider in eligible
         if isinstance(getattr(provider, "model", None), str)
         and provider.model
         and (pinned_tier is None or provider.tier.value == pinned_tier)
@@ -977,7 +985,7 @@ def _derive_spread_candidates(
     if not models and pinned_tier is not None:
         models = [
             provider.model
-            for provider in providers
+            for provider in eligible
             if isinstance(getattr(provider, "model", None), str) and provider.model
         ]
         resolved_tier = None
@@ -1032,7 +1040,7 @@ def resolve_model_candidates(
     pinned_tier = raw_pinned_tier if isinstance(raw_pinned_tier, str) and raw_pinned_tier else None
     if spread_derived:
         candidates, pinned_tier = _derive_spread_candidates(
-            providers, pinned_tier, fanout_config.get("model")
+            providers, pinned_tier, fanout_config.get("model"), debt=debt
         )
         if not candidates:
             return False
@@ -1065,7 +1073,10 @@ def resolve_model_candidates(
 
     spread_from = spec.get("spread_from_provider")
     if isinstance(spread_from, str) and spread_from:
-        matching = _matching_capability_providers(providers, candidates, pinned_tier, requirements)
+        matching = _eligible_providers(
+            _matching_capability_providers(providers, candidates, pinned_tier, requirements),
+            debt,
+        )
         other = [p for p in matching if p.name != spread_from]
         idle_other = [p for p in other if lanes[p.name].in_flight == 0]
         idle = [p for p in matching if lanes[p.name].in_flight == 0]
@@ -1300,9 +1311,15 @@ def _inherit_parent_fields(
             continue
         if field_name in parent_spec and field_name not in child_data:
             child_data[field_name] = copy.deepcopy(parent_spec[field_name])
+    fanout = child_data.get("fanout_config")
+    explicit = raw.get("fanout_config", {})
+    if (
+        isinstance(fanout, dict)
+        and child_data.get("context_mode") != "trunk"
+        and not (isinstance(explicit, dict) and "strict_pin" in explicit)
+    ):
+        fanout.pop("strict_pin", None)
     if child_data.get("placement") == "spread" and not child_data.get("_provider_pinned"):
-        fanout = child_data.get("fanout_config")
-        explicit = raw.get("fanout_config", {})
         if isinstance(fanout, dict) and isinstance(explicit, dict):
             has_candidates = isinstance(child_data.get("model_candidates"), list | tuple) and bool(
                 child_data.get("model_candidates")
@@ -1506,7 +1523,14 @@ def build_child_spec(
     if not isinstance(raw, dict):
         raise ValueError("child proposal spec must be an object")
     child_data = copy.deepcopy(raw)
-    for forbidden in ("context_fork", "summary_trunk_ref", "resume"):
+    for forbidden in (
+        "context_fork",
+        "summary_trunk_ref",
+        "resume",
+        "_provider_pinned",
+        "_supervisor_pinned_lane",
+        "_spread_fallback_model",
+    ):
         child_data.pop(forbidden, None)
     child_data["task_id"] = proposal["child_task_id"]
     child_data["kind"] = proposal["kind"]

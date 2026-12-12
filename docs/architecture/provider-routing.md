@@ -67,7 +67,7 @@ Persisted cooldown evidence is excluded during admission as well as call-time
 selection.
 
 An explicit provider pin constrains initial assignment, call-time fallback,
-internal children (including spread children), and resumed generations; fallback
+internal children (resolving `spread` to `inherit`), and resumed generations; fallback
 may leave the pinned lane only under the existing failure rules and within the
 run's authorized provider set. Providers with `enabled=false` or an active
 `auth_error`/`config_error` quarantine are hard exclusions from initial routing
@@ -90,12 +90,17 @@ Summaries and child calls pass through the same accounting rather than becoming
 invisible side traffic. A coding/child call that actually falls back moves that
 task's incumbent to the provider that served it. `Diffundo.summary_call` runs on
 an isolated router clone with extra response headroom
-(`DEFAULT_SUMMARY_CALL_BUDGET_S = 120.0`, capped by remaining task wall time)
-and caps reasoning effort at `low` (preserving explicit `none` via
-`summary_reasoning_effort`): Chat Completions clones use a `low`-effort
-`ProviderConfig` without mutating the parent router, while Codex Responses
-lowers effort in-band so the top-level request preserves the coding branch's
-cached prefix. A provider-neutral CAST summary may use a sibling without moving
+(`DEFAULT_SUMMARY_CALL_BUDGET_S = 120.0`, capped by remaining task wall time).
+Both protocols keep `provider` (and its top-level `reasoning_effort`) unchanged
+so summary calls stay prefix-cache compatible with the coding lane: Codex
+Responses lowers effort in-band via `configuration_update` (capping at `low`
+while preserving explicit `none` via `summary_reasoning_effort`), whereas Chat
+Completions has no in-band effort override and preserves top-level
+`reasoning_effort` rather than invalidating the coding session's KV prefix
+cache. When supported, wire codecs forward `prompt_cache_key` and inject
+Anthropic `cache_control` breakpoints
+(`diffundo_wire.supports_anthropic_cache_control`,
+`diffundo_wire.inject_anthropic_cache_control`). A provider-neutral CAST summary may use a sibling without moving
 the coding branch's provider/model lease; its usage still counts against the
 serving provider. Exact and `inherit` children also reserve the selected
 provider lane before a worker starts: context compatibility is not permission to
