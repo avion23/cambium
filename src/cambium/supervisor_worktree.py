@@ -201,10 +201,10 @@ async def kill_worker(proc: asyncio.subprocess.Process) -> None:
         pass
 
 
-def kill_worktree_process_groups(worktree: Path, skip_groups: frozenset[int] = frozenset()) -> None:
-    """Kill process groups whose cwd is inside a tree before removing it."""
+def _worktree_process_groups(worktree: Path, skip_groups: frozenset[int]) -> set[int] | None:
+    """Take a fresh /proc snapshot; None means discovery is unavailable."""
     if os.name != "posix":
-        return
+        return None
     root = Path(worktree).resolve()
     own_group = os.getpgrp()
     groups: set[int] = set()
@@ -212,7 +212,7 @@ def kill_worktree_process_groups(worktree: Path, skip_groups: frozenset[int] = f
     try:
         entries = tuple(proc_root.iterdir())
     except OSError:
-        return
+        return None
     for entry in entries:
         if not entry.name.isdigit():
             continue
@@ -226,6 +226,14 @@ def kill_worktree_process_groups(worktree: Path, skip_groups: frozenset[int] = f
             continue
         if pgid != own_group and pgid not in skip_groups:
             groups.add(pgid)
+    return groups
+
+
+def kill_worktree_process_groups(worktree: Path, skip_groups: frozenset[int] = frozenset()) -> None:
+    """Kill process groups whose cwd is inside a tree before removing it."""
+    groups = _worktree_process_groups(worktree, skip_groups)
+    if groups is None:
+        return
     for pgid in groups:
         try:
             os.killpg(pgid, signal.SIGKILL)
@@ -236,29 +244,9 @@ def kill_worktree_process_groups(worktree: Path, skip_groups: frozenset[int] = f
 def worktree_processes_remain(
     worktree: Path, skip_groups: frozenset[int] = frozenset()
 ) -> bool | None:
-    """Check whether detached process groups still have cwd inside ``worktree``."""
-    if os.name != "posix":
-        return None
-    proc_root = Path("/proc")
-    try:
-        entries = tuple(proc_root.iterdir())
-    except OSError:
-        return None
-    own_group = os.getpgrp()
-    for entry in entries:
-        if not entry.name.isdigit():
-            continue
-        try:
-            pid = int(entry.name)
-            cwd = Path(os.readlink(entry / "cwd")).resolve()
-            if cwd != worktree and not cwd.is_relative_to(worktree):
-                continue
-            pgid = os.getpgid(pid)
-        except (FileNotFoundError, PermissionError, OSError, ValueError):
-            continue
-        if pgid != own_group and pgid not in skip_groups:
-            return True
-    return False
+    """Observe /proc again, independently of any earlier kill attempt."""
+    groups = _worktree_process_groups(worktree, skip_groups)
+    return None if groups is None else bool(groups)
 
 
 def registered_worktree_paths(listing: str) -> set[Path]:
@@ -268,23 +256,6 @@ def registered_worktree_paths(listing: str) -> set[Path]:
         if field.startswith("worktree "):
             paths.add(Path(field.removeprefix("worktree ")).resolve())
     return paths
-
-
-def git_sync(path: Path, args: tuple[str, ...], check: bool) -> subprocess.CompletedProcess[str]:
-    """Execute one Git command in a scrubbed subprocess environment."""
-    result = subprocess.run(
-        ["git", "-C", str(path), *args],
-        capture_output=True,
-        text=True,
-        env=strip_sensitive_env(scrub_environment(), worktree=path),
-        start_new_session=True,
-    )
-    if check and result.returncode != 0:
-        raise RuntimeError(
-            f"git {args[0]} failed (rc={result.returncode}) in {path}: "
-            f"{(result.stderr + result.stdout).strip()[:512]}"
-        )
-    return result
 
 
 # ---------------------------------------------------------------------------

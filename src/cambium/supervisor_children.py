@@ -21,7 +21,12 @@ from cambium.child_policy import ChildPolicyError, parse_child_policy
 from cambium.provider_config import load_providers
 
 from .branch_state import BranchState, Identity, reduce
-from .checkpoints import MAX_ENVELOPE_ITEMS, cap_utf8, validate_epoch_checkpoint_data
+from .checkpoints import (
+    MAX_ENVELOPE_ITEMS,
+    cap_utf8,
+    load_epoch_checkpoint_data,
+    validate_epoch_checkpoint_data,
+)
 from .oauth import OAuthStore
 from .routing import DebtStore, LaneCapacityExhausted, LaneState
 from .summary_trunk import semantic_summary_messages
@@ -39,7 +44,6 @@ from .supervisor_plan import (
 from .supervisor_wire import (
     bounded_resume_envelope,
     bounded_strict_envelope,
-    load_epoch_checkpoint_data,
     prepare_child_budget,
     wire_str,
 )

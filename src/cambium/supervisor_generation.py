@@ -27,6 +27,7 @@ from .checkpoints import (
     MAX_RESPONSE_DURABLE_TOTAL_BYTES,
     MAX_RESPONSE_TOTAL_BYTES,
     cap_utf8,
+    epoch_checkpoint_path,
     split_response_chunks,
 )
 from .ipc import MAX_LINE_BYTES, encode_message, write_frame
@@ -50,8 +51,6 @@ from .supervisor_wire import (
     USAGE_EVENT_FORWARD_FIELDS,
     bounded_result_string,
     claimed_identity_mismatch,
-    ensure_response_state,
-    epoch_checkpoint_path,
     imported_context_epoch,
     invalid_checkpoint_fields,
     invalid_compaction_notice_fields,
@@ -1070,7 +1069,6 @@ async def handle_response_chunk_message(
     Chunks stay inside the supervisor until the final marker arrives; the
     complete response is then persisted and sent to observers.
     """
-    ensure_response_state(state)
     if (
         getattr(state, "protocol_failure", None) is not None
         or getattr(state, "envelope", None) is not None
@@ -1157,7 +1155,6 @@ async def _flush_response_chunks(response: ResponseHost, state: GenerationState)
     stops before a terminal envelope can be accepted; any already durable
     chunks form a safe replay prefix.
     """
-    ensure_response_state(state)
     if state.response_flushed:
         return False
     if state.response_next_index <= 0:
@@ -1210,7 +1207,6 @@ async def _flush_response_chunks(response: ResponseHost, state: GenerationState)
 
 def _response_completion_error(state: GenerationState, status: Any) -> str | None:
     """Return a terminal response completeness error, if one exists."""
-    ensure_response_state(state)
     if status != "succeeded":
         return None
     chunk_count = getattr(state, "response_expected_count", None)
@@ -1345,7 +1341,6 @@ async def _enforce_result_protocol(
 async def handle_result_message(
     response: ResponseHost, state: GenerationState, msg: dict[str, Any]
 ) -> None:
-    ensure_response_state(state)
     identity_note, protocol_request_id, event_request_id = _check_result_identity(state, msg)
     if identity_note is not None:
         await _emit_generation(
@@ -1440,32 +1435,41 @@ async def handle_result_message(
     # children when that later verdict fails.
 
 
-async def _handle_context_checkpoint_message(
-    host: GenerationHost, state: GenerationState, msg: dict[str, Any]
-) -> None:
-    invalid = invalid_context_checkpoint_fields(msg)
+async def _reject_generation_message(
+    io: GenerationIO,
+    state: GenerationState,
+    msg: dict[str, Any],
+    event_type: str,
+    invalid: list[str],
+) -> bool:
     if invalid:
         await _emit_generation(
-            host.io,
-            state,
-            "protocol",
-            note="context_checkpoint rejected: invalid field(s)",
-            fields=invalid,
+            io, state, "protocol", note=f"{event_type} rejected: invalid field(s)", fields=invalid
         )
-        return
+        return True
     if (
         msg.get("task_id") != state.task_id
         or type(msg.get("generation")) is not int
         or msg.get("generation") != state.generation
     ):
         await _emit_generation(
-            host.io,
+            io,
             state,
             "protocol",
-            note="context_checkpoint rejected: identity mismatch",
+            note=f"{event_type} rejected: identity mismatch",
             expected_task_id=state.task_id,
             expected_generation=state.generation,
         )
+        return True
+    return False
+
+
+async def _handle_context_checkpoint_message(
+    host: GenerationHost, state: GenerationState, msg: dict[str, Any]
+) -> None:
+    if await _reject_generation_message(
+        host.io, state, msg, "context_checkpoint", invalid_context_checkpoint_fields(msg)
+    ):
         return
     request_id = msg.get("request_id")
     if request_id is not None and state.run_rid is not None and request_id != state.run_rid:
@@ -1505,25 +1509,9 @@ async def _handle_context_checkpoint_message(
 async def _handle_context_epoch_advanced_message(
     host: GenerationHost, state: GenerationState, msg: dict[str, Any]
 ) -> None:
-    invalid = invalid_context_epoch_advanced_fields(msg)
-    if invalid:
-        await _emit_generation(
-            host.io,
-            state,
-            "protocol",
-            note="context_epoch_advanced rejected: invalid field(s)",
-            fields=invalid,
-        )
-        return
-    if msg.get("task_id") != state.task_id or msg.get("generation") != state.generation:
-        await _emit_generation(
-            host.io,
-            state,
-            "protocol",
-            note="context_epoch_advanced rejected: identity mismatch",
-            expected_task_id=state.task_id,
-            expected_generation=state.generation,
-        )
+    if await _reject_generation_message(
+        host.io, state, msg, "context_epoch_advanced", invalid_context_epoch_advanced_fields(msg)
+    ):
         return
     active = host.task_epochs.get(state.task_id)
     if (
@@ -1573,25 +1561,9 @@ async def _handle_context_epoch_advanced_message(
 async def _handle_compaction_notice_message(
     host: GenerationHost, state: GenerationState, msg: dict[str, Any], event_type: str
 ) -> None:
-    invalid = invalid_compaction_notice_fields(msg, event_type)
-    if invalid:
-        await _emit_generation(
-            host.io,
-            state,
-            "protocol",
-            note=f"{event_type} rejected: invalid field(s)",
-            fields=invalid,
-        )
-        return
-    if msg.get("task_id") != state.task_id or msg.get("generation") != state.generation:
-        await _emit_generation(
-            host.io,
-            state,
-            "protocol",
-            note=f"{event_type} rejected: identity mismatch",
-            expected_task_id=state.task_id,
-            expected_generation=state.generation,
-        )
+    if await _reject_generation_message(
+        host.io, state, msg, event_type, invalid_compaction_notice_fields(msg, event_type)
+    ):
         return
     await _emit_generation(
         host.io,
@@ -1606,25 +1578,13 @@ async def _handle_compaction_notice_message(
 async def _handle_provider_boundary_degraded_message(
     host: GenerationHost, state: GenerationState, msg: dict[str, Any]
 ) -> None:
-    invalid = invalid_provider_boundary_degraded_fields(msg)
-    if invalid:
-        await _emit_generation(
-            host.io,
-            state,
-            "protocol",
-            note="provider_boundary_degraded rejected: invalid field(s)",
-            fields=invalid,
-        )
-        return
-    if msg.get("task_id") != state.task_id or msg.get("generation") != state.generation:
-        await _emit_generation(
-            host.io,
-            state,
-            "protocol",
-            note="provider_boundary_degraded rejected: identity mismatch",
-            expected_task_id=state.task_id,
-            expected_generation=state.generation,
-        )
+    if await _reject_generation_message(
+        host.io,
+        state,
+        msg,
+        "provider_boundary_degraded",
+        invalid_provider_boundary_degraded_fields(msg),
+    ):
         return
     await _emit_generation(
         host.io,

@@ -25,14 +25,11 @@ from .checkpoints import (
     MAX_RESPONSE_TOTAL_BYTES,
     SHA256_HEX_RE,
     cap_utf8,
-    provider_boundary_supports_cache_identity,
-    safe_task_id,
+    invalid_cache_key_fields,
+    load_epoch_checkpoint_data,
     validate_checkpoint_ref_shape,
     validate_epoch_checkpoint_data,
-    validate_provider_boundary,
 )
-from .ipc import MAX_LINE_BYTES
-from .jsonutil import reject_duplicate_keys, reject_json_constant
 from .situation import SECTION_ORDER
 from .worker_config import MAX_ENVELOPE_FIELD_CHARS, MAX_REJECTION_FEEDBACK_CHARS
 
@@ -78,32 +75,6 @@ _CONTEXT_CHECKPOINT_FIELDS = frozenset(
         "checkpoint_ref",
         "cache_key",
     }
-)
-_CACHE_KEY_FIELDS = frozenset(
-    {
-        "provider",
-        "model",
-        "cache_identity",
-        "protocol",
-        "reasoning_effort",
-        "system_sha256",
-        "tools_sha256",
-        "prefix_sha256",
-        "suffix_sha256",
-        "full_sha256",
-        "prefix_bytes",
-        "message_count",
-        "redacted",
-        "provider_boundary",
-    }
-)
-_CACHE_KEY_INT_FIELDS = ("prefix_bytes", "message_count")
-_CACHE_KEY_DIGEST_FIELDS = (
-    "system_sha256",
-    "tools_sha256",
-    "prefix_sha256",
-    "suffix_sha256",
-    "full_sha256",
 )
 _CONTEXT_EPOCH_ADVANCED_FIELDS = frozenset(
     {
@@ -468,58 +439,6 @@ def proposal_parent_budget(state: Any) -> dict[str, int | float | None]:
     }
 
 
-def _invalid_cache_key_strings(cache_key: Mapping[str, Any]) -> list[str]:
-    invalid: list[str] = []
-    for field_name in ("provider", "model", "cache_identity", "protocol", "reasoning_effort"):
-        if field_name not in cache_key:
-            invalid.append(f"cache_key.{field_name}")
-            continue
-        value = cache_key.get(field_name)
-        if field_name in ("provider", "reasoning_effort"):
-            valid = value is None or (isinstance(value, str) and bool(value))
-        else:
-            valid = isinstance(value, str) and (field_name == "cache_identity" or bool(value))
-        if not valid:
-            invalid.append(f"cache_key.{field_name}")
-    return invalid
-
-
-def _invalid_cache_key_boundary(cache_key: Mapping[str, Any]) -> list[str]:
-    if "provider_boundary" not in cache_key:
-        return ["cache_key.provider_boundary"]
-    try:
-        boundary = validate_provider_boundary(cache_key["provider_boundary"])
-    except ValueError:
-        return ["cache_key.provider_boundary"]
-    if not cache_key.get("cache_identity") and provider_boundary_supports_cache_identity(boundary):
-        return ["cache_key.cache_identity"]
-    return []
-
-
-def _invalid_cache_key_fields(cache_key: Mapping[str, Any]) -> list[str]:
-    invalid = [
-        f"cache_key.{field_name}"
-        for field_name in sorted(set(cache_key) - _CACHE_KEY_FIELDS, key=str)
-    ]
-    for field_name in _CACHE_KEY_INT_FIELDS:
-        value = cache_key.get(field_name)
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            invalid.append(f"cache_key.{field_name}")
-    invalid.extend(_invalid_cache_key_strings(cache_key))
-    for field_name in _CACHE_KEY_DIGEST_FIELDS:
-        value = cache_key.get(field_name)
-        if (
-            field_name not in cache_key
-            or not isinstance(value, str)
-            or not SHA256_HEX_RE.match(value)
-        ):
-            invalid.append(f"cache_key.{field_name}")
-    if type(cache_key.get("redacted")) is not bool:
-        invalid.append("cache_key.redacted")
-    invalid.extend(_invalid_cache_key_boundary(cache_key))
-    return invalid
-
-
 def _invalid_fields(
     msg: Mapping[str, Any],
     fields: Sequence[str],
@@ -580,7 +499,7 @@ def invalid_context_checkpoint_fields(msg: dict[str, Any]) -> list[str]:
             validate_checkpoint_ref_shape(cast(str, checkpoint_ref))
         except ValueError:
             invalid.append("checkpoint_ref")
-    invalid.extend(_invalid_cache_key_fields(cache_key))
+    invalid.extend(invalid_cache_key_fields(cache_key))
     return invalid
 
 
@@ -670,54 +589,6 @@ def invalid_provider_boundary_degraded_fields(msg: dict[str, Any]) -> list[str]:
     ):
         invalid.append("request_id")
     return invalid
-
-
-def epoch_checkpoint_path(session_dir: Path, task_id: str, checkpoint_ref: str) -> Path:
-    """Return one session-owned epoch checkpoint path after strict validation."""
-    try:
-        task_component, _epoch, _address_pre, _address_persisted = validate_checkpoint_ref_shape(
-            checkpoint_ref
-        )
-    except ValueError as exc:
-        raise ValueError("invalid checkpoint_ref path") from exc
-    if task_component != safe_task_id(task_id):
-        raise ValueError("checkpoint_ref task mismatch")
-
-    root = (Path(session_dir).resolve() / ".cambium" / "checkpoints").resolve()
-    relative = Path(checkpoint_ref)
-    current = root
-    for part in relative.parts:
-        current /= part
-        if current.is_symlink():
-            raise ValueError("checkpoint path is a symlink")
-    path = root / relative
-    if not path.is_relative_to(root):
-        raise ValueError("checkpoint_ref escapes the checkpoint root")
-    return path
-
-
-def load_epoch_checkpoint_data(
-    session_dir: Path, task_id: str, checkpoint_ref: str
-) -> dict[str, Any]:
-    """Load one epoch checkpoint JSON document with duplicate/NaN rejection."""
-    path = epoch_checkpoint_path(session_dir, task_id, checkpoint_ref)
-    try:
-        if path.stat().st_size > MAX_LINE_BYTES * 4:
-            raise ValueError("checkpoint exceeds the size cap")
-        data = json.loads(
-            path.read_text(encoding="utf-8"),
-            object_pairs_hook=reject_duplicate_keys(
-                lambda _key: ValueError("checkpoint contains duplicate JSON fields")
-            ),
-            parse_constant=reject_json_constant(
-                lambda _value: ValueError("checkpoint contains non-standard JSON constant")
-            ),
-        )
-    except (OSError, ValueError) as exc:
-        raise ValueError("checkpoint unreadable") from exc
-    if not isinstance(data, dict):
-        raise ValueError("checkpoint is not an object")
-    return data
 
 
 def imported_context_epoch(
@@ -1177,26 +1048,6 @@ def reconstruct_response(
         if isinstance(event, Mapping):
             state.process(event)
     return state.finalize()
-
-
-def ensure_response_state(state: Any) -> None:
-    """Populate response fields for lightweight protocol-test state objects."""
-    defaults = (
-        ("response_chunks", dict),
-        ("response_next_index", lambda: 0),
-        ("response_bytes", lambda: 0),
-        ("response_final_index", lambda: None),
-        ("response_expected_count", lambda: None),
-        ("response_expected_bytes", lambda: None),
-        ("response_durable_chunks", dict),
-        ("response_durable_next_index", lambda: 0),
-        ("response_durable_bytes", lambda: 0),
-        ("response_durable_final_index", lambda: None),
-        ("response_flushed", lambda: False),
-    )
-    for attr, factory in defaults:
-        if not hasattr(state, attr):
-            setattr(state, attr, factory())
 
 
 def claimed_identity_mismatch(msg: Mapping[str, Any], task_id: str, generation: int) -> str | None:

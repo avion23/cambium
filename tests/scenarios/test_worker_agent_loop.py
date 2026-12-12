@@ -21,6 +21,7 @@ from cambium.diffundo import (
 from cambium.fencing import write_generation
 from cambium.store import EventStore
 from cambium.supervisor import _Runtime
+from cambium.supervisor_generation import GenerationState, WorkerHandle
 
 _FINISH = '{"type":"finish","summary":"done","objective_met":true}'
 
@@ -143,9 +144,21 @@ def test_multi_chunk_response_reaches_the_event_store_unchanged(tmp_path, monkey
         runtime._store = EventStore(tmp_path / "events.db")
         observed = []
         runtime._on_event = observed.append
-        state = SimpleNamespace(
+        state = GenerationState(
             task_id="loop-agent",
+            spec={},
+            handle=WorkerHandle("loop-agent", 1),
+            worktree=worktree,
             generation=1,
+            wall_admission_deadline=float("inf"),
+            wall_deadline=float("inf"),
+            cmd=[],
+            env={},
+            init_rid="init",
+            init_msg={},
+            proc=cast(asyncio.subprocess.Process, None),
+            messages=asyncio.Queue(),
+            heartbeat_timeout=30.0,
             run_rid="projection-response",
             protocol_failure=None,
             envelope=None,
