@@ -119,9 +119,11 @@ class SummaryTrunkError(ValueError):
 class InvalidVerbatimEvidence(SummaryTrunkError):
     """One optional verbatim item is not a byte-exact excerpt of the raw tail."""
 
-    def __init__(self, index: int) -> None:
+    def __init__(self, index: int, message: str | None = None) -> None:
         self.index = index
-        super().__init__(f"summary entry verbatim_evidence[{index}] is not present in the raw tail")
+        super().__init__(
+            message or f"summary entry verbatim_evidence[{index}] is not present in the raw tail"
+        )
 
 
 def summary_contract_reason(error: SummaryTrunkError) -> str:
@@ -279,12 +281,13 @@ _SUMMARY_LIST_TRIM_ORDER = (
 _SUMMARY_TEXT_TRIM_ORDER = (*SUMMARY_LIST_FIELDS, "objective", "outcome")
 
 
-def _reject_forbidden_markers(value: str, field: str) -> None:
+def _reject_forbidden_markers(value: str, field: str, *, verbatim_index: int | None = None) -> None:
     for marker in _SUMMARY_FORBIDDEN_MARKERS:
         if marker and marker in value:
-            raise SummaryTrunkError(
-                f"summary entry {field} must not contain the reserved marker {marker!r}"
-            )
+            message = f"summary entry {field} must not contain the reserved marker {marker!r}"
+            if verbatim_index is not None:
+                raise InvalidVerbatimEvidence(verbatim_index, message)
+            raise SummaryTrunkError(message)
 
 
 def _truncate_text(value: str, field: str, *, max_bytes: int) -> str:
@@ -348,10 +351,15 @@ def _bounded_items(value: Any, field: str) -> tuple[str, ...]:
         items_raw = [] if value is None else [value]
     if len(items_raw) > SUMMARY_MAX_ITEMS:
         raise SummaryTrunkError(f"summary entry {field} exceeds the item cap")
-    return tuple(
-        _bounded_text(_coerced_summary_text(item), f"{field}[{idx}]")
-        for idx, item in enumerate(items_raw)
-    )
+    items: list[str] = []
+    for idx, item in enumerate(items_raw):
+        coerced = _coerced_summary_text(item)
+        if isinstance(coerced, str):
+            coerced = coerced.strip()
+            if not coerced:
+                continue
+        items.append(_bounded_text(coerced, f"{field}[{idx}]"))
+    return tuple(items)
 
 
 def _bounded_verbatim_items(value: Any) -> tuple[str, ...]:
@@ -377,7 +385,7 @@ def _bounded_verbatim_items(value: Any) -> tuple[str, ...]:
             item_bytes = len(item.encode("utf-8"))
         except UnicodeEncodeError as exc:
             raise SummaryTrunkError(f"summary entry {loc} must be valid UTF-8") from exc
-        _reject_forbidden_markers(item, loc)
+        _reject_forbidden_markers(item, loc, verbatim_index=idx)
         if item_bytes > SUMMARY_MAX_VERBATIM_ITEM_BYTES:
             raise SummaryTrunkError(f"summary entry {loc} exceeds the byte cap")
         total_bytes += item_bytes
@@ -393,6 +401,7 @@ def _validate_verbatim_evidence(items: Sequence[str], raw_tail_contents: Sequenc
     if not raw_tail_contents:
         raise SummaryTrunkError("summary entry verbatim_evidence requires the supplied raw tail")
     for idx, item in enumerate(items):
+        _reject_forbidden_markers(item, f"{SUMMARY_VERBATIM_FIELD}[{idx}]", verbatim_index=idx)
         if not any(item in content for content in raw_tail_contents):
             raise InvalidVerbatimEvidence(idx)
 
@@ -405,7 +414,7 @@ def _positive_int(value: Any, field: str, *, allow_zero: bool = False) -> int:
     return value
 
 
-def _entry_from_mapping(value: Any) -> SummaryEntry:
+def _validated_entry_from_mapping(value: Any) -> SummaryEntry:
     if not isinstance(value, Mapping):
         raise SummaryTrunkError("summary entry must be a JSON object")
     if set(value) - SUMMARY_ENTRY_FIELDS:
@@ -436,7 +445,11 @@ def _entry_from_mapping(value: Any) -> SummaryEntry:
             if field == SUMMARY_VERBATIM_FIELD
             else _bounded_items(raw_list, field)
         )
-    return _fit_entry_size(SummaryEntry(**kwargs))
+    return SummaryEntry(**kwargs)
+
+
+def _entry_from_mapping(value: Any, *, prefer_newest: bool = False) -> SummaryEntry:
+    return _fit_entry_size(_validated_entry_from_mapping(value), prefer_newest=prefer_newest)
 
 
 def _entry_size_bytes(entry: SummaryEntry) -> int:
@@ -483,13 +496,18 @@ def _shrink_entry_text_field(entry: SummaryEntry, field: str, index: int | None)
     return best
 
 
-def _fallback_entry(entry: SummaryEntry) -> SummaryEntry:
+def _fallback_entry(entry: SummaryEntry, *, prefer_newest: bool = False) -> SummaryEntry:
     dropped = [f for f in SUMMARY_LIST_FIELDS if f != "open_items" and getattr(entry, f)]
     if len(entry.open_items) > 1:
-        dropped.append("open_items[1:]")
+        dropped.append("open_items[:-1]" if prefer_newest else "open_items[1:]")
     if not dropped:
         dropped.append("oversized summary content")
-    retained = "objective and open_items[0]" if entry.open_items else "objective"
+    retained_open = entry.open_items[-1:] if prefer_newest else entry.open_items[:1]
+    retained = (
+        ("objective and open_items[-1]" if prefer_newest else "objective and open_items[0]")
+        if entry.open_items
+        else "objective"
+    )
     note = f"{SUMMARY_TRUNCATION_MARKER} dropped {', '.join(dropped)}; retained {retained}"
     fallback = replace(
         entry,
@@ -501,7 +519,7 @@ def _fallback_entry(entry: SummaryEntry) -> SummaryEntry:
         files_and_symbols_changed=(),
         verification_results=(),
         relevant_failed_approaches=(),
-        open_items=entry.open_items[:1],
+        open_items=retained_open,
         open_items_resolved=(),
         verification_invalidated=(),
         verbatim_evidence=(),
@@ -516,7 +534,7 @@ def _fallback_entry(entry: SummaryEntry) -> SummaryEntry:
     return fallback
 
 
-def _fit_entry_size(entry: SummaryEntry) -> SummaryEntry:
+def _fit_entry_size(entry: SummaryEntry, *, prefer_newest: bool = False) -> SummaryEntry:
     if _entry_size_bytes(entry) <= SUMMARY_MAX_ENTRY_BYTES:
         return entry
     fitted = entry
@@ -527,7 +545,8 @@ def _fit_entry_size(entry: SummaryEntry) -> SummaryEntry:
             len(items := getattr(fitted, field)) > 1
             and _entry_size_bytes(fitted) > SUMMARY_MAX_ENTRY_BYTES
         ):
-            fitted = replace(fitted, **{field: items[:-1]})
+            trimmed = items[1:] if prefer_newest else items[:-1]
+            fitted = replace(fitted, **{field: trimmed})
         if _entry_size_bytes(fitted) <= SUMMARY_MAX_ENTRY_BYTES:
             return fitted
 
@@ -546,7 +565,7 @@ def _fit_entry_size(entry: SummaryEntry) -> SummaryEntry:
             fitted = _shrink_entry_text_field(fitted, field, idx)
             if _entry_size_bytes(fitted) <= SUMMARY_MAX_ENTRY_BYTES:
                 return fitted
-    return _fallback_entry(entry)
+    return _fallback_entry(entry, prefer_newest=prefer_newest)
 
 
 def entry_mapping(entry: SummaryEntry) -> dict[str, Any]:
@@ -584,11 +603,11 @@ def _summary_payload(content: str) -> str | None:
 def parse_summary_message(message: Mapping[str, Any]) -> SummaryEntry | None:
     """Parse a rendered entry, or return None for an ordinary message."""
     copied = _copy_message(message, "summary_message")
+    if copied["role"] != "user":
+        return None
     payload = _summary_payload(copied["content"])
     if payload is None:
         return None
-    if copied["role"] != "user":
-        raise SummaryTrunkError("summary entries must use the user role")
     try:
         decoded = json.loads(payload)
     except (json.JSONDecodeError, RecursionError):
@@ -596,7 +615,10 @@ def parse_summary_message(message: Mapping[str, Any]) -> SummaryEntry | None:
     return _entry_from_mapping(decoded)
 
 
-_SEMANTIC_ID_RE = re.compile(r"^([DFOV]\d+)(?:\b|:)")
+_SEMANTIC_ID_RE = re.compile(
+    r"^\s*(?:\[([DFOV])(\d+)\]|([DFOV])(\d+)(?=$|[\s:_.,;)\]-]))",
+    re.IGNORECASE,
+)
 _K0_SEMANTIC_SPEC: tuple[tuple[str, str, str | None], ...] = (
     ("decisions", "decisions_added", "decisions_superseded"),
     ("facts", "facts_added", "facts_invalidated"),
@@ -605,10 +627,32 @@ _K0_SEMANTIC_SPEC: tuple[tuple[str, str, str | None], ...] = (
     ("verification_state", "verification_results", "verification_invalidated"),
     ("open_work", "open_items", "open_items_resolved"),
 )
+_LABELED_SUMMARY_FIELDS: tuple[str, ...] = (
+    "decisions_added",
+    "decisions_superseded",
+    "facts_added",
+    "facts_invalidated",
+    "open_items",
+    "open_items_resolved",
+    "verification_results",
+    "verification_invalidated",
+)
+
+
+def _try_parse_summary_message(message: Mapping[str, Any], *, strict: bool) -> SummaryEntry | None:
+    try:
+        return parse_summary_message(message)
+    except SummaryTrunkError:
+        if strict:
+            raise
+        return None
 
 
 def _partition_summary_trunk(
-    messages: Sequence[Mapping[str, Any]], stable_head_messages: int
+    messages: Sequence[Mapping[str, Any]],
+    stable_head_messages: int,
+    *,
+    strict: bool = False,
 ) -> tuple[list[dict[str, str]], list[dict[str, str]], tuple[SummaryEntry, ...]]:
     if stable_head_messages < 1:
         raise SummaryTrunkError("stable_head_messages must be positive")
@@ -618,23 +662,27 @@ def _partition_summary_trunk(
     if copied[0]["role"] != "system":
         raise SummaryTrunkError("summary trunk must start with a system message")
     for idx, msg in enumerate(copied[:stable_head_messages]):
-        if parse_summary_message(msg) is not None:
+        if _try_parse_summary_message(msg, strict=strict) is not None:
             raise SummaryTrunkError(f"stable head message {idx} must not be a summary entry")
 
     entries: list[SummaryEntry] = []
     previous_through_turn: int | None = None
     index = stable_head_messages
     while index < len(copied):
-        entry = parse_summary_message(copied[index])
+        entry = _try_parse_summary_message(copied[index], strict=strict)
         if entry is None:
             break
         expected_seq = len(entries) + 1
         if entry.sequence != expected_seq:
+            if not strict:
+                break
             raise SummaryTrunkError(
                 "summary entry sequence is not contiguous: "
                 f"expected {expected_seq}, got {entry.sequence}"
             )
         if previous_through_turn is not None and entry.through_turn <= previous_through_turn:
+            if not strict:
+                break
             raise SummaryTrunkError("summary entry through_turn must increase monotonically")
         previous_through_turn = entry.through_turn
         entries.append(entry)
@@ -645,7 +693,9 @@ def _partition_summary_trunk(
 def _require_summary_only_trunk(
     trunk_messages: Sequence[Mapping[str, Any]], stable_head_messages: int, tail_error: str
 ) -> tuple[list[dict[str, str]], tuple[SummaryEntry, ...]]:
-    trunk, raw_tail, entries = _partition_summary_trunk(trunk_messages, stable_head_messages)
+    trunk, raw_tail, entries = _partition_summary_trunk(
+        trunk_messages, stable_head_messages, strict=True
+    )
     if raw_tail:
         raise SummaryTrunkError(tail_error)
     return trunk, entries
@@ -688,8 +738,28 @@ def summary_trunk_tokens(
 
 
 def _semantic_item_key(item: str) -> str:
-    match = _SEMANTIC_ID_RE.match(item)
-    return match.group(1) if match is not None else item
+    stripped = item.strip()
+    match = _SEMANTIC_ID_RE.match(stripped)
+    if match is None:
+        return stripped
+    prefix = match.group(1) or match.group(3)
+    digits = match.group(2) or match.group(4)
+    return f"{prefix.upper()}{int(digits)}"
+
+
+def _next_semantic_labels(entries: Sequence[SummaryEntry]) -> str:
+    highest = {"D": 0, "F": 0, "O": 0, "V": 0}
+    for entry in entries:
+        for field in _LABELED_SUMMARY_FIELDS:
+            for item in getattr(entry, field):
+                match = _SEMANTIC_ID_RE.match(item.strip())
+                if match is None:
+                    continue
+                prefix = (match.group(1) or match.group(3)).upper()
+                number = int(match.group(2) or match.group(4))
+                if number > highest[prefix]:
+                    highest[prefix] = number
+    return ", ".join(f"{key}={key}{highest[key] + 1}" for key in ("D", "F", "O", "V"))
 
 
 def _fold_semantic_field(
@@ -706,21 +776,29 @@ def _fold_semantic_field(
                 active[key] = item
         else:
             for item in getattr(entry, added_field):
-                active.setdefault(_semantic_item_key(item), item)
+                cleaned = item.strip()
+                if cleaned:
+                    active.setdefault(cleaned, cleaned)
     return tuple(active.values())
 
 
 def _fold_verbatim(entries: Sequence[SummaryEntry]) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    full = tuple(dict.fromkeys(item for entry in entries for item in entry.verbatim_evidence))
+    seen: dict[str, None] = {}
+    for entry in entries:
+        for item in entry.verbatim_evidence:
+            seen.pop(item, None)
+            seen[item] = None
+    full = tuple(seen)
     selected: list[str] = []
     selected_bytes = 0
     for item in reversed(full):
         if len(selected) >= SUMMARY_MAX_VERBATIM_ITEMS:
             break
         item_bytes = len(item.encode("utf-8"))
-        if selected_bytes + item_bytes <= SUMMARY_MAX_VERBATIM_BYTES:
-            selected.append(item)
-            selected_bytes += item_bytes
+        if selected_bytes + item_bytes > SUMMARY_MAX_VERBATIM_BYTES:
+            break
+        selected.append(item)
+        selected_bytes += item_bytes
     return full, tuple(reversed(selected))
 
 
@@ -761,6 +839,21 @@ def compile_k0_projection(entries: Sequence[SummaryEntry]) -> K0Projection:
     """Compile the active state of immutable summary segments into K0."""
     normalized = _normalize_entries(entries, "cannot compile K0 from an empty summary trunk")
     return _compile_k0_state(normalized)[2]
+
+
+def _k0_fit_loss_notes(base: SummaryEntry, fitted: SummaryEntry) -> list[str]:
+    notes: list[str] = []
+    for field in SUMMARY_LIST_FIELDS:
+        before, after = getattr(base, field), getattr(fitted, field)
+        if before != after:
+            notes.append(
+                f"{field}: entry byte cap omitted {len(before) - len(after)} item(s)"
+                if len(after) < len(before)
+                else f"{field}: entry byte cap shortened values"
+            )
+    if base.objective != fitted.objective:
+        notes.append("objective: entry byte cap shortened text")
+    return notes
 
 
 def k0_entry(
@@ -809,23 +902,19 @@ def k0_entry(
         open_items=active.open_work,
         verbatim_evidence=active.verbatim_evidence,
     )
-    fitted = _entry_from_mapping(entry_mapping(entry))
-    fit_loss_notes: list[str] = []
-    for field in SUMMARY_LIST_FIELDS:
-        before, after = getattr(entry, field), getattr(fitted, field)
-        if before != after:
-            fit_loss_notes.append(
-                f"{field}: entry byte cap omitted {len(before) - len(after)} item(s)"
-                if len(after) < len(before)
-                else f"{field}: entry byte cap shortened values"
-            )
-    if entry.objective != fitted.objective:
-        fit_loss_notes.append("objective: entry byte cap shortened text")
-    if fit_loss_notes:
-        updated = replace(
-            entry, outcome=_k0_outcome(len(normalized), [*loss_notes, *fit_loss_notes])
+    base_entry = _validated_entry_from_mapping(entry_mapping(entry))
+    fitted = _fit_entry_size(base_entry, prefer_newest=True)
+    previous_notes: list[str] = []
+    for _ in range(8):
+        fit_loss_notes = _k0_fit_loss_notes(base_entry, fitted)
+        if fit_loss_notes == previous_notes:
+            break
+        previous_notes = fit_loss_notes
+        updated_outcome = _bounded_text(
+            _k0_outcome(len(normalized), [*loss_notes, *fit_loss_notes]),
+            "outcome",
         )
-        fitted = _entry_from_mapping(entry_mapping(updated))
+        fitted = _fit_entry_size(replace(base_entry, outcome=updated_outcome), prefer_newest=True)
     return fitted
 
 
@@ -868,6 +957,18 @@ def semantic_summary_messages(
     return summaries
 
 
+def semantic_continuation_messages(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    stable_head_messages: int = 2,
+) -> list[dict[str, str]]:
+    """Extract valid S1..Sn / K0 summary messages even when a raw tail is present."""
+    trunk, _raw_tail, _entries = _partition_summary_trunk(
+        messages, stable_head_messages, strict=False
+    )
+    return trunk[stable_head_messages:]
+
+
 def build_summary_request(
     trunk_messages: Sequence[Mapping[str, Any]],
     raw_tail: Sequence[Mapping[str, Any]],
@@ -900,6 +1001,7 @@ def build_summary_request(
         "source_sha256": expectation.source_sha256,
         "source_message_count": expectation.source_message_count,
         "through_turn": expectation.through_turn,
+        "next_labels": _next_semantic_labels(entries),
         "finding_preservation_contract": summary_policy or SUMMARY_FINDING_PRESERVATION_CONTRACT,
         "response": {
             "required": {"objective": "non-empty string", "outcome": "non-empty string"},
@@ -1054,6 +1156,7 @@ __all__ = [
     "raw_tail_sha256",
     "render_summary_message",
     "rollover_summary_trunk",
+    "semantic_continuation_messages",
     "semantic_summary_messages",
     "summary_contract_reason",
     "summary_entries",
