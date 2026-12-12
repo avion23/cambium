@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
+from ..event_replay import is_recoverable_merge_failure
 from ..textutil import sanitize_terminal_text
 from .event_kinds import (
     ASSISTANT_STREAM_KINDS,
@@ -1150,6 +1151,9 @@ class Transcript:
         context_line = _failure_context_line(kind, data)
         if context_line is not None:
             self._remember_failure_context(task_id, turn, context_line)
+
+        if is_recoverable_merge_failure(kind, data):
+            return
 
         failed_result = kind == "result" and data.get("status") in FAILURE_STATUSES
         if kind in FAILURE_EVENT_KINDS or failed_result:

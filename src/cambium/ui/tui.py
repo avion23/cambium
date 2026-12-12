@@ -4,16 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import builtins
-import inspect
 import os
 import signal
-import sqlite3
 import sys
 import threading
 from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import replace
 from pathlib import Path
 from typing import Any, TextIO, cast
 
@@ -260,7 +257,7 @@ def _input_line(source: TextIO, out: TextIO, prompt: str, *, native: bool) -> st
             if is_tty(source) and callable(add_history):
                 try:
                     add_history(value)
-                except Exception:
+                except (OSError, ValueError, RuntimeError):
                     pass
         return value
 
@@ -363,137 +360,6 @@ def _write_result(out: TextIO, render: Any, response: Any) -> None:
     if summaries := response_summaries(response):
         rendered = render_markdown_if_tty(summaries, out)
         _write_line(out, rendered)
-
-
-async def _run_legacy_oneshot(
-    oneshot: Any,
-    prompt_config: Any,
-    *,
-    on_event: Any,
-    max_workers: int | None,
-) -> Any:
-    if max_workers and max_workers > 0:
-        if hasattr(prompt_config, "max_workers"):
-            return await oneshot.run_oneshot(
-                replace(prompt_config, max_workers=max_workers), on_event=on_event
-            )
-        if "max_concurrent_tasks" in inspect.signature(oneshot.run_oneshot).parameters:
-            return await oneshot.run_oneshot(
-                prompt_config, on_event=on_event, max_concurrent_tasks=max_workers
-            )
-        repo = oneshot.resolve_repo(prompt_config.repo)
-        session_dir = Path(prompt_config.session_root).expanduser().resolve()
-        oneshot.preflight(prompt_config, repo, session_dir)
-        oneshot.admit_session(prompt_config, session_dir)
-        resolved, provider_environment = oneshot.resolve_provider(prompt_config, repo)
-        plan = oneshot.build_plan(resolved, repo, session_dir)
-        return await oneshot.run_resolved_plan(
-            resolved,
-            repo,
-            session_dir,
-            plan,
-            provider_environment,
-            reject_reused_session=True,
-            on_event=on_event,
-            max_concurrent_tasks=max_workers,
-        )
-    return await oneshot.run_oneshot(prompt_config, on_event=on_event)
-
-
-async def _run_legacy(
-    config: Any,
-    *,
-    source: TextIO,
-    out: TextIO,
-    err: TextIO,
-    quiet: bool,
-    max_workers: int | None = None,
-) -> int:
-    """Preserve deterministic line-oriented behavior for pipes and tests."""
-    from cambium import oneshot, render, stats
-    from cambium.auth import AuthError
-    from cambium.cli_support import ExitCode
-    from cambium.supervisor import SessionAlreadyRunningError
-
-    failed = False
-    live_render_enabled = True
-    try:
-        while True:
-            prompt = _read_prompt(source, out)
-            if prompt is None:
-                out.write("\n")
-                out.flush()
-                return ExitCode.FAILURE if failed else ExitCode.SUCCESS
-            if _is_quit_prompt(prompt):
-                return ExitCode.FAILURE if failed else ExitCode.SUCCESS
-            if not prompt.strip():
-                continue
-            try:
-                session_dir = (
-                    Path(config.session_root).expanduser().resolve()
-                    if config.session_root is not None
-                    else oneshot.allocate_session_dir(oneshot.resolve_repo(config.repo))
-                )
-                prompt_config = replace(config, prompt=prompt, session_root=session_dir)
-
-                def _live_sink(
-                    record: dict[str, Any],
-                ) -> None:
-                    nonlocal live_render_enabled
-                    if not live_render_enabled:
-                        return
-
-                    def draw_live() -> None:
-                        if not quiet and record.get("kind") != "response_chunk":
-                            _write_line(out, render.render_event_line(record, stream=out))
-                        out.flush()
-
-                    live_render_enabled = _safe_live_draw(
-                        draw_live,
-                        error=err,
-                        disable=lambda: None,
-                    )
-
-                response = await _run_legacy_oneshot(
-                    oneshot,
-                    prompt_config,
-                    on_event=_live_sink,
-                    max_workers=max_workers,
-                )
-                if response.exit_code != 0:
-                    failed = True
-            except BrokenPipeError:
-                return ExitCode.SUCCESS
-            except (AuthError, OSError, SessionAlreadyRunningError, ValueError) as exc:
-                failed = True
-                _write_line(err, sanitize_terminal_text(f"cambium tui: {exc}", single_line=True))
-                continue
-            _write_result(out, render, response)
-            try:
-                worktree = (
-                    str(prompt_config.worktree_path)
-                    if prompt_config.worktree_path is not None
-                    else str(session_dir / "wt")
-                )
-                stats_line = render.render_usage_stats_line(
-                    stats.session_usage_stats(session_dir), worktree=worktree
-                )
-            except (OSError, StoreError, ValueError, sqlite3.Error) as exc:
-                _write_line(
-                    err,
-                    sanitize_terminal_text(
-                        f"cambium tui: usage stats unavailable: {exc}", single_line=True
-                    ),
-                )
-                stats_line = ""
-            _write_line(out, stats_line)
-            out.flush()
-    except KeyboardInterrupt:
-        out.write("\n")
-        out.flush()
-        return ExitCode.INTERRUPTED
-    except BrokenPipeError:
-        return ExitCode.SUCCESS
 
 
 def _cmd_focus(argument: str, snapshot: SessionSnapshot, timeline: LinearTimeline | None) -> str:
@@ -717,11 +583,19 @@ class _InteractiveTuiRunner:
         self.state = ObservabilityState(recent_limit=16)
         self.sequence = 0
         self.failed = False
-        self.native_input = source is sys.stdin and out is sys.stdout
+        self.native_input = (
+            source is sys.stdin and out is sys.stdout and is_tty(source) and is_tty(out)
+        )
         capabilities = terminal_capabilities(out)
         self.timeline_stream = SynchronizedOutput(out, enabled=capabilities.synchronized_output)
         self.timeline = LinearTimeline(cast(TextIO, self.timeline_stream), enabled=not quiet)
         self.timeline.color = capabilities.color_depth
+        self._use_posix_editor = (
+            self.native_input
+            and os.name == "posix"
+            and self.timeline.enabled
+            and capabilities.cursor_controls
+        )
         self.live_render_enabled = True
         self.history_path = _history_path(session)
         self.loop = asyncio.get_running_loop()
@@ -796,10 +670,29 @@ class _InteractiveTuiRunner:
         with self.timeline_stream.frame():
             self.timeline.flush()
 
-    def _draw_final(self, snapshot: SessionSnapshot, *, activity_line: str = "") -> None:
+    def _draw_guarded_timeline(
+        self,
+        snapshot: SessionSnapshot,
+        *,
+        active: bool = False,
+        activity_line: str = "",
+        force: bool = False,
+        include_usage: bool | None = None,
+    ) -> None:
         if not self.live_render_enabled:
             return
-        self._draw_timeline(snapshot, activity_line=activity_line, force=True)
+        self._guarded_draw(
+            lambda: self._draw_timeline(
+                snapshot,
+                active=active,
+                activity_line=activity_line,
+                force=force,
+                include_usage=include_usage,
+            )
+        )
+
+    def _draw_final(self, snapshot: SessionSnapshot, *, activity_line: str = "") -> None:
+        self._draw_guarded_timeline(snapshot, activity_line=activity_line, force=True)
 
     def _guarded_draw(self, draw: Callable[[], None]) -> None:
         self.live_render_enabled = _safe_live_draw(
@@ -1178,9 +1071,8 @@ class _InteractiveTuiRunner:
         activity.start()
         self.active_turn = turn
         self.active_activity = activity
-        initial_snapshot = self.state.snapshot(session_dir=turn.session_dir)
-        self._draw_timeline(
-            initial_snapshot,
+        self._draw_guarded_timeline(
+            self.state.snapshot(session_dir=turn.session_dir),
             active=True,
             activity_line=activity.render(),
             include_usage=False,
@@ -1264,7 +1156,7 @@ class _InteractiveTuiRunner:
         from cambium.cli_support import ExitCode
 
         self._announce_start()
-        if self.native_input and os.name != "posix":
+        if self.native_input and not self._use_posix_editor:
             _bind_readline_paste_key()
             _load_history(self.history_path)
 
@@ -1273,7 +1165,7 @@ class _InteractiveTuiRunner:
             self.loop, sigwinch, self._redraw_for_resize
         )
         try:
-            if self.native_input and os.name == "posix" and self.timeline.enabled:
+            if self._use_posix_editor:
                 from .terminal import TerminalInput
 
                 self.editor = TerminalInput(
@@ -1285,7 +1177,7 @@ class _InteractiveTuiRunner:
                 )
             with self.timeline:
                 while True:
-                    self._draw_timeline(self.last_snapshot)
+                    self._draw_guarded_timeline(self.last_snapshot)
                     prompt = await self._next_prompt()
                     if prompt is None or _is_quit_prompt(prompt):
                         return ExitCode.FAILURE if self.failed else ExitCode.SUCCESS
@@ -1368,35 +1260,19 @@ async def _run_interactive(
 
 
 async def run_tui(
-    config,
+    config: Any,
     *,
-    input_stream=None,
-    output_stream=None,
-    error_stream=None,
-    quiet=False,
+    input_stream: TextIO | None = None,
+    output_stream: TextIO | None = None,
+    error_stream: TextIO | None = None,
+    quiet: bool = False,
     max_workers: int | None = 0,
 ) -> int:
-    """Run Cambium's terminal frontend.
-
-    Real terminals receive the persistent semantic-branch timeline. Pipes and
-    injected streams retain the deterministic line-oriented adapter used by
-    scripts and tests.
-    """
+    """Run Cambium's terminal frontend over one persistent semantic-branch timeline."""
     source = sys.stdin if input_stream is None else input_stream
     out = sys.stdout if output_stream is None else output_stream
     err = sys.stderr if error_stream is None else error_stream
-    capabilities = terminal_capabilities(out)
-    cursor_safe = capabilities.cursor_controls
-    if is_tty(source) and is_tty(out) and cursor_safe:
-        return await _run_interactive(
-            config,
-            source=source,
-            out=out,
-            err=err,
-            quiet=quiet,
-            max_workers=max_workers,
-        )
-    return await _run_legacy(
+    return await _run_interactive(
         config,
         source=source,
         out=out,

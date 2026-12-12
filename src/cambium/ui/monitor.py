@@ -19,6 +19,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import TextIO
 
+from ..branch_history import session_event_stores
 from ..doctor import CacheProviderStats, cache_provider_status, record_cache_event
 from ..observability import (
     ObservabilityState,
@@ -239,16 +240,9 @@ def snapshot_json(snapshot: SessionSnapshot) -> str:
 
 
 def _latest_session(repo: Path | None) -> Path | None:
-    def has_event_log(path: Path) -> bool:
-        if (path / ".cambium" / "events.db").is_file():
-            return True
-        return any(candidate.is_file() for candidate in path.glob("turn-*/.cambium/events.db"))
-
     def event_log_mtime(path: Path) -> int:
-        paths = [path / ".cambium" / "events.db"]
-        paths.extend(path.glob("turn-*/.cambium/events.db"))
         mtimes = []
-        for candidate in paths:
+        for candidate in session_event_stores(path):
             try:
                 mtimes.append(candidate.stat().st_mtime_ns)
             except OSError:
@@ -257,12 +251,12 @@ def _latest_session(repo: Path | None) -> Path | None:
 
     candidates: list[Path] = []
     root = Path.cwd() if repo is None else repo
-    if has_event_log(root):
+    if session_event_stores(root):
         candidates.append(root)
     sessions = root / ".cambium" / "sessions"
     if sessions.is_dir():
         candidates.extend(
-            path for path in sessions.iterdir() if path.is_dir() and has_event_log(path)
+            path for path in sessions.iterdir() if path.is_dir() and session_event_stores(path)
         )
     return max(candidates, key=event_log_mtime, default=None)
 
@@ -301,8 +295,7 @@ def resolve_session(value: str | Path | None, *, repo: str | Path | None = None)
                 raise ValueError("no Cambium session with an event log was found")
             session = latest.resolve()
     event_db = session / ".cambium" / "events.db"
-    turn_event_dbs = session.glob("turn-*/.cambium/events.db")
-    if not event_db.is_file() and not any(path.is_file() for path in turn_event_dbs):
+    if not session_event_stores(session):
         raise ValueError(f"session event log is missing: {event_db}")
     return session
 

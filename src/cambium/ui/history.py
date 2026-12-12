@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..event_replay import is_recoverable_merge_failure
 from ..interactive import InteractiveSession
 from ..observability import ObservabilityState, SessionSnapshot
 from ..store import StoreError, iter_event_pages
@@ -123,13 +124,7 @@ class _ResponseLifecycleIndex:
         kind = event.get("kind")
         payload = event.get("payload")
         if kind in _RESPONSE_FAILURE_KINDS:
-            recoverable_merge = (
-                kind == "merge_failed"
-                and isinstance(payload, Mapping)
-                and payload.get("internal") is True
-                and payload.get("recoverable") is True
-            )
-            if not recoverable_merge:
+            if not is_recoverable_merge_failure(kind, payload):
                 self._remember_lifecycle(event, sequence, True)
         elif kind in {"merge_committed", "resolver_succeeded"}:
             self._remember_lifecycle(event, sequence, False, clear=True)

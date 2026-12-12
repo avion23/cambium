@@ -815,7 +815,6 @@ class LinearTimeline:
         session_description: str,
         branch_line: str,
         cumulative_line: str,
-        input_label: str = "›",
         activity_line: str = "",
         turn_active: bool = False,
         force: bool = False,

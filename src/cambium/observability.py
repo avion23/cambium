@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -19,6 +18,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from .branch_model import finite_nonnegative
+from .event_replay import is_recoverable_merge_failure
 from .provider_scheduler import QuotaWindowSnapshot
 from .stats import row_cached, row_input, row_output
 from .summary_trunk import SUMMARY_ENTRY_OPEN
@@ -240,24 +241,12 @@ def _payload(event: Mapping[str, Any]) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
-def _finite_non_negative(value: Any) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return None
-    try:
-        number = float(value)
-    except (OverflowError, ValueError):
-        return None
-    if not math.isfinite(number) or number < 0:
-        return None
-    return number
-
-
 def _round_optional(value: float | None) -> float | None:
     return round(value, 6) if value is not None else None
 
 
 def _count(value: Any) -> int:
-    number = _finite_non_negative(value)
+    number = finite_nonnegative(value)
     return 0 if number is None else int(number)
 
 
@@ -269,7 +258,7 @@ def _usage_counts(payload: Mapping[str, Any]) -> tuple[int, int, int, int]:
     input_tokens = row_input(usage)
     output_tokens = row_output(usage)
     cached_tokens = row_cached(usage)
-    raw_total = _finite_non_negative(usage.get("total_tokens"))
+    raw_total = finite_nonnegative(usage.get("total_tokens"))
     total_tokens = int(raw_total) if raw_total is not None else input_tokens + output_tokens
     return input_tokens, output_tokens, cached_tokens, total_tokens
 
@@ -291,7 +280,7 @@ def _event_fingerprint(event: Mapping[str, Any]) -> bytes:
 
 
 def _event_monotonic_s(event: Mapping[str, Any]) -> float | None:
-    number = _finite_non_negative(event.get("monotonic_ms"))
+    number = finite_nonnegative(event.get("monotonic_ms"))
     return number / 1000.0 if number is not None else None
 
 
@@ -302,7 +291,7 @@ def _event_wall_s(event: Mapping[str, Any]) -> float | None:
             value = float(value)
         except ValueError:
             return None
-    return _finite_non_negative(value)
+    return finite_nonnegative(value)
 
 
 def _event_clock_time(event: Mapping[str, Any]) -> tuple[str, float] | None:
@@ -423,8 +412,7 @@ def _mark_merge_failure(agent: _Agent, payload: Mapping[str, Any], generation: A
     if type(failure_generation) is not int:
         failure_generation = payload.get("generation")
     agent.merge_failure_generation = failure_generation if type(failure_generation) is int else None
-    recoverable_diagnostic = payload.get("internal") is True and payload.get("recoverable") is True
-    if not recoverable_diagnostic:
+    if not is_recoverable_merge_failure("merge_failed", payload):
         agent.state = "failed"
 
 
@@ -603,6 +591,7 @@ class ObservabilityState:
         self._alternative_lane_available: dict[str, bool] = {}
         self._long_root_calls: dict[str, int] = {}
         self._root_children: dict[str, set[str]] = {}
+        self._checkpoint_context_cache: dict[tuple[Path, str], tuple[int, int, int, int, int]] = {}
 
     @property
     def last_seq(self) -> int:
@@ -622,7 +611,7 @@ class ObservabilityState:
     def _record_usage_phase(
         self, task_id: str | None, payload: Mapping[str, Any], historical_usage: bool
     ) -> None:
-        latency = _finite_non_negative(payload.get("latency_s"))
+        latency = finite_nonnegative(payload.get("latency_s"))
         if latency is None:
             return
         self._provider_time_s += latency
@@ -791,12 +780,12 @@ class ObservabilityState:
             self._quota_windows[provider, name] = QuotaWindowSnapshot(
                 provider=provider,
                 name=name,
-                reset_at=_finite_non_negative(window.get("reset_at")) or 0.0,
+                reset_at=finite_nonnegative(window.get("reset_at")) or 0.0,
                 allowance_tokens=_count(window.get("allowance_tokens")),
                 used_tokens=_count(window.get("used_tokens")),
                 allowance_requests=_count(window.get("allowance_requests")),
                 used_requests=_count(window.get("used_requests")),
-                reserve_fraction=_finite_non_negative(window.get("reserve_fraction")) or 0.0,
+                reserve_fraction=finite_nonnegative(window.get("reserve_fraction")) or 0.0,
             )
 
     def _apply_child_event(
@@ -971,20 +960,20 @@ class ObservabilityState:
         agent.output_tokens += output_tokens
         agent.cached_tokens += cached_tokens
         agent.total_tokens += total_tokens
-        latency = _finite_non_negative(payload.get("latency_s"))
+        latency = finite_nonnegative(payload.get("latency_s"))
         usage = payload.get("usage")
         measured_output = None
         if isinstance(usage, Mapping):
-            measured_output = _finite_non_negative(usage.get("output_tokens"))
+            measured_output = finite_nonnegative(usage.get("output_tokens"))
             if measured_output is None:
-                measured_output = _finite_non_negative(usage.get("completion_tokens"))
+                measured_output = finite_nonnegative(usage.get("completion_tokens"))
         if measured_output is not None and latency is not None and latency > 0:
             agent.output_tokens_per_s = measured_output / latency
             self._timed_output_tokens += measured_output
             self._timed_output_latency_s += latency
         else:
             agent.output_tokens_per_s = None
-        cost = _finite_non_negative(payload.get("estimated_cost_usd"))
+        cost = finite_nonnegative(payload.get("estimated_cost_usd"))
         if cost is not None:
             agent.estimated_cost_usd += cost
         if not historical_usage and input_tokens > 0:
@@ -1205,6 +1194,22 @@ class ObservabilityState:
         agent.summary_segments = context.summary_segments
         agent.raw_tail_bytes = context.raw_tail_bytes
 
+    def _checkpoint_context(
+        self,
+        session_dir: Path | None,
+        checkpoint_ref: str | None,
+    ) -> tuple[int, int, int, int, int] | None:
+        if session_dir is None or checkpoint_ref is None:
+            return None
+        key = (session_dir, checkpoint_ref)
+        cached = self._checkpoint_context_cache.get(key)
+        if cached is not None:
+            return cached
+        metrics = _read_checkpoint_context(session_dir, checkpoint_ref)
+        if metrics is not None:
+            self._checkpoint_context_cache[key] = metrics
+        return metrics
+
     def _root_task_id(self) -> str | None:
         return next(
             (agent.task_id for agent in self._agents.values() if agent.parent_task_id is None),
@@ -1283,8 +1288,11 @@ class ObservabilityState:
                 context_agent,
             )
 
-        checkpoint_metrics = _read_checkpoint_context(
-            Path(session_dir).expanduser().resolve() if session_dir is not None else None,
+        resolved_session_dir = (
+            Path(session_dir).expanduser().resolve() if session_dir is not None else None
+        )
+        checkpoint_metrics = self._checkpoint_context(
+            resolved_session_dir,
             context_agent.checkpoint_ref if context_agent is not None else None,
         )
         context_source = context_agent or _Agent(task_id="")

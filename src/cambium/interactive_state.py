@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .atomic_file import fsync_directory, replace_text
+from .event_replay import is_recoverable_merge_failure
 from .jsonutil import reject_duplicate_keys, reject_json_constant
 from .results import ROOT_RESULT_KEYS, Result
 from .session import session_root
@@ -308,8 +309,12 @@ def durable_mtime(root: Path) -> int:
     """Return a monotonic-ish activity key for reconnect candidate ordering."""
     newest = 0
     paths = [root / ".cambium" / MANIFEST_NAME]
-    paths.extend(root.glob("turn-*/.cambium/events.db"))
-    paths.extend(root.glob("turn-*/.cambium/checkpoints/**/*"))
+    for _number, turn_dir in listed_turn_dirs(root):
+        state_dir = turn_dir / ".cambium"
+        paths.append(state_dir / "events.db")
+        checkpoints = state_dir / "checkpoints"
+        if checkpoints.is_dir() and not checkpoints.is_symlink():
+            paths.extend(checkpoints.rglob("*"))
     for path in paths:
         try:
             newest = max(newest, path.stat().st_mtime_ns)
@@ -560,12 +565,7 @@ class _TurnEvidenceTracker:
         payload_task_id = payload.get("task_id")
         if payload_task_id is not None and payload_task_id != INTERACTIVE_TASK_ID:
             return False
-        recoverable_merge = (
-            kind == "merge_failed"
-            and payload.get("internal") is True
-            and payload.get("recoverable") is True
-        )
-        if not recoverable_merge:
+        if not is_recoverable_merge_failure(kind, payload):
             generation = event.get("generation")
             self.clear_provisional(generation if type(generation) is int else None)
         return True
