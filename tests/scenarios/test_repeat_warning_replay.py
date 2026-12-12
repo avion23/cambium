@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from cambium import worker
+from cambium.checkpoints import messages_sha256
 
 
 @pytest.mark.parametrize(
@@ -54,13 +55,13 @@ def test_repeat_warning_roundtrips_through_checkpoints(tmp_path: Path, directive
         {"role": "user", "content": directive + " e"},
     ]
 
-    path = worker._write_checkpoint_file(config, 1, transcript, {}, [], no_progress_actions=0)
+    path = worker.write_checkpoint_file(config, 1, transcript, {}, [], no_progress_actions=0)
     assert path is not None
-    saved = worker._load_turn_checkpoint(config, path.relative_to(tmp_path).as_posix())
+    saved = worker.load_turn_checkpoint(config, path.relative_to(tmp_path).as_posix())
     persisted = saved["transcript"]
     assert persisted == transcript
 
-    detector = worker._ProgressDetector(worker.DEFAULT_PROGRESS_WINDOW)
+    detector = worker.ProgressDetector(worker.DEFAULT_PROGRESS_WINDOW)
     detector.restore(persisted[:1])
     assert detector._repeat_warning_sent
     detector.restore(
@@ -87,7 +88,7 @@ def test_repeat_warning_roundtrips_through_checkpoints(tmp_path: Path, directive
     detector.clear_read_evidence()
     assert not detector._repeat_warning_sent
 
-    epoch = worker._write_epoch_checkpoint(
+    epoch = worker.write_epoch_checkpoint(
         config,
         turn=1,
         epoch=1,
@@ -98,7 +99,7 @@ def test_repeat_warning_roundtrips_through_checkpoints(tmp_path: Path, directive
         tools_sha256="0" * 64,
     )
     assert epoch is not None
-    saved_epoch = worker._load_epoch_checkpoint(config, epoch.checkpoint_ref, expect_task_id=True)
+    saved_epoch = worker.load_epoch_checkpoint(config, epoch.checkpoint_ref, expect_task_id=True)
     assert saved_epoch.task_id == config.task_id and saved_epoch.epoch == 1
     assert saved_epoch.continuation_suffix == transcript
-    assert saved_epoch.cache_key.full_sha256 == worker._messages_sha256(saved_epoch.full_messages)
+    assert saved_epoch.cache_key.full_sha256 == messages_sha256(saved_epoch.full_messages)

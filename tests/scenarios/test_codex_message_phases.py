@@ -3,10 +3,10 @@
 import json
 
 from cambium.diffundo import (
+    CodexRawResponse,
     ProviderConfig,
     ProviderTier,
-    _CodexRawResponse,
-    _parse_codex_sse,
+    parse_codex_sse,
 )
 
 
@@ -23,7 +23,7 @@ def test_native_function_items_reach_the_existing_tool_dispatch(tmp_path) -> Non
     import asyncio
 
     from cambium.tools import ToolContext, run_tool
-    from cambium.worker import _native_tool_action
+    from cambium.worker_actions import native_tool_action
 
     (tmp_path / "sample.txt").write_text("exact observed content")
     item = {
@@ -46,14 +46,14 @@ def test_native_function_items_reach_the_existing_tool_dispatch(tmp_path) -> Non
             },
         },
     ]
-    payload, text, error = _parse_codex_sse(
+    payload, text, error = parse_codex_sse(
         _provider(),
         "\n".join("data: " + json.dumps(e) for e in events),
         "unused",
     )
     assert error is None
-    result = _CodexRawResponse(payload, 1.0, text).to_result(_provider(), {})
-    action = _native_tool_action(result)
+    result = CodexRawResponse(payload, 1.0, text).to_result(_provider(), {})
+    action = native_tool_action(result)
     assert action["calls"] == [{"name": "read_batch", "arguments": {"paths": ["sample.txt"]}}]
 
     async def execute():

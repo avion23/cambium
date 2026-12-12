@@ -12,9 +12,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from cambium.diffundo import CallResult, _chat_wire_tools, _codex_tools
+from cambium.diffundo import CallResult, chat_wire_tools, codex_tools
 from cambium.supervisor import _Runtime
-from cambium.worker import _native_tool_action
+from cambium.worker_actions import native_tool_action
 
 
 def _native_result(tool_calls):
@@ -31,24 +31,24 @@ def _native_result(tool_calls):
 def test_native_tool_call_without_arguments_is_rejected() -> None:
     result = _native_result([{"function": {"name": "read_batch"}}])
     with pytest.raises(ValueError, match="has no arguments object"):
-        _native_tool_action(result)
+        native_tool_action(result)
 
 
 def test_native_tool_call_explicit_empty_arguments_still_accepted() -> None:
     result = _native_result([{"function": {"name": "read_batch", "arguments": {"paths": ["x"]}}}])
-    action = _native_tool_action(result)
+    action = native_tool_action(result)
     assert action["calls"] == [{"name": "read_batch", "arguments": {"paths": ["x"]}}]
 
 
 def test_native_tool_call_deeply_nested_arguments_is_repaired_not_crashed() -> None:
     result = _native_result([{"function": {"name": "read_batch", "arguments": "[" * 100_000}}])
     with pytest.raises(ValueError, match="arguments are invalid JSON"):
-        _native_tool_action(result)
+        native_tool_action(result)
 
 
 def test_codex_tools_fail_closed_on_malformed_definition() -> None:
     with pytest.raises(ValueError, match="malformed tool definition at index 1"):
-        _codex_tools(
+        codex_tools(
             [
                 {"name": "read_batch", "parameters": {"type": "object"}},
                 {"parameters": {"type": "object"}},
@@ -58,11 +58,11 @@ def test_codex_tools_fail_closed_on_malformed_definition() -> None:
 
 def test_chat_wire_tools_fail_closed_on_malformed_definition() -> None:
     with pytest.raises(ValueError, match="malformed tool definition at index 0"):
-        _chat_wire_tools(["not-a-tool"])
+        chat_wire_tools(["not-a-tool"])
 
 
 def test_chat_wire_tools_wraps_canonical_schema() -> None:
-    wrapped = _chat_wire_tools(
+    wrapped = chat_wire_tools(
         [{"name": "read_batch", "description": "reads", "parameters": {"type": "object"}}]
     )
     assert wrapped == [

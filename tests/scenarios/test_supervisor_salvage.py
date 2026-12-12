@@ -11,7 +11,7 @@ import cambium.worker as worker_module
 from cambium.fencing import read_generation, write_generation
 from cambium.store import EventStore
 from cambium.supervisor import MAX_SALVAGE_BYTES, TaskResult, WorktreeRecoveryError, _Runtime
-from cambium.worker import _workspace_hash
+from cambium.worker import workspace_hash as compute_workspace_hash
 
 
 @pytest.mark.parametrize("force", [False, True])
@@ -102,7 +102,7 @@ def _resume_fixture(tmp_path):
             {
                 "task_id": task_id,
                 "turn": 1,
-                "workspace_hash": worker_module._workspace_hash(worktree),
+                "workspace_hash": worker_module.workspace_hash(worktree),
             }
         )
     )
@@ -194,7 +194,7 @@ def test_workspace_hash_rejects_changed_checkpoint_untracked_file(tmp_path, chan
             {
                 "task_id": spec["task_id"],
                 "turn": 1,
-                "workspace_hash": worker_module._workspace_hash(repo),
+                "workspace_hash": worker_module.workspace_hash(repo),
             }
         )
     )
@@ -218,7 +218,7 @@ def test_workspace_hash_rejects_same_path_binary_content_change(tmp_path):
             {
                 "task_id": spec["task_id"],
                 "turn": 1,
-                "workspace_hash": worker_module._workspace_hash(repo),
+                "workspace_hash": worker_module.workspace_hash(repo),
             }
         )
     )
@@ -435,7 +435,7 @@ def _write_turn_checkpoint(session, spec, workspace_hash):
 
 def test_workspace_checkpoint_resumes_when_identity_is_unchanged(tmp_path):
     _repo, session, worktree, _base, spec, *_details = _dirty_worktree(tmp_path)
-    workspace_hash = _workspace_hash(worktree)
+    workspace_hash = compute_workspace_hash(worktree)
     assert workspace_hash is not None
     _write_turn_checkpoint(session, spec, workspace_hash)
     runtime = _Runtime(session, None)
@@ -451,7 +451,7 @@ def test_changed_head_refuses_resume_and_recovery_preserves_work(tmp_path):
     _repo, session, worktree, base_commit, spec, *_details = _dirty_worktree(tmp_path)
     _git(worktree, "reset", "--hard", base_commit)
     _git(worktree, "clean", "-fd")
-    before_hash = _workspace_hash(worktree)
+    before_hash = compute_workspace_hash(worktree)
     assert before_hash is not None
     _write_turn_checkpoint(session, spec, before_hash)
     task_file = worktree / "task-only.bin"
@@ -478,7 +478,7 @@ def test_changed_head_refuses_resume_and_recovery_preserves_work(tmp_path):
 def test_untracked_workspace_changes_refuse_checkpoint_resume(tmp_path, change):
     _repo, session, worktree, _base, spec, *_details = _dirty_worktree(tmp_path)
     untracked = worktree / "untracked.bin"
-    workspace_hash = _workspace_hash(worktree)
+    workspace_hash = compute_workspace_hash(worktree)
     assert workspace_hash is not None
     _write_turn_checkpoint(session, spec, workspace_hash)
     if change == "modify":
@@ -495,13 +495,13 @@ def test_same_path_binary_content_change_refuses_checkpoint_resume(tmp_path):
     binary = worktree / "tracked.bin"
     binary.write_bytes(b"first staged binary revision\x00\xfe")
     _git(worktree, "add", "tracked.bin")
-    first = _workspace_hash(worktree)
+    first = compute_workspace_hash(worktree)
     assert first is not None
     _write_turn_checkpoint(session, spec, first)
 
     binary.write_bytes(b"second staged binary revision\x00\xff")
     _git(worktree, "add", "tracked.bin")
-    second = _workspace_hash(worktree)
+    second = compute_workspace_hash(worktree)
     assert second is not None and second != first
     runtime = _Runtime(session, None)
     assert asyncio.run(runtime._checkpoint_resume_payload(spec)) is None

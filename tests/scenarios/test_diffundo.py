@@ -22,6 +22,7 @@ from diffundo_helpers import PROMPT, FakeServer, _config, _ok_payload
 from cambium import diffundo_runtime
 from cambium.diffundo import (
     AllProvidersFailed,
+    CodexRawResponse,
     CredentialSource,
     Diffundo,
     HealthState,
@@ -32,14 +33,13 @@ from cambium.diffundo import (
     ProviderStatus,
     ProviderTier,
     RouterConfigSnapshot,
-    _chat_stream_progress,
-    _codex_request_body,
-    _codex_stream_progress,
-    _CodexRawResponse,
-    _estimate_cost,
-    _parse_codex_sse,
-    _parse_retry_after,
-    _structured_error_outcome,
+    chat_stream_progress,
+    codex_request_body,
+    codex_stream_progress,
+    estimate_cost,
+    parse_codex_sse,
+    parse_retry_after,
+    structured_error_outcome,
     summary_reasoning_effort,
     tool_call_arguments,
 )
@@ -63,7 +63,7 @@ from cambium.diffundo_runtime import (
 from cambium.lm import _CambiumLMMixin
 from cambium.provider_config import AuthMode, Protocol
 from cambium.schemas import TOOL_SCHEMAS
-from cambium.worker import _parse_provider_action
+from cambium.worker import parse_provider_action
 
 
 def _false() -> bool:
@@ -92,8 +92,8 @@ def _codex_config(
     )
 
 
-def _codex_ok_raw(model: str, text: str = "ok", latency_s: float = 0.01) -> _CodexRawResponse:
-    return _CodexRawResponse(
+def _codex_ok_raw(model: str, text: str = "ok", latency_s: float = 0.01) -> CodexRawResponse:
+    return CodexRawResponse(
         {
             "response": {
                 "model": model,
@@ -292,7 +292,7 @@ def test_codex_prose_reply_on_native_tool_lane_is_repairable_not_disabled() -> N
             "response": {"usage": {"input_tokens": 10, "output_tokens": 6, "total_tokens": 16}},
         },
     ]
-    payload, text, error = _parse_codex_sse(
+    payload, text, error = parse_codex_sse(
         provider,
         "\n".join("data: " + json.dumps(e) for e in events),
         "unused",
@@ -305,11 +305,11 @@ def test_codex_prose_reply_on_native_tool_lane_is_repairable_not_disabled() -> N
         ],
         "tool_choice": "required",
     }
-    result = _CodexRawResponse(payload, 0.1, text).to_result(provider, prompt)
+    result = CodexRawResponse(payload, 0.1, text).to_result(provider, prompt)
     assert result.tool_calls is None
     assert "Let me inspect" in result.content
     with pytest.raises(ValueError):
-        _parse_provider_action(result)
+        parse_provider_action(result)
 
     # Through Diffundo.call, a codex prose reply must never trip CONFIG_ERROR / DISABLED.
     router = Diffundo((provider,))
@@ -319,8 +319,8 @@ def test_codex_prose_reply_on_native_tool_lane_is_repairable_not_disabled() -> N
         classify_error = staticmethod(raw_transport.classify_error)
 
         @staticmethod
-        def post_sync(*_args: Any, **_kwargs: Any) -> _CodexRawResponse:
-            return _CodexRawResponse(payload, 0.1, text)
+        def post_sync(*_args: Any, **_kwargs: Any) -> CodexRawResponse:
+            return CodexRawResponse(payload, 0.1, text)
 
     router._transports = {
         **router._transports,
@@ -435,19 +435,19 @@ def test_estimate_cost_uses_cached_input_price_and_fallbacks() -> None:
         price_per_1m_out=8.0,
     )
     # prompt_tokens + completion_tokens + cached_tokens
-    assert _estimate_cost(
+    assert estimate_cost(
         provider,
         {"prompt_tokens": 1_000_000, "completion_tokens": 500_000, "cached_tokens": 600_000},
     ) == pytest.approx(0.4 * 2.0 + 0.6 * 0.5 + 0.5 * 8.0)
 
     # input_tokens / output_tokens + cached_input_tokens fallback, clamped to prompt
-    assert _estimate_cost(
+    assert estimate_cost(
         provider,
         {"input_tokens": 500_000, "output_tokens": 250_000, "cached_input_tokens": 900_000},
     ) == pytest.approx(0.5 * 0.5 + 0.25 * 8.0)
 
     # prompt_tokens_details.cached_tokens fallback
-    assert _estimate_cost(
+    assert estimate_cost(
         provider,
         {
             "prompt_tokens": 1_000_000,
@@ -462,7 +462,7 @@ def test_estimate_cost_uses_cached_input_price_and_fallbacks() -> None:
         {"input_tokens": float("inf"), "output_tokens": 10},
     ):
         with pytest.raises(ValueError):
-            _estimate_cost(provider, bad_usage)
+            estimate_cost(provider, bad_usage)
 
 
 def test_tool_call_arguments_deep_recursion_and_lm_missing_arguments_fail_closed() -> None:
@@ -486,18 +486,18 @@ def test_classify_http_401_retry_after_and_structured_policy_codes() -> None:
     with FakeServer([(200, _ok_payload("ok"), 0.0)]) as server:
         provider = _config("p_http", server, "K_HTTP")
         router = Diffundo((provider,))
-        err = router._classify_http(provider, 401, "unauthorized")
+        err = router.classify_http(provider, 401, "unauthorized")
         assert err.outcome is ProviderOutcome.AUTH_ERROR
-        assert _parse_retry_after({"Retry-After": "12"}) == 12.0
+        assert parse_retry_after({"Retry-After": "12"}) == 12.0
         assert (
-            _structured_error_outcome(
+            structured_error_outcome(
                 {"error": {"code": "content_policy_violation"}},
                 policy_outcome=ProviderOutcome.REFUSAL,
             )
             is ProviderOutcome.CONTENT_FLAGGED
         )
         assert (
-            _structured_error_outcome(
+            structured_error_outcome(
                 {"error": {"code": "content_policy"}},
                 policy_outcome=ProviderOutcome.REFUSAL,
             )
@@ -539,7 +539,7 @@ def test_pinned_provider_honors_explicit_model_override_and_lease() -> None:
         model="gpt-5-codex",
     )
     assert (
-        _codex_request_body(codex_provider, PROMPT, model="gpt-5.3-codex")["model"]
+        codex_request_body(codex_provider, PROMPT, model="gpt-5.3-codex")["model"]
         == "gpt-5.3-codex"
     )
     codex_router = Diffundo((codex_provider,), primary_provider="codex", pause_timeout_s=0.01)
@@ -556,8 +556,8 @@ def test_pinned_provider_honors_explicit_model_override_and_lease() -> None:
             prompt: dict[str, Any],
             _timeout_s: float,
             _on_delta: Any = None,
-        ) -> _CodexRawResponse:
-            body = _codex_request_body(prov, prompt)
+        ) -> CodexRawResponse:
+            body = codex_request_body(prov, prompt)
             seen_codex_bodies.append(body)
             return _codex_ok_raw(body["model"], latency_s=0.05)
 
@@ -714,11 +714,11 @@ def test_streaming_idle_vs_total_timeout_semantics() -> None:
 
 def test_stream_progress_reports_function_call_argument_deltas() -> None:
     seen: list[tuple[str, str]] = []
-    _codex_stream_progress(
+    codex_stream_progress(
         {"type": "response.function_call_arguments.delta", "delta": '{"path":"a.py"}'},
         lambda phase, text: seen.append((phase, text)),
     )
-    _chat_stream_progress(
+    chat_stream_progress(
         {
             "choices": [
                 {"delta": {"tool_calls": [{"index": 0, "function": {"arguments": '{"x":1}'}}]}}
@@ -753,7 +753,7 @@ def test_summary_call_preserves_session_id_on_same_provider_and_mints_on_fallbac
             _prompt: dict[str, Any],
             _timeout_s: float,
             _on_delta: Any = None,
-        ) -> _CodexRawResponse:
+        ) -> CodexRawResponse:
             seen_calls.append((prov.name, owner._codex_session_id))
             if fail_primary_summary[0] and prov.name == "codex-a":
                 raise ProviderError(prov.name, ProviderOutcome.ERROR, "primary busy")
@@ -831,7 +831,7 @@ def test_chat_completions_provider_config_accepts_and_validates_reasoning_effort
 
 
 def test_chat_completions_and_codex_reasoning_effort_wire_serialization() -> None:
-    from cambium.diffundo import _ChatCompletionsTransport
+    from cambium.diffundo import ChatCompletionsTransport
 
     chat_default = ProviderConfig(
         name="zai",
@@ -841,19 +841,19 @@ def test_chat_completions_and_codex_reasoning_effort_wire_serialization() -> Non
         model="glm-5.4",
         protocol=Protocol.CHAT_COMPLETIONS,
     )
-    body_without_effort = _ChatCompletionsTransport._build_body(chat_default, PROMPT)
+    body_without_effort = ChatCompletionsTransport._build_body(chat_default, PROMPT)
     assert "reasoning_effort" not in body_without_effort
     assert "reasoning" not in body_without_effort
 
     chat_low = chat_default.with_reasoning_effort("low")
     assert chat_default.reasoning_effort is None
     assert chat_low.reasoning_effort == "low"
-    body_with_effort = _ChatCompletionsTransport._build_body(chat_low, PROMPT)
+    body_with_effort = ChatCompletionsTransport._build_body(chat_low, PROMPT)
     assert body_with_effort["reasoning_effort"] == "low"
     assert "reasoning" not in body_with_effort
 
     codex_low = _codex_config(tier=ProviderTier.STRONG, reasoning_effort="low")
-    codex_body = _codex_request_body(codex_low, PROMPT)
+    codex_body = codex_request_body(codex_low, PROMPT)
     assert codex_body["reasoning"] == {"effort": "low"}
     assert "reasoning_effort" not in codex_body
 
@@ -1038,12 +1038,12 @@ def test_summary_call_codex_lowers_effort_in_band_on_the_parent_session(
 def test_codex_summary_low_effort_with_empty_input_uses_top_level_reasoning() -> None:
     provider = _codex_config(tier=ProviderTier.STRONG, reasoning_effort="xhigh")
     empty = {"messages": []}
-    assert _codex_request_body(provider, empty)["reasoning"] == {"effort": "xhigh"}
-    body = _codex_request_body(provider, empty, summary_low_effort=True)
+    assert codex_request_body(provider, empty)["reasoning"] == {"effort": "xhigh"}
+    body = codex_request_body(provider, empty, summary_low_effort=True)
     assert body["input"] == []
     assert body["reasoning"] == {"effort": "low"}
     # Without the flag a non-empty request carries no configuration_update.
-    assert _CODEX_LOW_EFFORT_UPDATE not in _codex_request_body(provider, PROMPT)["input"]
+    assert _CODEX_LOW_EFFORT_UPDATE not in codex_request_body(provider, PROMPT)["input"]
 
 
 def test_router_config_snapshot_returns_exact_config_fields() -> None:

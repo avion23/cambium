@@ -775,7 +775,6 @@ def _tui_draw(
         branch_line="branch: turn=4 provider=codex model=gpt-5.6-luna epoch=4",
         cumulative_line="usage: calls=12 tokens=16789 out/s=51.2",
         activity_line=activity_line,
-        turn_active=True,
     )
 
 

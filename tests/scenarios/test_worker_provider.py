@@ -1084,7 +1084,6 @@ def test_worker_read_edit_fenced_finish_streams_shell_to_supervisor_and_tui(
                 branch_line="branch",
                 cumulative_line="usage: calls=0",
                 activity_line="⠋ WAITING · thinking… 0s",
-                turn_active=True,
             )
             first_frame = stream.getvalue()
             timeline.move_to_input()
@@ -1100,7 +1099,6 @@ def test_worker_read_edit_fenced_finish_streams_shell_to_supervisor_and_tui(
                     branch_line="branch",
                     cumulative_line="usage: calls=0",
                     activity_line="✓ DONE" if terminal else "▸ streaming",
-                    turn_active=not terminal,
                     force=terminal,
                 )
 
@@ -1230,7 +1228,7 @@ def _effort_pool() -> list[ProviderConfig]:
     ],
 )
 def test_fanout_reasoning_effort_maps_per_protocol(requested: str, codex: str, chat: str) -> None:
-    from cambium.diffundo import _ChatCompletionsTransport, _codex_request_body
+    from cambium.diffundo import ChatCompletionsTransport, codex_request_body
     from cambium.worker_config import apply_fanout_reasoning_effort
 
     pool = _effort_pool()
@@ -1242,8 +1240,8 @@ def test_fanout_reasoning_effort_maps_per_protocol(requested: str, codex: str, c
     assert [provider.reasoning_effort for provider in applied] == [codex, chat]
     assert [provider.reasoning_effort for provider in pool] == [None, "medium"]
     prompt = {"messages": [{"role": "user", "content": "hi"}]}
-    assert _codex_request_body(applied[0], prompt)["reasoning"] == {"effort": codex}
-    assert _ChatCompletionsTransport._build_body(applied[1], prompt)["reasoning_effort"] == chat
+    assert codex_request_body(applied[0], prompt)["reasoning"] == {"effort": codex}
+    assert ChatCompletionsTransport._build_body(applied[1], prompt)["reasoning_effort"] == chat
 
 
 def test_protocol_reasoning_effort_covers_every_protocol() -> None:

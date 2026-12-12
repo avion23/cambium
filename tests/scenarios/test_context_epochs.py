@@ -6,9 +6,9 @@ import asyncio
 import json
 from pathlib import Path
 
-from cambium import worker
 from cambium.store import EventStore
 from cambium.supervisor import _Runtime
+from cambium.worker_config import validate_resume
 
 _REF = f"epoch-agent/epoch-001-{'a' * 16}-{'b' * 16}.json"
 
@@ -47,7 +47,7 @@ def test_resume_usage_is_scoped_to_durable_parent_admission(tmp_path: Path) -> N
         )
         assert payload["child_usage"][0]["input_tokens"] == 7
         assert payload["child_usage"][1:] == [None, None]
-        assert worker._validate_resume(payload) == payload
+        assert validate_resume(payload) == payload
 
         many = runtime._child_results_for_resume(
             "root",
@@ -61,6 +61,6 @@ def test_resume_usage_is_scoped_to_durable_parent_admission(tmp_path: Path) -> N
         )
         assert many["child_usage"][0]["calls"] == 1
         assert len(json.dumps(many["child_usage"][0]).encode("utf-8")) <= 2048
-        assert worker._validate_resume(many) == many
+        assert validate_resume(many) == many
     finally:
         store.close()

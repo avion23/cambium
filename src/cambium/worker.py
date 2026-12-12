@@ -31,7 +31,6 @@ from cambium.checkpoints import (
     cap_utf8,
     load_epoch_checkpoint,
     load_turn_checkpoint,
-    messages_sha256,
     provider_boundary,
     tools_sha256,
     workspace_hash,
@@ -93,8 +92,6 @@ from cambium.worker_actions import (
     final_synthesis_message,
     fork_prompt,
     is_evidence_read_call,
-    native_tool_action,
-    normalize_tool_calls,
     parent_envelope_message,
     parse_provider_action,
     permission_denied,
@@ -148,7 +145,6 @@ from cambium.worker_config import (
     require_generation,
     resume_checkpoint_kind,
     user_summary,
-    validate_resume,
 )
 from cambium.worker_config import (
     MAX_CONSECUTIVE_INVALID_ACTIONS as MAX_CONSECUTIVE_INVALID_ACTIONS,
@@ -202,7 +198,6 @@ from cambium.worker_wire import (
     await_tool_lifecycle_ack,
     cancel_terminal_if_requested,
     emit_child_proposal,
-    emit_terminal_outcome,
     emit_tool_event,
     finalize_worktree,
     finish_tool_lifecycle,
@@ -218,21 +213,6 @@ from cambium.worker_wire import (
 from cambium.worker_wire import (
     send as send,
 )
-
-# Re-exports retained for existing test callers.
-_workspace_hash = workspace_hash
-_load_turn_checkpoint = load_turn_checkpoint
-_write_epoch_checkpoint = write_epoch_checkpoint
-_load_epoch_checkpoint = load_epoch_checkpoint
-_messages_sha256 = messages_sha256
-_validate_resume = validate_resume
-_native_tool_action = native_tool_action
-_parse_provider_action = parse_provider_action
-_ProgressDetector = ProgressDetector
-_phase_failure = phase_failure
-_normalize_tool_calls = normalize_tool_calls
-_write_checkpoint_file = write_checkpoint_file
-_emit_terminal_outcome = emit_terminal_outcome
 
 
 def _loop_failure_outcome(loop_outcome: dict[str, Any]) -> dict[str, Any]:

@@ -816,7 +816,6 @@ class LinearTimeline:
         branch_line: str,
         cumulative_line: str,
         activity_line: str = "",
-        turn_active: bool = False,
         force: bool = False,
     ) -> None:
         """Append new timeline rows and refresh only status/input rows."""

@@ -422,7 +422,7 @@ def test_tui_legacy_retired_and_piped_run_tui_uses_interactive(tmp_path: Path) -
 
     sig = inspect.signature(LinearTimeline.draw)
     assert "input_label" not in sig.parameters
-    assert "turn_active" in sig.parameters
+    assert "turn_active" not in sig.parameters
 
     repo = tmp_path / "repo"
     _init_git_repo(repo)

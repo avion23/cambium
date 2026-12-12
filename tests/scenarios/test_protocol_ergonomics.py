@@ -20,11 +20,11 @@ from cambium.branch_state import BranchState, inspect_state
 from cambium.checkpoints import exposed_tool_schemas as checkpoint_exposed_tool_schemas
 from cambium.diffundo import (
     CallResult,
+    ChatCompletionsTransport,
     Protocol,
     ProviderConfig,
     ProviderTier,
-    _ChatCompletionsTransport,
-    _codex_request_body,
+    codex_request_body,
 )
 from cambium.fencing import write_generation
 from cambium.prompts import (
@@ -45,11 +45,11 @@ from cambium.tools import ToolContext, ToolPermissionPolicy, run_tool
 from cambium.worker import (
     AgentConfig,
     _AgentLoopRunner,
-    _native_tool_action,
-    _normalize_tool_calls,
 )
 from cambium.worker_actions import (
     build_agent_prompt,
+    native_tool_action,
+    normalize_tool_calls,
     parse_agent_action,
     permission_denied,
 )
@@ -217,7 +217,7 @@ def test_native_chat_and_codex_bodies_omit_json_fallback_and_replay_native_histo
         model="glm-5.3-flash",
         supports_native_tools=True,
     )
-    chat_body = _ChatCompletionsTransport._build_body(chat_native, prompt)
+    chat_body = ChatCompletionsTransport._build_body(chat_native, prompt)
 
     # Original canonical prompt must remain untouched for text-only fallback lanes.
     assert prompt == original_snapshot
@@ -257,7 +257,7 @@ def test_native_chat_and_codex_bodies_omit_json_fallback_and_replay_native_histo
         "tools": tools,
         "tool_choice": "none",
     }
-    summary_chat_body = _ChatCompletionsTransport._build_body(chat_native, summary_prompt)
+    summary_chat_body = ChatCompletionsTransport._build_body(chat_native, summary_prompt)
     assert summary_chat_body["tools"] == chat_body["tools"]
     assert summary_chat_body["tool_choice"] == "none"
     assert summary_chat_body["messages"][:-1] == chat_body["messages"]
@@ -272,7 +272,7 @@ def test_native_chat_and_codex_bodies_omit_json_fallback_and_replay_native_histo
         model="gpt-6-luna",
         supports_native_tools=True,
     )
-    codex_body = _codex_request_body(codex_native, prompt)
+    codex_body = codex_request_body(codex_native, prompt)
     codex_system = codex_body["input"][0]["content"][0]["text"]
     assert '{"calls":[{"name":"TOOL","arguments":{}}]}' not in codex_system
     assert '{"type":"finish"' not in codex_system
@@ -281,7 +281,7 @@ def test_native_chat_and_codex_bodies_omit_json_fallback_and_replay_native_histo
     assert [item["name"] for item in fc_items] == ["read_batch", "git_op"]
     assert [item["call_id"] for item in fco_items] == [item["call_id"] for item in fc_items]
 
-    summary_codex_body = _codex_request_body(codex_native, summary_prompt)
+    summary_codex_body = codex_request_body(codex_native, summary_prompt)
     assert summary_codex_body["tools"] == codex_body["tools"]
     assert summary_codex_body["tool_choice"] == "none"
     assert summary_codex_body["input"][:-1] == codex_body["input"]
@@ -296,7 +296,7 @@ def test_native_chat_and_codex_bodies_omit_json_fallback_and_replay_native_histo
         model="plain-model",
         supports_native_tools=False,
     )
-    text_body = _ChatCompletionsTransport._build_body(text_only, prompt)
+    text_body = ChatCompletionsTransport._build_body(text_only, prompt)
     assert "Without native operational tools" in text_body["messages"][0]["content"]
     assert "tools" not in text_body
     assert "tool_calls" not in text_body["messages"][3]
@@ -340,7 +340,7 @@ def test_git_op_missing_or_invalid_op_never_aborts_sibling_shell_calls(tmp_path:
     repo = _make_repo(tmp_path / "repo")
 
     # Obvious read-only op in args is inferred cleanly.
-    inferred = _normalize_tool_calls(
+    inferred = normalize_tool_calls(
         {
             "type": "tool_call",
             "calls": [{"name": "git_op", "arguments": {"args": "status --short"}}],
@@ -586,7 +586,7 @@ def test_finish_tolerates_harmless_metadata_and_salvages_misplaced_schema_kwargs
             )
         )
 
-    native_finish = _native_tool_action(
+    native_finish = native_tool_action(
         CallResult(
             provider="zai",
             model="glm-5.3-flash",
@@ -613,7 +613,7 @@ def test_finish_tolerates_harmless_metadata_and_salvages_misplaced_schema_kwargs
     )
     assert native_finish == {"type": "finish", "summary": "Done.", "objective_met": True}
 
-    salvaged = _normalize_tool_calls(
+    salvaged = normalize_tool_calls(
         {
             "type": "tool_call",
             "calls": [

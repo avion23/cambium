@@ -655,7 +655,6 @@ class _InteractiveTuiRunner:
                     active=active if include_usage is None else include_usage,
                 ),
                 activity_line=activity_line,
-                turn_active=active,
                 force=force,
             )
 

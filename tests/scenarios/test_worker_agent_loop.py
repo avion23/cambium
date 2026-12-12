@@ -22,6 +22,8 @@ from cambium.fencing import write_generation
 from cambium.store import EventStore
 from cambium.supervisor import _Runtime
 from cambium.supervisor_generation import GenerationState, WorkerHandle
+from cambium.worker_actions import normalize_tool_calls
+from cambium.worker_wire import emit_terminal_outcome
 
 _FINISH = '{"type":"finish","summary":"done","objective_met":true}'
 
@@ -134,7 +136,7 @@ def test_multi_chunk_response_reaches_the_event_store_unchanged(tmp_path, monkey
             config,
         )
         assert outcome["response"] == response
-        await worker._emit_terminal_outcome(writer, outcome)
+        await emit_terminal_outcome(writer, outcome)
         chunks = [msg for msg in writer.messages() if msg["type"] == "response_chunk"]
         assert "".join(msg["text"] for msg in chunks) == response
         assert outcome["response_bytes"] == len(response.encode())
@@ -663,7 +665,7 @@ def test_repeated_invalid_summaries_pause_with_resumable_work(
     writer = _FakeWriter()
     (worktree / "alpha.txt").write_text("preserved tracked progress\n", encoding="utf-8")
     (worktree / "unfinished.bin").write_bytes(b"\x00preserved-untracked\xff")
-    identity = worker._workspace_hash(worktree)
+    identity = worker.workspace_hash(worktree)
     router = _SummaryFlushRouter(
         **{invalid_field: 6},
         responses=[
@@ -702,10 +704,10 @@ def test_repeated_invalid_summaries_pause_with_resumable_work(
     ]
     assert len(summary_usage_events) == 4
     assert outcome["usage"]["total_tokens"] == 10 * len(router.prompts)
-    checkpoint = worker._load_turn_checkpoint(config, outcome["checkpoint_ref"])
+    checkpoint = worker.load_turn_checkpoint(config, outcome["checkpoint_ref"])
     assert checkpoint["consecutive_compaction_deferrals"] == 2
     assert checkpoint["usage"] == outcome["usage"]
-    assert worker._workspace_hash(worktree) == identity
+    assert worker.workspace_hash(worktree) == identity
     assert (worktree / "unfinished.bin").read_bytes() == b"\x00preserved-untracked\xff"
     resumed_config = _compact_config(worktree, checkpoint_root, resume=_resume_from(outcome))
     checkpoint_path = checkpoint_root / outcome["checkpoint_ref"]
@@ -727,7 +729,7 @@ def test_repeated_invalid_summaries_pause_with_resumable_work(
     assert paused_again["turn"] == outcome["turn"]
     assert paused_again["checkpoint_ref"] == outcome["checkpoint_ref"]
     assert paused_again["usage"]["total_tokens"] == outcome["usage"]["total_tokens"] + 20
-    repeated_checkpoint = worker._load_turn_checkpoint(config, outcome["checkpoint_ref"])
+    repeated_checkpoint = worker.load_turn_checkpoint(config, outcome["checkpoint_ref"])
     assert repeated_checkpoint["turn"] == checkpoint["turn"]
     assert repeated_checkpoint["transcript"] == checkpoint["transcript"]
     assert repeated_checkpoint["usage"] == paused_again["usage"]
@@ -739,7 +741,7 @@ def test_repeated_invalid_summaries_pause_with_resumable_work(
     assert resumed["commits_so_far"] == prior_commits
     assert len(resumed_router.prompts) == 2  # One successful fold, then finish.
     assert resumed["usage"]["total_tokens"] == paused_again["usage"]["total_tokens"] + 20
-    assert worker._workspace_hash(worktree) == identity
+    assert worker.workspace_hash(worktree) == identity
     # The rejected model-owned field never reaches durable summary state.
     assert not any(message["type"] == "context_checkpoint" for message in writer.messages())
     persisted = (
@@ -752,15 +754,15 @@ def test_repeated_invalid_summaries_pause_with_resumable_work(
 
 def test_workspace_resume_identity_excludes_only_supervisor_fence_files(tmp_path: Path) -> None:
     worktree = _make_worktree(tmp_path / "repo")
-    identity = worker._workspace_hash(worktree)
+    identity = worker.workspace_hash(worktree)
     write_generation(worktree, 2)
-    assert worker._workspace_hash(worktree) == identity
+    assert worker.workspace_hash(worktree) == identity
     user_file = worktree / ".cambium/user.bin"
     user_file.write_bytes(b"\x00user-state\xff")
-    changed = worker._workspace_hash(worktree)
+    changed = worker.workspace_hash(worktree)
     assert changed != identity
     user_file.write_bytes(b"\x00changed-state\xff")
-    assert worker._workspace_hash(worktree) != changed
+    assert worker.workspace_hash(worktree) != changed
 
 
 def test_turn_checkpoint_rejects_another_task_with_same_sanitized_id(tmp_path: Path) -> None:
@@ -768,7 +770,7 @@ def test_turn_checkpoint_rejects_another_task_with_same_sanitized_id(tmp_path: P
     checkpoint_root = tmp_path / "session/.cambium/checkpoints"
     original = _agent_config(worktree, task_id="a/b", checkpoint_root=checkpoint_root)
     other = _agent_config(worktree, task_id="a_b", checkpoint_root=checkpoint_root)
-    path = worker._write_checkpoint_file(
+    path = worker.write_checkpoint_file(
         original,
         1,
         [{"role": "user", "content": "only task a/b owns this"}],
@@ -779,7 +781,7 @@ def test_turn_checkpoint_rejects_another_task_with_same_sanitized_id(tmp_path: P
     assert path is not None
     ref = path.relative_to(checkpoint_root).as_posix()
     with pytest.raises(worker.ContextForkError, match="task_id mismatch"):
-        worker._load_turn_checkpoint(other, ref)
+        worker.load_turn_checkpoint(other, ref)
     runtime = _Runtime(tmp_path / "session", None)
     assert (
         asyncio.run(
@@ -812,7 +814,7 @@ def test_failed_compaction_at_context_limit_pauses_before_next_agent_call(
     outcome = asyncio.run(_drive_loop(config, worktree, router, writer))
     assert outcome["status"] == "suspended", outcome
     assert len(router.prompts) == 3  # One agent call and two summary attempts.
-    checkpoint = worker._load_turn_checkpoint(config, outcome["checkpoint_ref"])
+    checkpoint = worker.load_turn_checkpoint(config, outcome["checkpoint_ref"])
     assert checkpoint["usage"] == outcome["usage"]
     assert not any(message["type"] == "compaction_failed" for message in writer.messages())
 
@@ -900,7 +902,7 @@ def test_final_tool_action_suspends_for_turn_limit_and_resumes(tmp_path: Path) -
     assert outcome["checkpoint_ref"].endswith("turn-001.json")
     assert outcome["usage"]["total_tokens"] == 10
     assert effect_path.read_text(encoding="utf-8") == "written once\n"
-    checkpoint = worker._load_turn_checkpoint(config, outcome["checkpoint_ref"])
+    checkpoint = worker.load_turn_checkpoint(config, outcome["checkpoint_ref"])
     assert checkpoint["turn"] == 1 and checkpoint["suspension_reason"] == "turn_limit"
     assert checkpoint["usage"] == outcome["usage"]
     assert any(m["content"].startswith("tool write_file ok=True") for m in checkpoint["transcript"])
@@ -967,7 +969,7 @@ def test_token_budget_pause_after_write_resumes_with_fresh_window(tmp_path: Path
     assert paused["suspension_reason"] == "token_budget"
     assert paused["turn"] == 1 and paused["usage"]["total_tokens"] == 10
     assert effect_path.read_text(encoding="utf-8") == "written once\n"
-    checkpoint = worker._load_turn_checkpoint(config, paused["checkpoint_ref"])
+    checkpoint = worker.load_turn_checkpoint(config, paused["checkpoint_ref"])
     assert checkpoint["turn"] == 1 and checkpoint["suspension_reason"] == "token_budget"
     assert checkpoint["usage"] == paused["usage"]
     assert any(m["content"].startswith("tool write_file ok=True") for m in checkpoint["transcript"])
@@ -1033,13 +1035,13 @@ def test_resumed_exhausted_window_hard_deadline_fails_without_typeerror(tmp_path
         )
     )
     assert resumed["status"] == "failed"
-    assert resumed["failure_reason"] == worker._phase_failure(
+    assert resumed["failure_reason"] == worker.phase_failure(
         "wall hard deadline exceeded", final_synthesis=False
     )
 
 
 def test_tool_call_items_tolerate_harmless_type_and_id_metadata() -> None:
-    calls = worker._normalize_tool_calls(
+    calls = normalize_tool_calls(
         {
             "type": "tool_call",
             "calls": [
@@ -1070,7 +1072,7 @@ def test_tool_call_items_tolerate_harmless_type_and_id_metadata() -> None:
         {"extra": "bogus", "name": "read_batch", "arguments": {"paths": ["a.txt"]}},
     ):
         with pytest.raises(ValueError, match="must carry exactly name/arguments"):
-            worker._normalize_tool_calls({"type": "tool_call", "calls": [bad_call]})
+            normalize_tool_calls({"type": "tool_call", "calls": [bad_call]})
 
 
 def test_rolling_compaction_preserves_latest_unseen_tool_turn(tmp_path: Path) -> None:

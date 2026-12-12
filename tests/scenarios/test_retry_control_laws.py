@@ -27,10 +27,10 @@ from cambium.diffundo import (
     ProviderError,
     ProviderOutcome,
     ProviderTier,
-    _body_retry_after,
-    _chat_stream_error,
-    _codex_stream_error,
-    _parse_retry_after,
+    body_retry_after,
+    chat_stream_error,
+    codex_stream_error,
+    parse_retry_after,
 )
 from cambium.oauth import InvalidGrantError, refresh_access_token
 from cambium.provider_config import AuthMode, Protocol
@@ -260,14 +260,14 @@ def test_http_status_taxonomy_402_404_410_413_422_and_zero_retries(
 
 
 def test_retry_after_and_rate_limit_header_parsing() -> None:
-    assert _parse_retry_after({"Retry-After": "0"}) == 0.0
-    assert _parse_retry_after({"retry-after": "1.5"}) == 1.5
+    assert parse_retry_after({"Retry-After": "0"}) == 0.0
+    assert parse_retry_after({"retry-after": "1.5"}) == 1.5
     future_http_date = formatdate(time.time() + 30.0, usegmt=True)
-    parsed_date = _parse_retry_after({"Retry-After": future_http_date})
+    parsed_date = parse_retry_after({"Retry-After": future_http_date})
     assert parsed_date is not None and 25.0 <= parsed_date <= 32.0
 
     # OpenAI x-ratelimit-reset-* prioritizes the exhausted remaining==0 bucket.
-    assert _parse_retry_after(
+    assert parse_retry_after(
         {
             "x-ratelimit-remaining-requests": "0",
             "x-ratelimit-reset-requests": "1m30s",
@@ -275,11 +275,11 @@ def test_retry_after_and_rate_limit_header_parsing() -> None:
             "x-ratelimit-reset-tokens": "500ms",
         }
     ) == pytest.approx(90.0)
-    assert _parse_retry_after({"x-ratelimit-reset-requests": "250ms"}) == pytest.approx(0.25)
+    assert parse_retry_after({"x-ratelimit-reset-requests": "250ms"}) == pytest.approx(0.25)
 
     # Anthropic ISO-8601 ratelimit reset header.
     future_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 45))
-    anth = _parse_retry_after(
+    anth = parse_retry_after(
         {
             "anthropic-ratelimit-tokens-remaining": "0",
             "anthropic-ratelimit-tokens-reset": future_iso,
@@ -288,7 +288,7 @@ def test_retry_after_and_rate_limit_header_parsing() -> None:
     assert anth is not None and 40.0 <= anth <= 47.0
 
     # Codex headers (relative seconds and epoch-ms).
-    assert _parse_retry_after(
+    assert parse_retry_after(
         {
             "x-codex-primary-used-percent": "100",
             "x-codex-primary-reset-after-seconds": "180",
@@ -297,7 +297,7 @@ def test_retry_after_and_rate_limit_header_parsing() -> None:
         }
     ) == pytest.approx(180.0)
     future_ms = str(int((time.time() + 90) * 1000))
-    codex_ms = _parse_retry_after({"x-codex-primary-reset-at": future_ms})
+    codex_ms = parse_retry_after({"x-codex-primary-reset-at": future_ms})
     assert codex_ms is not None and 85.0 <= codex_ms <= 92.0
 
     # Retry-After preserved on 503 and 529 over real HTTP.
@@ -319,15 +319,15 @@ def test_retry_after_and_rate_limit_header_parsing() -> None:
 
 
 def test_body_retry_after_handles_codex_iso8601_and_epoch_ms() -> None:
-    assert _body_retry_after({"error": {"resets_in_seconds": 42.5}}) == pytest.approx(42.5)
+    assert body_retry_after({"error": {"resets_in_seconds": 42.5}}) == pytest.approx(42.5)
     epoch_ms = int((time.time() + 120) * 1000)
-    ms_delay = _body_retry_after({"error": {"resets_at": epoch_ms}})
+    ms_delay = body_retry_after({"error": {"resets_at": epoch_ms}})
     assert ms_delay is not None and 115.0 <= ms_delay <= 122.0
     epoch_s = int(time.time() + 65)
-    s_delay = _body_retry_after({"error": {"resets_at": epoch_s}})
+    s_delay = body_retry_after({"error": {"resets_at": epoch_s}})
     assert s_delay is not None and 60.0 <= s_delay <= 67.0
     iso_s = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 75))
-    iso_delay = _body_retry_after(json.dumps({"error": {"reset_at": iso_s}}))
+    iso_delay = body_retry_after(json.dumps({"error": {"reset_at": iso_s}}))
     assert iso_delay is not None and 70.0 <= iso_delay <= 77.0
 
 
@@ -337,18 +337,18 @@ def test_zai_1113_429_freeform_quota_and_403_rate_limit_separation() -> None:
         router = Diffundo((prov,), pause_timeout_s=0.01)
         body_1113 = json.dumps({"error": {"code": "1113", "message": "Insufficient balance"}})
         # ZAI 1113 on both 429 and 400 -> QUOTA.
-        assert router._classify_http(prov, 429, body_1113).outcome is ProviderOutcome.QUOTA
-        assert router._classify_http(prov, 400, body_1113).outcome is ProviderOutcome.QUOTA
+        assert router.classify_http(prov, 429, body_1113).outcome is ProviderOutcome.QUOTA
+        assert router.classify_http(prov, 400, body_1113).outcome is ProviderOutcome.QUOTA
 
         # 429 freeform quota fallback vs transient rate limit.
         assert (
-            router._classify_http(
+            router.classify_http(
                 prov, 429, json.dumps({"error": {"message": "You exceeded your current quota"}})
             ).outcome
             is ProviderOutcome.QUOTA
         )
         assert (
-            router._classify_http(
+            router.classify_http(
                 prov, 429, json.dumps({"error": {"message": "Too many requests per second"}})
             ).outcome
             is ProviderOutcome.RATE_LIMITED
@@ -356,11 +356,11 @@ def test_zai_1113_429_freeform_quota_and_403_rate_limit_separation() -> None:
 
         # 403 with "rate_limit" is RATE_LIMITED, NOT QUOTA.
         assert (
-            router._classify_http(prov, 403, "request rate_limit exceeded").outcome
+            router.classify_http(prov, 403, "request rate_limit exceeded").outcome
             is ProviderOutcome.RATE_LIMITED
         )
         assert (
-            router._classify_http(prov, 403, "insufficient credit balance").outcome
+            router.classify_http(prov, 403, "insufficient credit balance").outcome
             is ProviderOutcome.QUOTA
         )
 
@@ -368,7 +368,7 @@ def test_zai_1113_429_freeform_quota_and_403_rate_limit_separation() -> None:
 def test_stream_errors_preserve_quota_rate_limit_reset_and_owner() -> None:
     with _ScriptedServer([]) as server:
         prov = _provider("stream-p", server)
-        codex_quota = _codex_stream_error(
+        codex_quota = codex_stream_error(
             prov,
             {
                 "code": "usage_limit_reached",
@@ -383,7 +383,7 @@ def test_stream_errors_preserve_quota_rate_limit_reset_and_owner() -> None:
         assert codex_quota.account_quota_owner == "acct-codex"
         assert "secret-tok" not in codex_quota.message
 
-        codex_rl = _codex_stream_error(
+        codex_rl = codex_stream_error(
             prov,
             {"code": "rate_limit_exceeded", "message": "slow down", "retry_after": 3.5},
             "secret-tok",
@@ -391,7 +391,7 @@ def test_stream_errors_preserve_quota_rate_limit_reset_and_owner() -> None:
         assert codex_rl.outcome is ProviderOutcome.RATE_LIMITED
         assert codex_rl.retry_after_s == pytest.approx(3.5)
 
-        chat_quota = _chat_stream_error(
+        chat_quota = chat_stream_error(
             prov,
             {
                 "code": "1308",
@@ -824,7 +824,7 @@ def test_summary_defers_on_rate_limited_and_merge_does_not_double_escalate() -> 
     quota_err = ProviderError("zai", ProviderOutcome.QUOTA, "HTTP 429: quota", http_status=429)
     assert not _is_deferrable_summary_provider_error(quota_err, force=False)
 
-    # _merge_summary_retry_after must not double-escalate parent COOLDOWN -> OPEN.
+    # merge_summary_retry_after must not double-escalate parent COOLDOWN -> OPEN.
     with _ScriptedServer([]) as server:
         prov = _provider("merge-p", server, cooldown_s=10.0)
         parent = Diffundo((prov,))
@@ -837,7 +837,7 @@ def test_summary_defers_on_rate_limited_and_merge_does_not_double_escalate() -> 
         summary_rt.health = HealthState.COOLDOWN
         summary_rt.cooldown_until = time.monotonic() + 8.0
 
-        parent._merge_summary_retry_after(prov, 8.0, summary_rt)
+        parent.merge_summary_retry_after(prov, 8.0, summary_rt)
         assert parent_rt.health is HealthState.COOLDOWN
         assert parent_rt.cooldown_until - time.monotonic() >= 7.0
 
