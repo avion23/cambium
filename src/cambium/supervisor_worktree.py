@@ -13,7 +13,6 @@ import os
 import shutil
 import signal
 import subprocess
-import tempfile
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -28,6 +27,7 @@ from cambium.fencing import (
     write_generation,
 )
 
+from .atomic_file import replace_bytes
 from .auth import scrub_environment
 from .checkpoints import MAX_ENVELOPE_ITEMS, cap_utf8, safe_task_id
 from .store import StoreError
@@ -173,24 +173,7 @@ def write_salvage_artifacts(
         directory / "salvage.json": (json.dumps(metadata, sort_keys=True) + "\n").encode("utf-8"),
     }
     for target, content in files.items():
-        fd, temporary_name = tempfile.mkstemp(
-            prefix=f".{target.name}.", suffix=".tmp", dir=directory
-        )
-        temporary_path = Path(temporary_name)
-        published = False
-        try:
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(content)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary_path, target)
-            published = True
-        finally:
-            if not published:
-                try:
-                    temporary_path.unlink()
-                except FileNotFoundError:
-                    pass
+        replace_bytes(target, content)
 
 
 async def kill_worker(proc: asyncio.subprocess.Process) -> None:

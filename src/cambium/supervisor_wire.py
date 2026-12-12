@@ -31,6 +31,7 @@ from .checkpoints import (
     validate_epoch_checkpoint_data,
 )
 from .situation import SECTION_ORDER
+from .stats import valid_usage_count as valid_usage_count
 from .worker_config import MAX_ENVELOPE_FIELD_CHARS, MAX_REJECTION_FEEDBACK_CHARS
 
 PROTO = 1
@@ -1189,15 +1190,6 @@ def invalid_tool_output_delta_fields(msg: dict[str, Any]) -> list[str]:
     ):
         invalid.append("delta")
     return sorted(set(invalid))
-
-
-def valid_usage_count(value: Any) -> bool:
-    """Return whether a provider token count is finite and non-negative."""
-    if isinstance(value, bool):
-        return False
-    if isinstance(value, int):
-        return value >= 0
-    return isinstance(value, float) and math.isfinite(value) and value >= 0
 
 
 def _invalid_usage_scalars(msg: Mapping[str, Any]) -> list[str]:

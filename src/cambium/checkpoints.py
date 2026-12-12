@@ -14,7 +14,6 @@ import os
 import re
 import stat
 import subprocess
-import tempfile
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -22,6 +21,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, TypeGuard, cast
 
+from cambium.atomic_file import replace_text
 from cambium.auth import scrub_environment
 from cambium.diffundo import (
     MAX_PROVIDER_RESPONSE_BYTES,
@@ -301,24 +301,7 @@ def checkpoint_address(payload: Mapping[str, Any]) -> str:
 
 def atomic_json_write(path: Path, content: str) -> None:
     """Write ``content`` to ``path`` atomically with fsync."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
-    )
-    temporary_path: Path | None = Path(temporary_name)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(cast(Path, temporary_path), path)
-        temporary_path = None
-    finally:
-        if temporary_path is not None:
-            try:
-                temporary_path.unlink()
-            except FileNotFoundError:
-                pass
+    replace_text(path, content, create_parent=True)
 
 
 def _resolve_chunk_limits(total_limit: int | None, max_chunks: int | None) -> tuple[int, int]:
