@@ -931,6 +931,7 @@ class LaneState:
             self.request_slots is None
             or self.request_slots >= 1.0
             or self.requests_per_minute is None
+            or not math.isfinite(self.requests_per_minute)
             or self.requests_per_minute <= 0
         ):
             return None

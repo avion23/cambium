@@ -70,7 +70,8 @@ ROOT_RESULT_KEYS: tuple[str, ...] = (
     "resume_command",
 )
 
-SUSPENSION_REASONS = frozenset({"compaction", "turn_limit", "token_budget", "wall_clock"})
+BUDGET_SUSPENSION_REASONS = frozenset({"token_budget", "turn_limit", "wall_clock"})
+SUSPENSION_REASONS = frozenset({"compaction"}) | BUDGET_SUSPENSION_REASONS
 _CHECKPOINT_TASK_COMPONENT = re.compile(r"[A-Za-z0-9_.-]+\Z")
 _TURN_CHECKPOINT_NAME = re.compile(r"turn-[0-9]{3,}\.json\Z")
 _EPOCH_CHECKPOINT_NAME = re.compile(r"epoch-[0-9]{3,}-[0-9a-f]{16}-[0-9a-f]{16}\.json\Z")
@@ -996,6 +997,7 @@ def write_result(
 
 
 __all__ = [
+    "BUDGET_SUSPENSION_REASONS",
     "CHILD_RESULT_KEYS",
     "EXIT_CODES",
     "ROOT_RESULT_KEYS",

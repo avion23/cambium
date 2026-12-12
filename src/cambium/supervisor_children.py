@@ -35,7 +35,6 @@ from .supervisor_plan import (
     declared_child_policy,
     ensure_lanes,
     fork_cache_compatible_supervisor,
-    lane_slot_reset_at,
     merged_provider_env,
     provider_config_path,
     reject_duplicate_task_ownership,
@@ -947,7 +946,7 @@ def reserve_assigned_lane(host: ChildAdmissionHost, spec: dict[str, Any]) -> Non
         spec["_lane_reserved"] = True
         return
     lane.has_request_slot(retry_after_count)
-    retry_at = lane_slot_reset_at(lane, time.time())
+    retry_at = lane.next_request_slot_at(time.time())
     raise LaneCapacityExhausted(
         f"waiting for assigned provider lane {provider_name!r}",
         retry_at=retry_at,

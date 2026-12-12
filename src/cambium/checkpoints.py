@@ -32,7 +32,18 @@ from cambium.fencing import FENCE_FILE, GENERATION_LOCK_FILE
 from cambium.ipc import MAX_LINE_BYTES
 from cambium.jsonutil import reject_duplicate_keys, reject_json_constant
 from cambium.provider_config import AuthMode, Protocol, normalize_protocol_reasoning_effort
-from cambium.schemas import TOOL_SCHEMAS
+from cambium.results import (
+    BUDGET_SUSPENSION_REASONS as BUDGET_SUSPENSION_REASONS,
+)
+from cambium.results import (
+    SUSPENSION_REASONS as SUSPENSION_REASONS,
+)
+from cambium.schemas import (
+    INSPECTION_GIT_OPS as INSPECTION_GIT_OPS,
+)
+from cambium.schemas import (
+    exposed_tool_schemas as exposed_tool_schemas,
+)
 
 MAX_ENVELOPE_ITEMS = 16
 MAX_OBSERVATION_BYTES = 64 * 1024
@@ -61,7 +72,6 @@ CHECKPOINT_SCHEMA = 2
 CHECKPOINT_EPOCH_SCHEMA = 6
 _LEGACY_CHECKPOINT_EPOCH_SCHEMA = 4
 _CHECKPOINT_CONTENT_KEYS = frozenset({"provider_messages", "continuation_suffix"})
-INSPECTION_GIT_OPS = frozenset({"status", "diff", "log"})
 
 SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}\Z")
 _EPOCH_REF_RE = re.compile(
@@ -169,8 +179,6 @@ _TURN_CHECKPOINT_OPTIONAL_KEYS = frozenset(
         "budget_window",
     }
 )
-BUDGET_SUSPENSION_REASONS = frozenset({"token_budget", "turn_limit", "wall_clock"})
-SUSPENSION_REASONS = frozenset({"compaction"}) | BUDGET_SUSPENSION_REASONS
 
 
 class ContextForkError(ValueError):
@@ -729,27 +737,6 @@ def create_epoch_checkpoint(path: Path, content: str) -> None:
     finally:
         os.close(descriptor)
     fsync_directory(path.parent)
-
-
-def exposed_tool_schemas(shell_permission: bool) -> list[dict[str, Any]]:
-    """Schemas offered to the model; shell permission is filtered."""
-    schemas: list[dict[str, Any]] = []
-    for schema in TOOL_SCHEMAS:
-        name = schema["name"]
-        if name == "run_shell":
-            if shell_permission:
-                schemas.append(schema)
-            continue
-        if name == "git_op":
-            restricted = copy.deepcopy(schema)
-            op_property = restricted["parameters"]["properties"]["op"]
-            op_property["enum"] = [
-                value for value in op_property.get("enum", ()) if value in INSPECTION_GIT_OPS
-            ]
-            schemas.append(restricted)
-            continue
-        schemas.append(schema)
-    return schemas
 
 
 def tools_sha256(tools: Sequence[Mapping[str, Any]]) -> str:

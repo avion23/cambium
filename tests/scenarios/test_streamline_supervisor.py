@@ -40,7 +40,6 @@ from cambium.supervisor_merge import (
 )
 from cambium.supervisor_plan import (
     _earliest_lane_reset,
-    lane_slot_reset_at,
     merged_provider_env,
     validate_plan_task,
 )
@@ -638,7 +637,7 @@ def test_wire_validators_timeout_finiteness_rpm_guard_and_finalize_generation(
     for bad_rpm in (0.0, -10.0, float("nan")):
         lane = LaneState(max_concurrency=1, request_slots=0.0)
         lane.requests_per_minute = bad_rpm
-        assert lane_slot_reset_at(lane, 100.0) is None
+        assert lane.next_request_slot_at(100.0) is None
         provider = SimpleNamespace(name="p1", model="m1")
         assert _earliest_lane_reset([provider], ["m1"], {}, {"p1": lane}, ()) is None
 

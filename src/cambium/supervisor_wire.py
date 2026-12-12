@@ -30,6 +30,7 @@ from .checkpoints import (
     validate_checkpoint_ref_shape,
     validate_epoch_checkpoint_data,
 )
+from .event_replay import is_recoverable_merge_failure
 from .results import SUSPENSION_REASONS
 from .situation import SECTION_ORDER
 from .stats import valid_usage_count as valid_usage_count
@@ -925,14 +926,9 @@ class _ResponseReplayState:
         self._admit_chunk(candidate)
 
     def _on_lifecycle_failure(self, event: Mapping[str, Any], kind: str) -> None:
-        payload = event.get("payload")
-        recoverable = (
-            kind == "merge_failed"
-            and isinstance(payload, Mapping)
-            and payload.get("internal") is True
-            and payload.get("recoverable") is True
-        )
-        if self._lifecycle_targets(event) and not recoverable:
+        if self._lifecycle_targets(event) and not is_recoverable_merge_failure(
+            kind, event.get("payload")
+        ):
             self.lifecycle_blocked = True
 
     def _on_exit(self, event: Mapping[str, Any]) -> None:

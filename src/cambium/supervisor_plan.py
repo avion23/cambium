@@ -9,7 +9,6 @@ from __future__ import annotations
 import copy
 import fcntl
 import json
-import math
 import os
 import re
 import subprocess
@@ -871,15 +870,10 @@ def _filter_feasible_providers(
 
 
 def _capability_routing_request(requirements: Any) -> RoutingRequest:
-    required = validate_requirements(requirements)
-    return RoutingRequest(
+    return RoutingRequest.from_requirements(
+        requirements,
         model="",
         allow_model_substitution=True,
-        required_context_tokens=required.get("min_context_window", 0),
-        quality=required.get("quality"),
-        needs_python_tool=required.get("needs_python_tool", False),
-        allow_paid=required.get("allow_paid", True),
-        allow_free=required.get("allow_free", True),
     )
 
 
@@ -897,19 +891,6 @@ def _matching_capability_providers(
         and (pinned_tier is None or provider.tier.value == pinned_tier)
         and provider_satisfies_request(provider, request)
     ]
-
-
-def lane_slot_reset_at(lane: LaneState, now: float) -> float | None:
-    """Return when a depleted request-slot bucket refills to 1.0, or None."""
-    if (
-        lane.request_slots is None
-        or lane.request_slots >= 1.0
-        or lane.requests_per_minute is None
-        or not math.isfinite(lane.requests_per_minute)
-        or lane.requests_per_minute <= 0
-    ):
-        return None
-    return now + (1.0 - lane.request_slots) * 60.0 / lane.requests_per_minute
 
 
 def _earliest_lane_reset(
@@ -930,7 +911,7 @@ def _earliest_lane_reset(
         ready = max(retry_at or 0.0, blocked or 0.0)
         lane = lanes[provider.name]
         if lane.request_slots is not None and lane.request_slots < 1:
-            slot_reset = lane_slot_reset_at(lane, timestamp)
+            slot_reset = lane.next_request_slot_at(timestamp)
             if slot_reset is None:
                 # Explicit slots without a positive rate never refill: no lane reset exists.
                 continue
