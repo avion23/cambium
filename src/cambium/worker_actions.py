@@ -51,10 +51,9 @@ from cambium.schemas import (
     TOOL_SCHEMAS,
     validate_tool_call,
 )
-from cambium.stats import reported_cached as usage_cached_tokens
+from cambium.stats import reported_cached, usage_breakdown
 from cambium.stats import reported_input as usage_prompt_tokens
 from cambium.stats import reported_output as usage_completion_tokens
-from cambium.stats import reported_total
 from cambium.stats import valid_usage_count as valid_usage_count
 from cambium.summary_trunk import (
     SUMMARY_CONTROL_CLOSE,
@@ -135,14 +134,13 @@ _USAGE_COUNT_FIELDS = frozenset(
         "input_tokens",
         "output_tokens",
         "cached_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
     }
 )
-# Per-call provider evidence can express disjoint input/cache buckets. Keep
-# these counters without folding them into existing budget/cumulative aliases.
-_USAGE_EVIDENCE_COUNT_FIELDS = _USAGE_COUNT_FIELDS | {
-    "cache_read_input_tokens",
-    "cache_creation_input_tokens",
-}
+# Per-call provider evidence and cumulative totals share the same validated
+# scalar token-count fields (including disjoint Anthropic cache buckets).
+_USAGE_EVIDENCE_COUNT_FIELDS = _USAGE_COUNT_FIELDS
 
 _ALL_TOOL_NAMES = frozenset(schema["name"] for schema in TOOL_SCHEMAS)
 _TOOL_PROPERTIES_BY_NAME: dict[str, frozenset[str]] = {
@@ -203,9 +201,17 @@ def exposed_tool_schemas(config: AgentConfig) -> list[dict[str, Any]]:
     return _checkpoint_exposed_tool_schemas(config.shell_permission)
 
 
-def permission_denied(name: str, args: dict[str, Any], config: AgentConfig) -> str | None:
+def permission_denied(
+    name: str,
+    args: dict[str, Any],
+    config: AgentConfig,
+    *,
+    final_synthesis: bool = False,
+) -> str | None:
     if name == "run_shell" and not config.shell_permission:
         return "permission_denied:shell"
+    if name == "delegate" and final_synthesis:
+        return "permission_denied:delegate_during_final_synthesis"
     if name == "git_op":
         op = args.get("op")
         if isinstance(op, str) and op in _DISALLOWED_GIT_OPS:
@@ -719,6 +725,10 @@ def provider_call_failure_reason(exc: BaseException) -> str:
 # ---------------------------------------------------------------------------
 
 
+# Re-export lower-layer cache-count accessor for worker/test consumers.
+usage_cached_tokens = reported_cached
+
+
 def invalid_usage_fields(usage: dict[str, Any] | None) -> tuple[str, ...]:
     """Return recognized provider usage fields with unsafe numeric values.
 
@@ -760,36 +770,40 @@ def usage_total(usage: dict[str, Any] | None) -> int | None:
         return None
     if invalid_usage_fields(usage):
         return None
-    total = reported_total(usage)
-    if total is not None:
-        return total
+    breakdown = usage_breakdown(usage)
+    if breakdown.reported_total is not None:
+        return breakdown.reported_total
     inputs = usage_prompt_tokens(usage)
     outputs = usage_completion_tokens(usage)
-    if inputs is not None and outputs is not None:
-        return inputs + outputs
+    if (inputs is not None or breakdown.disjoint) and outputs is not None:
+        return breakdown.total_tokens
     return None
 
 
 def usage_budget_charge(
     usage: dict[str, Any] | None, previous_prompt_tokens: int
 ) -> tuple[int, int]:
-    """Return marginal token charge and the next uncached prompt baseline."""
+    """Return marginal token charge and the next prompt baseline."""
     total = usage_total(usage)
     if total is None:
         return 0, 0
+    breakdown = usage_breakdown(usage)
     prompt_tokens = usage_prompt_tokens(usage)
-    if prompt_tokens is None:
+    if prompt_tokens is None and not breakdown.disjoint:
         return total, 0
-    cached_tokens = usage_cached_tokens(usage)
-    uncached_prompt_tokens = (
-        max(0, prompt_tokens - cached_tokens) if cached_tokens is not None else prompt_tokens
-    )
-    prompt_delta = max(0, uncached_prompt_tokens - previous_prompt_tokens)
     completion_tokens = usage_completion_tokens(usage)
     completion_charge = (
-        completion_tokens if completion_tokens is not None else max(0, total - prompt_tokens)
+        completion_tokens
+        if completion_tokens is not None
+        else max(0, total - breakdown.total_input)
     )
-    return prompt_delta + completion_charge, uncached_prompt_tokens
+    if breakdown.disjoint:
+        prompt_charge = breakdown.uncached_input + breakdown.cache_write
+        return prompt_charge + completion_charge, breakdown.total_input
+    if breakdown.cache_known:
+        return breakdown.uncached_input + completion_charge, breakdown.total_input
+    prompt_delta = max(0, breakdown.total_input - previous_prompt_tokens)
+    return prompt_delta + completion_charge, breakdown.total_input
 
 
 def accumulate_usage(cumulative: dict[str, int], usage: dict[str, Any] | None) -> dict[str, int]:
@@ -1068,25 +1082,93 @@ def _turn_groups(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     return groups
 
 
-def _bound_observation(content: str, limit: int) -> str:
-    """Bound one wrapped tool observation to ``limit`` chars."""
-    if len(content) <= limit:
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _bound_observation(content: str, limit: int, *, by_bytes: bool = False) -> str:
+    """Bound one wrapped tool observation to ``limit`` chars (or UTF-8 bytes)."""
+    size = _utf8_len if by_bytes else len
+    if size(content) <= limit:
         return content
     match = OBSERVATION_HEADER_RE.match(content)
     if match is None:
         return content
     header = match.group(0)
-    if limit <= len(header):
+    header_size = size(header)
+    if limit <= header_size:
         return content
     body = content[len(header) :]
-    body_budget = limit - len(header)
-    reservation = f"\n[{len(body)} observation char(s) omitted]"
-    room = body_budget - len(reservation)
+    body_size = size(body)
+    body_budget = limit - header_size
+    unit_label = "byte(s)" if by_bytes else "char(s)"
+    reservation = f"\n[{body_size} observation {unit_label} omitted]"
+    room = body_budget - size(reservation)
     if room <= 0:
-        return header + cap_utf8(body, body_budget)
-    truncated = cap_utf8(body, room)
-    omitted = len(body) - len(truncated)
-    return header + truncated + f"\n[{omitted} observation char(s) omitted]"
+        clipped = cap_utf8(body, body_budget) if by_bytes else body[:body_budget]
+        return header + clipped
+    truncated = cap_utf8(body, room) if by_bytes else body[:room]
+    omitted = body_size - size(truncated)
+    return header + truncated + f"\n[{omitted} observation {unit_label} omitted]"
+
+
+def _measure_uses_bytes(measure: Callable[[list[dict[str, Any]]], int]) -> bool:
+    if measure is transcript_chars:
+        return False
+    return measure([{"role": "user", "content": "\u00e9"}]) > measure(
+        [{"role": "user", "content": "e"}]
+    )
+
+
+def _fit_observation_to_budget(
+    *,
+    assembled: list[dict[str, Any]],
+    observation: dict[str, Any],
+    overflow: int,
+    budget: int,
+    measure: Callable[[list[dict[str, Any]]], int],
+    by_bytes: bool,
+) -> str:
+    """Return a bounded observation that fits ``budget``, or ``content`` unchanged."""
+    content = str(observation["content"])
+    match = OBSERVATION_HEADER_RE.match(content)
+    if match is None:
+        return content
+    size = _utf8_len if by_bytes else len
+    header_size = size(match.group(0))
+    content_size = size(content)
+    if content_size <= header_size + 1:
+        return content
+
+    def fits(candidate: str) -> bool:
+        trial = [
+            {**message, "content": candidate} if message is observation else message
+            for message in assembled
+        ]
+        return measure(trial) <= budget
+
+    direct_limit = content_size - overflow
+    if direct_limit > header_size:
+        direct = _bound_observation(content, direct_limit, by_bytes=by_bytes)
+        if direct != content and (measure is transcript_chars or fits(direct)):
+            return direct
+    if measure is transcript_chars:
+        return content
+
+    lo = header_size + 1
+    hi = (
+        content_size - 1 if direct_limit <= header_size else min(content_size - 1, direct_limit - 1)
+    )
+    best: str | None = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = _bound_observation(content, mid, by_bytes=by_bytes)
+        if candidate != content and fits(candidate):
+            best = candidate
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best if best is not None else content
 
 
 def _newest_observation(
@@ -1117,6 +1199,7 @@ def _fit_turns_to_budget(
 ) -> list[dict[str, Any]]:
     """Assemble counted omission marker + ``tail`` within ``budget``."""
     groups = _turn_groups(tail)
+    by_bytes: bool | None = None
 
     def assemble() -> list[dict[str, Any]]:
         return [
@@ -1135,7 +1218,16 @@ def _fit_turns_to_budget(
         if newest is not None and newest[0] == 0:
             _, _, observation = newest
             content = str(observation["content"])
-            bounded = _bound_observation(content, max(0, len(content) - overflow))
+            if by_bytes is None:
+                by_bytes = _measure_uses_bytes(measure)
+            bounded = _fit_observation_to_budget(
+                assembled=assembled,
+                observation=observation,
+                overflow=overflow,
+                budget=budget,
+                measure=measure,
+                by_bytes=by_bytes,
+            )
             if bounded != content:
                 groups[0] = [
                     {**message, "content": bounded} if message is observation else message
@@ -1344,8 +1436,50 @@ def _verify_forked_prompt_integrity(
     return None
 
 
+def _check_active_provider_boundary(
+    checkpoint: ContextCheckpoint,
+    active_boundaries: Mapping[str, Mapping[str, Any]],
+) -> str | None:
+    """Verify the checkpoint's recorded provider boundary matches active config."""
+    provider = checkpoint.cache_key.provider
+    checkpoint_boundary = checkpoint.cache_key.provider_boundary
+    if (
+        not active_boundaries
+        or not isinstance(provider, str)
+        or not provider
+        or not isinstance(checkpoint_boundary, Mapping)
+        or not checkpoint_boundary
+    ):
+        return None
+    active = active_boundaries.get(provider)
+    if not isinstance(active, Mapping):
+        return f"active provider boundary missing for {provider}"
+    expected_endpoint = checkpoint_boundary.get("endpoint")
+    actual_endpoint = active.get("endpoint")
+    if isinstance(expected_endpoint, str):
+        expected_endpoint = expected_endpoint.rstrip("/")
+    if isinstance(actual_endpoint, str):
+        actual_endpoint = actual_endpoint.rstrip("/")
+    if actual_endpoint != expected_endpoint:
+        return "active provider boundary endpoint mismatch"
+    for field in ("protocol", "authmode", "reasoning_effort"):
+        if active.get(field) != checkpoint_boundary.get(field):
+            return f"active provider boundary {field} mismatch"
+    if "supports_native_tools" in checkpoint_boundary or "supports_native_tools" in active:
+        if bool(active.get("supports_native_tools")) != bool(
+            checkpoint_boundary.get("supports_native_tools")
+        ):
+            return "active provider boundary supports_native_tools mismatch"
+    return None
+
+
 def resolve_fork_prefix(
-    config: AgentConfig, tools: list[dict[str, Any]], model: str
+    config: AgentConfig,
+    tools: list[dict[str, Any]],
+    model: str,
+    *,
+    active_boundaries: Mapping[str, Mapping[str, Any]] | None = None,
+    expected_prompt_policy: str | None = None,
 ) -> tuple[ContextCheckpoint | None, dict[str, Any] | None, str | None]:
     """Resolve the validated fork checkpoint and child task message, or a skip reason."""
     if config.context_fork is None:
@@ -1364,6 +1498,14 @@ def resolve_fork_prefix(
     )
     if mismatch is not None:
         return None, None, mismatch
+    if active_boundaries is not None:
+        boundary_mismatch = _check_active_provider_boundary(checkpoint, active_boundaries)
+        if boundary_mismatch is not None:
+            return None, None, boundary_mismatch
+    if expected_prompt_policy is not None:
+        recorded_policy = getattr(checkpoint.cache_key, "prompt_policy", None)
+        if recorded_policy and recorded_policy != expected_prompt_policy:
+            return None, None, "prompt policy mismatch"
     forked = build_forked_prompt(checkpoint, child_task_lines(config.task, config.parent_envelope))
     integrity_error = _verify_forked_prompt_integrity(checkpoint, forked)
     if integrity_error is not None:
