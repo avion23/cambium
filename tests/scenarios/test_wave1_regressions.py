@@ -753,7 +753,7 @@ def test_eval_harness_delegated_status_recovered_merge_single_failure_and_clampe
                 "task_id": "oneshot",
                 "monotonic_ms": 500,
                 "payload": {
-                    # Anthropic-style cache_read > input_tokens must clamp to row_in.
+                    # Anthropic-style disjoint cache_read is additive to input_tokens.
                     "usage": {
                         "input_tokens": 100,
                         "cache_read_input_tokens": 10_000,
@@ -782,8 +782,10 @@ def test_eval_harness_delegated_status_recovered_merge_single_failure_and_clampe
     assert m["tasks_succeeded"] == 2
     assert m["tasks_suspended"] == 0
     assert m["tasks_failed"] == 0
-    assert m["cached_tokens"] == 100
-    assert m["cache_hit_rate"] == pytest.approx(1.0)
+    assert m["cached_tokens"] == 10_000
+    assert m["input_tokens"] == 10_100
+    assert m["uncached_input_tokens"] == 100
+    assert m["cache_hit_rate"] == pytest.approx(10_000 / 10_100)
     assert m["effective_tokens_d"] >= 0.0
 
     # 2. Single failed task emitting multiple failure events is counted once.

@@ -431,7 +431,7 @@ def test_diffundo_immutable_debt_and_summary_runtime_map() -> None:
     assert isinstance(router._debt, MappingProxyType)
     summary = router._summary_router()
     assert summary._runtime("p1") is not router._runtime("p1")
-    assert summary._runtime("p1").provider.reasoning_effort == "low"
+    assert summary._runtime("p1").provider.reasoning_effort is None
 
 
 # --------------------------------------------------------------------------- #

@@ -295,22 +295,31 @@ def test_selection_unmeasured_hint_never_outranks_measured_and_dimensionless_tie
 
 
 def test_cached_tokens_and_zero_cached_price_vs_unset_and_provider_config(tmp_path: Path) -> None:
+    free_cache = _provider("free_c", price_per_1m_in=2.0, price_per_1m_cached_in=0.0)
+    unset_cache = _provider("unset_c", price_per_1m_in=2.0)
+    assert unset_cache.price_per_1m_cached_in is None
     for usage in (
         {
             "input_tokens": 1_000_000,
             "output_tokens": 0,
             "input_tokens_details": {"cached_tokens": 500_000},
         },
-        {"input_tokens": 1_000_000, "output_tokens": 0, "cache_read_input_tokens": 500_000},
         {"input_tokens": 1_000_000, "output_tokens": 0, "cached_input_tokens": 500_000},
         {"input_tokens": 1_000_000, "output_tokens": 0, "cached_tokens": 500_000},
     ):
         assert cached_tokens(usage) == 500_000
-        free_cache = _provider("free_c", price_per_1m_in=2.0, price_per_1m_cached_in=0.0)
         assert estimate_cost(free_cache, usage) == pytest.approx(1.0)
-        unset_cache = _provider("unset_c", price_per_1m_in=2.0)
-        assert unset_cache.price_per_1m_cached_in is None
         assert estimate_cost(unset_cache, usage) == pytest.approx(2.0)
+
+    # Disjoint Anthropic usage bills input_tokens and cache_read_input_tokens separately.
+    disjoint_usage = {
+        "input_tokens": 1_000_000,
+        "output_tokens": 0,
+        "cache_read_input_tokens": 500_000,
+    }
+    assert cached_tokens(disjoint_usage) == 500_000
+    assert estimate_cost(free_cache, disjoint_usage) == pytest.approx(2.0)
+    assert estimate_cost(unset_cache, disjoint_usage) == pytest.approx(3.0)
 
     # provider_config reconciles cache_read_price/price_per_1m_cached_in and sanitizes quarantine.
     cfg = tmp_path / "providers.json"

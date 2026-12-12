@@ -134,7 +134,9 @@ def test_benchmark_trace_and_report_preserve_rollover_and_usage(tmp_path: Path) 
     assert row["score"] == 0.9 + 0.1 / (1 + 1 + 180 / 10000 + 2 / 10 + 26 / 1000)
     _write_events(tmp_path / "session" / ".cambium" / "events.db", events)
     metrics = inspect_session(tmp_path / "session")
-    assert metrics["effective_tokens_d10"] == 1260
+    # Call 1 (inclusive): 10*60 + 40 + 10*20 = 840.
+    # Call 2 (disjoint Anthropic): 10*50 + 20 + 10*10 = 620.
+    assert metrics["effective_tokens_d10"] == 1460
 
     assert not benchmark._evaluate_trace(
         case, events, "base", "accepted", ["accepted", "changed"], summaries
@@ -273,7 +275,7 @@ def test_inspect_session_single_pass_all_metrics_and_turns(tmp_path: Path) -> No
         # 10*1500 + 10*300 - 9*800 = 15000 + 3000 - 7200 = 10800
         "effective_tokens_d10": 10800,
         "effective_tokens_d": 1080.0,
-        "folds_succeeded": 1,
+        "folds_succeeded": 2,
         "k0_rollovers": 1,
         "folds_deferred": 1,
         "folds_failed": 1,
@@ -308,7 +310,7 @@ def test_inspect_session_single_pass_all_metrics_and_turns(tmp_path: Path) -> No
     for snippet in (
         "status=succeeded",
         "D=1080.0",
-        "folds=1 k0=1",
+        "folds=2 k0=1",
         "read_repeats=2",
         "Turns:",
         "[fb:zai]",

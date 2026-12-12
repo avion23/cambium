@@ -61,7 +61,7 @@ from .provider_config import (
     validate_provider_specs,
 )
 from .routing import DebtStore, provider_is_quarantined
-from .stats import reported_cached, reported_input
+from .stats import reported_input, usage_breakdown
 from .store import StoreError, iter_event_pages
 from .textutil import format_cache_percentage
 
@@ -119,11 +119,11 @@ def record_cache_event(providers: dict[str, CacheProviderStats], event: Mapping[
     usage = payload.get("usage")
     if not isinstance(usage, Mapping):
         return
-    input_tokens, cached_tokens = reported_input(usage), reported_cached(usage)
-    if input_tokens is None or cached_tokens is None:
+    breakdown = usage_breakdown(usage)
+    if not breakdown.cache_known or (reported_input(usage) is None and not breakdown.disjoint):
         return
-    stats.input_token_total += input_tokens
-    stats.cached_token_total += cached_tokens
+    stats.input_token_total += breakdown.total_input
+    stats.cached_token_total += breakdown.cache_read
     stats.token_pairs += 1
 
 
