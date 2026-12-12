@@ -24,10 +24,12 @@ from .benchmark import (
     write_json_report,
 )
 from .branch_history import session_event_stores
+from .branch_model import finite_nonnegative
+from .event_replay import is_recoverable_merge_failure
 from .prompts import load_policy
 from .stats import percentile, row_input, row_output
 from .stats import row_cached as stats_row_cached
-from .store import read_events_file
+from .store import iter_event_pages
 
 DEFAULT_EVAL_SUITE = Path(__file__).with_name("benchmarks") / "eval_suite.jsonl"
 DEFAULT_EVAL_CALLS_PER_TRIAL = 40
@@ -49,11 +51,6 @@ def _finite_float(value: Any) -> float | None:
         return None
     parsed = float(value)
     return parsed if math.isfinite(parsed) else None
-
-
-def _finite_non_neg_float(value: Any) -> float | None:
-    parsed = _finite_float(value)
-    return parsed if parsed is not None and parsed >= 0 else None
 
 
 def _non_neg_int(value: Any) -> int | None:
@@ -104,7 +101,7 @@ class _SessionAccumulator:
 def _record_timestamp_and_turn(
     acc: _SessionAccumulator, event: Mapping[str, Any], payload: Mapping[str, Any]
 ) -> None:
-    mono = _finite_non_neg_float(event.get("monotonic_ms"))
+    mono = finite_nonnegative(event.get("monotonic_ms"))
     if mono is not None:
         acc.mono_count += 1
         acc.min_mono_ms = mono if acc.min_mono_ms is None else min(acc.min_mono_ms, mono)
@@ -132,11 +129,11 @@ def _record_usage(acc: _SessionAccumulator, payload: Mapping[str, Any]) -> None:
         acc.cache_evidence_events += 1
         acc.cache_hit_events += cache_hit
 
-    latency = _finite_non_neg_float(payload.get("latency_s"))
+    latency = finite_nonnegative(payload.get("latency_s"))
     if latency is not None:
         acc.total_latency_s += latency
 
-    cost = _finite_non_neg_float(payload.get("estimated_cost_usd"))
+    cost = finite_nonnegative(payload.get("estimated_cost_usd"))
     if cost is not None and cost > 0:
         acc.total_cost_usd += cost
 
@@ -242,8 +239,10 @@ def _record_task_state(
     elif kind == "context_resume" and acc.task_states.get(task_id) == "suspended":
         acc.task_states[task_id] = "running"
     elif kind == "merge_failed":
-        recoverable = payload.get("internal") is True and payload.get("recoverable") is True
-        if not recoverable and acc.task_states.get(task_id) != "failed":
+        if (
+            not is_recoverable_merge_failure(kind, payload)
+            and acc.task_states.get(task_id) != "failed"
+        ):
             acc.task_states[task_id] = "merge_failed"
     elif kind in {"merge_committed", "resolver_succeeded"}:
         if acc.task_states.get(task_id) == "merge_failed":
@@ -276,18 +275,19 @@ def inspect_session(session_dir: Path | str) -> dict[str, Any]:
     acc = _SessionAccumulator()
     counts = EventCounts()
     for store_path in stores:
-        for event in read_events_file(store_path):
-            acc.event_count += 1
-            kind = str(event.get("kind") or "")
-            raw_payload = event.get("payload")
-            payload: Mapping[str, Any] = raw_payload if isinstance(raw_payload, Mapping) else {}
-            counts.observe(kind, payload)
-            _record_timestamp_and_turn(acc, event, payload)
-            _record_task_state(acc, event, kind, payload)
-            if kind == "usage_event":
-                _record_usage(acc, payload)
-            elif kind == "tool_event":
-                _record_tool(acc, payload)
+        for page in iter_event_pages(store_path):
+            for event in page:
+                acc.event_count += 1
+                kind = str(event.get("kind") or "")
+                raw_payload = event.get("payload")
+                payload: Mapping[str, Any] = raw_payload if isinstance(raw_payload, Mapping) else {}
+                counts.observe(kind, payload)
+                _record_timestamp_and_turn(acc, event, payload)
+                _record_task_state(acc, event, kind, payload)
+                if kind == "usage_event":
+                    _record_usage(acc, payload)
+                elif kind == "tool_event":
+                    _record_tool(acc, payload)
 
     if acc.mono_count >= 2 and acc.min_mono_ms is not None and acc.max_mono_ms is not None:
         wall_s = max(0.0, (acc.max_mono_ms - acc.min_mono_ms) / 1000.0)

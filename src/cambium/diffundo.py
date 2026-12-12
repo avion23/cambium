@@ -34,6 +34,7 @@ import urllib.request
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
+from types import MappingProxyType
 from typing import Any, NoReturn
 
 from .diffundo_errors import (
@@ -159,6 +160,12 @@ from .provider_scheduler import (
     QuotaLedgerBusyError,
     QuotaLedgerError,
     QuotaWindowSpec,
+)
+from .routing import (
+    RoutingRequest,
+    provider_exclusion_reason,
+    provider_satisfies_request,
+    retry_at,
 )
 
 __all__ = [
@@ -326,6 +333,9 @@ class Diffundo:
         self._runtimes = tuple(
             ProviderRuntime(provider, breaker_window_size) for provider in self._providers
         )
+        self._runtimes_by_name: dict[str, ProviderRuntime] = {}
+        for runtime in self._runtimes:
+            self._runtimes_by_name.setdefault(runtime.provider.name, runtime)
         self._pauses = TierPauses()
         # Rotate equal-priority initial picks across tasks; explicit pins fail closed.
         self._rotation = rotation_seed
@@ -359,7 +369,7 @@ class Diffundo:
         self._codex_session_id = str(uuid.uuid4())
         self._cache_identity_owner: tuple[str, str] | None = None
         # Immutable measured-quality snapshot; empty preserves config-priority order.
-        self._debt: tuple[tuple[str, Any], ...] | None = tuple(debt.items()) if debt else None
+        self._debt: Mapping[str, Any] | None = MappingProxyType(dict(debt)) if debt else None
         # Set only on the isolated clone that serves ``summary_call``.
         self._summary_parent: Diffundo | None = None
 
@@ -444,15 +454,12 @@ class Diffundo:
                 raise self._cascade_failed(cascade)
 
     def _cascade_failed(self, cascade: CascadeState) -> AllProvidersFailed:
-        from .routing import provider_exclusion_reason
-
-        debt = dict(self._debt) if self._debt is not None else None
         excluded = [
             (provider.name, reason)
             for provider in self._providers
             if provider.tier is cascade.tier
             and (cascade.selection_model is None or provider.model == cascade.selection_model)
-            and (reason := provider_exclusion_reason(provider, debt)) is not None
+            and (reason := provider_exclusion_reason(provider, self._debt)) is not None
         ]
         return AllProvidersFailed(cascade.tried, cascade.last_error, excluded=excluded)
 
@@ -471,11 +478,7 @@ class Diffundo:
             provider = pending.pop(0)
             effective_model = self._lane_pins().effective_model(provider, cascade.selection_model)
             try:
-                effective_provider = (
-                    replace(provider, model=effective_model)
-                    if effective_model != provider.model
-                    else provider
-                )
+                effective_provider = provider.with_model(effective_model)
                 self._prepare_transport_cache_identity(effective_provider)
                 attempt_deadline = min(
                     cascade.deadline,
@@ -526,7 +529,8 @@ class Diffundo:
             },
         )
         if admission_expired:
-            notify_provider_error(cascade.on_provider_error, exc)
+            if not exc.probe_already_in_flight:
+                notify_provider_error(cascade.on_provider_error, exc)
             raise CallAdmissionDeadlineExceeded("provider admission deadline exceeded") from exc
         if exc.probe_already_in_flight:
             return True
@@ -623,6 +627,9 @@ class Diffundo:
     ) -> None:
         """Reset this shallow copy of ``parent`` into an isolated summary router."""
         self._runtimes = runtimes
+        self._runtimes_by_name = {}
+        for runtime in runtimes:
+            self._runtimes_by_name.setdefault(runtime.provider.name, runtime)
         self._pauses = TierPauses()
         # A semantic summary may fall back to any eligible sibling without
         # acquiring or releasing the coding branch's lease. The copied
@@ -907,29 +914,19 @@ class Diffundo:
         *,
         allow_model_substitution: bool,
         requirements: Mapping[str, Any] | None,
-    ) -> Any:
+    ) -> RoutingRequest:
         """Build the immutable hard-admission request for one live call.
 
-        The pure request predicates live in :mod:`cambium.routing`; importing
-        them lazily avoids a module cycle because routing names ProviderTier.
         Native tools are an optional provider transport mode, not a hard task
         requirement: tool-bearing prompts use the universal textual JSON
         action protocol when the selected provider does not declare native
         support. Task requirements supply the remaining admission boundaries.
         """
-        from .routing import RoutingRequest, validate_requirements
-
-        raw = dict(requirements) if requirements is not None else dict(self._requirements)
-        validated = validate_requirements(raw)
-        return RoutingRequest(
+        raw = requirements if requirements is not None else dict(self._requirements)
+        return RoutingRequest.from_requirements(
+            raw,
             model=model or "",
-            required_context_tokens=validated.get("min_context_window", 0),
-            needs_native_tools=validated.get("needs_native_tools", False),
-            needs_python_tool=validated.get("needs_python_tool", False),
             allow_model_substitution=allow_model_substitution,
-            allow_paid=validated.get("allow_paid", True),
-            allow_free=validated.get("allow_free", True),
-            quality=validated.get("quality"),
             lease=self._provider_lease,
         )
 
@@ -975,9 +972,7 @@ class Diffundo:
         """Return the active persisted Retry-After epoch timestamp, if any."""
         if self._debt is None:
             return None
-        from .routing import retry_at
-
-        value = retry_at(dict(self._debt).get(provider_name))
+        value = retry_at(self._debt.get(provider_name))
         if value is not None and value > time.time():
             return value
         return None
@@ -1019,8 +1014,6 @@ class Diffundo:
     ) -> bool:
         if request is None:
             return True
-        from .routing import provider_satisfies_request
-
         effective_request = request
         if provider.name == override_provider and (
             request.lease is None or request.lease.provider == provider.name
@@ -1047,17 +1040,14 @@ class Diffundo:
         provider-global opt-in is true. If no provider declares the pinned
         model, the pin is a configuration error and no candidate is returned.
         """
-        from .routing import provider_exclusion_reason
-
         wall_now = time.time()
         cooldowns = self._quota.active_cooldowns() if shared_cooldowns is None else shared_cooldowns
-        routing_debt = dict(self._debt) if self._debt is not None else None
         override_provider = self._lane_pins().override_provider
 
         def available(provider: ProviderConfig) -> bool:
             shared = cooldowns.get(provider.name)
             return (
-                provider_exclusion_reason(provider, routing_debt, now=wall_now) is None
+                provider_exclusion_reason(provider, self._debt, now=wall_now) is None
                 and self._persisted_retry_until(provider.name) is None
                 and (shared is None or shared.cooldown_until <= wall_now)
             )
@@ -1075,7 +1065,7 @@ class Diffundo:
             terminal_deaths=self._terminal_death_providers,
             order=lambda candidates: order_by_quality(
                 candidates,
-                debt=routing_debt,
+                debt=self._debt,
                 incumbent=self._primary_provider,
                 rotation_offset=self._rotation,
             ),
@@ -1110,8 +1100,6 @@ class Diffundo:
         ensure_admission(cascade.admission_deadline)
         if candidates or cascade.selection_model is None:
             return candidates
-        from .routing import provider_satisfies_request
-
         origin = terminal_pin_origin(
             self._providers,
             cascade.tier,
@@ -1136,10 +1124,7 @@ class Diffundo:
         *,
         shared_cooldowns: Mapping[str, ProviderCooldown] | None = None,
     ) -> float | None:
-        from .routing import provider_exclusion_reason
-
         cooldowns = self._quota.active_cooldowns() if shared_cooldowns is None else shared_cooldowns
-        routing_debt = dict(self._debt) if self._debt is not None else None
         pins = self._lane_pins()
         return earliest_recovery(
             self._runtimes,
@@ -1155,58 +1140,35 @@ class Diffundo:
             persisted_until=self._persisted_retry_until,
             shared_cooldowns=cooldowns,
             terminal_deaths=self._terminal_death_providers,
-            available=lambda provider: provider_exclusion_reason(provider, routing_debt) is None,
+            available=lambda provider: provider_exclusion_reason(provider, self._debt) is None,
             satisfies=lambda provider: self._request_satisfies(
                 provider, cascade.request, pins.override_provider
             ),
         )
 
     async def _await_candidates(self, cascade: CascadeState) -> list[ProviderConfig]:
-        tracker = self._pauses.tracker(cascade.tier)
-        state = tracker.current()
-        paused_total = 0.0
-        state.waiters += 1
-        try:
-            while True:
-                state.event.clear()
-                now = time.monotonic()
-                ensure_admission(cascade.admission_deadline)
-                if now >= cascade.deadline:
-                    return []
-                shared_cooldowns = await self._quota.active_cooldowns_async()
-                candidates = self._candidates(
-                    cascade.tier,
-                    cascade.selection_model,
-                    allow_model_substitution=cascade.allow_model_substitution,
-                    request=cascade.request,
-                    shared_cooldowns=shared_cooldowns,
-                )
-                if candidates:
-                    return candidates
-                if paused_total >= self._pause_timeout_s:
-                    return []
-                hint = self._next_recovery_delay(cascade, shared_cooldowns=shared_cooldowns)
-                if hint is None:
-                    return []
-                admission_end = (
-                    cascade.deadline
-                    if cascade.admission_deadline is None
-                    else min(cascade.deadline, cascade.admission_deadline)
-                )
-                max_wait = min(self._pause_timeout_s - paused_total, admission_end - now)
-                if max_wait <= 0:
-                    return []
-                sleep_s = min(max_wait, max(hint, 0.01))
-                wait_start = time.monotonic()
-                try:
-                    await asyncio.wait_for(state.event.wait(), timeout=sleep_s)
-                except TimeoutError:
-                    pass
-                paused_total += time.monotonic() - wait_start
-        finally:
-            state.waiters -= 1
-            if state.waiters == 0:
-                state.event.clear()
+        shared_cooldowns: Mapping[str, ProviderCooldown] = {}
+
+        async def select() -> list[ProviderConfig]:
+            nonlocal shared_cooldowns
+            shared_cooldowns = await self._quota.active_cooldowns_async()
+            return self._candidates(
+                cascade.tier,
+                cascade.selection_model,
+                allow_model_substitution=cascade.allow_model_substitution,
+                request=cascade.request,
+                shared_cooldowns=shared_cooldowns,
+            )
+
+        return await self._pauses.tracker(cascade.tier).await_ready(
+            select,
+            pause_timeout_s=self._pause_timeout_s,
+            deadline=cascade.deadline,
+            admission_deadline=cascade.admission_deadline,
+            next_delay=lambda: self._next_recovery_delay(
+                cascade, shared_cooldowns=shared_cooldowns
+            ),
+        )
 
     # -- provider attempt ---------------------------------------------------- #
 
@@ -1754,10 +1716,10 @@ class Diffundo:
     # -- helpers ------------------------------------------------------------- #
 
     def _runtime(self, name: str) -> ProviderRuntime:
-        for runtime in self._runtimes:
-            if runtime.provider.name == name:
-                return runtime
-        raise KeyError(f"unknown provider: {name!r}")
+        runtime = self._runtimes_by_name.get(name)
+        if runtime is None:
+            raise KeyError(f"unknown provider: {name!r}")
+        return runtime
 
 
 # Underscore names predate the layer split; scripts and tests still import them.

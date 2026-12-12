@@ -25,6 +25,16 @@ _STATUS_SESSION_BOUNDARY_KINDS = frozenset(
 _EventRecord = tuple[int, int, int, dict[str, Any]]
 
 
+def is_recoverable_merge_failure(kind: Any, payload: Any) -> bool:
+    """Return whether an event is a recoverable internal post-commit merge diagnostic."""
+    return (
+        kind == "merge_failed"
+        and isinstance(payload, Mapping)
+        and payload.get("internal") is True
+        and payload.get("recoverable") is True
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class EventCursor:
     """Monotonic interactive replay state.
@@ -708,3 +718,13 @@ def read_status_events(session_dir: Path | str) -> list[dict[str, Any]]:
         records.append((logical_turn, 1, event["seq"], event))
 
     return _numbered_records(records)
+
+
+__all__ = [
+    "EventCursor",
+    "is_recoverable_merge_failure",
+    "read_events",
+    "read_events_with_cursor",
+    "read_status_events",
+    "snapshot_event_positions",
+]

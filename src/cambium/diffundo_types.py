@@ -267,13 +267,22 @@ class ProviderConfig:
             explicit_rate or explicit_in_flight or self.max_concurrency != 1,
         )
 
+    def _replace_preserving_capacity(self, **changes: Any) -> ProviderConfig:
+        cloned = replace(self, **changes)
+        object.__setattr__(cloned, "_independent_capacity_model", self._independent_capacity_model)
+        return cloned
+
     def with_reasoning_effort(self, reasoning_effort: str | None) -> ProviderConfig:
         """Return a copy with ``reasoning_effort`` updated, preserving capacity metadata."""
         if self.reasoning_effort == reasoning_effort:
             return self
-        cloned = replace(self, reasoning_effort=reasoning_effort)
-        object.__setattr__(cloned, "_independent_capacity_model", self._independent_capacity_model)
-        return cloned
+        return self._replace_preserving_capacity(reasoning_effort=reasoning_effort)
+
+    def with_model(self, model: str) -> ProviderConfig:
+        """Return a copy with ``model`` updated, preserving capacity metadata."""
+        if self.model == model:
+            return self
+        return self._replace_preserving_capacity(model=model)
 
 
 def attempt_budget(base: float, provider: ProviderConfig) -> float:

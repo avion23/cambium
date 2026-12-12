@@ -15,15 +15,17 @@ import tempfile
 import threading
 import time
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from .branch_history import session_event_stores
 from .oneshot import OneShotConfig, build_plan, resolve_provider
 from .process_env import build_subprocess_env
 from .prompts import validate_policy
 from .stats import row_cached, row_input, row_output
+from .store import iter_event_pages
 from .supervisor import run_plan
 from .worker import MAX_CONSECUTIVE_INVALID_ACTIONS
 
@@ -247,49 +249,107 @@ class EventCounts:
                 self.summary_contract_failures += message.startswith("summary_contract_failure:")
 
 
-def _trace_event_counts(events: list[dict]) -> tuple[EventCounts, int, int, set[str]]:
-    """One trace scan: shared counts and peak queued/dispatched sibling overlap."""
-    counts = EventCounts()
-    pending: dict[str | None, set[str]] = {}
-    parents: dict[str | None, str | None] = {}
-    active: dict[str | None, Any] = {}
-    peak_pending = peak_active = 0
-    observed_tools: set[str] = set()
-    terminal = {"result", "exit", "worker_failed", "worker_terminated", "timeout"}
-    child_terminal = {"child_result", "child_failed", "child_rejected"}
-    for event in events:
-        kind = event.get("kind", "")
-        data = event.get("payload", {})
-        counts.observe(kind, data)
-        task = event.get("task_id")
-        generation = event.get("generation")
-        if kind == "tool_event" and data.get("ok"):
-            observed_tools.add(data.get("tool"))
+_TRACE_TERMINAL_KINDS = frozenset(
+    {"result", "exit", "worker_failed", "worker_terminated", "timeout"}
+)
+_TRACE_CHILD_TERMINAL_KINDS = frozenset({"child_result", "child_failed", "child_rejected"})
+_REPORT_FAILURE_KINDS = frozenset({"child_rejected", "worker_failed", "merge_failed"})
+
+
+@dataclass(slots=True)
+class _TraceSummary:
+    counts: EventCounts = field(default_factory=EventCounts)
+    peak_pending: int = 0
+    peak_active: int = 0
+    observed_tools: set[str] = field(default_factory=set)
+    failures: list[Any] = field(default_factory=list)
+    task_providers: dict[str, set[str]] = field(default_factory=dict)
+    failed_calls: int = 0
+    output_tokens: int = 0
+    cached_tokens: int = 0
+    child_policies: list[dict[str, Any]] = field(default_factory=list)
+    _pending: dict[str | None, set[str]] = field(default_factory=dict)
+    _parents: dict[str | None, str | None] = field(default_factory=dict)
+    _active: dict[str | None, Any] = field(default_factory=dict)
+
+    def _observe_child_concurrency(
+        self, kind: str, data: Mapping[str, Any], task: str | None, generation: Any
+    ) -> None:
         if kind == "child_admitted":
             child = data["child_task_id"]
             parent = data.get("parent_task_id") or task
-            parents[child] = parent
-            children = pending.setdefault(parent, set())
+            self._parents[child] = parent
+            children = self._pending.setdefault(parent, set())
             children.add(child)
-            peak_pending = max(peak_pending, len(children))
-        elif kind == "run_task" and task in parents:
-            active[task] = generation
-            siblings = Counter(parents[child] for child in active)
-            peak_active = max(peak_active, max(siblings.values(), default=0))
-        elif kind in child_terminal:
+            self.peak_pending = max(self.peak_pending, len(children))
+        elif kind == "run_task" and task in self._parents:
+            self._active[task] = generation
+            siblings = Counter(self._parents[child] for child in self._active)
+            self.peak_active = max(self.peak_active, max(siblings.values(), default=0))
+        elif kind in _TRACE_CHILD_TERMINAL_KINDS:
             child_id = data.get("child_task_id") or task
-            parent_id = data.get("parent_task_id") or parents.get(child_id) or task
-            if generation is None or active.get(child_id) == generation:
-                active.pop(child_id, None)
+            parent_id = data.get("parent_task_id") or self._parents.get(child_id) or task
+            if generation is None or self._active.get(child_id) == generation:
+                self._active.pop(child_id, None)
             if isinstance(child_id, str):
-                pending.get(parent_id, set()).discard(child_id)
-        elif kind in terminal:
+                self._pending.get(parent_id, set()).discard(child_id)
+        elif kind in _TRACE_TERMINAL_KINDS:
             # A late exit from an older process must not clear a reused task.
-            if generation is None or active.get(task) == generation:
-                active.pop(task, None)
+            if generation is None or self._active.get(task) == generation:
+                self._active.pop(task, None)
         elif kind == "session_ended":
-            active.clear()
-    return counts, peak_pending, peak_active, observed_tools
+            self._active.clear()
+
+    def _observe_report_details(
+        self, kind: str, data: Mapping[str, Any], event: Mapping[str, Any]
+    ) -> None:
+        if kind == "usage_event":
+            if data.get("failure_reason"):
+                self.failed_calls += 1
+            else:
+                self.task_providers.setdefault(event.get("task_id", "unknown"), set()).add(
+                    data.get("provider", "unknown")
+                )
+            usage = data.get("usage")
+            if isinstance(usage, Mapping):
+                self.output_tokens += row_output(usage)
+                self.cached_tokens += row_cached(usage)
+        elif kind == "context_fork":
+            self.child_policies.append(
+                {
+                    k: data.get(k)
+                    for k in ("child_task_id", "resolved_context_mode", "resolved_placement")
+                }
+            )
+        elif kind in _REPORT_FAILURE_KINDS or (kind == "result" and data.get("status") == "failed"):
+            self.failures.append(data)
+
+    def observe(self, event: Mapping[str, Any]) -> None:
+        kind = event.get("kind", "")
+        raw_payload = event.get("payload")
+        data: Mapping[str, Any] = raw_payload if isinstance(raw_payload, Mapping) else {}
+        self.counts.observe(kind, data)
+        if kind == "tool_event" and data.get("ok"):
+            tool = data.get("tool")
+            if isinstance(tool, str):
+                self.observed_tools.add(tool)
+        self._observe_child_concurrency(kind, data, event.get("task_id"), event.get("generation"))
+        self._observe_report_details(kind, data, event)
+
+
+def _fold_trace_events(events: Iterable[Mapping[str, Any]]) -> _TraceSummary:
+    summary = _TraceSummary()
+    for event in events:
+        summary.observe(event)
+    return summary
+
+
+def _trace_event_counts(
+    events: Iterable[Mapping[str, Any]],
+) -> tuple[EventCounts, int, int, set[str]]:
+    """One trace scan: shared counts and peak queued/dispatched sibling overlap."""
+    summary = _fold_trace_events(events)
+    return summary.counts, summary.peak_pending, summary.peak_active, summary.observed_tools
 
 
 def _breaker_strike(event: dict) -> bool:
@@ -568,22 +628,22 @@ class _TraceConstraints:
     counts: EventCounts
 
 
-def _evaluate_trace(
+def _evaluate_trace_summary(
     case: dict,
-    events: list[dict],
+    summary: _TraceSummary,
     base: str,
     accepted: str,
     turn_heads: list[str],
     user_summaries: list[str],
 ) -> _TraceConstraints:
-    counts, peak_pending_children, peak_children, observed_tools = _trace_event_counts(events)
-    missing_tools = set(case.get("required_tools", [])) - observed_tools
+    counts = summary.counts
+    missing_tools = set(case.get("required_tools", [])) - summary.observed_tools
     children = counts.kinds["child_admitted"]
     summary_call_count = counts.summary_calls
     trace_ok = (
         not missing_tools
         and children >= case.get("required_children", 0)
-        and peak_children >= case.get("required_parallel_children", 0)
+        and summary.peak_active >= case.get("required_parallel_children", 0)
         and summary_call_count >= case.get("required_summary_calls", 0)
     )
     if case.get("read_only"):
@@ -602,8 +662,8 @@ def _evaluate_trace(
     return _TraceConstraints(
         missing_tools,
         children,
-        peak_pending_children,
-        peak_children,
+        summary.peak_pending,
+        summary.peak_active,
         summary_call_count,
         rollovers,
         trace_ok,
@@ -611,12 +671,37 @@ def _evaluate_trace(
     )
 
 
+def _evaluate_trace(
+    case: dict,
+    events: Iterable[Mapping[str, Any]],
+    base: str,
+    accepted: str,
+    turn_heads: list[str],
+    user_summaries: list[str],
+) -> _TraceConstraints:
+    return _evaluate_trace_summary(
+        case, _fold_trace_events(events), base, accepted, turn_heads, user_summaries
+    )
+
+
+def _iter_session_events(
+    session_dir: Path, fallback: Sequence[dict[str, Any]]
+) -> Iterator[dict[str, Any]]:
+    stores = session_event_stores(session_dir)
+    if not stores:
+        yield from fallback
+        return
+    for store in stores:
+        for page in iter_event_pages(store):
+            yield from page
+
+
 def _build_report_row(
     case: dict,
     root: Path,
     base: str,
     verification: _AcceptedVerification,
-    events: list[dict],
+    events: Iterable[Mapping[str, Any]],
     tracker: _RolloutUsageTracker,
     turn_heads: list[str],
     user_summaries: list[str],
@@ -624,7 +709,10 @@ def _build_report_row(
     exit_code: int,
     error: str,
 ) -> dict[str, Any]:
-    trace = _evaluate_trace(case, events, base, verification.accepted, turn_heads, user_summaries)
+    summary = _fold_trace_events(events)
+    trace = _evaluate_trace_summary(
+        case, summary, base, verification.accepted, turn_heads, user_summaries
+    )
     passed = exit_code == 0 and verification.checked and verification.scope_ok and trace.trace_ok
     calls, tokens = tracker.rollout_calls, tracker.rollout_tokens
     user_summary_chars = sum(len(text.strip()) for text in user_summaries)
@@ -637,26 +725,6 @@ def _build_report_row(
         else 0.9
         + 0.1 / (1 + elapsed / 60 + tokens / 10000 + calls / 10 + user_summary_chars / 1000)
     )
-    failures = []
-    task_providers: dict[str, set[str]] = {}
-    failed_calls = output_tokens = cached_tokens = 0
-    for event in events:
-        kind, payload = event.get("kind"), event.get("payload", {})
-        if kind == "usage_event":
-            if payload.get("failure_reason"):
-                failed_calls += 1
-            else:
-                task_providers.setdefault(event.get("task_id", "unknown"), set()).add(
-                    payload.get("provider", "unknown")
-                )
-            usage = payload.get("usage")
-            if isinstance(usage, Mapping):
-                output_tokens += row_output(usage)
-                cached_tokens += row_cached(usage)
-        elif kind in {"child_rejected", "worker_failed", "merge_failed"} or (
-            kind == "result" and payload.get("status") == "failed"
-        ):
-            failures.append(payload)
 
     return {
         "id": case["id"],
@@ -670,7 +738,7 @@ def _build_report_row(
         "head": verification.accepted,
         "base": base,
         "changed": verification.changed,
-        "providers": sorted({name for names in task_providers.values() for name in names}),
+        "providers": sorted({name for names in summary.task_providers.values() for name in names}),
         "children": trace.children,
         "peak_pending_children": trace.peak_pending_children,
         "peak_executing_children": trace.peak_children,
@@ -683,21 +751,14 @@ def _build_report_row(
         "summary_calls": trace.summary_call_count,
         "user_summary_chars": user_summary_chars,
         "user_summary_lines": user_summary_lines,
-        "failed_provider_calls": failed_calls,
+        "failed_provider_calls": summary.failed_calls,
         "malformed_actions": trace.counts.invalid_actions,
         "summary_contract_failures": trace.counts.summary_contract_failures,
         "tool_failures": trace.counts.tool_failures,
-        "output_tokens": output_tokens,
-        "cached_tokens": cached_tokens,
-        "task_providers": {k: sorted(v) for k, v in task_providers.items()},
-        "child_policies": [
-            {
-                k: e["payload"].get(k)
-                for k in ("child_task_id", "resolved_context_mode", "resolved_placement")
-            }
-            for e in events
-            if e.get("kind") == "context_fork"
-        ],
+        "output_tokens": summary.output_tokens,
+        "cached_tokens": summary.cached_tokens,
+        "task_providers": {k: sorted(v) for k, v in summary.task_providers.items()},
+        "child_policies": summary.child_policies,
         "feedback": (
             f"exit={exit_code}; check={verification.checked}; scope={verification.scope_ok}; "
             f"trace={trace.trace_ok}; missing_tools={sorted(trace.missing_tools)}; "
@@ -705,7 +766,7 @@ def _build_report_row(
             f"pending_children={trace.peak_pending_children}; "
             f"summary_calls={trace.summary_call_count}/{case.get('required_summary_calls', 0)}; "
             f"{error}\n{verification.diagnostic}\n"
-            f"{json.dumps(json_finite(failures), allow_nan=False)[-3000:]}"
+            f"{json.dumps(json_finite(summary.failures), allow_nan=False)[-3000:]}"
         ),
     }
 
@@ -770,22 +831,13 @@ def run_case(
         exit_code = 1
         error = tracker.abort_reason or "experiment budget exhausted; rollout cancelled"
     elapsed = time.monotonic() - started
-    from .branch_history import session_event_stores
-    from .store import read_events_file
-
-    stores = session_event_stores(root / "session")
-    events = (
-        [event for store in stores for event in read_events_file(store)]
-        if stores
-        else tracker.events
-    )
     verification = _verify_accepted(case, repo, root, base)
     row = _build_report_row(
         case,
         root,
         base,
         verification,
-        events,
+        _iter_session_events(root / "session", tracker.events),
         tracker,
         turn_heads,
         user_summaries,

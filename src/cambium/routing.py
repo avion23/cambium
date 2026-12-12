@@ -32,9 +32,10 @@ except ImportError:  # pragma: no cover - exercised on Windows
     fcntl = None
 
 from .atomic_file import replace_text
-from .diffundo import ProviderTier
+from .diffundo_types import ProviderTier
 from .provider_scheduler import usable_allowance
 from .selection import DEFAULT_WEIGHTS, QualityWeights, order_candidates
+from .stats import reported_input, reported_output, reported_total
 
 # Placeholder weekly-equivalent token window per provider when no measured
 # quota window is active; overridable per provider via ``token_window_allowance``.
@@ -101,6 +102,29 @@ class RoutingRequest:
     quality: str | None = None
     lease: Any | None = None
 
+    @classmethod
+    def from_requirements(
+        cls,
+        requirements: Mapping[str, Any] | None = None,
+        *,
+        model: str = "",
+        allow_model_substitution: bool = False,
+        lease: Any | None = None,
+    ) -> RoutingRequest:
+        """Build a validated RoutingRequest from a task requirements mapping."""
+        validated = validate_requirements(requirements)
+        return cls(
+            model=model or "",
+            required_context_tokens=validated.get("min_context_window", 0),
+            needs_native_tools=validated.get("needs_native_tools", False),
+            needs_python_tool=validated.get("needs_python_tool", False),
+            allow_model_substitution=allow_model_substitution,
+            allow_paid=validated.get("allow_paid", True),
+            allow_free=validated.get("allow_free", True),
+            quality=validated.get("quality"),
+            lease=lease,
+        )
+
 
 def _finite_float(value: Any, *, non_negative: bool = False) -> float | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
@@ -152,26 +176,18 @@ class ProviderDebt:
     disable_at: float | None = None
     retry_at: float | None = None
 
-    def _record_usage_tokens(self, usage: Any) -> float | None:
+    def _record_usage_tokens(self, usage: Any) -> int | None:
         if not isinstance(usage, Mapping):
             return None
-        parsed_total = _finite_non_negative(usage.get("total_tokens"))
+        parsed_total = reported_total(usage)
+        parsed_outputs = reported_output(usage)
         if parsed_total is not None:
-            self.tokens += int(parsed_total)
+            self.tokens += parsed_total
         else:
-            parsed_inputs = _finite_non_negative(
-                usage.get("input_tokens", usage.get("prompt_tokens"))
-            )
-            parsed_outputs = _finite_non_negative(
-                usage.get("output_tokens", usage.get("completion_tokens"))
-            )
+            parsed_inputs = reported_input(usage)
             if parsed_inputs is not None and parsed_outputs is not None:
-                self.tokens += int(parsed_inputs) + int(parsed_outputs)
-        for key in ("output_tokens", "completion_tokens"):
-            parsed = _finite_non_negative(usage.get(key))
-            if parsed is not None:
-                return parsed
-        return None
+                self.tokens += parsed_inputs + parsed_outputs
+        return parsed_outputs
 
     def _record_failure_and_retry(self, event: Mapping[str, Any], timestamp: float) -> None:
         reported_reason = event.get("failure_reason")
@@ -686,15 +702,17 @@ def resolve_assignment(
         raise ValueError(
             f"model_candidates {list(candidates)!r} match no authorized configured provider"
         )
-    exclusions = [
-        f"{p.name}: {reason}"
-        for p in matching
-        if (reason := provider_exclusion_reason(p, debt)) is not None
-    ]
-    pool = [p for p in matching if provider_exclusion_reason(p, debt) is None]
+    timestamp = time.time()
+    exclusions: list[str] = []
+    pool = []
+    for p in matching:
+        reason = provider_exclusion_reason(p, debt, now=timestamp)
+        if reason is not None:
+            exclusions.append(f"{p.name}: {reason}")
+        else:
+            pool.append(p)
     if not pool and exclusions:
         raise ValueError("no eligible provider; excluded " + ", ".join(exclusions))
-    timestamp = time.time()
     pool = [p for p in pool if not _is_temporarily_blocked(p.name, debt, quota_windows, timestamp)]
     if not pool:
         return None
@@ -707,6 +725,7 @@ def resolve_assignment(
                 lanes,
                 requirements=requirements,
                 quota_windows=quota_windows,
+                now=timestamp,
             )[0]
         else:
             provider_name, model = select_lane(
@@ -715,6 +734,7 @@ def resolve_assignment(
                 debt,
                 lanes or {},
                 quota_windows=quota_windows,
+                now=timestamp,
             )
     except LaneCapacityExhausted:
         return None
@@ -905,6 +925,18 @@ class LaneState:
         object.__setattr__(self, "in_flight", self.in_flight + 1)
         return True
 
+    def next_request_slot_at(self, now: float | None = None) -> float | None:
+        """Wall-clock epoch when the next request token refills, else None."""
+        if (
+            self.request_slots is None
+            or self.request_slots >= 1.0
+            or self.requests_per_minute is None
+            or self.requests_per_minute <= 0
+        ):
+            return None
+        timestamp = time.time() if now is None else float(now)
+        return timestamp + (1.0 - self.request_slots) * 60.0 / self.requests_per_minute
+
     def release(self) -> None:
         if self.in_flight > 0:
             object.__setattr__(self, "in_flight", self.in_flight - 1)
@@ -967,14 +999,15 @@ def select_lane(
         raise ValueError("model_candidates must be a non-empty list of model ids")
     serving: list[tuple[int, Any]] = []
     matching = False
-    model_matches: list[Any] = []
+    exclusions: list[str] = []
     timestamp = time.time() if now is None else now
     for index, provider in enumerate(providers):
         model = getattr(provider, "model", "")
         if not (isinstance(model, str) and model in candidates):
             continue
-        model_matches.append(provider)
-        if provider_exclusion_reason(provider, debt, now=timestamp) is not None:
+        reason = provider_exclusion_reason(provider, debt, now=timestamp)
+        if reason is not None:
+            exclusions.append(f"{provider.name}: {reason}")
             continue
         matching = True
         if _is_temporarily_blocked(provider.name, debt, quota_windows, timestamp):
@@ -983,11 +1016,6 @@ def select_lane(
             continue
         serving.append((index, provider))
     if not matching:
-        exclusions = [
-            f"{p.name}: {reason}"
-            for p in model_matches
-            if (reason := provider_exclusion_reason(p, debt, now=timestamp)) is not None
-        ]
         details = "; excluded " + ", ".join(exclusions) if exclusions else ""
         raise ValueError(
             f"model_candidates {list(candidates)!r} match no eligible provider{details}"
@@ -1108,20 +1136,12 @@ def score_providers(
     live observed quota resource ordering taking precedence and quality
     breaking ties).
     """
-    requirements = validate_requirements(requirements)
+    capability_request = RoutingRequest.from_requirements(
+        requirements, allow_model_substitution=True
+    )
     candidates = tuple(candidates)
     if not candidates:
         raise ValueError("model_candidates must be a non-empty list of model ids")
-    capability_request = RoutingRequest(
-        model="",
-        required_context_tokens=requirements.get("min_context_window") or 0,
-        needs_native_tools=requirements.get("needs_native_tools", False),
-        needs_python_tool=requirements.get("needs_python_tool", False),
-        allow_model_substitution=True,
-        allow_paid=requirements.get("allow_paid", True),
-        allow_free=requirements.get("allow_free", True),
-        quality=requirements.get("quality"),
-    )
     eligible: list[Any] = []
     capability_matches = 0
     exclusions: list[str] = []

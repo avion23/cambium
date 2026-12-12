@@ -7,6 +7,7 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
+from ..event_replay import is_recoverable_merge_failure
 from ..textutil import sanitize_terminal_text
 from .event_kinds import (
     ACTIVITY_PHASE_GLYPHS,
@@ -322,7 +323,7 @@ class ActivityState:
             return False
         if kind in _NON_TERMINAL_FAILURE_KINDS:
             return True
-        if kind == "merge_failed" and data.get("recoverable") is True:
+        if is_recoverable_merge_failure(kind, data):
             return True
         if kind == "session_ended":
             if self._event_task_id(record, data) is not None:

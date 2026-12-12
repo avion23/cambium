@@ -25,6 +25,7 @@ import errno
 import fcntl
 import http.client
 import json
+import math
 import os
 import random
 import secrets
@@ -38,7 +39,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
-from urllib.parse import urlencode, urlparse
+from urllib.parse import urlencode
 
 from .auth import (
     AUTH_FILE_MODE,
@@ -52,7 +53,11 @@ from .auth import (
     write_secure_bytes,
 )
 from .jsonutil import reject_json_constant
-from .provider_config import CODEX_CHATGPT_PROFILE, is_loopback_host
+from .provider_config import (
+    CODEX_CHATGPT_PROFILE,
+    build_fail_closed_opener,
+    validate_transport_url,
+)
 
 OAUTH_VERSION = 1
 OAUTH_FILE_NAME = "oauth.json"
@@ -150,7 +155,7 @@ class OAuthDoc:
         _validate_token(self.refresh_token, "refresh token")
         if isinstance(self.expires_at, bool) or not isinstance(self.expires_at, int | float):
             raise OAuthSchemaError("oauth expires_at must be an epoch number")
-        if not _finite(self.expires_at):
+        if not math.isfinite(self.expires_at):
             raise OAuthSchemaError("oauth expires_at must be finite")
         if self.account_id is not None:
             if not isinstance(self.account_id, str) or not self.account_id:
@@ -255,10 +260,6 @@ def codex_cli_auth_path() -> Path:
     return effective_home() / ".codex" / "auth.json"
 
 
-def _finite(value: float) -> bool:
-    return value == value and value not in (float("inf"), float("-inf"))
-
-
 def _validate_token(value: object, label: str) -> str:
     if not isinstance(value, str):
         raise OAuthSchemaError(f"oauth {label} is not a string")
@@ -279,15 +280,11 @@ def validate_issuer(value: str) -> str:
     """Require an absolute https issuer, or http for loopback test hosts only."""
     if not isinstance(value, str):
         raise OAuthError("issuer must be a string")
-    parsed = urlparse(value)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
-        raise OAuthError("issuer must be an absolute http(s) URL")
-    if parsed.username is not None or parsed.password is not None:
-        raise OAuthError("issuer must not contain URL credentials")
-    if parsed.scheme.lower() == "http" and not is_loopback_host(parsed.hostname or ""):
-        raise OAuthError(
-            "http issuer is allowed only for loopback hosts; remote issuers require https"
-        )
+    try:
+        validate_transport_url(value)
+    except ValueError as exc:
+        msg = str(exc)
+        raise OAuthError(f"issuer {msg}" if msg.startswith("must ") else msg) from exc
     return value
 
 
@@ -675,40 +672,6 @@ class OAuthStore:
 # --------------------------------------------------------------------------- #
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Fail-closed: token endpoints must never redirect.
-
-    urllib would otherwise replay the original request — including a bearer or
-    refresh token in the body — against the redirect target.
-    """
-
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> urllib.request.Request:
-        raise urllib.error.HTTPError(
-            req.full_url,
-            code,
-            "oauth endpoints must not redirect",
-            headers,
-            fp,
-        )
-
-
-def _opener_for_issuer(issuer: str) -> urllib.request.OpenerDirector:
-    scheme = urlparse(issuer).scheme.lower()
-    handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
-    if scheme == "http":
-        # Loopback test issuers must never be routed through a proxy.
-        handlers.append(urllib.request.ProxyHandler({}))
-    return urllib.request.build_opener(*handlers)
-
-
 def _request(
     issuer: str,
     path: str,
@@ -731,7 +694,11 @@ def _request(
         },
     )
     try:
-        with _opener_for_issuer(issuer).open(request, timeout=timeout_s) as response:
+        opener = build_fail_closed_opener(
+            validate_transport_url(issuer),
+            redirect_message="oauth endpoints must not redirect",
+        )
+        with opener.open(request, timeout=timeout_s) as response:
             return response.status, _read_response(response)
     except urllib.error.HTTPError as exc:
         try:
@@ -748,7 +715,7 @@ def _request(
         raise OAuthError(f"oauth request failed: {reason}") from exc
     except TimeoutError as exc:
         raise OAuthError("oauth request timed out") from exc
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, http.client.HTTPException) as exc:
         raise OAuthError(f"oauth request failed: {exc}") from exc
 
 
@@ -777,7 +744,7 @@ def _parse_float(value: object, default: float) -> float:
         parsed = float(value)
     except (TypeError, ValueError):
         return default
-    return parsed if _finite(parsed) and parsed > 0 else default
+    return parsed if math.isfinite(parsed) and parsed > 0 else default
 
 
 def _decode_jwt_payload(token: str) -> dict[str, Any] | None:
@@ -1147,11 +1114,18 @@ def import_codex_cli_session(path: str | Path | None = None) -> OAuthDoc:
     """
     target = codex_cli_auth_path() if path is None else Path(path)
     try:
-        raw_text = target.read_text(encoding="utf-8")
+        with target.open("rb") as handle:
+            raw_bytes = handle.read(MAX_OAUTH_DOC_BYTES + 1)
     except FileNotFoundError as exc:
         raise OAuthError(f"codex cli session not found: {target}") from exc
     except OSError as exc:
         raise OAuthError(f"could not read the codex cli session: {exc}") from exc
+    if len(raw_bytes) > MAX_OAUTH_DOC_BYTES:
+        raise OAuthError("codex cli session exceeds the maximum document size")
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise OAuthError("codex cli session is not valid UTF-8") from exc
 
     try:
         raw = json.loads(
@@ -1171,6 +1145,7 @@ def import_codex_cli_session(path: str | Path | None = None) -> OAuthDoc:
     tokens = raw.get("tokens")
     if not isinstance(tokens, Mapping):
         raise OAuthError("codex cli session has no tokens")
+    _check_duplicate_object(tokens, "codex cli session tokens")
     access_token = _validate_token(tokens.get("access_token"), "access token")
     refresh_token = _validate_token(tokens.get("refresh_token"), "refresh token")
     account_id = cast(str | None, tokens.get("account_id"))
@@ -1187,7 +1162,7 @@ def import_codex_cli_session(path: str | Path | None = None) -> OAuthDoc:
         if claims is None:
             return 0.0
         exp = claims.get("exp")
-        if isinstance(exp, int | float) and not isinstance(exp, bool) and _finite(exp):
+        if isinstance(exp, int | float) and not isinstance(exp, bool) and math.isfinite(exp):
             return float(exp)
         return 0.0
 

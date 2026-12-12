@@ -45,6 +45,7 @@ from .branch_model import (
     terminal_action_from_value,
 )
 from .branch_refs import tool_ref
+from .event_replay import is_recoverable_merge_failure
 from .stats import row_cached, row_input, row_output, row_total
 
 _LIFECYCLE_RANK = {
@@ -163,6 +164,7 @@ _RESOURCE_SIGNALS = (
 )
 _CONTEXT_METRICS = ("summary_segments", "raw_tail_tokens", "raw_tail_bytes", "raw_tail_messages")
 _ENVELOPE_KEYS = frozenset({"kind", "type", "seq", "payload", "ts", "monotonic_ms"})
+_BLOCKER_LIMIT = 256
 _UNKNOWN_EVENT_KIND_LIMIT = 256
 _MISSING = object()
 
@@ -425,10 +427,20 @@ def _set_delta(state: BranchState, delta: str) -> BranchState:
 
 
 def _add_blocker(state: BranchState, blocker: Any) -> BranchState:
-    if not isinstance(blocker, str) or not blocker or blocker in state.control.blockers:
+    if not isinstance(blocker, str) or not blocker:
         return state
-    blockers = (*state.control.blockers, blocker[:512])
+    trimmed = blocker[:512]
+    if trimmed in state.control.blockers:
+        return state
+    blockers = (*state.control.blockers, trimmed)[-_BLOCKER_LIMIT:]
     return replace(state, control=replace(state.control, blockers=blockers))
+
+
+def _capped_blockers(values: Mapping[str, Any]) -> tuple[str, ...] | None:
+    blockers = _strings_value(values, "blockers")
+    if blockers is None:
+        return None
+    return tuple(item[:512] for item in blockers[-_BLOCKER_LIMIT:])
 
 
 def _failure_reason(values: Mapping[str, Any], default: Any) -> Any:
@@ -602,7 +614,7 @@ def _reduce_task_assigned(state: BranchState, values: Mapping[str, Any]) -> Bran
             open_obligations=_strings_value(
                 contract, "open_obligations", "obligations", "open_items"
             ),
-            blockers=_strings_value(contract, "blockers"),
+            blockers=_capped_blockers(contract),
             current_step=_nonnegative_int(contract.get("current_step")),
         ),
         resources=resources,
@@ -690,7 +702,7 @@ def _reduce_root_result(
     control = _present(
         state.control,
         open_obligations=_strings_value(values, "open_obligations", "obligations", "open_items"),
-        blockers=_strings_value(values, "blockers"),
+        blockers=_capped_blockers(values),
     )
     state = _add_blocker(replace(state, control=control), result.failure_reason)
     return _set_delta(state, f"result: {result.status or 'unknown'}")
@@ -822,7 +834,12 @@ def _reduce_usage(state: BranchState, values: Mapping[str, Any]) -> BranchState:
     return _set_delta(state, "provider usage recorded")
 
 
-def _reduce_tool(state: BranchState, values: Mapping[str, Any]) -> BranchState:
+def _reduce_tool(
+    state: BranchState,
+    values: Mapping[str, Any],
+    *,
+    tool_buffers: dict[str | None, list[ToolObservation]] | None = None,
+) -> BranchState:
     task_id = _task_id(values)
     if task_id is None:
         return state
@@ -840,12 +857,17 @@ def _reduce_tool(state: BranchState, values: Mapping[str, Any]) -> BranchState:
     branch = _branch(state, task_id)
     if branch is None:
         return state
-    state = _set_branch(
-        state,
-        branch,
-        tool_events=(*branch.tool_events, observation),
-        current_tool=observation.tool,
-    )
+    if tool_buffers is not None:
+        buffer_key = branch.branch_id if isinstance(branch, Child) else None
+        tool_buffers.setdefault(buffer_key, []).append(observation)
+        state = _set_branch(state, branch, current_tool=observation.tool)
+    else:
+        state = _set_branch(
+            state,
+            branch,
+            tool_events=(*branch.tool_events, observation),
+            current_tool=observation.tool,
+        )
     if isinstance(branch, Child):
         return state
     outcome = {True: "ok", False: "failed", None: "unknown"}[observation.ok]
@@ -998,9 +1020,7 @@ def _progress_artifact(
 ) -> BranchState:
     kind: Any = values.get("kind")
     merge_failure = kind == "merge_failed"
-    recoverable_diagnostic = (
-        merge_failure and values.get("internal") is True and values.get("recoverable") is True
-    )
+    recoverable_diagnostic = is_recoverable_merge_failure(kind, values)
     merge_recovery = kind in {"merge_committed", "resolver_succeeded"}
     generation = _nonnegative_int(values.get("generation"))
     desired = _ARTIFACT_LIFECYCLES.get(kind)
@@ -1245,15 +1265,12 @@ _METADATA_KINDS = frozenset(
 )
 
 
-def reduce(state: BranchState, event: Mapping[str, Any]) -> BranchState:
-    """Fold one event into ``state`` without performing I/O.
-
-    Unknown kinds do not affect branch semantics.  They do advance the durable
-    watermark and increment ``unknown_events`` (with the most recent kinds
-    retained in ``unknown_event_kinds``, bounded), so schema drift stays
-    visible rather than silent while folding stays bounded.
-    """
-
+def _reduce_event(
+    state: BranchState,
+    event: Mapping[str, Any],
+    *,
+    tool_buffers: dict[str | None, list[ToolObservation]] | None = None,
+) -> BranchState:
     kind = None
     if isinstance(event, Mapping):
         kind = event.get("kind", event.get("type"))
@@ -1277,16 +1294,43 @@ def reduce(state: BranchState, event: Mapping[str, Any]) -> BranchState:
         if key not in _ENVELOPE_KEYS:
             values.setdefault(key, value)
     values.setdefault("kind", kind)
+    if kind == "tool_event" and tool_buffers is not None:
+        return _reduce_tool(state, values, tool_buffers=tool_buffers)
     return handler(state, values)
+
+
+def reduce(state: BranchState, event: Mapping[str, Any]) -> BranchState:
+    """Fold one event into ``state`` without performing I/O.
+
+    Unknown kinds do not affect branch semantics.  They do advance the durable
+    watermark and increment ``unknown_events`` (with the most recent kinds
+    retained in ``unknown_event_kinds``, bounded), so schema drift stays
+    visible rather than silent while folding stays bounded.
+    """
+    return _reduce_event(state, event)
 
 
 def inspect_state(events: Iterable[Mapping[str, Any]]) -> BranchState:
     """Fold an ordered event iterable into one immutable ``BranchState``."""
 
     state = BranchState()
+    tool_buffers: dict[str | None, list[ToolObservation]] = {}
     for event in events:
-        state = reduce(state, event)
-    return state
+        state = _reduce_event(state, event, tool_buffers=tool_buffers)
+    if not tool_buffers:
+        return state
+    root_tools = tool_buffers.get(None)
+    children = tuple(
+        replace(child, tool_events=(*child.tool_events, *child_tools))
+        if (child_tools := tool_buffers.get(child.branch_id))
+        else child
+        for child in state.children
+    )
+    return replace(
+        state,
+        tool_events=(*state.tool_events, *root_tools) if root_tools else state.tool_events,
+        children=children,
+    )
 
 
 def from_json(document: str | bytes | bytearray | Mapping[str, Any]) -> BranchState:

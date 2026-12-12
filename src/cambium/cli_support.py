@@ -185,12 +185,14 @@ def run_quota(args: argparse.Namespace) -> int:
     from .provider_scheduler import QuotaLedger, quota_snapshot_json, read_quota_snapshots
 
     if args.quota_command == "observe":
-        if args.reset_in_s <= 0:
-            raise ValueError("--reset-in-s must be positive")
+        try:
+            reset_in_s = positive_float(str(args.reset_in_s))
+        except argparse.ArgumentTypeError as exc:
+            raise ValueError("--reset-in-s must be positive") from exc
         QuotaLedger(args.db).observe(
             args.provider,
             args.window,
-            reset_at=time.time() + args.reset_in_s,
+            reset_at=time.time() + reset_in_s,
             allowance_tokens=args.allowance_tokens,
             remaining_tokens=args.remaining_tokens,
             allowance_requests=args.allowance_requests,

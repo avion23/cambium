@@ -676,7 +676,7 @@ class InteractiveSession:
         provider_config_path = "~/.config/cambium/providers.json"
         try:
             provider_config_path = str(oneshot.provider_config_path(self._base_config, self.repo))
-        except Exception:
+        except (OSError, ValueError):
             pass
 
         if requested_model is None:

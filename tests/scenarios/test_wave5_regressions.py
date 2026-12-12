@@ -376,20 +376,7 @@ def test_tui_quiet_routes_through_interactive(monkeypatch, tmp_path: Path) -> No
         called.append(("interactive", quiet, max_workers))
         return 0
 
-    async def fake_legacy(
-        config: Any,
-        *,
-        source: Any,
-        out: Any,
-        err: Any,
-        quiet: bool,
-        max_workers: int | None = None,
-    ) -> int:
-        called.append(("legacy", quiet, max_workers))
-        return 0
-
     monkeypatch.setattr(tui, "_run_interactive", fake_interactive)
-    monkeypatch.setattr(tui, "_run_legacy", fake_legacy)
     monkeypatch.setattr(
         tui,
         "terminal_capabilities",

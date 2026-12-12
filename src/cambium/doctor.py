@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import argparse
 import enum
-import json
 import os
 import re
 import shutil
@@ -40,6 +39,7 @@ from urllib.parse import quote
 
 from . import auth
 from .auth import AuthError, AuthStore
+from .branch_history import session_event_stores
 from .diffundo_types import ProviderConfig
 from .oauth import (
     DEFAULT_ISSUER,
@@ -62,6 +62,7 @@ from .provider_config import (
 )
 from .routing import DebtStore, provider_is_quarantined
 from .stats import reported_cached, reported_input
+from .store import StoreError, iter_event_pages
 from .textutil import format_cache_percentage
 
 MIN_PYTHON = (3, 12)  # pyproject.toml ``requires-python``
@@ -150,7 +151,13 @@ def format_cache_provider_detail(stats: CacheProviderStats) -> str:
 def _connect_read_only(db: Path) -> closing[sqlite3.Connection]:
     """Open ``db`` read-only, with the filesystem path URI-encoded."""
     uri = f"file:{quote(str(db.resolve()), safe='/:')}?mode=ro"
-    return closing(sqlite3.connect(uri, uri=True))
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        conn.execute("PRAGMA busy_timeout=5000").fetchall()
+    except BaseException:
+        conn.close()
+        raise
+    return closing(conn)
 
 
 def _git(cwd: Path | None, *args: str) -> str | None:
@@ -237,9 +244,7 @@ def check_event_store(session_dir: Path | None) -> tuple[Status, str]:
 
 def _scan_cache_report(session_dir: Path) -> tuple[Status, str, dict[str, CacheProviderStats]]:
     """Read cache evidence from a session's event stores without following symlinks."""
-    turns = sorted(session_dir.glob("turn-*/.cambium/events.db"))
-    candidates = [session_dir / EVENTS_DB_REL, *turns]
-    databases = [path for path in candidates if path.is_file() and not path.is_symlink()]
+    databases = session_event_stores(session_dir)
     if not databases:
         return (
             Status.SKIP,
@@ -249,15 +254,15 @@ def _scan_cache_report(session_dir: Path) -> tuple[Status, str, dict[str, CacheP
         )
     providers: dict[str, CacheProviderStats] = {}
     calls = 0
-    query = "SELECT payload FROM events WHERE kind = 'usage_event' ORDER BY seq"
     for db in databases:
         try:
-            with _connect_read_only(db) as conn:
-                for (payload,) in conn.execute(query):
-                    event = {"kind": "usage_event", "payload": json.loads(payload)}
+            for page in iter_event_pages(db):
+                for event in page:
+                    if event.get("kind") != "usage_event":
+                        continue
                     record_cache_event(providers, event)
                     calls += 1
-        except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+        except (OSError, StoreError, sqlite3.Error, TypeError, ValueError) as exc:
             return Status.FAIL, f"{db}: cache report unavailable: {exc}", providers
     detail = f"{session_dir}: {len(databases)} event database(s)"
     if calls == 0:
