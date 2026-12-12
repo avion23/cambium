@@ -6,6 +6,7 @@ to LLM clients; ``validate_tool_call`` supplies deterministic validation errors.
 
 from __future__ import annotations
 
+import copy
 import math
 import re
 from typing import Any, TypeGuard, cast
@@ -534,9 +535,35 @@ def validate_tool_call(schema: dict[str, Any], call: dict[str, Any]) -> list[str
     return errors
 
 
+INSPECTION_GIT_OPS: frozenset[str] = frozenset({"status", "diff", "log"})
+
+
+def exposed_tool_schemas(shell_permission: bool) -> list[dict[str, Any]]:
+    """Schemas offered to the model; shell permission and git_op are filtered."""
+    schemas: list[dict[str, Any]] = []
+    for schema in TOOL_SCHEMAS:
+        name = schema["name"]
+        if name == "run_shell":
+            if shell_permission:
+                schemas.append(schema)
+            continue
+        if name == "git_op":
+            restricted = copy.deepcopy(schema)
+            op_property = restricted["parameters"]["properties"]["op"]
+            op_property["enum"] = [
+                value for value in op_property.get("enum", ()) if value in INSPECTION_GIT_OPS
+            ]
+            schemas.append(restricted)
+            continue
+        schemas.append(schema)
+    return schemas
+
+
 __all__ = [
     "FINISH_ACTION_SCHEMA",
+    "INSPECTION_GIT_OPS",
     "NATIVE_CONTROL_TOOL_SCHEMAS",
     "TOOL_SCHEMAS",
+    "exposed_tool_schemas",
     "validate_tool_call",
 ]

@@ -30,13 +30,15 @@ import math
 import os
 import re
 import stat
+import urllib.error
+import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
 from itertools import chain
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, assert_never, cast
 from urllib.parse import urlparse
 
 from .atomic_file import replace_bytes
@@ -45,7 +47,7 @@ from .jsonutil import reject_duplicate_keys, reject_json_constant
 from .provider_scheduler import BillingMode, CacheCapability, QuotaWindowSpec
 
 if TYPE_CHECKING:
-    from .diffundo import ProviderConfig, ProviderTier
+    from .diffundo_types import ProviderConfig, ProviderTier
 
 logger = logging.getLogger(__name__)
 
@@ -122,7 +124,6 @@ _DEFAULTS: dict[str, object] = {
     "user_agent": None,
     "quota_windows": (),
     "price_per_1m_in": 0.0,
-    "price_per_1m_cached_in": 0.0,
     "price_per_1m_out": 0.0,
     "pricing_known": False,
     "throughput_hint_tps": 0.0,
@@ -144,6 +145,7 @@ _PROVIDER_FIELDS = frozenset(
         "auth",
         "protocol",
         "reasoning_effort",
+        "price_per_1m_cached_in",
         "cache_capabilities",
         "cache",
         *_DEFAULTS,
@@ -233,6 +235,78 @@ _QUARANTINE_EMBEDDED_SECRET_RE = re.compile(
 def is_loopback_host(hostname: str) -> bool:
     """True for the loopback host names that may use plaintext http transport."""
     return hostname in _LOOPBACK_HOSTS
+
+
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed: authenticated endpoints must never follow redirects.
+
+    urllib would otherwise replay the original request — including Authorization
+    headers or refresh tokens — against the redirect target, bypassing the
+    loopback/https transport guard. ``redirect_request`` raises an ``HTTPError``
+    carrying the 3xx status so the caller classifies it and no follow-up request
+    is ever made.
+    """
+
+    def __init__(self, message: str = "provider completion endpoints must not redirect") -> None:
+        self._message = message
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request:
+        raise urllib.error.HTTPError(req.full_url, code, self._message, headers, fp)
+
+
+def validate_transport_url(url: str, *, allow_query_fragment: bool = False) -> str:
+    """Validate a transport URL and return its lowercase scheme (``http`` or ``https``).
+
+    Rejects non-http(s) schemes, invalid ports, empty hostnames, embedded URL
+    credentials, non-loopback plaintext ``http``, and (unless opted in) query
+    parameters or fragments.
+    """
+    if not isinstance(url, str):
+        raise ValueError("must be an absolute http(s) URL")
+    try:
+        parsed = urlparse(url)
+        hostname = parsed.hostname
+        _port = parsed.port
+    except ValueError as exc:
+        raise ValueError("must be an absolute http(s) URL") from exc
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not hostname:
+        raise ValueError("must be an absolute http(s) URL")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("must not contain URL credentials")
+    if not allow_query_fragment and (parsed.query or parsed.fragment):
+        raise ValueError("must not contain query parameters or a fragment")
+    if scheme == "http" and not is_loopback_host(hostname):
+        raise ValueError(
+            "http transport is allowed only for loopback hosts "
+            "(localhost, 127.0.0.1, ::1); remote providers require https"
+        )
+    return scheme
+
+
+def build_fail_closed_opener(
+    scheme: str,
+    *,
+    redirect_message: str = "provider completion endpoints must not redirect",
+) -> urllib.request.OpenerDirector:
+    """Build a fail-closed urllib opener: never follow redirects, and bypass proxies for http.
+
+    Loopback ``http`` traffic must never traverse ``HTTP_PROXY`` (which would
+    capture bearer credentials); ``https`` remote endpoints keep normal proxy
+    behavior.
+    """
+    handlers: list[urllib.request.BaseHandler] = [NoRedirectHandler(redirect_message)]
+    if scheme.lower() == "http":
+        handlers.append(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(*handlers)
 
 
 @dataclass(frozen=True, slots=True)
@@ -679,23 +753,9 @@ def _parse_enum[EnumT: Enum](
 def _validate_base_url(value: object, location: str) -> str:
     base_url = _require_string(value, location)
     try:
-        parsed = urlparse(base_url)
-        hostname = parsed.hostname
-        _port = parsed.port
+        validate_transport_url(base_url, allow_query_fragment=False)
     except ValueError as exc:
-        raise _error(location, "must be an absolute http(s) URL") from exc
-    if parsed.scheme.lower() not in {"http", "https"} or not hostname:
-        raise _error(location, "must be an absolute http(s) URL")
-    if parsed.username is not None or parsed.password is not None:
-        raise _error(location, "must not contain URL credentials")
-    if parsed.query or parsed.fragment:
-        raise _error(location, "must not contain query parameters or a fragment")
-    if parsed.scheme.lower() == "http" and not is_loopback_host(hostname):
-        raise _error(
-            location,
-            "http transport is allowed only for loopback hosts "
-            "(localhost, 127.0.0.1, ::1); remote providers require https",
-        )
+        raise _error(location, str(exc)) from exc
     return base_url
 
 
@@ -924,13 +984,7 @@ def _validate_pricing(
     price_in = _require_number(
         raw.get("price_per_1m_in", legacy_price), f"{location}.price_per_1m_in", nonnegative=True
     )
-    if "price_per_1m_cached_in" in raw:
-        price_cached = _require_number(
-            raw["price_per_1m_cached_in"],
-            f"{location}.price_per_1m_cached_in",
-            nonnegative=True,
-        )
-    elif has_explicit_read_price:
+    if "price_per_1m_cached_in" in raw or has_explicit_read_price:
         price_cached = cache_capability.cache_read_price
     else:
         price_cached = price_in
@@ -959,9 +1013,13 @@ def _validate_pricing(
 def normalize_protocol_reasoning_effort(protocol: Protocol, effort: str) -> str:
     """Normalize ``effort`` onto values accepted by ``protocol``."""
     stripped = effort.strip()
-    if protocol is Protocol.CHAT_COMPLETIONS and stripped.casefold() == "xhigh":
-        return "high"
-    return stripped
+    match protocol:
+        case Protocol.CHAT_COMPLETIONS:
+            return "high" if stripped.casefold() == "xhigh" else stripped
+        case Protocol.CODEX_RESPONSES:
+            return stripped
+        case _:
+            assert_never(protocol)
 
 
 def _validate_throughput_and_strings(
@@ -999,11 +1057,6 @@ def _validate_throughput_and_strings(
     if reasoning_effort is not None:
         if not isinstance(reasoning_effort, str) or not reasoning_effort.strip():
             raise _error(f"{location}.reasoning_effort", "must be a non-empty string")
-        if protocol not in (Protocol.CODEX_RESPONSES, Protocol.CHAT_COMPLETIONS):
-            raise _error(
-                f"{location}.reasoning_effort",
-                f"is not supported with protocol {protocol.value!r}",
-            )
         reasoning_effort = normalize_protocol_reasoning_effort(protocol, reasoning_effort)
 
     user_agent = raw.get("user_agent")
@@ -1148,19 +1201,11 @@ def validate_provider_specs(raw: object) -> tuple[ProviderEnvSpec, ...]:
     return _to_env_specs(_validated_provider_mappings(raw))
 
 
-def _provider_from_values(values: dict[str, Any], index: int) -> ProviderConfig:
-    from .diffundo import ProviderConfig, ProviderTier
+def _provider_from_values(values: dict[str, Any]) -> ProviderConfig:
+    from .diffundo_types import ProviderConfig, ProviderTier
 
-    tier_value = values["tier"]
-    try:
-        tier = ProviderTier(tier_value)
-    except ValueError as exc:
-        choices = ", ".join(member.value for member in ProviderTier)
-        raise _error(
-            f"providers[{index}].tier", f"invalid tier {tier_value!r}; expected {choices}"
-        ) from exc
     kwargs = {k: v for k, v in values.items() if k not in ("required", "price")}
-    kwargs["tier"] = tier
+    kwargs["tier"] = ProviderTier(values["tier"])
     provider_constructor = cast(Callable[..., "ProviderConfig"], ProviderConfig)
     return provider_constructor(**kwargs)
 
@@ -1199,7 +1244,7 @@ def load_providers(source: str | Path | None = None) -> list[ProviderConfig]:
     path = _config_path(source)
     records: list[dict[str, object]] = []
     mappings = _validated_provider_mappings(_read_config(path), source=path, quarantined=records)
-    providers = [_provider_from_values(mapping, index) for index, mapping in enumerate(mappings)]
+    providers = [_provider_from_values(mapping) for mapping in mappings]
     return _LoadedProviders(
         providers,
         quarantine_path=provider_quarantine_path(path) if records else None,
@@ -1258,10 +1303,12 @@ __all__ = [
     "CODEX_CHATGPT_PROFILE",
     "DEFAULT_PROVIDER_PATH",
     "DEFAULT_SAMPLE",
+    "NoRedirectHandler",
     "Protocol",
     "ProviderEnvSpec",
     "ProviderSelectionError",
     "all_providers_quarantined_path",
+    "build_fail_closed_opener",
     "is_loopback_host",
     "load_provider_specs",
     "load_providers",
@@ -1269,4 +1316,5 @@ __all__ = [
     "provider_quarantine_path",
     "select_provider",
     "validate_provider_specs",
+    "validate_transport_url",
 ]

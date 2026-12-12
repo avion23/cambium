@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import inspect
 import math
 import os
 import random
@@ -54,6 +55,7 @@ from .provider_scheduler import (
     quota_snapshot_json,
 )
 from .selection import Candidate, order_candidates
+from .stats import reported_input, reported_output, reported_total
 
 __all__ = [
     "transient_shared_delay",
@@ -276,29 +278,18 @@ def estimated_prompt_tokens(prompt: Any) -> int:
     return max(1, total_bytes // 4 + 4096)
 
 
-def _first_non_none(mapping: Mapping[str, Any], *keys: str) -> Any:
-    for key in keys:
-        value = mapping.get(key)
-        if value is not None:
-            return value
-    return None
-
-
 def quota_tokens_used(usage: Any, estimated_tokens: int) -> int:
     """Tokens to reconcile: the reported total, its components, else the estimate."""
-    usage = usage if isinstance(usage, Mapping) else {}
-    total = usage.get("total_tokens")
-    if is_finite_real(total) and total >= 0:
-        return int(total)
-    counts = (
-        _first_non_none(usage, "input_tokens", "prompt_tokens"),
-        _first_non_none(usage, "output_tokens", "completion_tokens"),
-    )
+    total = reported_total(usage)
+    if total is not None:
+        return total
+    inputs = reported_input(usage)
+    outputs = reported_output(usage)
     # A missing total is not missing usage when both components
     # were reported. Cached input remains part of quota consumption.
-    if not all(is_finite_real(value) and value >= 0 for value in counts):
+    if inputs is None or outputs is None:
         return estimated_tokens
-    return sum(int(value) for value in counts)
+    return inputs + outputs
 
 
 def credential_fingerprint(provider: ProviderConfig, credential: CredentialSource | None) -> str:
@@ -752,9 +743,12 @@ class PauseTracker:
         *,
         ready: Callable[[], bool],
         next_delay: Callable[[], float | None],
+        exit_when_unrecoverable: bool = False,
     ) -> float:
         """Block up to ``max_wait`` until ``ready()``; returns the seconds paused.
 
+        Clears the wakeup event before evaluating ``ready()`` so concurrent
+        ``wake()`` calls cannot be lost between the check and the wait.
         Sleeps until the earliest matching provider's recovery hint or a
         ``wake``, never busy-spinning when an unrelated sibling is healthy.
         """
@@ -765,18 +759,22 @@ class PauseTracker:
         state.waiters += 1
         try:
             pause_deadline = start + max_wait
-            while not ready():
+            while True:
+                state.event.clear()
+                if ready():
+                    break
                 left = pause_deadline - time.monotonic()
                 if left <= 0:
                     break
                 hint = next_delay()
                 if hint is None:
+                    if exit_when_unrecoverable:
+                        break
                     sleep_s = min(left, 0.05)
                 elif hint <= 0:
                     sleep_s = min(left, 0.01)
                 else:
                     sleep_s = min(left, hint)
-                state.event.clear()
                 try:
                     await asyncio.wait_for(state.event.wait(), timeout=sleep_s)
                 except TimeoutError:
@@ -789,33 +787,55 @@ class PauseTracker:
 
     async def await_ready(
         self,
-        select: Callable[[], list[ProviderConfig]],
+        select: Callable[[], list[ProviderConfig] | Awaitable[list[ProviderConfig]]],
         *,
         pause_timeout_s: float,
         deadline: float,
         admission_deadline: float | None,
         next_delay: Callable[[], float | None],
+        exit_when_unrecoverable: bool = True,
     ) -> list[ProviderConfig]:
         """Return ``select()``, pausing while it is empty until it is not, the
-        cumulative pause reaches ``pause_timeout_s``, or a deadline passes."""
+        cumulative pause reaches ``pause_timeout_s``, nothing can recover, or a
+        deadline passes."""
+        state = self.current()
         paused_total = 0.0
-        while True:
-            now = time.monotonic()
-            ensure_admission(admission_deadline)
-            if now >= deadline:
-                return []
-            candidates = select()
-            if candidates:
-                return candidates
-            if paused_total >= pause_timeout_s:
-                return []
-            admission_end = (
-                deadline if admission_deadline is None else min(deadline, admission_deadline)
-            )
-            max_wait = min(pause_timeout_s - paused_total, admission_end - now)
-            paused_total += await self.wait(
-                max_wait, ready=lambda: bool(select()), next_delay=next_delay
-            )
+        state.waiters += 1
+        try:
+            while True:
+                state.event.clear()
+                now = time.monotonic()
+                ensure_admission(admission_deadline)
+                if now >= deadline:
+                    return []
+                selected = select()
+                candidates = await selected if inspect.isawaitable(selected) else selected
+                if candidates:
+                    return candidates
+                if paused_total >= pause_timeout_s:
+                    return []
+                hint = next_delay()
+                if hint is None:
+                    if exit_when_unrecoverable:
+                        return []
+                    hint = 0.05
+                admission_end = (
+                    deadline if admission_deadline is None else min(deadline, admission_deadline)
+                )
+                max_wait = min(pause_timeout_s - paused_total, admission_end - now)
+                if max_wait <= 0:
+                    return []
+                sleep_s = min(max_wait, max(hint, 0.01))
+                wait_start = time.monotonic()
+                try:
+                    await asyncio.wait_for(state.event.wait(), timeout=sleep_s)
+                except TimeoutError:
+                    pass
+                paused_total += time.monotonic() - wait_start
+        finally:
+            state.waiters -= 1
+            if state.waiters == 0:
+                state.event.clear()
 
 
 class TierPauses:

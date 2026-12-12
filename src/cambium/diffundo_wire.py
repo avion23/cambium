@@ -9,7 +9,6 @@ module never imports the router.
 from __future__ import annotations
 
 import contextvars
-import copy
 import http.client
 import io
 import json
@@ -20,7 +19,6 @@ import urllib.request
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, NamedTuple, cast
 from typing import Protocol as TypingProtocol
-from urllib.parse import urlparse
 
 from .diffundo_errors import (
     ProviderError,
@@ -45,14 +43,19 @@ from .diffundo_types import (
     estimate_cost,
     is_opencode_destination,
     prompt_prefix_bytes,
-    prompt_prefix_estimate_tokens,
     provider_cache_hit,
     tool_call_arguments,
     tool_call_name,
 )
 from .prompts import adapt_system_prompt_for_native_tools
-from .provider_config import AuthMode, Protocol, is_loopback_host
-from .schemas import NATIVE_CONTROL_TOOL_SCHEMAS, TOOL_SCHEMAS
+from .provider_config import (
+    AuthMode,
+    Protocol,
+    build_fail_closed_opener,
+    validate_transport_url,
+)
+from .provider_config import NoRedirectHandler as NoRedirectHandler
+from .schemas import NATIVE_CONTROL_TOOL_SCHEMAS, TOOL_SCHEMAS, exposed_tool_schemas
 
 STREAM_ACTIVITY_TOUCH: contextvars.ContextVar[Callable[[], None] | None] = contextvars.ContextVar(
     "_cambium_stream_activity_touch", default=None
@@ -250,6 +253,7 @@ class RawResponse:
     ) -> CallResult:
         try:
             fields = self._decode(provider)
+            prefix_bytes = prompt_prefix_bytes(prompt)
             return CallResult(
                 provider=provider.name,
                 model=fields.model,
@@ -261,8 +265,8 @@ class RawResponse:
                 tool_calls=fields.tool_calls,
                 retry_after_s=retry_after_s,
                 account_quota_owner=account_quota_owner,
-                prompt_prefix_bytes=prompt_prefix_bytes(prompt),
-                prompt_prefix_tokens_estimate=prompt_prefix_estimate_tokens(prompt),
+                prompt_prefix_bytes=prefix_bytes,
+                prompt_prefix_tokens_estimate=None if prefix_bytes is None else prefix_bytes // 4,
                 provider_cache_hit=provider_cache_hit(fields.usage),
                 assistant_phase=fields.assistant_phase,
                 assistant_messages=fields.assistant_messages,
@@ -352,34 +356,6 @@ class CodexRawResponse(RawResponse):
             calls or None,
             phase if phase in {"commentary", "final_answer"} else None,
             messages,
-        )
-
-
-class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Fail-closed: a provider completion endpoint must never redirect.
-
-    urllib would otherwise replay the original request headers — including the
-    Authorization Bearer — against the redirect target, bypassing the
-    loopback/https transport guard. ``redirect_request`` raises an ``HTTPError``
-    carrying the 3xx status so the caller classifies it as a ``ProviderError``
-    and no follow-up request is ever made.
-    """
-
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> urllib.request.Request:
-        raise urllib.error.HTTPError(
-            req.full_url,
-            code,
-            "provider completion endpoints must not redirect",
-            headers,
-            fp,
         )
 
 
@@ -588,6 +564,12 @@ def _codex_wire_input_items(
     return items
 
 
+_SUMMARY_EMBEDDED_SCHEMAS: tuple[str, ...] = tuple(
+    json.dumps(exposed_tool_schemas(shell_permission), sort_keys=True)
+    for shell_permission in (True, False)
+)
+
+
 def _strip_embedded_tool_schema(prompt: Mapping[str, Any]) -> dict[str, Any]:
     """Remove the textual schema and JSON fallback prose from a native-tool request copy.
 
@@ -611,31 +593,13 @@ def _strip_embedded_tool_schema(prompt: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(content, str):
         return dict(prompt)
     if isinstance(tools, list):
-        schemas = [json.dumps(tools, sort_keys=True)]
+        schemas: Sequence[str] = (json.dumps(tools, sort_keys=True),)
     elif "tools" not in prompt:
         if not _is_summary_control_prompt(messages):
             return dict(prompt)
         # CAST summaries omit top-level tools but inherit the worker system
         # head. Match only the worker's current permission-filtered schemas.
-        worker_schemas = copy.deepcopy(TOOL_SCHEMAS)
-        git_tool = next((tool for tool in worker_schemas if tool.get("name") == "git_op"), None)
-        if git_tool is None:
-            return dict(prompt)
-        try:
-            op_enum = git_tool["parameters"]["properties"]["op"]["enum"]
-        except (KeyError, TypeError):
-            return dict(prompt)
-        if not isinstance(op_enum, list):
-            return dict(prompt)
-        # Mirrors worker.INSPECTION_GIT_OPS; a schema drift merely stops matching.
-        git_tool["parameters"]["properties"]["op"]["enum"] = [
-            operation for operation in op_enum if operation in {"status", "diff", "log"}
-        ]
-        schema_variants = (
-            worker_schemas,
-            [tool for tool in worker_schemas if tool.get("name") != "run_shell"],
-        )
-        schemas = [json.dumps(schema, sort_keys=True) for schema in schema_variants]
+        schemas = _SUMMARY_EMBEDDED_SCHEMAS
     else:
         return dict(prompt)
     updated = content
@@ -1000,7 +964,7 @@ def chat_stream_progress(
         delta = choice.get("delta")
         if not isinstance(delta, Mapping):
             continue
-        reasoning = delta.get("reasoning_content", delta.get("reasoning"))
+        reasoning = delta.get("reasoning_content") or delta.get("reasoning")
         if isinstance(reasoning, str) and reasoning:
             on_delta("thinking", reasoning)
         content = delta.get("content")
@@ -1314,31 +1278,18 @@ def _transport_scheme(provider: ProviderConfig, url: str, invalid_scheme_message
     still never send the Authorization header over plaintext http to a
     non-loopback host (security audit).
     """
-    parsed = urlparse(url)
-    scheme = parsed.scheme.lower()
-    if scheme not in ("http", "https"):
-        raise ProviderError(provider.name, ProviderOutcome.AUTH_ERROR, invalid_scheme_message)
-    if scheme == "http" and not is_loopback_host(parsed.hostname or ""):
-        raise ProviderError(
-            provider.name,
-            ProviderOutcome.AUTH_ERROR,
-            "http transport is allowed only for loopback hosts; remote providers require https",
-        )
-    return scheme
+    try:
+        return validate_transport_url(url)
+    except ValueError as exc:
+        message = str(exc)
+        if message == "must be an absolute http(s) URL":
+            message = invalid_scheme_message
+        raise ProviderError(provider.name, ProviderOutcome.AUTH_ERROR, message) from exc
 
 
 def _fail_closed_opener(scheme: str) -> urllib.request.OpenerDirector:
-    """Build the provider opener.
-
-    Fail-closed transport: never follow a provider redirect (urllib would
-    replay the Authorization header against the redirect target), and never
-    route loopback http through a proxy (HTTP_PROXY would capture the
-    Authorization Bearer). https remote providers keep normal proxy behavior.
-    """
-    handlers: list[urllib.request.BaseHandler] = [NoRedirectHandler()]
-    if scheme == "http":
-        handlers.append(urllib.request.ProxyHandler({}))
-    return urllib.request.build_opener(*handlers)
+    """Build the provider opener (fail-closed: no redirects, no proxy on loopback http)."""
+    return build_fail_closed_opener(scheme)
 
 
 def _classified_http_failure(
@@ -1417,7 +1368,7 @@ def _exchange[T](
             f"timeout after {timeout_s}s",
             exc,
         ) from exc
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, http.client.HTTPException) as exc:
         raise ProviderError(
             provider.name,
             ProviderOutcome.ERROR,

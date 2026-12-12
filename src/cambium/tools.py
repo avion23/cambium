@@ -334,12 +334,15 @@ class _WindowScanState:
             return
         raw = segment.encode("utf-8")
         remaining = self.cap - self.selected_bytes
-        piece = (
-            segment if len(raw) <= remaining else raw[:remaining].decode("utf-8", errors="ignore")
-        )
+        if len(raw) <= remaining:
+            piece = segment
+            added_bytes = len(raw)
+        else:
+            piece = raw[:remaining].decode("utf-8", errors="ignore")
+            added_bytes = len(piece.encode("utf-8"))
         assert self.selected_chunks is not None
         self.selected_chunks.append(piece)
-        self.selected_bytes += len(piece.encode("utf-8"))
+        self.selected_bytes += added_bytes
 
     def _begin_line(self) -> None:
         if not self.in_line:
@@ -769,8 +772,6 @@ async def _run_shell_process(
 ) -> subprocess.CompletedProcess[str]:
     timeout, hard_limited = _cap_timeout(command, float(timeout_s), ctx, raise_immediately=True)
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-        timeout, capped = _cap_timeout(command, timeout, ctx, raise_immediately=True)
-        hard_limited = hard_limited or capped
         process = await asyncio.create_subprocess_exec(
             *command,
             cwd=cwd,
@@ -1051,9 +1052,8 @@ def is_parallel_shell_command(command: object) -> bool:
         return False
     if any(
         t in _PARALLEL_CONTROL_TOKENS
-        or t in _PARALLEL_MUTATION_FLAGS
+        or t.partition("=")[0] in _PARALLEL_MUTATION_FLAGS
         or t.startswith("--cov")
-        or any(t.startswith(f"{flag}=") for flag in _PARALLEL_MUTATION_FLAGS)
         for t in tokens
     ):
         return False

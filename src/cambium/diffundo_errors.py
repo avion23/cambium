@@ -263,15 +263,16 @@ _SANDBOX_RESTRICTION_RE = re.compile(
 )
 
 
-def _error_body_objects(body: str | Mapping[str, Any]) -> tuple[Mapping[str, Any], ...] | None:
-    """Return the JSON error envelope and nested error object, if present."""
+def _parse_json_body(body: str | Mapping[str, Any]) -> Any:
     if isinstance(body, Mapping):
-        payload: Any = body
-    else:
-        try:
-            payload = json.loads(body)
-        except (json.JSONDecodeError, TypeError, ValueError):
-            return None
+        return body
+    try:
+        return json.loads(body)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return None
+
+
+def _objects_from_payload(payload: Any) -> tuple[Mapping[str, Any], ...] | None:
     if not isinstance(payload, Mapping):
         return None
     nested = payload.get("error")
@@ -280,11 +281,12 @@ def _error_body_objects(body: str | Mapping[str, Any]) -> tuple[Mapping[str, Any
     return (payload,)
 
 
-def _error_tokens(body: str | Mapping[str, Any]) -> tuple[str, ...] | None:
-    """Extract normalized type/code/status values without scanning messages."""
-    objects = _error_body_objects(body)
-    if objects is None:
-        return None
+def _error_body_objects(body: str | Mapping[str, Any]) -> tuple[Mapping[str, Any], ...] | None:
+    """Return the JSON error envelope and nested error object, if present."""
+    return _objects_from_payload(_parse_json_body(body))
+
+
+def _tokens_from_objects(objects: tuple[Mapping[str, Any], ...]) -> tuple[str, ...]:
     tokens: list[str] = []
     for field_name in ("code", "type", "status"):
         for item in objects:
@@ -300,11 +302,17 @@ def _error_tokens(body: str | Mapping[str, Any]) -> tuple[str, ...] | None:
     return tuple(tokens)
 
 
-def error_message_text(body: str | Mapping[str, Any]) -> str:
-    """Return freeform error text for the legacy marker fallback."""
+def _error_tokens(body: str | Mapping[str, Any]) -> tuple[str, ...] | None:
+    """Extract normalized type/code/status values without scanning messages."""
     objects = _error_body_objects(body)
+    return None if objects is None else _tokens_from_objects(objects)
+
+
+def _message_text_from_objects(
+    objects: tuple[Mapping[str, Any], ...] | None, fallback: str | Mapping[str, Any]
+) -> str:
     if objects is None:
-        return str(body)
+        return str(fallback)
     messages = [
         value
         for item in objects
@@ -313,7 +321,12 @@ def error_message_text(body: str | Mapping[str, Any]) -> str:
     ]
     if messages:
         return " ".join(messages)
-    return json.dumps(body, default=str) if isinstance(body, Mapping) else str(body)
+    return json.dumps(fallback, default=str) if isinstance(fallback, Mapping) else str(fallback)
+
+
+def error_message_text(body: str | Mapping[str, Any]) -> str:
+    """Return freeform error text for the legacy marker fallback."""
+    return _message_text_from_objects(_error_body_objects(body), body)
 
 
 def _is_http_cause(cause: BaseException | None) -> bool:
@@ -348,11 +361,10 @@ def sandbox_restriction_detected(
     return _local_sandbox_cause(cause)
 
 
-def _codex_prompt_flagged(error: str | Mapping[str, Any]) -> bool:
+def _codex_prompt_flagged_objects(
+    objects: tuple[Mapping[str, Any], ...], message_text: str
+) -> bool:
     """Require the narrow policy evidence for a recoverable codex prompt flag."""
-    objects = _error_body_objects(error)
-    if objects is None:
-        return False
     codes = {
         _ERROR_TOKEN_RE.sub("_", value.casefold()).strip("_")
         for item in objects
@@ -370,22 +382,23 @@ def _codex_prompt_flagged(error: str | Mapping[str, Any]) -> bool:
         return False
     if "invalid_prompt" not in codes and "invalid_request_error" not in types:
         return False
-    message = error_message_text(error).casefold()
-    return any(marker in message for marker in _INVALID_PROMPT_POLICY_MARKERS)
+    lowered = message_text.casefold()
+    return any(marker in lowered for marker in _INVALID_PROMPT_POLICY_MARKERS)
 
 
-def structured_error_outcome(
-    body: str | Mapping[str, Any],
+def _structured_error_outcome_parsed(
+    objects: tuple[Mapping[str, Any], ...] | None,
+    tokens: tuple[str, ...] | None,
+    message_text: str,
     *,
     policy_outcome: ProviderOutcome,
     strict_prompt_flag: bool = False,
 ) -> ProviderOutcome | None:
-    """Classify known structured fields before looking at freeform text."""
-    tokens = _error_tokens(body)
-    if tokens is None:
+    if objects is None or tokens is None:
         return None
-    objects = _error_body_objects(body)
-    prompt_flagged = objects is not None if not strict_prompt_flag else _codex_prompt_flagged(body)
+    prompt_flagged = (
+        True if not strict_prompt_flag else _codex_prompt_flagged_objects(objects, message_text)
+    )
     if any(token in _CODEX_CONFIG_CODES for token in tokens):
         return ProviderOutcome.CONFIG_ERROR
     if strict_prompt_flag and prompt_flagged:
@@ -393,8 +406,6 @@ def structured_error_outcome(
     for token in tokens:
         if token in _STRUCTURED_CONTENT_FLAG_CODES:
             if not strict_prompt_flag and prompt_flagged:
-                return ProviderOutcome.CONTENT_FLAGGED
-            if token == "invalid_prompt" and prompt_flagged:
                 return ProviderOutcome.CONTENT_FLAGGED
             if token in _STRUCTURED_POLICY_FLAG_CODES:
                 return ProviderOutcome.CONTENT_FLAGGED
@@ -407,9 +418,26 @@ def structured_error_outcome(
     return None
 
 
-def structured_http_outcome(body: str | Mapping[str, Any]) -> ProviderOutcome | None:
-    """Map known HTTP error codes without searching serialized JSON text."""
-    tokens = _error_tokens(body)
+def structured_error_outcome(
+    body: str | Mapping[str, Any],
+    *,
+    policy_outcome: ProviderOutcome,
+    strict_prompt_flag: bool = False,
+) -> ProviderOutcome | None:
+    """Classify known structured fields before looking at freeform text."""
+    objects = _error_body_objects(body)
+    if objects is None:
+        return None
+    return _structured_error_outcome_parsed(
+        objects,
+        _tokens_from_objects(objects),
+        _message_text_from_objects(objects, body),
+        policy_outcome=policy_outcome,
+        strict_prompt_flag=strict_prompt_flag,
+    )
+
+
+def _structured_http_outcome_tokens(tokens: tuple[str, ...] | None) -> ProviderOutcome | None:
     if tokens is None:
         return None
     return next(
@@ -420,6 +448,11 @@ def structured_http_outcome(body: str | Mapping[str, Any]) -> ProviderOutcome | 
         ),
         None,
     )
+
+
+def structured_http_outcome(body: str | Mapping[str, Any]) -> ProviderOutcome | None:
+    """Map known HTTP error codes without searching serialized JSON text."""
+    return _structured_http_outcome_tokens(_error_tokens(body))
 
 
 def _keyword_codex_outcome(text: str) -> ProviderOutcome:
@@ -574,7 +607,7 @@ class CostBudgetExceeded(DiffundoError):
 _ACCOUNT_QUOTA_OWNER_KEYS = ("quota_owner", "account_quota_owner", "account_quota")
 
 
-def account_quota_owner(body: str, api_key: str) -> str | None:
+def account_quota_owner(body: str | Mapping[str, Any], api_key: str) -> str | None:
     """Provider-reported account-quota owner from an error body, else None.
 
     Parses an OpenAI-compatible error payload for allowlisted quota-owner
@@ -584,18 +617,15 @@ def account_quota_owner(body: str, api_key: str) -> str | None:
     provider text. Returns ``None`` when the provider does not report one; a
     missing owner never breaks the call or the usage event (plan step 3).
     """
-    try:
-        payload = json.loads(body)
-    except (json.JSONDecodeError, ValueError):
+    payload = _parse_json_body(body)
+    if not isinstance(payload, Mapping):
         return None
-    if not isinstance(payload, dict):
-        return None
-    candidates: list[dict[str, Any]] = [payload]
+    candidates: list[Mapping[str, Any]] = [payload]
     error = payload.get("error")
-    if isinstance(error, dict):
+    if isinstance(error, Mapping):
         candidates.append(error)
         rate_limit = error.get("rate_limit")
-        if isinstance(rate_limit, dict):
+        if isinstance(rate_limit, Mapping):
             candidates.append(rate_limit)
     for candidate in candidates:
         keys: tuple[str, ...] = _ACCOUNT_QUOTA_OWNER_KEYS
@@ -843,16 +873,7 @@ _BODY_RETRY_AFTER_AT_KEYS = (
 )
 
 
-def body_retry_after(message: str | Mapping[str, Any]) -> float | None:
-    """Read a bounded reset delay from a provider's structured error body."""
-    if isinstance(message, Mapping):
-        payload: Any = message
-    else:
-        try:
-            payload = json.loads(message)
-        except (json.JSONDecodeError, ValueError, TypeError):
-            return None
-
+def _body_retry_after_value(payload: Any) -> float | None:
     pending: list[Any] = [payload]
     while pending:
         value = pending.pop()
@@ -880,6 +901,12 @@ def body_retry_after(message: str | Mapping[str, Any]) -> float | None:
         elif isinstance(value, list):
             pending.extend(value)
     return None
+
+
+def body_retry_after(message: str | Mapping[str, Any]) -> float | None:
+    """Read a bounded reset delay from a provider's structured error body."""
+    payload = _parse_json_body(message)
+    return None if payload is None else _body_retry_after_value(payload)
 
 
 def _finite_nonnegative_float(value: Any) -> float | None:
@@ -969,7 +996,7 @@ def codex_stream_error(
     raw_text = json.dumps(error, default=str)
     redacted_text = redact_error_text(raw_text, access_token)
     retry_after_s = body_retry_after(error)
-    quota_owner = account_quota_owner(raw_text, access_token)
+    quota_owner = account_quota_owner(error, access_token)
     if codex_config_400(error):
         outcome: ProviderOutcome | None = ProviderOutcome.CONFIG_ERROR
     else:
@@ -988,9 +1015,8 @@ def codex_stream_error(
 def chat_stream_error(
     provider: ProviderConfig, error: Mapping[str, Any], *, api_key: str = ""
 ) -> ProviderError:
-    raw_text = json.dumps(error, default=str)
     retry_after_s = body_retry_after(error)
-    quota_owner = account_quota_owner(raw_text, api_key)
+    quota_owner = account_quota_owner(error, api_key)
     outcome = _stream_error_outcome(error)
     display = redact_error_text(error_message_text(error), api_key)[:300]
     return ProviderError(
@@ -1009,13 +1035,13 @@ def codex_config_400(message: str | Mapping[str, Any]) -> bool:
     fields take precedence over policy-flag evidence. Freeform text retains
     only the established model/parameter phrases.
     """
-    tokens = _error_tokens(message)
-    if tokens is None:
+    objects = _error_body_objects(message)
+    if objects is None:
         return False
+    tokens = _tokens_from_objects(objects)
     if any(token in _CODEX_CONFIG_CODES for token in tokens):
         return True
-    objects = _error_body_objects(message)
-    if objects is not None and any(
+    if any(
         isinstance(value, str)
         and any(
             marker in _ERROR_TOKEN_RE.sub("_", value.casefold()).strip("_")
@@ -1026,7 +1052,7 @@ def codex_config_400(message: str | Mapping[str, Any]) -> bool:
         for value in (item.get(field_name),)
     ):
         return True
-    lowered = error_message_text(message).casefold()
+    lowered = _message_text_from_objects(objects, message).casefold()
     return any(marker in lowered for marker in _CODEX_CONFIG_TEXT_MARKERS)
 
 
@@ -1034,6 +1060,8 @@ def _classify_http_403(
     provider: ProviderConfig,
     message: str,
     *,
+    error_text: str,
+    parsed_body: Any,
     cause: BaseException | None,
     retry_after_s: float | None,
     account_quota_owner: str | None,
@@ -1041,12 +1069,12 @@ def _classify_http_403(
     content_flagged: bool,
 ) -> ProviderError:
     """Classify the provider-specific meanings carried by HTTP 403."""
-    retry_after_s = _retry_hint(retry_after_s, message)
+    retry_after_s = _retry_hint(retry_after_s, parsed_body)
     if _WAF_403_RE.search(message) or _CLOUDFLARE_1010_RE.search(message):
         # A WAF/browser block is not evidence against the provider credential.
         outcome, label = ProviderOutcome.ERROR, " WAF/network block"
     else:
-        lowered = error_message_text(message).casefold()
+        lowered = error_text.casefold()
         if structured_http is ProviderOutcome.RATE_LIMITED:
             outcome, label = ProviderOutcome.RATE_LIMITED, " request rate limit"
         elif structured_http is ProviderOutcome.QUOTA or any(
@@ -1086,15 +1114,19 @@ def _classify_http_403(
     )
 
 
-def _retry_hint(retry_after_s: float | None, message: str) -> float | None:
-    """Prefer the header delay; otherwise read one from the error body."""
-    return body_retry_after(message) if retry_after_s is None else retry_after_s
+def _retry_hint(retry_after_s: float | None, parsed_body: Any) -> float | None:
+    """Prefer the header delay; otherwise read one from the parsed error body."""
+    if retry_after_s is not None:
+        return retry_after_s
+    return None if parsed_body is None else _body_retry_after_value(parsed_body)
 
 
 def _classify_http_429(
     provider: ProviderConfig,
     message: str,
     *,
+    error_text: str,
+    parsed_body: Any,
     cause: BaseException | None,
     retry_after_s: float | None,
     quota_owner: str | None,
@@ -1103,7 +1135,7 @@ def _classify_http_429(
     """Separate exhausted quota from a transient request-rate limit."""
     outcome = structured_http
     if outcome is None:
-        lowered = error_message_text(message).casefold()
+        lowered = error_text.casefold()
         if any(marker in lowered for marker in _QUOTA_TEXT_MARKERS):
             outcome = ProviderOutcome.QUOTA
         else:
@@ -1113,7 +1145,7 @@ def _classify_http_429(
         outcome,
         f"HTTP 429: {message[:_ERROR_DISPLAY_MAX_CHARS]}",
         cause,
-        retry_after_s=_retry_hint(retry_after_s, message),
+        retry_after_s=_retry_hint(retry_after_s, parsed_body),
         account_quota_owner=quota_owner,
         http_status=429,
     )
@@ -1123,6 +1155,7 @@ def _classify_http_400(
     provider: ProviderConfig,
     message: str,
     *,
+    parsed_body: Any,
     cause: BaseException | None,
     retry_after_s: float | None,
     quota_owner: str | None,
@@ -1138,7 +1171,7 @@ def _classify_http_400(
             ProviderOutcome.QUOTA,
             f"HTTP 400 quota/billing: {display}",
             cause,
-            retry_after_s=_retry_hint(retry_after_s, message),
+            retry_after_s=_retry_hint(retry_after_s, parsed_body),
             account_quota_owner=quota_owner,
             http_status=400,
         )
@@ -1172,10 +1205,18 @@ def classify_http(
     status/body (only consulted for HTTP 400).
     """
     display = message[:_ERROR_DISPLAY_MAX_CHARS]
-    structured = structured_error_outcome(
-        message, policy_outcome=ProviderOutcome.CONTENT_FLAGGED, strict_prompt_flag=True
+    parsed_body = _parse_json_body(message)
+    objects = _objects_from_payload(parsed_body)
+    tokens = None if objects is None else _tokens_from_objects(objects)
+    error_text = _message_text_from_objects(objects, message)
+    structured = _structured_error_outcome_parsed(
+        objects,
+        tokens,
+        error_text,
+        policy_outcome=ProviderOutcome.CONTENT_FLAGGED,
+        strict_prompt_flag=True,
     )
-    structured_http = structured_http_outcome(message)
+    structured_http = _structured_http_outcome_tokens(tokens)
     content_flagged = structured is ProviderOutcome.CONTENT_FLAGGED
     if status in (301, 302, 303, 307, 308):
         # A redirect could replay Authorization elsewhere: disable fail-closed.
@@ -1197,6 +1238,8 @@ def classify_http(
         return _classify_http_429(
             provider,
             message,
+            error_text=error_text,
+            parsed_body=parsed_body,
             cause=cause,
             retry_after_s=retry_after_s,
             quota_owner=account_quota_owner,
@@ -1206,6 +1249,8 @@ def classify_http(
         return _classify_http_403(
             provider,
             message,
+            error_text=error_text,
+            parsed_body=parsed_body,
             cause=cause,
             retry_after_s=retry_after_s,
             account_quota_owner=account_quota_owner,
@@ -1218,6 +1263,7 @@ def classify_http(
         return _classify_http_400(
             provider,
             message,
+            parsed_body=parsed_body,
             cause=cause,
             retry_after_s=retry_after_s,
             quota_owner=account_quota_owner,
@@ -1234,7 +1280,7 @@ def classify_http(
         outcome,
         f"HTTP {status}{label}: {display}",
         cause,
-        retry_after_s=_retry_hint(retry_after_s, message)
+        retry_after_s=_retry_hint(retry_after_s, parsed_body)
         if (
             outcome is ProviderOutcome.QUOTA
             or (outcome is ProviderOutcome.ERROR and status in (503, 529))
