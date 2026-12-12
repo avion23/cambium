@@ -49,6 +49,8 @@ lanes.
 
 **Why `trunk + spread` is rejected.** An exact prefix is bound to
 `(provider, model, endpoint/auth boundary, cache_identity)`.
+Explicit `trunk` admission sets `strict_pin=True` on the child's
+`fanout_config` (never inherited by non-`trunk` grandchildren), and
 `Diffundo.bind_provider` rejects moving it to another provider or model, so a
 spread `trunk` child could never reuse the bytes it was promised.
 `child_policy.parse_child_policy` rejects the pair at validation with
@@ -74,8 +76,10 @@ to `fresh`. Only internal harness proposals with both fields omitted use the
 automatic fallback, recorded as `context_fork_skipped`.
 
 `spread` is a preference: with no other eligible lane the parent's provider
-serves the child, and call-time fallback can still move it. Compare
-`task_assigned` with `usage_event.provider` for the serving provider.
+serves the child, and call-time fallback can still move it. Under an explicit
+run-level provider pin, `spread` resolves to `inherit` (`resolved_placement=inherit`)
+so the pinned lane is preserved. Compare `task_assigned` with
+`usage_event.provider` for the serving provider.
 
 ## Lifecycle
 

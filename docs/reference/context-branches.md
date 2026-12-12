@@ -53,7 +53,7 @@ applied. Read windows bound the text sent to the model.
 
 | `context_mode` | Meaning |
 | --- | --- |
-| `trunk` | Complete compatible exact parent checkpoint prefix; requires `inherit` |
+| `trunk` | Complete compatible exact parent checkpoint prefix (`strict_pin=True`); requires `inherit` |
 | `semantic` | Mandatory persisted semantic summaries under a fresh provider head; no cache identity |
 | `fresh` | Task only; no parent checkpoint, summaries, or result envelope |
 
@@ -103,12 +103,14 @@ The cache-lineage and lifetime contract for these shapes is owned by
 | `placement` | Meaning |
 | --- | --- |
 | `inherit` | Preserve parent provider/model affinity when known and feasible |
-| `spread` | Prefer another feasible provider; otherwise use the feasible set |
+| `spread` | Prefer another feasible provider; otherwise use the feasible set (resolves to `inherit` under an explicit run provider pin) |
 
 `trunk+spread` is invalid. An incompatible explicit `trunk+inherit` request is
-rejected, not silently changed to another mode. Internal harness-originated
-specifications retain an automatic compatibility path; it is not a model-tool
-default.
+rejected, not silently changed to another mode; explicit `trunk` sets
+`strict_pin=True` (not inherited by non-`trunk` grandchildren). Internal
+harness-originated specifications retain an automatic compatibility path; it is
+not a model-tool default. `child_task_id` must be non-empty and contain no
+whitespace.
 
 Optional provider requirements and task budgets further constrain admission;
 they cannot widen the parent's provider authority. Exact accepted fields are in
@@ -155,7 +157,9 @@ checkpoints, including previous turns of an interactive session.
 | `branches` | None | Branch identity, parent, lifecycle, provider and context policy |
 | `tools` | Optional `task_id` | Recorded tool calls and stable refs |
 | `tool` | `ref` | Reopen one recorded action/observation, without running it |
-| `transcript` | `task_id` | Bounded checkpoint transcript window |
+| `transcript` | `task_id` | Bounded checkpoint transcript window (optional `session`, `ref`/`checkpoint_ref`, `turn`, `epoch`, `event_id` selectors) |
+| `checkpoints` | Optional `task_id`, `session` | Recorded turn, epoch, and rollover checkpoint refs |
+| `rollovers` | Optional `task_id`, `session` | Recorded deterministic K0 rollover manifests |
 
 `offset` is zero-based. `limit` is 1–64. A batched action has an independently
 addressable reference for each tool call. Start with a list or exact reference

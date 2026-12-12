@@ -810,7 +810,7 @@ class Diffundo:
         """The transport's current cache/session identity; empty when it has none."""
         if provider.auth is AuthMode.CODEX_CHATGPT:
             return self._codex_session_id
-        if is_opencode_destination(provider.base_url):
+        if is_opencode_destination(provider.base_url) or provider.supports_prompt_cache_key:
             return self._opencode_session_id
         return ""
 
@@ -818,7 +818,7 @@ class Diffundo:
         """Install ``identity`` on the provider's transport; False when it has none."""
         if provider.auth is AuthMode.CODEX_CHATGPT:
             self._codex_session_id = identity
-        elif is_opencode_destination(provider.base_url):
+        elif is_opencode_destination(provider.base_url) or provider.supports_prompt_cache_key:
             self._opencode_session_id = identity
         else:
             return False

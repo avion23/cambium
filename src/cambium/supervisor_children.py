@@ -82,6 +82,7 @@ class ChildAdmissionHost:
     next_rid: Callable[[], str]
     emit: Callable[..., Awaitable[None]]
     supervise_task: Callable[[dict[str, Any]], Coroutine[Any, Any, None]]
+    task_epochs_by_ref: dict[tuple[str, str], dict[str, Any]] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -267,8 +268,16 @@ async def admit_child(
             "spec": child_spec,
         }
     )
+    proposal_ref = proposal.get("checkpoint_ref")
     try:
-        await pin_fork_child(host, child_spec, parent_task_id, child_task_id, kind)
+        await pin_fork_child(
+            host,
+            child_spec,
+            parent_task_id,
+            child_task_id,
+            kind,
+            checkpoint_ref=proposal_ref if isinstance(proposal_ref, str) else None,
+        )
         # This is the durable-before-spawn barrier.  A child is not an
         # admitted runtime object until this critical event succeeds.
         admitted_payload: dict[str, Any] = {
@@ -641,12 +650,37 @@ def _validated_legacy_semantic_ref(
         return None
 
 
+def _resolve_parent_epoch(
+    host: ChildAdmissionHost,
+    parent_task_id: str,
+    checkpoint_ref: str | None,
+) -> dict[str, Any] | None:
+    active = host.task_epochs.get(parent_task_id)
+    if isinstance(checkpoint_ref, str) and checkpoint_ref:
+        by_ref = getattr(host, "task_epochs_by_ref", None)
+        if isinstance(by_ref, Mapping):
+            matched = by_ref.get((parent_task_id, checkpoint_ref))
+            if isinstance(matched, dict):
+                return matched
+        if isinstance(active, dict):
+            history = active.get("_epochs_by_ref")
+            if isinstance(history, Mapping):
+                matched = history.get(checkpoint_ref)
+                if isinstance(matched, dict):
+                    return matched
+            if active.get("checkpoint_ref") == checkpoint_ref:
+                return active
+    return active
+
+
 async def pin_fork_child(
     host: ChildAdmissionHost,
     child_spec: dict[str, Any],
     parent_task_id: str,
     child_task_id: str,
     kind: str | None,
+    *,
+    checkpoint_ref: str | None = None,
 ) -> None:
     """Resolve one child's context representation and placement.
 
@@ -663,7 +697,7 @@ async def pin_fork_child(
     if not host.context_reuse:
         _pin_without_context_reuse(host, child_spec, parent_task_id, declared)
         return
-    epoch = host.task_epochs.get(parent_task_id)
+    epoch = _resolve_parent_epoch(host, parent_task_id, checkpoint_ref)
     cache_key = epoch.get("cache_key") if isinstance(epoch, dict) else None
     if declared is not None:
         await _pin_declared_child(
@@ -700,13 +734,15 @@ async def pin_fork_child(
         **fork_payload,
     )
     if summary_ref is not None:
-        # Cold semantic children choose an independent provider lane. Only
-        # exact cache-compatible forks inherit the parent provider/model.
-        child_spec.pop("assigned_provider", None)
-        fanout = child_spec.get("fanout_config")
-        if isinstance(fanout, dict):
-            fanout.pop("provider", None)
-            fanout.pop("assigned_provider", None)
+        # Cold semantic children choose an independent provider lane unless the
+        # run carries an explicit provider pin.
+        if not child_spec.get("_provider_pinned"):
+            child_spec.pop("assigned_provider", None)
+            child_spec.pop("_supervisor_pinned_lane", None)
+            fanout = child_spec.get("fanout_config")
+            if isinstance(fanout, dict):
+                fanout.pop("provider", None)
+                fanout.pop("assigned_provider", None)
         child_spec["summary_trunk_ref"] = summary_ref
         return
     if not compatible or not isinstance(cache_key, dict):
@@ -818,6 +854,7 @@ def apply_spread(child_spec: dict[str, Any], parent_provider: Any) -> None:
         child_spec.pop("spread_from_provider", None)
         return
     child_spec.pop("assigned_provider", None)
+    child_spec.pop("_supervisor_pinned_lane", None)
     fanout = child_spec.get("fanout_config")
     if isinstance(fanout, dict):
         fanout.pop("provider", None)

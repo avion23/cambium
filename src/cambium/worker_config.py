@@ -433,8 +433,8 @@ def validate_resume(value: Any) -> dict[str, Any] | None:
         raise ContextForkError("resume 'checkpoint_ref' must be a non-empty string")
     resume_checkpoint_kind(checkpoint_ref)
     epoch = value.get("epoch")
-    if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch <= 0:
-        raise ContextForkError("resume 'epoch' must be a positive integer")
+    if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
+        raise ContextForkError("resume 'epoch' must be a non-negative integer")
     validated_results = _validate_resume_child_results(value.get("child_results"))
     child_ids = _validate_resume_child_ids(value.get("child_ids"), len(validated_results))
     child_usage = _validate_resume_child_usage(value.get("child_usage"), len(child_ids))

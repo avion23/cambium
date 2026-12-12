@@ -133,6 +133,8 @@ _DEFAULTS: dict[str, object] = {
     "supports_native_tools": False,
     "supports_python_tool": True,
     "allow_model_substitution": False,
+    "supports_cache_control": False,
+    "supports_prompt_cache_key": False,
     "cache_capability": None,
 }
 _PROVIDER_FIELDS = frozenset(
@@ -158,6 +160,8 @@ _BOOL_FIELDS = (
     "supports_native_tools",
     "supports_python_tool",
     "allow_model_substitution",
+    "supports_cache_control",
+    "supports_prompt_cache_key",
 )
 _NONNEG_NUM_FIELDS = ("cooldown_s", "price", "token_window_allowance")
 

@@ -1285,8 +1285,8 @@ def test_law_merge_retry_after_never_escalates_non_open_parent_to_open(
         assert parent.health is not HealthState.OPEN
         assert parent.open_until == 0.0
         assert list(parent.outcomes) == initial_outcomes
-        if parent_initial is HealthState.DISABLED:
-            assert parent.health is HealthState.DISABLED
+        if parent_initial is HealthState.DISABLED or retry_after_s <= 0.0:
+            assert parent.health is parent_initial
             assert parent.cooldown_until == prev_cd
         else:
             assert parent.health is HealthState.COOLDOWN

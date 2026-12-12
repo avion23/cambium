@@ -32,7 +32,21 @@ _CLEARED = "  cleared: true"
 _TAG_ATTR_RE = re.compile(r'([a-z_]+)="([^"]*)"')
 _INDEXED_ITEM_RE = re.compile(r"^  ([a-z_]+)\[\d+\]: (.*)$")
 _SCALAR_ROW_RE = re.compile(r"^  ([a-z_]+): (.*)$")
-_CHILD_BRANCH_ID_RE = re.compile(r"^  child: branch_id=(.+?) lifecycle=\S+(?: context_mode=|$)")
+_CHILD_BRANCH_ID_RE = re.compile(r"^  child: branch_id=(.*?) lifecycle=\S+(?: context_mode=|$)")
+_UNICODE_LINE_BREAK_TRANS = str.maketrans(
+    {
+        "\r": " ",
+        "\n": " ",
+        "\x0b": " ",
+        "\x0c": " ",
+        "\x1c": " ",
+        "\x1d": " ",
+        "\x1e": " ",
+        "\x85": " ",
+        "\u2028": " ",
+        "\u2029": " ",
+    }
+)
 _REDUNDANT_DELTA_EVENTS = frozenset({"tool_event", "ready", "usage_event"})
 _CHILD_FILES_SHOWN = 8
 _CHILD_FILES_MAX_CHARS = 480
@@ -104,7 +118,7 @@ def _raw_scalar(value: Any) -> str:
         return "unknown"
     if isinstance(value, bool):
         return str(value).lower()
-    return str(value).replace("\r", "\\r").replace("\n", "\\n")
+    return str(value).translate(_UNICODE_LINE_BREAK_TRANS)
 
 
 def _text(value: Any) -> str:
@@ -521,7 +535,11 @@ def _merge_children(base: tuple[str, ...], rows: Sequence[str]) -> tuple[str, ..
     if list(rows) == [_CLEARED]:
         return ()
     ordered = list(base)
-    positions = {branch_id: i for i, row in enumerate(ordered) if (branch_id := _child_row_id(row))}
+    positions = {
+        branch_id: i
+        for i, row in enumerate(ordered)
+        if (branch_id := _child_row_id(row)) is not None
+    }
     for row in rows:
         branch_id = _child_row_id(row)
         if branch_id is not None and branch_id in positions:
@@ -726,20 +744,50 @@ def _delta_accepted_rows(
     return rows
 
 
-def _delta_children_rows(current: SituationSnapshot, previous: SituationSnapshot) -> list[str]:
-    if current.children_rows == previous.children_rows:
+def _delta_children_rows(
+    current: SituationSnapshot,
+    previous: SituationSnapshot,
+    *,
+    limits: SituationFrameLimits,
+) -> list[str]:
+    bounded_current = _bounded_rows("CHILDREN", current.children_rows, limits)
+    bounded_previous = _bounded_rows("CHILDREN", previous.children_rows, limits)
+    if bounded_current == bounded_previous:
         return []
     if not current.children_rows:
         return [_CLEARED]
-    prev_by_id = {_child_row_id(row): row for row in previous.children_rows}
-    prev_by_id.pop(None, None)
-    if not prev_by_id.keys() <= {_child_row_id(row) for row in current.children_rows}:
-        return list(current.children_rows)
+    prev_by_id = {
+        branch_id: row
+        for row in previous.children_rows
+        if (branch_id := _child_row_id(row)) is not None
+    }
+    curr_ids = {
+        branch_id for row in current.children_rows if (branch_id := _child_row_id(row)) is not None
+    }
+    if not prev_by_id.keys() <= curr_ids:
+        return list(bounded_current)
     return [
         row
-        for row in current.children_rows
+        for row in bounded_current
         if (branch_id := _child_row_id(row)) is None or prev_by_id.get(branch_id) != row
     ]
+
+
+def _delta_anchor_rows(
+    state: BranchState,
+    previous: SituationSnapshot,
+    *,
+    limits: SituationFrameLimits,
+) -> list[str]:
+    bounded_current = _bounded_rows("ANCHORS", _collection("anchor", sorted(state.anchors)), limits)
+    prev_anchors = set(previous.anchors)
+    missing = [
+        value
+        for row in bounded_current
+        if (match := _INDEXED_ITEM_RE.match(row)) is not None
+        and (value := match.group(2)) not in prev_anchors
+    ]
+    return [f"  anchor[{index}]: {value}" for index, value in enumerate(missing)]
 
 
 def render_delta_situation_frame(
@@ -755,9 +803,6 @@ def render_delta_situation_frame(
     current = snapshot_from_state(state)
     prev_resources = dict(previous.resource_scalars)
     curr_resources = dict(current.resource_scalars)
-    new_anchors = [
-        anchor for anchor in sorted(state.anchors) if _text(anchor) not in previous.anchors
-    ]
     active_limits = limits or SituationFrameLimits()
     raw_sections = {
         "MISSION": _changed_or_cleared(
@@ -780,7 +825,7 @@ def render_delta_situation_frame(
         "OPEN": _changed_or_cleared(
             current.open_rows, previous.open_rows, section="OPEN", limits=active_limits
         ),
-        "CHILDREN": _delta_children_rows(current, previous),
+        "CHILDREN": _delta_children_rows(current, previous, limits=active_limits),
         "RESOURCES": [
             *_compact_resource_timers(state),
             *(
@@ -789,7 +834,7 @@ def render_delta_situation_frame(
                 if curr_resources.get(key) != prev_resources.get(key)
             ),
         ],
-        "ANCHORS": _collection("anchor", new_anchors),
+        "ANCHORS": _delta_anchor_rows(state, previous, limits=active_limits),
     }
     return _render_compact_frame(state, "delta", raw_sections, active_limits)
 

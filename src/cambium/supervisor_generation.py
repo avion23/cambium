@@ -297,6 +297,37 @@ class GenerationHost:
     run_payload: Callable[[dict[str, Any], float, int], dict[str, Any]]
     build_generation_init_message: Callable[..., tuple[str, dict[str, Any]]]
     admit_generation: Callable[..., Awaitable[GenerationState | GenerationOutcome]]
+    task_epochs_by_ref: dict[tuple[str, str], dict[str, Any]] | None = None
+
+
+def _record_task_epoch(host: GenerationHost, task_id: str, epoch_msg: Mapping[str, Any]) -> None:
+    """Record the active epoch snapshot and retain prior snapshots by checkpoint_ref."""
+    snapshot = {key: value for key, value in epoch_msg.items() if key != "_epochs_by_ref"}
+    prior = host.task_epochs.get(task_id)
+    history: dict[str, dict[str, Any]] = {}
+    if isinstance(prior, Mapping):
+        prior_history = prior.get("_epochs_by_ref")
+        if isinstance(prior_history, Mapping):
+            history.update(
+                {
+                    ref: dict(entry)
+                    for ref, entry in prior_history.items()
+                    if isinstance(ref, str) and isinstance(entry, Mapping)
+                }
+            )
+        prior_ref = prior.get("checkpoint_ref")
+        if isinstance(prior_ref, str) and prior_ref and prior_ref not in history:
+            history[prior_ref] = {
+                key: value for key, value in prior.items() if key != "_epochs_by_ref"
+            }
+    ref = snapshot.get("checkpoint_ref")
+    if isinstance(ref, str) and ref:
+        history[ref] = dict(snapshot)
+        by_ref = getattr(host, "task_epochs_by_ref", None)
+        if isinstance(by_ref, dict):
+            by_ref[(task_id, ref)] = dict(snapshot)
+    stored = {**snapshot, "_epochs_by_ref": history} if history else snapshot
+    host.task_epochs[task_id] = stored
 
 
 def _emit_generation(
@@ -729,7 +760,7 @@ async def admit_generation(
         if isinstance(descriptor, Mapping):
             imported_epoch = imported_context_epoch(host.session_dir, descriptor)
             if imported_epoch is not None:
-                host.task_epochs[task_id] = imported_epoch
+                _record_task_epoch(host, task_id, imported_epoch)
     return GenerationState(
         task_id=task_id,
         spec=spec,
@@ -1503,7 +1534,7 @@ async def _handle_context_checkpoint_message(
         checkpoint_ref=msg.get("checkpoint_ref"),
         cache_key=msg.get("cache_key"),
     )
-    host.task_epochs[state.task_id] = dict(msg)
+    _record_task_epoch(host, state.task_id, msg)
 
 
 async def _handle_context_epoch_advanced_message(
@@ -1514,11 +1545,13 @@ async def _handle_context_epoch_advanced_message(
     ):
         return
     active = host.task_epochs.get(state.task_id)
-    if (
-        active is None
-        or active.get("epoch") != msg["folded_from_epoch"]
-        or msg["epoch"] != msg["folded_from_epoch"] + 1
-    ):
+    first_fold = active is None and msg["folded_from_epoch"] == 0 and msg["epoch"] == 1
+    valid_next = (
+        active is not None
+        and active.get("epoch") == msg["folded_from_epoch"]
+        and msg["epoch"] == msg["folded_from_epoch"] + 1
+    )
+    if not (first_fold or valid_next):
         await _emit_generation(
             host.io,
             state,
@@ -1555,7 +1588,7 @@ async def _handle_context_epoch_advanced_message(
         folded_from_epoch=msg["folded_from_epoch"],
         reason=msg["reason"],
     )
-    host.task_epochs[state.task_id] = dict(msg)
+    _record_task_epoch(host, state.task_id, msg)
 
 
 async def _handle_compaction_notice_message(

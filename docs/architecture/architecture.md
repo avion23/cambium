@@ -87,7 +87,7 @@ child's code into the parent tree.
 | `checkpoints.py` | Immutable checkpoint I/O, hashing, chunking, provider-boundary descriptors |
 | `event_replay.py` | Durable replay, interactive cursor paging, status projection |
 | `summary_trunk.py` | Append-only summary entries, K0 projection and rollover |
-| `context_policy.py` | `CastPolicy` bounds |
+| `context_policy.py` | `CastPolicy` bounds and `rollover_decision`, `should_fold_amortized`, and pure `CastState` FSM (`cast_step`) |
 | `branch_model.py` | Immutable branch value types and versioned serialization |
 | `branch_state.py` | `BranchState` reducer and `inspect_state` |
 | `situation.py` | Bounded `SituationFrame` renderer (full, epoch, delta) |
@@ -97,7 +97,7 @@ child's code into the parent tree.
 | `textutil.py` | Pure sanitization, formatting, display width |
 | `render.py` | Headless result, event, and usage rendering |
 | `observability.py` | Event-sourced `SessionSnapshot` and counters |
-| `stats.py` | Pure aggregation of `usage_event` rows |
+| `stats.py` | Pure aggregation of `usage_event` rows and canonical inclusive/disjoint `usage_breakdown` (`TokenUsageBreakdown`) |
 | `prompts.py` | Fixed protocols plus replaceable `coding` / `summary` policy text |
 | `eval_harness.py` | `inspect-run`, `eval`, `compare` |
 | `benchmark.py` | Repository-task rollouts through the normal supervisor |

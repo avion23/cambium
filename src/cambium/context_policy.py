@@ -14,7 +14,7 @@ from enum import StrEnum
 from typing import Any, assert_never
 
 DEFAULT_MAX_SEGMENTS = 16
-_HARD_CAPACITY_WINDOW_RATIO = 0.85
+_HARD_CAPACITY_WINDOW_PERCENT = 85
 _ESTIMATED_SUMMARY_CAP_TOKENS = 600
 
 
@@ -183,6 +183,8 @@ def should_fold_amortized(
     msg_count = _non_negative_int(total_messages, "total_messages")
     msg_cap = _non_negative_int(max_messages, "max_messages")
     trunk_tokens = _non_negative_int(active_trunk_tokens, "active_trunk_tokens")
+    if remaining_turns is not None:
+        remaining_turns = _non_negative_int(remaining_turns, "remaining_turns")
     if context_window is not None:
         _non_negative_int(context_window, "context_window")
 
@@ -192,7 +194,7 @@ def should_fold_amortized(
     at_context_cap = (
         context_window is not None
         and context_window > 0
-        and trunk_tokens + tail_tokens >= int(context_window * _HARD_CAPACITY_WINDOW_RATIO)
+        and (trunk_tokens + tail_tokens) * 100 >= context_window * _HARD_CAPACITY_WINDOW_PERCENT
     )
     if at_message_cap or at_context_cap:
         return True, "hard_capacity"
@@ -202,7 +204,8 @@ def should_fold_amortized(
         return False, "below_threshold"
     if remaining_turns is None:
         return True, "threshold"
-    per_turn_savings = max(1, tail_tokens - min(tail_tokens, _ESTIMATED_SUMMARY_CAP_TOKENS))
+    effective_cap = min(_ESTIMATED_SUMMARY_CAP_TOKENS, max(0, char_limit // 8))
+    per_turn_savings = max(0, tail_tokens - effective_cap)
     if remaining_turns * per_turn_savings > tail_tokens:
         return True, "threshold"
     return False, "unamortizable_tail"
@@ -269,6 +272,10 @@ class CastState:
     def __post_init__(self) -> None:
         for name in ("epoch", "deferrals", "summary_attempt", "transitions"):
             object.__setattr__(self, name, _non_negative_int(getattr(self, name), name))
+        if self.phase is CastPhase.SUMMARIZING and self.summary_attempt < 1:
+            raise ValueError("CastState in SUMMARIZING phase requires summary_attempt >= 1")
+        if self.phase is CastPhase.PAUSED and self.pause_reason is None:
+            raise ValueError("CastState in PAUSED phase requires pause_reason")
 
 
 @dataclass(frozen=True, slots=True)
@@ -346,12 +353,27 @@ class ArmFinalization:
     reason: str = ""
 
 
+_BUDGET_PAUSE_REASONS = frozenset(
+    {
+        CastPauseReason.TURN_LIMIT,
+        CastPauseReason.TOKEN_BUDGET,
+        CastPauseReason.WALL_CLOCK,
+    }
+)
+
+
 @dataclass(frozen=True, slots=True)
 class BudgetExceeded:
     """Suspend execution due to turn, token, or wall-clock budget limits."""
 
     pause_reason: CastPauseReason = CastPauseReason.TOKEN_BUDGET
     reason: str = ""
+
+    def __post_init__(self) -> None:
+        if self.pause_reason not in _BUDGET_PAUSE_REASONS:
+            raise ValueError(
+                "BudgetExceeded pause_reason must be one of: turn_limit, token_budget, wall_clock"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -469,6 +491,7 @@ def _step_uninitialized(
                     deferrals=0,
                     summary_attempt=0,
                     forced_fold=False,
+                    finalization_armed=False,
                     pause_reason=None,
                 ),
                 (),
@@ -681,6 +704,11 @@ def _step_summarizing(
 def _step_paused(state: CastState, event: CastEvent) -> tuple[CastState, tuple[CastEffect, ...]]:
     match event:
         case ResumePause():
+            if event.epoch is not None and event.epoch < state.epoch:
+                raise ValueError(
+                    f"ResumePause epoch ({event.epoch}) must not regress below "
+                    f"current epoch ({state.epoch})"
+                )
             next_deferrals = (
                 0 if state.pause_reason is CastPauseReason.COMPACTION else state.deferrals
             )
@@ -791,6 +819,7 @@ __all__ = [
     "CastPolicy",
     "CastState",
     "CloseContext",
+    "DEFAULT_MAX_SEGMENTS",
     "DelegateSuspended",
     "InitContext",
     "ResumePause",

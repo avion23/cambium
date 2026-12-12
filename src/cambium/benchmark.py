@@ -24,7 +24,7 @@ from .branch_history import session_event_stores
 from .oneshot import OneShotConfig, build_plan, resolve_provider
 from .process_env import build_subprocess_env
 from .prompts import validate_policy
-from .stats import row_cached, row_input, row_output
+from .stats import row_cached, row_output, row_total
 from .store import iter_event_pages
 from .supervisor import run_plan
 from .worker import MAX_CONSECUTIVE_INVALID_ACTIONS
@@ -32,14 +32,6 @@ from .worker import MAX_CONSECUTIVE_INVALID_ACTIONS
 
 class ExperimentBudgetExceeded(RuntimeError):
     pass
-
-
-def _finite_nonneg_int(value: Any) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return None
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
-    return int(value) if value >= 0 else None
 
 
 @dataclass
@@ -81,11 +73,7 @@ class ExperimentBudget:
             return self.cost_usd
 
     def record(self, usage: Mapping[str, Any] | None, cost: float = 0.0) -> tuple[int, float]:
-        if isinstance(usage, Mapping):
-            total = _finite_nonneg_int(usage.get("total_tokens"))
-            delta_tokens = total if total is not None else row_input(usage) + row_output(usage)
-        else:
-            delta_tokens = 0
+        delta_tokens = row_total(usage) if isinstance(usage, Mapping) else 0
         if isinstance(cost, bool) or not isinstance(cost, int | float):
             delta_cost = 0.0
         else:

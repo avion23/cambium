@@ -1185,6 +1185,11 @@ async def _inspect_state(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
 async def _delegate(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     """Validate and register one child proposal for supervisor admission."""
     child_task_id = args["child_task_id"]
+    if any(ch.isspace() for ch in child_task_id):
+        return ToolResult(
+            ok=False,
+            error="validation failed: child_task_id must not contain whitespace",
+        )
     kind = args.get("kind", "feature")
     if kind not in _ALLOWED_TASK_KINDS:
         return ToolResult(

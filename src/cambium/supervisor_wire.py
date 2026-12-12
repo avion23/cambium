@@ -237,6 +237,16 @@ def make_sequenced_request_id(seq: int) -> str:
     return f"{time.time_ns():x}-{seq:04x}"
 
 
+def _valid_checkpoint_ref(value: Any) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        validate_checkpoint_ref_shape(value)
+    except ValueError:
+        return False
+    return True
+
+
 def invalid_propose_child_fields(msg: dict[str, Any]) -> list[str]:
     """Return propose_child fields whose values cannot be admitted."""
     invalid = _invalid_fields(
@@ -244,6 +254,7 @@ def invalid_propose_child_fields(msg: dict[str, Any]) -> list[str]:
     )
     if not isinstance(msg.get("spec"), dict):
         invalid.append("spec")
+    invalid.extend(_invalid_fields(msg, ("checkpoint_ref",), _valid_checkpoint_ref, optional=True))
     return invalid
 
 

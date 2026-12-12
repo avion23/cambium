@@ -107,9 +107,10 @@ only presence of recorded estimate fields. An explicit zero is a recorded
 estimate; a missing estimate stays unknown. Neither proves known tariffs,
 free usage, or billing completeness.
 
-The supervisor's internal resume object has exactly `checkpoint_ref`, `epoch`,
-`child_ids`, `child_results`, `child_usage`, `child_results_truncated`,
-`workspace_changed`, and `rejection_feedback`. `child_ids`, `child_results`, and
+The supervisor's internal resume object has exactly `checkpoint_ref`, `epoch`
+(non-negative integer, allowing `epoch=0` for pre-Turn-1 `turn-000.json`
+deferral checkpoints), `child_ids`, `child_results`, `child_usage`,
+`child_results_truncated`, `workspace_changed`, and `rejection_feedback`. `child_ids`, `child_results`, and
 `child_usage` share admission order and truncation (at most 16 children).
 `child_usage` entries are null without recorded calls, otherwise fixed-shape
 `Usage.to_dict()` snapshots of at most 2,048 UTF-8 JSON bytes each. The existing
@@ -168,7 +169,8 @@ returns the same bounded SituationFrame format used by TUI `/inspect`.
 Inspection does not rerun tools, mutate the session, or require a preparatory
 planner/classifier call.
 
-Use `branch_history` for exact historical action/observation evidence. Exact
+Use `branch_history` (`branches`, `tools`, `tool`, `transcript`, `checkpoints`,
+`rollovers`) for exact historical action/observation and checkpoint evidence. Exact
 `repo_query`, `branch_history`, delegation arguments, and stable history-ref
 syntax live in the [context/navigation reference](context-branches.md).
 

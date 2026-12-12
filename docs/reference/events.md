@@ -35,8 +35,8 @@ vocabulary.
 | `provider_boundary_degraded` | `supervisor.py` (worker message in `worker.py`) | Records a provider call that failed at the worker boundary with its typed `error_type`. |
 | `checkpoint` | `worker.py`; forwarded by `supervisor.py` | Records an ordinary turn checkpoint reference and commits-so-far. |
 | `context_checkpoint` | `worker.py`; forwarded by `supervisor.py` | Records an immutable epoch checkpoint and its cache descriptor (compatibility identity, not provider cache-hit evidence). |
-| `context_epoch_advanced` | `worker.py`; forwarded by `supervisor.py` | Records a successful fold from one context epoch to its successor. |
-| `context_fork` | `supervisor.py` | Records the parent's epoch and whether a child gets exact or semantic context reuse. |
+| `context_epoch_advanced` | `worker.py`; forwarded by `supervisor.py` | Records a successful fold from one context epoch to its successor (`folded_from_epoch >= 0`, including `0 -> 1` on a fresh task's first fold). |
+| `context_fork` | `supervisor.py` | Records the parent's epoch, requested/resolved child context mode and placement (explicit `trunk` enforces `strict_pin=True`; pinned runs resolve `spread` to `inherit`), and whether the child gets exact or semantic context reuse. |
 | `context_fork_skipped` | `worker.py`; forwarded by `supervisor.py` | Records that an unavailable, incompatible, or invalid epoch was not reused. |
 | `context_resume` | `supervisor.py` | Records a suspended parent resuming after bounded child results and join checks. |
 | `context_resume_failed` | `supervisor.py` | Records a parent resume after child join failing its budget/deadline checks. |
