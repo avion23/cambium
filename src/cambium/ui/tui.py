@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import builtins
 import os
+import shlex
 import signal
 import sys
 import threading
@@ -23,6 +24,7 @@ from ..interactive import (
 from ..observability import ObservabilityState, SessionSnapshot
 from ..provider_scheduler import QuotaLedgerError, read_quota_snapshots
 from ..render import render_agent_lines
+from ..results import EXIT_CODES
 from ..store import StoreError
 from ..textutil import sanitize_terminal_text
 from .activity import ActivityState
@@ -360,6 +362,43 @@ def _write_result(out: TextIO, render: Any, response: Any) -> None:
     if summaries := response_summaries(response):
         rendered = render_markdown_if_tty(summaries, out)
         _write_line(out, rendered)
+
+
+def _suspended_turn_notice(turn: InteractiveTurn, response: Any) -> str:
+    entries = getattr(response, "results", ())
+    suspended_entry = next(
+        (
+            entry
+            for entry in (entries if isinstance(entries, list | tuple) else ())
+            if getattr(entry, "status", None) == "suspended"
+            or getattr(entry, "exit_code", None) == EXIT_CODES["suspended"]
+        ),
+        None,
+    )
+    reason = (
+        getattr(suspended_entry, "suspension_reason", None)
+        or getattr(suspended_entry, "reason", None)
+        or getattr(response, "suspension_reason", None)
+        or "suspended"
+    )
+    resume_cmd = (
+        getattr(suspended_entry, "resume_command", None)
+        or getattr(response, "resume_command", None)
+        or f"cambium session resume {shlex.quote(str(turn.session_dir))}"
+    )
+    checkpoint_ref = getattr(suspended_entry, "checkpoint_ref", None) or getattr(
+        response, "checkpoint_ref", None
+    )
+    checkpoint_part = (
+        f" checkpoint={checkpoint_ref}"
+        if isinstance(checkpoint_ref, str) and checkpoint_ref
+        else ""
+    )
+    return sanitize_terminal_text(
+        f"turn {turn.number} suspended (reason={reason}{checkpoint_part}); "
+        f"resume with: {resume_cmd}",
+        single_line=True,
+    )
 
 
 def _cmd_focus(argument: str, snapshot: SessionSnapshot, timeline: LinearTimeline | None) -> str:
@@ -1043,7 +1082,13 @@ class _InteractiveTuiRunner:
             return None
 
     def _finish_turn_output(
-        self, turn: InteractiveTurn, response: Any, activity: ActivityState, render: Any
+        self,
+        turn: InteractiveTurn,
+        response: Any,
+        activity: ActivityState,
+        render: Any,
+        *,
+        suspended: bool = False,
     ) -> None:
         snapshot = self._accumulate_turn(turn)
         self.transcript.finish_stream(
@@ -1052,7 +1097,29 @@ class _InteractiveTuiRunner:
         if self.quiet:
             _write_result(self.out, render, response)
             self.out.flush()
-        self._draw_final(snapshot, activity_line=activity.status_line())
+        if suspended:
+            notice = _suspended_turn_notice(turn, response)
+            self.transcript.system(notice)
+            self._emit_quiet(notice)
+            activity_line = "⏸ SUSPENDED"
+        else:
+            activity_line = activity.status_line()
+        self._draw_final(snapshot, activity_line=activity_line)
+
+    def _complete_turn_outcome(
+        self, turn: InteractiveTurn, response: Any, activity: ActivityState
+    ) -> bool:
+        self.session.observe_result(turn, response)
+        succeeded = response.exit_code == 0
+        suspended = response.exit_code == EXIT_CODES["suspended"]
+        self.session.complete_turn(turn, succeeded=succeeded)
+        if suspended:
+            activity.stop()
+        else:
+            activity.complete(succeeded=succeeded)
+        if not succeeded and not suspended:
+            self.failed = True
+        return suspended
 
     async def _execute_turn(self, prompt: str) -> int | None:
         from cambium import render
@@ -1121,13 +1188,8 @@ class _InteractiveTuiRunner:
                     except asyncio.CancelledError:
                         pass
 
-            self.session.observe_result(turn, response)
-            succeeded = response.exit_code == 0
-            self.session.complete_turn(turn, succeeded=succeeded)
-            activity.complete(succeeded=succeeded)
+            suspended = self._complete_turn_outcome(turn, response, activity)
             completed = True
-            if not succeeded:
-                self.failed = True
         except BrokenPipeError:
             if not completed:
                 self.session.complete_turn(turn, succeeded=False)
@@ -1148,7 +1210,7 @@ class _InteractiveTuiRunner:
         finally:
             await self._cleanup_turn_run(activity, activity_task, signal_installed, previous_sigint)
 
-        self._finish_turn_output(turn, response, activity, render)
+        self._finish_turn_output(turn, response, activity, render, suspended=suspended)
         return None
 
     async def run(self) -> int:

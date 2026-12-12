@@ -12,6 +12,7 @@ durable watermark, and unknown kinds are counted rather than absorbed.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from typing import Any
@@ -166,6 +167,7 @@ _CONTEXT_METRICS = ("summary_segments", "raw_tail_tokens", "raw_tail_bytes", "ra
 _ENVELOPE_KEYS = frozenset({"kind", "type", "seq", "payload", "ts", "monotonic_ms"})
 _BLOCKER_LIMIT = 256
 _UNKNOWN_EVENT_KIND_LIMIT = 256
+_DEFERRAL_COUNT_RE = re.compile(r"\Adeferred \(count=([0-9]+)\)")
 _MISSING = object()
 
 
@@ -920,6 +922,22 @@ def _reduce_context_fork(state: BranchState, values: Mapping[str, Any]) -> Branc
     return _put_child(state, child)
 
 
+def _compaction_deferred_error(prior_error: str | None, values: Mapping[str, Any]) -> str:
+    prior_count = 0
+    if prior_error is not None:
+        match = _DEFERRAL_COUNT_RE.match(prior_error)
+        if match is not None:
+            prior_count = int(match.group(1))
+    explicit_count = _nonnegative_int(
+        _value(values, "consecutive_compaction_deferrals", "deferral_count")
+    )
+    count = max(prior_count + 1, explicit_count or 0)
+    reason = optional_string(values.get("reason"))
+    return (
+        f"deferred (count={count}): {reason}" if reason is not None else f"deferred (count={count})"
+    )
+
+
 def _reduce_root_context(
     state: BranchState, values: Mapping[str, Any], kind: Any, cache_key: CacheDescriptor | None
 ) -> BranchState:
@@ -941,6 +959,10 @@ def _reduce_root_context(
         context = replace(context, folded_from_epoch=folded_from)
     if kind == "compaction_failed":
         context = replace(context, last_error=optional_string(values.get("reason")))
+    elif kind == "compaction_deferred":
+        context = replace(
+            context, last_error=_compaction_deferred_error(context.last_error, values)
+        )
     state = replace(state, context=_update_context_metrics(context, values))
     return _set_delta(state, f"context {kind}")
 
@@ -1203,6 +1225,7 @@ _CONTEXT_KINDS = frozenset(
         "context_fork_skipped",
         "context_resume",
         "context_resume_failed",
+        "compaction_deferred",
         "compaction_failed",
     }
 )

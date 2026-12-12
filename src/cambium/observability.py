@@ -45,6 +45,10 @@ _CONTEXT_EVENT_KINDS = frozenset(
         "context_epoch_advanced",
         "context_resume",
         "context_fork",
+        "context_fork_skipped",
+        "compaction_deferred",
+        "compaction_failed",
+        "k0_rollover",
     }
 )
 _ASSIGNMENT_EVENT_KINDS = frozenset({"task_assigned", "child_admitted", "task_queued"})
@@ -131,6 +135,12 @@ class AgentSnapshot:
     integration_s: float | None = None
     checkpoint_seq: int = 0
     usage_context_seq: int = 0
+    compaction_deferrals: int = 0
+    compaction_failures: int = 0
+    k0_rollovers: int = 0
+    context_fork_skipped: int = 0
+    fork_skipped: bool = False
+    last_compaction_error: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +160,12 @@ class ContextSnapshot:
     estimated_trunk_tokens: int
     estimated_raw_tail_tokens: int
     approximate: bool
+    compaction_deferrals: int = 0
+    compaction_failures: int = 0
+    k0_rollovers: int = 0
+    context_fork_skipped: int = 0
+    fork_skipped: bool = False
+    last_compaction_error: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,6 +202,10 @@ class SessionSnapshot:
     selected_task_id: str | None = None
     phase_timings: PhaseTimings = field(default_factory=PhaseTimings)
     missed_parallelism: ParallelismSignal = ParallelismSignal.UNKNOWN
+    compaction_deferrals: int = 0
+    compaction_failures: int = 0
+    k0_rollovers: int = 0
+    context_fork_skipped: int = 0
 
 
 @dataclass(slots=True)
@@ -234,6 +254,12 @@ class _Agent:
     integration_s: float | None = None
     checkpoint_seq: int = 0
     usage_context_seq: int = 0
+    compaction_deferrals: int = 0
+    compaction_failures: int = 0
+    k0_rollovers: int = 0
+    context_fork_skipped: int = 0
+    fork_skipped: bool = False
+    last_compaction_error: str | None = None
 
 
 def _payload(event: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -432,17 +458,25 @@ def _clear_merge_failure(agent: _Agent, generation: Any) -> bool:
 
 
 def _context_lineage(kind: str, payload: Mapping[str, Any]) -> str | None:
+    mode = payload.get("resolved_context_mode", payload.get("context_mode"))
     if kind == "context_fork_skipped":
-        return "fresh"
-    if kind != "context_fork":
+        if payload.get("semantic_reuse") is True or mode == "semantic":
+            return "semantic"
+        reason = _string(payload.get("reason")) or ""
+        if mode == "fresh" or reason.startswith("semantic summary reuse failed"):
+            return "fresh"
         return None
-    if payload.get("compatible") is True:
-        return "exact"
-    if payload.get("semantic_reuse") is True:
-        return "semantic"
-    if payload.get("resolved_context_mode", payload.get("context_mode")) == "fresh":
-        return "fresh"
-    return ""
+    if kind == "context_fork":
+        if payload.get("compatible") is True:
+            return "exact"
+        if payload.get("semantic_reuse") is True:
+            return "semantic"
+        return "fresh" if mode == "fresh" else ""
+    if kind in {"context_checkpoint", "context_epoch_advanced"}:
+        cache_key = payload.get("cache_key")
+        if isinstance(cache_key, Mapping) and cache_key.get("redacted") is True:
+            return "semantic"
+    return None
 
 
 def _message_bytes(messages: Sequence[Mapping[str, Any]]) -> int:
@@ -472,11 +506,6 @@ def _checkpoint_path(session_dir: Path, checkpoint_ref: str) -> Path | None:
         return candidate if candidate.is_file() else None
     if ".." in relative.parts:
         return None
-    state_root = (session_root / ".cambium").resolve()
-    try:
-        state_root.relative_to(session_root)
-    except ValueError:
-        return None
     roots = (
         session_root / ".cambium" / "checkpoints",
         session_root / ".cambium" / "context",
@@ -492,16 +521,22 @@ def _checkpoint_path(session_dir: Path, checkpoint_ref: str) -> Path | None:
             continue
         if candidate.is_file():
             return candidate
-    if state_root.is_dir():
-        for candidate in state_root.rglob(relative.name):
-            try:
-                candidate = candidate.resolve()
-                candidate.relative_to(state_root)
-            except (OSError, RuntimeError, ValueError):
-                continue
-            if candidate.is_file():
-                return candidate
     return None
+
+
+def _checkpoint_message_groups(
+    document: Mapping[str, Any],
+) -> tuple[list[Any], list[Any], int] | None:
+    transcript = document.get("transcript")
+    if isinstance(transcript, list):
+        return transcript, [], 1
+    source = document.get("content")
+    source = source if isinstance(source, Mapping) else document
+    provider_messages = source.get("provider_messages")
+    continuation = source.get("continuation_suffix")
+    if not isinstance(provider_messages, list) or not isinstance(continuation, list):
+        return None
+    return provider_messages, continuation, 2
 
 
 def _read_checkpoint_context(
@@ -524,31 +559,24 @@ def _read_checkpoint_context(
         return None
     if not isinstance(document, Mapping):
         return None
-    transcript = document.get("transcript")
-    provider_messages: Any
-    continuation: Any
-    if isinstance(transcript, list):
-        provider_messages = transcript
-        continuation = []
-    else:
-        provider_messages = document.get("provider_messages")
-        continuation = document.get("continuation_suffix")
-    if not isinstance(provider_messages, list) or not isinstance(continuation, list):
+    groups = _checkpoint_message_groups(document)
+    if groups is None:
         return None
-    messages, suffix = provider_messages, continuation
+    messages, suffix, head_len = groups
     if not all(isinstance(item, Mapping) for group in (messages, suffix) for item in group):
         return None
 
-    index = 2
+    head_count = min(head_len, len(messages))
+    index = head_count
     while index < len(messages):
         content = messages[index].get("content")
         if not isinstance(content, str) or not content.startswith(SUMMARY_ENTRY_OPEN):
             break
         index += 1
     return (
-        _message_bytes(messages[:2]),
+        _message_bytes(messages[:head_count]),
         _message_bytes(messages[:index]),
-        index - 2,
+        index - head_count,
         _message_bytes([*messages[index:], *suffix]),
         len(messages) + len(suffix),
     )
@@ -591,7 +619,9 @@ class ObservabilityState:
         self._alternative_lane_available: dict[str, bool] = {}
         self._long_root_calls: dict[str, int] = {}
         self._root_children: dict[str, set[str]] = {}
-        self._checkpoint_context_cache: dict[tuple[Path, str], tuple[int, int, int, int, int]] = {}
+        self._checkpoint_context_cache: dict[
+            tuple[Path, str, int, int], tuple[int, int, int, int, int]
+        ] = {}
 
     @property
     def last_seq(self) -> int:
@@ -804,12 +834,10 @@ class ObservabilityState:
         if relation_parent_id is not None:
             child.parent_task_id = relation_parent_id
         child_epoch = payload.get("epoch")
-        if (
-            (kind in _CONTEXT_EVENT_KINDS or kind == "context_fork_skipped")
-            and type(child_epoch) is int
-            and child_epoch >= 0
-        ):
+        if kind in _CONTEXT_EVENT_KINDS and type(child_epoch) is int and child_epoch >= 0:
             child.epoch = max(child.epoch, child_epoch)
+        if kind == "context_fork_skipped":
+            child.fork_skipped = True
         if kind in _CHILD_TERMINAL_EVENT_KINDS:
             _update_agent_position(child, kind, payload, seq, generation)
             if kind == "child_failed":
@@ -851,14 +879,12 @@ class ObservabilityState:
             "heartbeat",
             "tool_event",
             "tool_output_delta",
-            "checkpoint",
             "usage_event",
-            "context_checkpoint",
-            "context_epoch_advanced",
-            "context_resume",
-            "context_fork",
+            *_CONTEXT_EVENT_KINDS,
         }:
-            if not historical_usage and (kind != "context_fork" or child_id in {None, task_id}):
+            if not historical_usage and (
+                kind not in {"context_fork", "context_fork_skipped"} or child_id in {None, task_id}
+            ):
                 _set_state(agent, "active")
         elif kind in {"merge_progress", "merge_started"}:
             _set_state(agent, "merging")
@@ -993,9 +1019,43 @@ class ObservabilityState:
                     updated_context = True
             if updated_context:
                 agent.usage_context_seq = arrival_seq
+            if (
+                agent.lineage == ""
+                and (agent.context_fork_skipped > 0 or agent.fork_skipped)
+                and (_string(payload.get("fork_of")) is not None or agent.summary_segments > 0)
+            ):
+                agent.lineage = "semantic"
 
     @staticmethod
-    def _apply_agent_context(agent: _Agent, payload: Mapping[str, Any], arrival_seq: int) -> None:
+    def _record_context_telemetry(agent: _Agent, kind: str, payload: Mapping[str, Any]) -> None:
+        if kind == "compaction_deferred":
+            agent.compaction_deferrals += 1
+            agent.last_compaction_error = (
+                _string(payload.get("reason")) or agent.last_compaction_error
+            )
+        elif kind == "compaction_failed":
+            agent.compaction_failures += 1
+            agent.last_compaction_error = (
+                _string(payload.get("reason")) or agent.last_compaction_error
+            )
+        elif kind == "k0_rollover":
+            agent.k0_rollovers += 1
+            agent.last_compaction_error = None
+        elif kind == "context_epoch_advanced":
+            reason = (_string(payload.get("reason")) or "").casefold()
+            if "k0" in reason or "rollover" in reason:
+                agent.k0_rollovers += 1
+            agent.last_compaction_error = None
+        elif kind == "context_checkpoint":
+            agent.last_compaction_error = None
+        elif kind == "context_fork_skipped":
+            agent.context_fork_skipped += 1
+
+    @classmethod
+    def _apply_agent_context(
+        cls, agent: _Agent, kind: str, payload: Mapping[str, Any], arrival_seq: int
+    ) -> None:
+        cls._record_context_telemetry(agent, kind, payload)
         checkpoint_ref = _string(payload.get("checkpoint_ref")) or _string(payload.get("state_ref"))
         if checkpoint_ref is not None:
             agent.checkpoint_ref = checkpoint_ref
@@ -1003,14 +1063,15 @@ class ObservabilityState:
         cache_key = payload.get("cache_key")
         if not isinstance(cache_key, Mapping):
             return
-        for key, attr in (
-            ("prefix_bytes", "active_context_bytes"),
-            ("message_count", "active_context_messages"),
-        ):
-            value = cache_key.get(key)
-            if type(value) is int and value >= 0:
-                setattr(agent, attr, value)
-                agent.checkpoint_seq = arrival_seq
+        if agent.usage_context_seq == 0:
+            for key, attr in (
+                ("prefix_bytes", "active_context_bytes"),
+                ("message_count", "active_context_messages"),
+            ):
+                value = cache_key.get(key)
+                if type(value) is int and value >= 0:
+                    setattr(agent, attr, value)
+                    agent.checkpoint_seq = arrival_seq
 
     def _apply_task_event(
         self,
@@ -1065,7 +1126,7 @@ class ObservabilityState:
         if kind == "usage_event":
             self._apply_agent_usage(agent, payload, historical_usage, self._synthetic_seq)
         if kind in _CONTEXT_EVENT_KINDS and not historical_usage:
-            self._apply_agent_context(agent, payload, self._synthetic_seq)
+            self._apply_agent_context(agent, kind, payload, self._synthetic_seq)
 
     def _apply_session_status(
         self, kind: str, payload: Mapping[str, Any], task_id: str | None, historical_usage: bool
@@ -1150,7 +1211,13 @@ class ObservabilityState:
             )
         lineage = _context_lineage(kind, payload)
         if lineage is not None and (lineage_task_id := child_id or task_id) is not None:
-            self._ensure_agent(lineage_task_id).lineage = lineage
+            target_agent = self._ensure_agent(lineage_task_id)
+            if not (
+                kind == "context_fork_skipped"
+                and lineage == "fresh"
+                and target_agent.lineage == "semantic"
+            ):
+                target_agent.lineage = lineage
         if task_id is not None:
             self._apply_task_event(
                 kind=kind,
@@ -1201,12 +1268,26 @@ class ObservabilityState:
     ) -> tuple[int, int, int, int, int] | None:
         if session_dir is None or checkpoint_ref is None:
             return None
-        key = (session_dir, checkpoint_ref)
+        path = _checkpoint_path(session_dir, checkpoint_ref)
+        if path is None:
+            return _read_checkpoint_context(session_dir, checkpoint_ref)
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        key = (session_dir, checkpoint_ref, st.st_mtime_ns, st.st_size)
         cached = self._checkpoint_context_cache.get(key)
         if cached is not None:
             return cached
         metrics = _read_checkpoint_context(session_dir, checkpoint_ref)
         if metrics is not None:
+            stale = [
+                existing
+                for existing in self._checkpoint_context_cache
+                if existing[0] == session_dir and existing[1] == checkpoint_ref
+            ]
+            for existing in stale:
+                del self._checkpoint_context_cache[existing]
             self._checkpoint_context_cache[key] = metrics
         return metrics
 
@@ -1338,6 +1419,11 @@ class ObservabilityState:
             estimated_trunk_tokens=round(summary_trunk_bytes / 4),
             estimated_raw_tail_tokens=round(raw_tail_bytes / 4),
             approximate=True,
+            compaction_deferrals=context_source.compaction_deferrals,
+            compaction_failures=context_source.compaction_failures,
+            k0_rollovers=context_source.k0_rollovers,
+            context_fork_skipped=context_source.context_fork_skipped,
+            last_compaction_error=context_source.last_compaction_error,
         )
 
         elapsed_s = self._elapsed_s()
@@ -1363,6 +1449,10 @@ class ObservabilityState:
             quota_windows=tuple(self._quota_windows[key] for key in sorted(self._quota_windows)),
             phase_timings=self._phase_snapshot(),
             missed_parallelism=self._parallelism_signal(root_task_id),
+            compaction_deferrals=sum(a.compaction_deferrals for a in self._agents.values()),
+            compaction_failures=sum(a.compaction_failures for a in self._agents.values()),
+            k0_rollovers=sum(a.k0_rollovers for a in self._agents.values()),
+            context_fork_skipped=sum(a.context_fork_skipped for a in self._agents.values()),
         )
 
 

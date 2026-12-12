@@ -18,7 +18,7 @@ import json
 import re
 import stat
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -33,11 +33,22 @@ MAX_MESSAGE_BYTES = 8 * 1024
 MAX_ARTIFACT_PAGE_BYTES = 8 * 1024
 _EVENT_PAGE_SIZE = 4096
 _TURN_DIR_RE = re.compile(r"turn-[0-9]+")
+_SAFE_TASK_RE = re.compile(r"[^A-Za-z0-9_.-]")
+_SCOPED_SLASH_RE = re.compile(r"\A(?P<session>turn-[0-9]+)/(?P<task>.+)\Z")
+_SCOPED_AT_RE = re.compile(r"\A(?P<task>.+)@(?P<session>turn-[0-9]+)\Z")
+_REF_SELECTOR_RE = re.compile(
+    r"\A(?:(?P<session>turn-[0-9]+):)?(?P<kind>turn|epoch|event|seq):(?P<num>[0-9]+)\Z"
+)
+_TURN_FILE_RE = re.compile(r"\Aturn-[0-9]{3,}\.json\Z")
+_EPOCH_FILE_RE = re.compile(r"\Aepoch-[0-9]{3,}-[0-9a-f]{16}-[0-9a-f]{16}\.json\Z")
+_ROLLOVER_FILE_RE = re.compile(r"\Ak0-[0-9]{6}-[0-9a-f]{16}-[0-9a-f]{16}\.json\Z")
 _TOOL_OBSERVATION_RE = re.compile(
     r"\Atool (?P<name>\S+) ok=(?P<ok>true|false)(?:\n|\Z)", re.IGNORECASE
 )
 _EXIT_SUCCESS_REASONS = frozenset({"done", "succeeded", "success"})
 _OFFSET_ERROR = "offset must be a non-negative integer"
+_MAX_BRANCH_REFS = 8
+_MAX_BRANCH_ROLLOVERS = 4
 
 
 class HistoryAction(StrEnum):
@@ -47,6 +58,8 @@ class HistoryAction(StrEnum):
     TOOLS = "tools"
     TOOL = "tool"
     TRANSCRIPT = "transcript"
+    CHECKPOINTS = "checkpoints"
+    ROLLOVERS = "rollovers"
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +74,7 @@ class _Event:
 @dataclass(slots=True)
 class _Branch:
     task_id: str
+    session: str = ""
     parent_task_id: str | None = None
     status: str = "unknown"
     provider: str | None = None
@@ -68,6 +82,39 @@ class _Branch:
     placement: str | None = None
     last_turn: int = 0
     tool_count: int = 0
+    checkpoint_refs: list[str] = field(default_factory=list)
+
+
+def _safe_task_id(task_id: str) -> str:
+    return _SAFE_TASK_RE.sub("_", task_id) or "task"
+
+
+def _optional_pos_int(arguments: Mapping[str, Any], key: str) -> int | None:
+    value = arguments.get(key)
+    if value is None:
+        return None
+    if type(value) is not int or value < 1:
+        raise BranchHistoryError(f"{key} must be a positive integer")
+    return value
+
+
+def _parse_task_scope(raw_task_id: str | None, raw_session: Any) -> tuple[str | None, str | None]:
+    session: str | None = None
+    if raw_session is not None:
+        if not isinstance(raw_session, str) or not _TURN_DIR_RE.fullmatch(raw_session):
+            raise BranchHistoryError("session must be turn-<number>")
+        session = raw_session
+    if raw_task_id is None:
+        return None, session
+    parsed_task = raw_task_id
+    parsed_session: str | None = None
+    if match := _SCOPED_SLASH_RE.fullmatch(raw_task_id):
+        parsed_session, parsed_task = match.group("session"), match.group("task")
+    elif match := _SCOPED_AT_RE.fullmatch(raw_task_id):
+        parsed_task, parsed_session = match.group("task"), match.group("session")
+    if parsed_session is not None and session is not None and parsed_session != session:
+        raise BranchHistoryError("conflicting session scope between task_id and session")
+    return parsed_task, parsed_session or session
 
 
 def _int_arg(
@@ -147,12 +194,12 @@ def _events(session_dir: Path) -> Iterable[_Event]:
 
 def _set_context_policy(branch: _Branch, payload: Mapping[str, Any], *, resolved: bool) -> None:
     prefix = "resolved_" if resolved else ""
-    for field in ("context_mode", "placement"):
-        value = payload.get(prefix + field)
+    for attr in ("context_mode", "placement"):
+        value = payload.get(prefix + attr)
         if not isinstance(value, str):
-            value = payload.get(field)
-        if isinstance(value, str) and (resolved or getattr(branch, field) is None):
-            setattr(branch, field, value)
+            value = payload.get(attr)
+        if isinstance(value, str) and (resolved or getattr(branch, attr) is None):
+            setattr(branch, attr, value)
 
 
 def _terminal_status(event: _Event) -> str | None:
@@ -185,7 +232,33 @@ def _terminal_status(event: _Event) -> str | None:
             return None
 
 
-def _record_branch_event(branches: dict[str, _Branch], event: _Event) -> None:
+def _display_checkpoint_ref(root: Path, session: str, raw_ref: str) -> str:
+    session_root = (root / session if session else root).resolve()
+    checkpoints_root = session_root / ".cambium" / "checkpoints"
+    path = Path(raw_ref)
+    if path.is_absolute():
+        for base in (checkpoints_root, session_root):
+            try:
+                return path.relative_to(base).as_posix()
+            except ValueError:
+                continue
+        return raw_ref
+    if path.parts[:2] == (".cambium", "checkpoints") and len(path.parts) > 2:
+        return Path(*path.parts[2:]).as_posix()
+    return raw_ref
+
+
+def _event_checkpoint_ref(event: _Event) -> str | None:
+    if event.kind == "checkpoint":
+        return _name(event.payload.get("state_ref"))
+    if event.kind in {"context_checkpoint", "context_epoch_advanced"}:
+        return _name(event.payload.get("checkpoint_ref"))
+    return None
+
+
+def _record_branch_event(
+    branches: dict[tuple[str, str], _Branch], event: _Event, *, root: Path
+) -> None:
     """Fold one event into the branch rows it names.
 
     Child lifecycle verdicts are often emitted by the parent supervisor.  The
@@ -195,7 +268,9 @@ def _record_branch_event(branches: dict[str, _Branch], event: _Event) -> None:
     """
 
     def get(task_id: str) -> _Branch:
-        return branches.setdefault(task_id, _Branch(task_id))
+        return branches.setdefault(
+            (event.session, task_id), _Branch(task_id, session=event.session)
+        )
 
     payload = event.payload
     if event.task_id is not None:
@@ -206,6 +281,10 @@ def _record_branch_event(branches: dict[str, _Branch], event: _Event) -> None:
         provider = _name(payload.get("provider"))
         if event.kind == "usage_event" and provider is not None:
             owner.provider = provider
+        if raw_ref := _event_checkpoint_ref(event):
+            display = _display_checkpoint_ref(root, event.session, raw_ref)
+            if display not in owner.checkpoint_refs:
+                owner.checkpoint_refs.append(display)
     child = _name(payload.get("child_task_id"))
     parent = _name(payload.get("parent_task_id") or event.task_id)
     target = event.task_id
@@ -245,17 +324,82 @@ def _page(header: str, rows: Sequence[str], offset: int, total: int) -> str:
     return _bounded("\n".join((header, *selected)), budget) + suffix
 
 
-def _list_branches(events: Iterable[_Event], offset: int, limit: int) -> str:
-    branches: dict[str, _Branch] = {}
+def _confined_subdir(base: Path, *parts: str) -> Path | None:
+    current = base.resolve()
+    for part in parts:
+        current /= part
+        try:
+            info = current.lstat()
+        except OSError:
+            return None
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            return None
+    return current
+
+
+def _regular_names(directory: Path, pattern: re.Pattern[str]) -> list[str]:
+    try:
+        entries = sorted(directory.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    found: list[str] = []
+    for entry in entries:
+        if not pattern.fullmatch(entry.name):
+            continue
+        try:
+            info = entry.lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+            found.append(entry.name)
+    return found
+
+
+def _discover_task_files(root: Path, session: str, task_id: str) -> tuple[list[str], list[str]]:
+    session_root = (root / session if session else root).resolve()
+    safe = _safe_task_id(task_id)
+    task_dir = _confined_subdir(session_root, ".cambium", "checkpoints", safe)
+    if task_dir is None:
+        return [], []
+    turns = [f"{safe}/{name}" for name in _regular_names(task_dir, _TURN_FILE_RE)]
+    epochs = [f"{safe}/{name}" for name in _regular_names(task_dir, _EPOCH_FILE_RE)]
+    rollovers_dir = _confined_subdir(task_dir, "rollovers")
+    rollovers = (
+        [f"{safe}/rollovers/{name}" for name in _regular_names(rollovers_dir, _ROLLOVER_FILE_RE)]
+        if rollovers_dir is not None
+        else []
+    )
+    return [*turns, *epochs], rollovers
+
+
+def _format_ref_list(label: str, refs: Sequence[str], cap: int) -> str:
+    if not refs:
+        return ""
+    shown = list(refs[:cap])
+    suffix = f",+{len(refs) - cap}" if len(refs) > cap else ""
+    return f" {label}={','.join(shown)}{suffix}"
+
+
+def _list_branches(events: Iterable[_Event], offset: int, limit: int, *, root: Path) -> str:
+    branches: dict[tuple[str, str], _Branch] = {}
     for event in events:
-        _record_branch_event(branches, event)
-    rows = sorted(branches.values(), key=lambda row: (row.parent_task_id or "", row.task_id))
-    lines = [
-        f"{branch_ref(row.task_id)} parent={row.parent_task_id or '-'} status={row.status} "
-        f"provider={row.provider or '-'} context={row.context_mode or '-'} "
-        f"placement={row.placement or '-'} tools={row.tool_count} turn={row.last_turn}"
-        for row in rows[offset : offset + limit]
-    ]
+        _record_branch_event(branches, event, root=root)
+    rows = sorted(
+        branches.values(), key=lambda row: (row.session, row.parent_task_id or "", row.task_id)
+    )
+    lines: list[str] = []
+    for row in rows[offset : offset + limit]:
+        disk_checkpoints, rollovers = _discover_task_files(root, row.session, row.task_id)
+        checkpoints = list(dict.fromkeys((*row.checkpoint_refs, *disk_checkpoints)))
+        ref = f"{branch_ref(row.task_id)}@{row.session}" if row.session else branch_ref(row.task_id)
+        session_part = f" session={row.session}" if row.session else ""
+        lines.append(
+            f"{ref}{session_part} parent={row.parent_task_id or '-'} status={row.status} "
+            f"provider={row.provider or '-'} context={row.context_mode or '-'} "
+            f"placement={row.placement or '-'} tools={row.tool_count} turn={row.last_turn}"
+            f"{_format_ref_list('checkpoints', checkpoints, _MAX_BRANCH_REFS)}"
+            f"{_format_ref_list('rollovers', rollovers, _MAX_BRANCH_ROLLOVERS)}"
+        )
     return _page(f"branches={len(rows)}", lines, offset, len(rows))
 
 
@@ -271,13 +415,21 @@ def _tool_identity(event: _Event) -> tuple[str, int, int, int]:
     )
 
 
-def _list_tools(events: Iterable[_Event], task_id: str | None, offset: int, limit: int) -> str:
+def _list_tools(
+    events: Iterable[_Event],
+    task_id: str | None,
+    session: str | None,
+    offset: int,
+    limit: int,
+) -> str:
     lines: list[str] = []
     total = 0
     for event in events:
         if event.kind != "tool_event" or event.task_id is None:
             continue
         if task_id is not None and event.task_id != task_id:
+            continue
+        if session is not None and event.session != session:
             continue
         if offset <= total < offset + limit:
             branch, generation, turn, batch_index = _tool_identity(event)
@@ -309,16 +461,50 @@ def _regular_json(path: Path) -> dict[str, Any]:
     return value
 
 
-def _checkpoint_messages(value: Mapping[str, Any], **expected: Any) -> list[dict[str, str]]:
-    """Return the role/content transcript of one validated checkpoint."""
-    for key in ("generation", "turn"):
-        actual = value.get(key)
-        if type(actual) is not int or actual <= 0:
-            raise BranchHistoryError(f"checkpoint {key} is missing or invalid")
+def _validate_expected_fields(header: Mapping[str, Any], expected: Mapping[str, Any]) -> None:
     for key, wanted in expected.items():
-        actual = value.get(key)
+        actual = header.get(key)
         if actual is not None and (type(actual) is not type(wanted) or actual != wanted):
             raise BranchHistoryError(f"checkpoint {key} does not match the recorded tool exchange")
+
+
+def _rollover_messages(
+    value: Mapping[str, Any], expected: Mapping[str, Any]
+) -> list[dict[str, str]]:
+    generation = value.get("generation")
+    through_turn = value.get("through_turn")
+    if type(generation) is not int or generation <= 0:
+        raise BranchHistoryError("checkpoint generation is missing or invalid")
+    if type(through_turn) is not int or through_turn < 0:
+        raise BranchHistoryError("checkpoint through_turn is missing or invalid")
+    _validate_expected_fields(value, expected)
+    entries = value.get("entries")
+    if not isinstance(entries, list) or not all(isinstance(item, Mapping) for item in entries):
+        raise BranchHistoryError("rollover manifest has no valid entries")
+    return [
+        {
+            "role": "summary",
+            "content": json.dumps(entry, sort_keys=True, ensure_ascii=False),
+        }
+        for entry in entries
+    ]
+
+
+def _checkpoint_messages(value: Mapping[str, Any], **expected: Any) -> list[dict[str, str]]:
+    """Return the role/content transcript of one validated checkpoint."""
+    if value.get("schema") == "cambium.cast-rollover.v1":
+        return _rollover_messages(value, expected)
+    has_transcript = value.get("transcript") is not None
+    meta = value.get("meta")
+    header: Mapping[str, Any] = meta if not has_transcript and isinstance(meta, Mapping) else value
+    generation = header.get("generation")
+    if type(generation) is not int or generation <= 0:
+        raise BranchHistoryError("checkpoint generation is missing or invalid")
+    turn = header.get("turn")
+    min_turn = 1 if has_transcript else 0
+    if type(turn) is not int or turn < min_turn:
+        raise BranchHistoryError("checkpoint turn is missing or invalid")
+    _validate_expected_fields(header, expected)
     candidates: Any = value.get("transcript")
     if candidates is None:
         source = value.get("content")
@@ -369,6 +555,42 @@ def _tool_exchange(
     return "", ""
 
 
+def _stream_verified_slice(
+    candidate: Path,
+    *,
+    output_sha256: str,
+    output_bytes: int,
+    offset: int,
+    limit: int,
+) -> tuple[str, int | None]:
+    start = min(offset, output_bytes)
+    page_end = min(start + limit, output_bytes)
+    digest = hashlib.sha256()
+    page_parts: list[bytes] = []
+    pos = 0
+    try:
+        with candidate.open("rb") as handle:
+            while chunk := handle.read(64 * 1024):
+                digest.update(chunk)
+                chunk_end = pos + len(chunk)
+                if chunk_end > start and pos < page_end:
+                    page_parts.append(chunk[max(0, start - pos) : min(len(chunk), page_end - pos)])
+                pos = chunk_end
+                if pos > MAX_CHECKPOINT_BYTES:
+                    raise BranchHistoryError(
+                        f"tool output artifact exceeds {MAX_CHECKPOINT_BYTES} bytes"
+                    )
+    except OSError as exc:
+        raise BranchHistoryError("tool output artifact cannot be read") from exc
+    if pos != output_bytes:
+        raise BranchHistoryError("tool output artifact byte count does not match durable evidence")
+    if digest.hexdigest() != output_sha256:
+        raise BranchHistoryError("tool output artifact digest does not match durable evidence")
+    page = b"".join(page_parts)
+    end = start + len(page)
+    return page.decode("utf-8", errors="replace"), end if end < output_bytes else None
+
+
 def _artifact_page(root: Path, event: _Event, *, offset: int, limit: int) -> tuple[str, int | None]:
     """Read one byte page from a verified artifact snapshot."""
     payload = event.payload
@@ -383,6 +605,8 @@ def _artifact_page(root: Path, event: _Event, *, offset: int, limit: int) -> tup
         or output_bytes < 0
     ):
         raise BranchHistoryError("tool output artifact metadata is invalid")
+    if output_bytes > MAX_CHECKPOINT_BYTES:
+        raise BranchHistoryError(f"tool output artifact exceeds {MAX_CHECKPOINT_BYTES} bytes")
 
     relative = Path(output_ref)
     if relative.is_absolute() or not relative.parts or ".." in relative.parts:
@@ -406,35 +630,16 @@ def _artifact_page(root: Path, event: _Event, *, offset: int, limit: int) -> tup
         raise BranchHistoryError("tool output artifact is unavailable")
     if candidate.stat().st_size != output_bytes:
         raise BranchHistoryError("tool output artifact byte count does not match durable evidence")
-
-    digest = hashlib.sha256()
-    try:
-        with candidate.open("rb") as handle:
-            while chunk := handle.read(64 * 1024):
-                digest.update(chunk)
-            if digest.hexdigest() != output_sha256:
-                raise BranchHistoryError(
-                    "tool output artifact digest does not match durable evidence"
-                )
-            start = min(offset, output_bytes)
-            handle.seek(start)
-            page = handle.read(limit)
-    except OSError as exc:
-        raise BranchHistoryError("tool output artifact cannot be read") from exc
-    end = start + len(page)
-    return page.decode("utf-8", errors="replace"), end if end < output_bytes else None
+    return _stream_verified_slice(
+        candidate,
+        output_sha256=output_sha256,
+        output_bytes=output_bytes,
+        offset=offset,
+        limit=limit,
+    )
 
 
-def _contained_checkpoint_path(root: Path, session: str, state_ref: str) -> Path:
-    if not isinstance(state_ref, str) or not state_ref:
-        raise BranchHistoryError("checkpoint state_ref is missing")
-    session_root = (root / session if session else root).resolve()
-    raw = Path(state_ref).expanduser()
-    candidate = raw if raw.is_absolute() else session_root / raw
-    try:
-        relative = candidate.relative_to(session_root)
-    except ValueError as exc:
-        raise BranchHistoryError("checkpoint path escapes its session") from exc
+def _resolve_confined_relative(session_root: Path, relative: Path) -> Path:
     if not relative.parts or ".." in relative.parts:
         raise BranchHistoryError("checkpoint path escapes its session")
     current = session_root
@@ -454,6 +659,30 @@ def _contained_checkpoint_path(root: Path, session: str, state_ref: str) -> Path
     except (OSError, ValueError) as exc:
         raise BranchHistoryError("checkpoint path escapes its session") from exc
     return resolved
+
+
+def _contained_checkpoint_path(
+    root: Path, session: str, state_ref: str, *, under_checkpoints: bool = False
+) -> Path:
+    if not isinstance(state_ref, str) or not state_ref:
+        raise BranchHistoryError("checkpoint state_ref is missing")
+    session_root = (root / session if session else root).resolve()
+    raw = Path(state_ref).expanduser()
+    if raw.is_absolute():
+        try:
+            relative = raw.relative_to(session_root)
+        except ValueError as exc:
+            raise BranchHistoryError("checkpoint path escapes its session") from exc
+        return _resolve_confined_relative(session_root, relative)
+    if not raw.parts or ".." in raw.parts:
+        raise BranchHistoryError("checkpoint path escapes its session")
+    if under_checkpoints and raw.parts[0] != ".cambium":
+        try:
+            return _resolve_confined_relative(session_root, Path(".cambium") / "checkpoints" / raw)
+        except BranchHistoryError as exc:
+            if "not found" not in str(exc):
+                raise
+    return _resolve_confined_relative(session_root, raw)
 
 
 def _validated_exchange(
@@ -557,29 +786,252 @@ def _read_tool(
     return _bounded("\n".join(lines))
 
 
-def _latest_transcript(
-    events: Iterable[_Event], task_id: str, offset: int, limit: int, *, root: Path
-) -> str:
-    checkpoint: _Event | None = None
-    for event in events:
-        if (
-            event.kind == "checkpoint"
-            and event.task_id == task_id
-            and isinstance(event.payload.get("state_ref"), str)
-        ):
-            checkpoint = event
-    if checkpoint is None:
+def _apply_ref_selector(
+    ref: str | None,
+    session: str | None,
+    turn: int | None,
+    epoch: int | None,
+    event_id: int | None,
+) -> tuple[str | None, str | None, int | None, int | None, int | None]:
+    if ref is None:
+        return None, session, turn, epoch, event_id
+    match = _REF_SELECTOR_RE.fullmatch(ref)
+    if match is None:
+        return ref, session, turn, epoch, event_id
+    ref_session = match.group("session")
+    if ref_session is not None and session is not None and ref_session != session:
+        raise BranchHistoryError("conflicting session scope between ref and session")
+    session = ref_session or session
+    kind, number = match.group("kind"), int(match.group("num"))
+    if number < 1:
+        raise BranchHistoryError(f"{kind} selector must be a positive integer")
+    if kind == "turn":
+        return None, session, number, epoch, event_id
+    if kind == "epoch":
+        return None, session, turn, number, event_id
+    return None, session, turn, epoch, number
+
+
+def _select_checkpoint_target(
+    turn_events: Sequence[_Event],
+    epoch_events: Sequence[_Event],
+    *,
+    root: Path,
+    task_id: str,
+    session: str | None,
+    direct_ref: str | None,
+    turn: int | None,
+    epoch: int | None,
+    event_id: int | None,
+) -> tuple[str, Path]:
+    all_events = [*turn_events, *epoch_events]
+    if direct_ref is not None:
+        matched = next(
+            (
+                ev
+                for ev in reversed(all_events)
+                if _event_checkpoint_ref(ev) == direct_ref
+                or _display_checkpoint_ref(root, ev.session, _event_checkpoint_ref(ev) or "")
+                == direct_ref
+            ),
+            None,
+        )
+        target_session = (
+            matched.session
+            if matched is not None
+            else (
+                session if session is not None else (all_events[-1].session if all_events else "")
+            )
+        )
+        return target_session, _contained_checkpoint_path(
+            root, target_session, direct_ref, under_checkpoints=True
+        )
+    if event_id is not None:
+        matches = [ev for ev in all_events if ev.order[1] == event_id]
+        if not matches:
+            raise BranchHistoryError(f"checkpoint event {event_id} not found for branch: {task_id}")
+        if len({ev.session for ev in matches}) > 1:
+            raise BranchHistoryError(
+                f"ambiguous checkpoint event {event_id} across interactive turns; specify session"
+            )
+        chosen = matches[-1]
+        raw_ref = _event_checkpoint_ref(chosen) or ""
+        return chosen.session, _contained_checkpoint_path(
+            root, chosen.session, raw_ref, under_checkpoints=chosen.kind != "checkpoint"
+        )
+    if epoch is not None:
+        selected = next(
+            (ev for ev in reversed(epoch_events) if _int(ev.payload, "epoch") == epoch), None
+        )
+        if selected is None:
+            raise BranchHistoryError(f"epoch {epoch} checkpoint not found for branch: {task_id}")
+        return selected.session, _contained_checkpoint_path(
+            root, selected.session, selected.payload["checkpoint_ref"], under_checkpoints=True
+        )
+    if turn is not None:
+        selected = next(
+            (ev for ev in reversed(turn_events) if _int(ev.payload, "turn") == turn), None
+        ) or next((ev for ev in reversed(epoch_events) if _int(ev.payload, "turn") == turn), None)
+        if selected is not None:
+            raw_ref = _event_checkpoint_ref(selected) or ""
+            return selected.session, _contained_checkpoint_path(
+                root, selected.session, raw_ref, under_checkpoints=selected.kind != "checkpoint"
+            )
+        target_session = (
+            session if session is not None else (all_events[-1].session if all_events else "")
+        )
+        disk_ref = f"{_safe_task_id(task_id)}/turn-{turn:03d}.json"
+        return target_session, _contained_checkpoint_path(
+            root, target_session, disk_ref, under_checkpoints=True
+        )
+    selected = turn_events[-1] if turn_events else (epoch_events[-1] if epoch_events else None)
+    if selected is None:
         raise BranchHistoryError(f"branch has no retrievable checkpoint: {task_id}")
-    checkpoint_path = _contained_checkpoint_path(
-        root, checkpoint.session, checkpoint.payload["state_ref"]
+    raw_ref = _event_checkpoint_ref(selected) or ""
+    return selected.session, _contained_checkpoint_path(
+        root, selected.session, raw_ref, under_checkpoints=selected.kind != "checkpoint"
+    )
+
+
+def _latest_transcript(
+    events: Iterable[_Event],
+    task_id: str,
+    offset: int,
+    limit: int,
+    *,
+    root: Path,
+    session: str | None = None,
+    ref: str | None = None,
+    turn: int | None = None,
+    epoch: int | None = None,
+    event_id: int | None = None,
+) -> str:
+    direct_ref, session, turn, epoch, event_id = _apply_ref_selector(
+        ref, session, turn, epoch, event_id
+    )
+    turn_events: list[_Event] = []
+    epoch_events: list[_Event] = []
+    for event in events:
+        if event.task_id != task_id or (session is not None and event.session != session):
+            continue
+        if event.kind == "checkpoint" and isinstance(event.payload.get("state_ref"), str):
+            turn_events.append(event)
+        elif event.kind in {"context_checkpoint", "context_epoch_advanced"} and isinstance(
+            event.payload.get("checkpoint_ref"), str
+        ):
+            epoch_events.append(event)
+    selected_session, checkpoint_path = _select_checkpoint_target(
+        turn_events,
+        epoch_events,
+        root=root,
+        task_id=task_id,
+        session=session,
+        direct_ref=direct_ref,
+        turn=turn,
+        epoch=epoch,
+        event_id=event_id,
     )
     messages = _checkpoint_messages(_regular_json(checkpoint_path), task_id=task_id)
     rows = [
         f"[{index}] {message['role']}\n{_bounded(message['content'], MAX_MESSAGE_BYTES)}"
         for index, message in enumerate(messages[offset : offset + limit], start=offset)
     ]
-    header = f"branch={branch_ref(task_id)} messages={len(messages)}"
+    session_part = f" session={selected_session}" if selected_session else ""
+    header = f"branch={branch_ref(task_id)}{session_part} messages={len(messages)}"
     return _page(header, rows, offset, len(messages))
+
+
+def _list_checkpoints(
+    events: Iterable[_Event],
+    task_id: str | None,
+    session: str | None,
+    offset: int,
+    limit: int,
+    *,
+    root: Path,
+) -> str:
+    rows: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    scopes: list[tuple[str, str]] = []
+    for event in events:
+        if event.task_id is None:
+            continue
+        if task_id is not None and event.task_id != task_id:
+            continue
+        if session is not None and event.session != session:
+            continue
+        scope = (event.session, event.task_id)
+        if scope not in scopes:
+            scopes.append(scope)
+        raw_ref = _event_checkpoint_ref(event)
+        if raw_ref is None:
+            continue
+        display = _display_checkpoint_ref(root, event.session, raw_ref)
+        seen.add((event.session, display))
+        branch_id = (
+            f"{branch_ref(event.task_id)}@{event.session}"
+            if event.session
+            else branch_ref(event.task_id)
+        )
+        rows.append(
+            f"{display} branch={branch_id} kind={event.kind} "
+            f"turn={_int(event.payload, 'turn')} epoch={_int(event.payload, 'epoch')} "
+            f"event={event.order[1]}"
+        )
+    for ev_session, ev_task_id in scopes:
+        disk_checkpoints, rollovers = _discover_task_files(root, ev_session, ev_task_id)
+        branch_id = (
+            f"{branch_ref(ev_task_id)}@{ev_session}" if ev_session else branch_ref(ev_task_id)
+        )
+        for ref_name in (*disk_checkpoints, *rollovers):
+            if (ev_session, ref_name) in seen:
+                continue
+            seen.add((ev_session, ref_name))
+            kind = "rollover" if "/rollovers/" in ref_name else "disk"
+            rows.append(f"{ref_name} branch={branch_id} kind={kind}")
+    return _page(f"checkpoints={len(rows)}", rows[offset : offset + limit], offset, len(rows))
+
+
+def _list_rollovers(
+    events: Iterable[_Event],
+    task_id: str | None,
+    session: str | None,
+    offset: int,
+    limit: int,
+    *,
+    root: Path,
+) -> str:
+    scopes: list[tuple[str, str]] = []
+    for event in events:
+        if event.task_id is None:
+            continue
+        if task_id is not None and event.task_id != task_id:
+            continue
+        if session is not None and event.session != session:
+            continue
+        scope = (event.session, event.task_id)
+        if scope not in scopes:
+            scopes.append(scope)
+    if not scopes and task_id is not None:
+        scopes.append((session or "", task_id))
+    rows: list[str] = []
+    for ev_session, ev_task_id in scopes:
+        _checkpoints, rollovers = _discover_task_files(root, ev_session, ev_task_id)
+        branch_id = (
+            f"{branch_ref(ev_task_id)}@{ev_session}" if ev_session else branch_ref(ev_task_id)
+        )
+        for ref_name in rollovers:
+            path = _contained_checkpoint_path(root, ev_session, ref_name, under_checkpoints=True)
+            doc = _regular_json(path)
+            entries = doc.get("entries")
+            count = len(entries) if isinstance(entries, list) else 0
+            through_turn = _int(doc, "through_turn")
+            sha = _name(doc.get("source_sha256")) or "-"
+            rows.append(
+                f"{ref_name} branch={branch_id} through_turn={through_turn} "
+                f"entries={count} source_sha256={sha[:16]}"
+            )
+    return _page(f"rollovers={len(rows)}", rows[offset : offset + limit], offset, len(rows))
 
 
 def query_branch_history(session_dir: Path | str, arguments: Mapping[str, Any]) -> str:
@@ -600,16 +1052,22 @@ def query_branch_history(session_dir: Path | str, arguments: Mapping[str, Any]) 
         (1, MAX_HISTORY_ROWS),
         f"limit must be between 1 and {MAX_HISTORY_ROWS}",
     )
-    task_id = arguments.get("task_id")
-    if task_id is not None and not _name(task_id):
+    raw_task_id = arguments.get("task_id")
+    if raw_task_id is not None and not _name(raw_task_id):
         raise BranchHistoryError("task_id must be a non-empty string")
+    task_id, session = _parse_task_scope(raw_task_id, arguments.get("session"))
+    raw_ref = arguments.get("ref")
+    if raw_ref is None:
+        raw_ref = arguments.get("checkpoint_ref")
+    if raw_ref is not None and not _name(raw_ref):
+        raise BranchHistoryError("ref must be a non-empty string")
 
     events = _events(root)
     match action:
         case HistoryAction.BRANCHES:
-            return _list_branches(events, offset, limit)
+            return _list_branches(events, offset, limit, root=root)
         case HistoryAction.TOOLS:
-            return _list_tools(events, task_id, offset, limit)
+            return _list_tools(events, task_id, session, offset, limit)
         case HistoryAction.TOOL:
             return _read_tool(
                 events,
@@ -627,7 +1085,22 @@ def query_branch_history(session_dir: Path | str, arguments: Mapping[str, Any]) 
         case HistoryAction.TRANSCRIPT:
             if task_id is None:
                 raise BranchHistoryError("branch_history action=transcript requires task_id")
-            return _latest_transcript(events, task_id, offset, limit, root=root)
+            return _latest_transcript(
+                events,
+                task_id,
+                offset,
+                limit,
+                root=root,
+                session=session,
+                ref=raw_ref,
+                turn=_optional_pos_int(arguments, "turn"),
+                epoch=_optional_pos_int(arguments, "epoch"),
+                event_id=_optional_pos_int(arguments, "event_id"),
+            )
+        case HistoryAction.CHECKPOINTS:
+            return _list_checkpoints(events, task_id, session, offset, limit, root=root)
+        case HistoryAction.ROLLOVERS:
+            return _list_rollovers(events, task_id, session, offset, limit, root=root)
 
 
 __all__ = [

@@ -18,7 +18,7 @@ Core invariants:
 
 1. **Immutable `H + M` head:** stable system/tool head plus branch task message. An exact (`trunk`) child keeps this head and appends its own task in `R`.
 2. **Append-only `S1..Sn` trunk:** each semantic entry records a delta of decisions, findings, changed artifacts, check outcomes, failed approaches, and open work. Prior entries are never rewritten in place.
-3. **Immutable sent `SituationFrame`s in `R`:** the worker renders a fresh bounded `SituationFrame` with every agent-action request. Already-sent frames remain verbatim in `R` and turn checkpoints until that range folds—removing an earlier frame would break growing-prefix caching. Summary requests exclude generated loop-state frames (while preserving explicit `inspect_state` tool observations).
+3. **Immutable sent `SituationFrame`s in `R`:** the worker renders a fresh bounded `SituationFrame` with every agent-action request. Already-sent frames remain verbatim in `R` and turn checkpoints until that range folds—removing an earlier frame would break growing-prefix caching. Production summary requests preserve `<cambium-loop-state>` frames inside `fold_tail` verbatim to keep exact provider KV prefix alignment with prior turns (loop-state frames are filtered only when testing whether `fold_tail` contains substantive non-frame content worth folding).
 4. **Full raw history outside the prompt:** durable events and immutable checkpoints preserve raw tool/transcript evidence, readable on demand via `branch_history` without re-running tools.
 
 | Durable / runtime object | Role |
@@ -47,12 +47,12 @@ Suppose `R_k` accumulates after `S1..Sn`:
 
 ```text
 before        H M S1..Sn R_k
-summary call  H M S1..Sn R_k <summary-control>   (no tools attached)
+summary call  H M S1..Sn R_k <summary-control>   (tools attached, tool_choice="none")
 after         H M S1..Sn S_{n+1}
 next work     H M S1..Sn S_{n+1} R_{k+1}
 ```
 
-- **Inputs:** the existing trunk is shown for background, but **only `R_k`** is the source range. Prior `S1..Sn` are never re-summarized.
+- **Inputs:** the existing trunk is shown for background, but **only `R_k`** is the source range. Prior `S1..Sn` are never re-summarized. Production summary calls attach the same `tools` with `tool_choice="none"` and keep `<cambium-loop-state>` frames verbatim in `fold_tail` so the provider KV prefix matches `H M S1..Sn R_k` byte-for-byte while prohibiting tool execution.
 - **Outputs:** the harness stamps `S_{n+1}` with sequence, source digest, source-message count, and covered turn; appends `S_{n+1}`; removes `R_k` from the active prompt; and publishes a successor epoch checkpoint.
 - **`verbatim_evidence`:** an entry may include up to 4 compact snippets (≤512 UTF-8 bytes each, ≤1,536 bytes total). Every item must match **byte-for-byte** in `R_k`. Invalid optional items are omitted and logged by index without a paid repair round; required fields never take this fallback.
 - **Retry and pause bounds:** each fold allows up to **2 attempts** (retry states the validation error and schema without echoing rejected text; all served attempts with valid usage charge to the token budget). After **2 consecutive unsuccessful ordinary folds** (or an unsuccessful fold at `MAX_CONTEXT_MESSAGES`), the worker saves its unchanged `R_k`, cumulative usage, and workspace identity in the turn checkpoint with the pause discriminator and stops with `compaction_paused` -> root status `suspended` (exit code **5**).
@@ -71,7 +71,7 @@ later        H M K0 S1' S2' ... R
 ```
 
 - **Algebra (`D1/F1/O1/V1`):** entries use stable labels (`D` decisions, `F` facts, `O` obligations, `V` verification checks) or exact text for unlabelled items. **Invalidations apply before additions** within each delta so in-place label replacements (`F1: old` -> `F1: new`) survive, resolved obligations (`open_items_resolved`) and stale checks (`verification_invalidated`) drop, and duplicate closures are harmless no-ops.
-- **`verbatim_evidence` carry-over:** K0 retains a bounded recent window (4 items / 1,536 bytes) in source order, naming any evicted items in the outcome.
+- **`verbatim_evidence` carry-over:** K0 retains a bounded recent window (4 items / 1,536 bytes) in source order, recording the omitted count in `outcome` when older or over-budget items are dropped (full pre-rollover entries remain durable in the rollover manifest).
 - **Manual `/compact`:** materializes available `S1..Sn` into `K0` while leaving any trailing raw `R` untouched and explicitly noting the boundary.
 - **Accounting reset:** because `K0` replaces the active prefix, the next request can be cold; the worker resets the prompt-accounting baseline rather than treating `K0` as a cached append.
 
@@ -81,7 +81,7 @@ CAST defines a cache lineage by the 5-tuple:
 `(provider, model, endpoint/auth boundary, cache_identity, exact provider-sent prefix)`.
 
 - **Compatibility proves eligibility, never a cache hit.** Changing provider, model, active route, auth/endpoint boundary, `cache_identity`, or any prefix byte invalidates local compatibility.
-- **Cache hits come strictly from provider usage:** only `usage_event.provider_cache_hit` or reported cached tokens establish a hit (`provider_cache_hit=false` or `0` cached tokens is a miss). When neither is reported, cache outcome is **`UNKNOWN`**—never inferred from prefix hashes, epoch numbers, or warm workers.
+- **Cache hits and token accounting come strictly from provider usage:** only `usage_event.provider_cache_hit` or reported cached tokens establish a hit (`provider_cache_hit=false` or `0` cached tokens is a miss). When neither is reported, cache outcome is **`UNKNOWN`**—never inferred from prefix hashes, epoch numbers, or warm workers (display totals sum missing cached counts as `0` without claiming a hit or miss). Provider schemas differ between **inclusive** reporting (e.g. OpenAI `input_tokens` / `prompt_tokens` already includes `cached_tokens`, so uncached input is `max(0, input_tokens - cached_tokens)`) and **disjoint** reporting (e.g. `cache_read_input_tokens` / `cache_creation_input_tokens` reported alongside uncached `input_tokens`); per-call usage evidence preserves the provider-reported disjoint counters separately, while summary/eval metrics clamp normalized cached reads to `<= input_tokens` and treat unreported cache credit as **`UNKNOWN`**.
 - **Fork projections** (policy matrix in [subagents](subagents.md#context_mode--placement); exact shapes in [context-branch reference](../reference/context-branches.md)):
   - `trunk`: copies parent lineage and full exact checkpoint messages; requires non-redacted bytes (`cache_key.redacted=false`) and same provider/model (`Diffundo.bind_provider` rejects movement).
   - `semantic`: exports only validated `S1..Sn` (+ valid `verbatim_evidence`) under a fresh provider head; provider-neutral, never transfers KV cache. Explicit `semantic` fails before its first call if the required checkpoint cannot load.
@@ -103,7 +103,7 @@ summary call + cache-disruption cost < N × (raw range cost − semantic entry c
 D = I + O − 0.9 × R
 ```
 
-where `I` is input tokens, `O` is output tokens, and `R` is provider-reported cached read tokens (when reported; otherwise cache credit is unknown). See [optimization](optimization.md) for measurement noise floors and paired evaluation rules.
+where `I` is inclusive input tokens, `O` is output tokens, and `R` is provider-reported cached read tokens (when reported; for providers that omit cache usage, cache credit is **`UNKNOWN`** rather than assumed zero, and disjoint cache buckets must not be subtracted twice from uncached input). See [optimization](optimization.md) for measurement noise floors and paired evaluation rules.
 
 ## Implementation anchors
 
