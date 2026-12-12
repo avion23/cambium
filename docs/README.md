@@ -5,7 +5,7 @@ file below; other files link to it.
 
 | File | Single responsibility |
 | --- | --- |
-| [architecture/architecture.md](architecture/architecture.md) | Five domains, execution path, 76-module ownership table, import boundaries, verification gates |
+| [architecture/architecture.md](architecture/architecture.md) | Five domains, execution path, 77-module ownership table, import boundaries, verification gates |
 | [architecture/context-engine.md](architecture/context-engine.md) | CAST working set `H + M + S1..Sn + R`, ordinary folds, K0 rollover, low-effort `summary_call`, cache lineage |
 | [architecture/subagents.md](architecture/subagents.md) | `delegate` lifecycle, `context_mode` × `placement` matrix and defaults, merge/join acceptance |
 | [architecture/provider-routing.md](architecture/provider-routing.md) | Admission vs call-time selection, `QuotaLedger` and shared 429 cooldowns, OAuth routing, usage semantics |

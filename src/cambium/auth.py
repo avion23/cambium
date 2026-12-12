@@ -478,10 +478,10 @@ def write_all(fd: int, data: bytes) -> None:
         view = view[written:]
 
 
-def _new_temp_file(dir_fd: int) -> tuple[int, str]:
+def _new_temp_file(dir_fd: int, temp_prefix: str) -> tuple[int, str]:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
     for _ in range(10):
-        name = f"{_TEMP_NAME_PREFIX}{secrets.token_hex(16)}"
+        name = f"{temp_prefix}{secrets.token_hex(16)}"
         try:
             return os.open(name, flags, AUTH_FILE_MODE, dir_fd=dir_fd), name
         except FileExistsError:
@@ -492,11 +492,16 @@ def _new_temp_file(dir_fd: int) -> tuple[int, str]:
 
 
 def _atomic_write(dir_fd: int, name: str, document: AuthDocument) -> None:
-    data = serialize_document(document)
-    fd: int | None = None
+    write_secure_bytes(dir_fd, name, serialize_document(document))
+
+
+def write_secure_bytes(
+    dir_fd: int, name: str, data: bytes, *, temp_prefix: str = _TEMP_NAME_PREFIX
+) -> None:
+    """Replace credential bytes within an already validated, locked directory fd."""
     temp_name: str | None = None
     try:
-        fd, temp_name = _new_temp_file(dir_fd)
+        fd, temp_name = _new_temp_file(dir_fd, temp_prefix)
         try:
             os.fchmod(fd, AUTH_FILE_MODE)
             validate_file_stat(os.fstat(fd))
@@ -504,7 +509,6 @@ def _atomic_write(dir_fd: int, name: str, document: AuthDocument) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
-            fd = None
 
         os.replace(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         temp_name = None
@@ -515,8 +519,6 @@ def _atomic_write(dir_fd: int, name: str, document: AuthDocument) -> None:
     except OSError as exc:
         raise AuthStoreError("could not atomically update the auth store") from exc
     finally:
-        if fd is not None:
-            os.close(fd)
         if temp_name is not None:
             try:
                 os.unlink(temp_name, dir_fd=dir_fd)
@@ -756,4 +758,5 @@ __all__ = [
     "validate_provider_id",
     "verify_directory_path",
     "write_all",
+    "write_secure_bytes",
 ]

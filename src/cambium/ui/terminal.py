@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import codecs
 import os
-import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -14,6 +13,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
+from ..atomic_file import replace_text
 from ..textutil import ansi_color_depth, terminal_grapheme_spans_raw
 
 SYNCHRONIZED_UPDATE_BEGIN = "\x1b[?2026h"
@@ -314,30 +314,9 @@ class TerminalInput:
         if not self.history:
             return
         self.history_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=f".{self.history_path.name}.",
-            suffix=".tmp",
-            dir=self.history_path.parent,
+        replace_text(
+            self.history_path, "\n".join(self.history[-1000:]) + "\n", newline="", mode=0o600
         )
-        tmp_path = Path(tmp_name)
-        try:
-            try:
-                os.fchmod(fd, 0o600)
-            except OSError:
-                pass
-            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-                fd = -1
-                handle.write("\n".join(self.history[-1000:]) + "\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp_path, self.history_path)
-        finally:
-            if fd >= 0:
-                os.close(fd)
-            try:
-                tmp_path.unlink()
-            except FileNotFoundError:
-                pass
 
     def close(self) -> None:
         import termios

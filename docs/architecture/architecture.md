@@ -34,7 +34,7 @@ The supervisor owns these transitions: a provider call does not publish code, a
 successful tool does not finish a task, and a child result does not put the
 child's code into the parent tree.
 
-## Module ownership (76 modules)
+## Module ownership (77 modules)
 
 | Module | Owns |
 | --- | --- |
@@ -83,6 +83,7 @@ child's code into the parent tree.
 | `provider_scheduler.py` | Lease values, SQLite `QuotaLedger` reservations, `provider_cooldowns` table |
 | `store.py` | SQLite WAL `EventStore` with one writer thread |
 | `jsonutil.py` | Strict JSON parser hooks |
+| `atomic_file.py` | Stdlib-only ordinary atomic file replacement and directory fsync; secure credential replacement stays in `auth.py` |
 | `checkpoints.py` | Immutable checkpoint I/O, hashing, chunking, provider-boundary descriptors |
 | `event_replay.py` | Durable replay, interactive cursor paging, status projection |
 | `summary_trunk.py` | Append-only summary entries, K0 projection and rollover |

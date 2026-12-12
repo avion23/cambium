@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 
+from .atomic_file import replace_text
 from .summary_trunk import (
     SUMMARY_FINDING_PRESERVATION_CONTRACT,
 )
@@ -136,24 +136,8 @@ def save_policy(policy: Mapping[str, str], path: Path | None = None) -> Path:
     value = validate_policy(policy)
     target = prompt_path() if path is None else path
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix=".prompts-", dir=target.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump({"version": 1, "policy": value}, stream, ensure_ascii=False, indent=2)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(name, target)
-        dir_fd = os.open(
-            target.parent,
-            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0),
-        )
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    finally:
-        Path(name).unlink(missing_ok=True)
+    content = json.dumps({"version": 1, "policy": value}, ensure_ascii=False, indent=2) + "\n"
+    replace_text(target, content, newline=None, fsync_dir=True, prefix=".prompts-")
     return target
 
 

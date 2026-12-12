@@ -22,13 +22,14 @@ import os
 import re
 import shlex
 import stat
-import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
+
+from .atomic_file import replace_text
 
 CHILD_RESULT_KEYS: tuple[str, ...] = (
     "parent_task_id",
@@ -933,14 +934,6 @@ def result_to_dict(result: Result) -> dict[str, Any]:
     return record
 
 
-def _fsync_directory(directory: Path) -> None:
-    fd = os.open(directory, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def _reject_symlink(path: Path, description: str) -> None:
     try:
         mode = os.lstat(path).st_mode
@@ -996,27 +989,13 @@ def write_result(
     if not stat.S_ISDIR(mode) or stat.S_IMODE(mode) != 0o700:
         raise PermissionError("the session .cambium directory could not be made private")
     target = state_dir / "result.json"
-    fd, temporary_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=state_dir)
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
-            json.dump(
-                result_to_dict(result),
-                stream,
-                ensure_ascii=False,
-                allow_nan=False,
-                separators=(",", ":"),
-            )
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, target)
-        _fsync_directory(state_dir)
-    finally:
-        try:
-            temporary.unlink()
-        except FileNotFoundError:
-            pass
+    content = json.dumps(
+        result_to_dict(result),
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+    )
+    replace_text(target, content + "\n", fsync_dir=True)
     return target
 
 

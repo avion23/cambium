@@ -30,15 +30,16 @@ import math
 import os
 import re
 import stat
-import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
+from .atomic_file import replace_bytes
 from .auth import effective_home, validate_derived_env_name, validate_provider_id
 from .jsonutil import reject_duplicate_keys, reject_json_constant
 from .provider_scheduler import BillingMode, CacheCapability, QuotaWindowSpec
@@ -413,7 +414,9 @@ def _quarantine_json_bytes(value: object, *, indent: int | None = None) -> bytes
             value, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":")
         )
     else:
-        rendered = json.dumps(value, ensure_ascii=True, allow_nan=False, indent=indent)
+        rendered = json.dumps(
+            value, ensure_ascii=True, allow_nan=False, sort_keys=True, indent=indent
+        )
     return rendered.encode("ascii")
 
 
@@ -529,50 +532,36 @@ def _append_quarantine(source: Path, records: Sequence[dict[str, object]]) -> Pa
     if not additions:
         return path
 
-    accepted: list[dict[str, object]] = []
-    payload: bytes | None = None
-    for index, record in enumerate(additions):
+    chunks: list[bytes] = []
+    payload_size = 3  # Empty array plus newline; each item adds its bytes and two separators.
+    for index, item in enumerate(chain(existing, additions)):
+        remaining = len(additions) - max(0, index - len(existing))
         try:
-            candidate = _quarantine_json_bytes([*existing, *accepted, record], indent=2) + b"\n"
+            # A singleton array gives exactly the indentation of an item in the final array.
+            chunk = _quarantine_json_bytes([item], indent=2)[2:-2]
         except (OverflowError, RecursionError, TypeError, UnicodeEncodeError, ValueError):
             logger.warning(
                 "provider quarantine sidecar %s could not safely serialize %d new record(s); "
                 "remaining records were not appended",
                 path,
-                len(additions) - index,
+                remaining,
             )
             break
-        if len(candidate) > MAX_QUARANTINE_SIDECAR_BYTES:
+        if payload_size + len(chunk) + 2 > MAX_QUARANTINE_SIDECAR_BYTES:
             logger.warning(
                 "provider quarantine sidecar %s reached the %d-byte limit; "
                 "%d new record(s) were not appended",
                 path,
                 MAX_QUARANTINE_SIDECAR_BYTES,
-                len(additions) - index,
+                remaining,
             )
             break
-        accepted.append(record)
-        payload = candidate
-    if not accepted or payload is None:
+        chunks.append(chunk)
+        payload_size += len(chunk) + 2
+    if len(chunks) <= len(existing):
         return path
 
-    temporary_name: str | None = None
-    try:
-        descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
-        )
-        with os.fdopen(descriptor, "wb") as temporary:
-            temporary.write(payload)
-            temporary.flush()
-            os.fsync(temporary.fileno())
-        os.replace(temporary_name, path)
-        temporary_name = None
-    finally:
-        if temporary_name is not None:
-            try:
-                os.unlink(temporary_name)
-            except FileNotFoundError:
-                pass
+    replace_bytes(path, b"[\n" + b",\n".join(chunks) + b"\n]\n")
     return path
 
 

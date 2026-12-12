@@ -47,10 +47,9 @@ from .auth import (
     effective_home,
     open_directory,
     open_secure_file,
-    validate_file_stat,
     validate_provider_id,
     verify_directory_path,
-    write_all,
+    write_secure_bytes,
 )
 from .jsonutil import reject_json_constant
 from .provider_config import CODEX_CHATGPT_PROFILE, is_loopback_host
@@ -410,51 +409,13 @@ def _read_fd(fd: int) -> bytes:
     return b"".join(chunks)
 
 
-def _new_temp_file(dir_fd: int) -> tuple[int, str]:
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
-    for _ in range(10):
-        name = f"{_TEMP_NAME_PREFIX}{secrets.token_hex(16)}"
-        try:
-            fd = os.open(name, flags, AUTH_FILE_MODE, dir_fd=dir_fd)
-        except FileExistsError:
-            continue
-        except OSError as exc:
-            raise OAuthStoreError("could not create the oauth store temporary file") from exc
-        return fd, name
-    raise OAuthStoreError("could not create the oauth store temporary file")
-
-
 def _atomic_write(dir_fd: int, name: str, data: bytes) -> None:
     if len(data) > MAX_OAUTH_DOC_BYTES:
         raise OAuthSchemaError("oauth store exceeds the maximum document size")
-    temp_name: str | None = None
     try:
-        fd, temp_name = _new_temp_file(dir_fd)
-        try:
-            os.fchmod(fd, AUTH_FILE_MODE)
-            validate_file_stat(os.fstat(fd))
-            write_all(fd, data)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-
-        os.replace(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        temp_name = None
-        check_fd = open_secure_file(dir_fd, name)
-        os.close(check_fd)
-        os.fsync(dir_fd)
-    except OAuthStoreError:
-        raise
+        write_secure_bytes(dir_fd, name, data, temp_prefix=_TEMP_NAME_PREFIX)
     except AuthStoreError as exc:
         raise OAuthStoreError(str(exc)) from exc
-    except OSError as exc:
-        raise OAuthStoreError("could not atomically update the oauth store") from exc
-    finally:
-        if temp_name is not None:
-            try:
-                os.unlink(temp_name, dir_fd=dir_fd)
-            except OSError:
-                pass
 
 
 def _validate_record_fields(

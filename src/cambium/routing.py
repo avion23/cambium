@@ -19,7 +19,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -32,6 +31,7 @@ try:
 except ImportError:  # pragma: no cover - exercised on Windows
     fcntl = None
 
+from .atomic_file import replace_text
 from .diffundo import ProviderTier
 from .provider_scheduler import usable_allowance
 from .selection import DEFAULT_WEIGHTS, QualityWeights, order_candidates
@@ -515,20 +515,7 @@ class DebtStore:
                     )
                     + "\n"
                 )
-                descriptor, temporary_name = tempfile.mkstemp(
-                    prefix=f".{self._path.name}.", suffix=".tmp", dir=self._path.parent
-                )
-                temporary_path: Path | None = Path(temporary_name)
-                try:
-                    with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
-                        handle.write(content)
-                        handle.flush()
-                        os.fsync(handle.fileno())
-                    os.replace(temporary_name, self._path)
-                    temporary_path = None
-                finally:
-                    if temporary_path is not None:
-                        temporary_path.unlink(missing_ok=True)
+                replace_text(self._path, content)
             finally:
                 if fcntl is not None:
                     fcntl.flock(lock.fileno(), fcntl.LOCK_UN)

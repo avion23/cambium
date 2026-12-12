@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import os
 import posixpath
-import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
+
+from .atomic_file import replace_text
 
 try:
     import fcntl
@@ -122,17 +123,7 @@ def _read_generation_path(path: Path) -> int:
 
 
 def _write_generation_unlocked(fence_dir: Path, generation: int) -> None:
-    fence_path = fence_dir / "generation"
-    fd, temporary_name = tempfile.mkstemp(prefix=".generation.", suffix=".tmp", dir=fence_dir)
-    temporary_path = Path(temporary_name)
-    try:
-        with os.fdopen(fd, "w", encoding="ascii", newline="\n") as temporary:
-            temporary.write(f"{generation}\n")
-            temporary.flush()
-            os.fsync(temporary.fileno())
-        os.replace(temporary_path, fence_path)
-    finally:
-        temporary_path.unlink(missing_ok=True)
+    replace_text(fence_dir / "generation", f"{generation}\n", encoding="ascii")
 
 
 def read_generation(worktree: Path) -> int:

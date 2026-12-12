@@ -8,7 +8,6 @@ import os
 import re
 import shutil
 import sqlite3
-import tempfile
 import time
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
@@ -17,6 +16,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
+from .atomic_file import fsync_directory, replace_text
 from .jsonutil import reject_duplicate_keys, reject_json_constant
 from .results import ROOT_RESULT_KEYS, Result
 from .session import session_root
@@ -144,20 +144,6 @@ def fork_descriptor(checkpoint_ref: str, cache_key: Mapping[str, Any]) -> dict[s
     return descriptor
 
 
-def _fsync_directory(directory: Path) -> None:
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
-    try:
-        dir_fd = os.open(directory, flags)
-    except OSError:
-        return
-    try:
-        os.fsync(dir_fd)
-    except OSError:
-        pass
-    finally:
-        os.close(dir_fd)
-
-
 def atomic_json(path: Path, document: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     data = json.dumps(
@@ -167,31 +153,11 @@ def atomic_json(path: Path, document: Mapping[str, Any]) -> None:
         ensure_ascii=False,
         allow_nan=False,
     )
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-        dir=path.parent,
-    )
-    temporary = Path(tmp_name)
+    replace_text(path, data, newline="", mode=0o600)
     try:
-        try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            pass
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
-            fd = -1
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        _fsync_directory(path.parent)
-    finally:
-        if fd >= 0:
-            os.close(fd)
-        try:
-            temporary.unlink()
-        except FileNotFoundError:
-            pass
+        fsync_directory(path.parent)
+    except OSError:
+        pass
 
 
 def _pid_alive(pid: Any) -> bool:
