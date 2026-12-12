@@ -304,7 +304,9 @@ def _default_provider_name(provider_env: str, entries: list[dict[str, object]]) 
                 and entry.get("pricing_known") is True
             ):
                 return name
-        return "opencode-zen"
+        if any(entry.get("name") == "opencode-zen" for entry in entries):
+            return "opencode-zen"
+        return None
     if provider_env in (OPENROUTER_FREE_PROVIDER_ENV, OPENROUTER_PAID_PROVIDER_ENV):
         candidates: list[dict[str, object]] = []
         for entry in entries:
