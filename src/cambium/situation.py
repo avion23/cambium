@@ -32,7 +32,7 @@ _CLEARED = "  cleared: true"
 _TAG_ATTR_RE = re.compile(r'([a-z_]+)="([^"]*)"')
 _INDEXED_ITEM_RE = re.compile(r"^  ([a-z_]+)\[\d+\]: (.*)$")
 _SCALAR_ROW_RE = re.compile(r"^  ([a-z_]+): (.*)$")
-_CHILD_BRANCH_ID_RE = re.compile(r"^  child: branch_id=(\S+)")
+_CHILD_BRANCH_ID_RE = re.compile(r"^  child: branch_id=(.+?) lifecycle=\S+(?: context_mode=|$)")
 _REDUNDANT_DELTA_EVENTS = frozenset({"tool_event", "ready", "usage_event"})
 _CHILD_FILES_SHOWN = 8
 _CHILD_FILES_MAX_CHARS = 480
@@ -99,12 +99,16 @@ class SituationSnapshot:
     task_base: str | None = None
 
 
-def _text(value: Any) -> str:
+def _raw_scalar(value: Any) -> str:
     if value is None:
         return "unknown"
     if isinstance(value, bool):
         return str(value).lower()
-    return html.escape(str(value).replace("\r", "\\r").replace("\n", "\\n"), quote=False)
+    return str(value).replace("\r", "\\r").replace("\n", "\\n")
+
+
+def _text(value: Any) -> str:
+    return html.escape(_raw_scalar(value), quote=False)
 
 
 def _scalars(*pairs: tuple[str, Any]) -> list[str]:
@@ -306,9 +310,17 @@ def _bounded_section(section: str, rows: list[str], limits: SituationFrameLimits
     return [section, *selected, marker]
 
 
+def _bounded_rows(
+    section: str, rows: Sequence[str], limits: SituationFrameLimits
+) -> tuple[str, ...]:
+    """Return the rendered non-marker rows that fit under ``limits``."""
+    bounded = _bounded_section(section, list(rows), limits)
+    return tuple(line for line in bounded[1:] if not line.startswith("  [truncated "))
+
+
 def _tag(attributes: Mapping[str, Any]) -> str:
     encoded = " ".join(
-        f'{key}="{html.escape(_text(value)[:128], quote=True)}"'
+        f'{key}="{html.escape(_raw_scalar(value)[:128], quote=True)}"'
         for key, value in attributes.items()
     )
     return f"<cambium-situation {encoded}>"
@@ -593,7 +605,10 @@ def extract_epoch_snapshot(
     context_epoch)`` is present in ``messages``, signaling that the caller
     should emit a fresh epoch baseline frame.
     """
-    expected = {"branch_id": _text(branch_id)[:128], "context_epoch": _text(context_epoch)[:128]}
+    expected = {
+        "branch_id": _raw_scalar(branch_id)[:128],
+        "context_epoch": _raw_scalar(context_epoch)[:128],
+    }
     snapshot: SituationSnapshot | None = None
     for attrs, sections in _situation_blocks(messages):
         if any(attrs.get(key) != value for key, value in expected.items()):
@@ -661,14 +676,25 @@ def render_epoch_situation_frame(
     return _render_compact_frame(state, "epoch", raw_sections, limits)
 
 
-def _changed_or_cleared(current: tuple[str, ...], previous: tuple[str, ...]) -> list[str]:
-    if current == previous:
+def _changed_or_cleared(
+    current: tuple[str, ...],
+    previous: tuple[str, ...],
+    *,
+    section: str,
+    limits: SituationFrameLimits,
+) -> list[str]:
+    if _bounded_rows(section, current, limits) == _bounded_rows(section, previous, limits):
         return []
     return list(current) if current else [_CLEARED]
 
 
 def _delta_accepted_rows(
-    current: SituationSnapshot, previous: SituationSnapshot, *, include_git_state: bool
+    state: BranchState,
+    current: SituationSnapshot,
+    previous: SituationSnapshot,
+    *,
+    include_git_state: bool,
+    limits: SituationFrameLimits,
 ) -> list[str]:
     prev_map = dict(previous.accepted_scalars)
     curr_map = dict(current.accepted_scalars)
@@ -688,7 +714,14 @@ def _delta_accepted_rows(
         forced = forced and (key == "dirty" or (key in _DERIVED_HEADS and curr_val != curr_base))
         if forced or curr_val != prev_val:
             rows.append(f"  {key}: {'unknown' if curr_val is None else curr_val}")
-    if current.verifications != previous.verifications:
+    prev_verifs = _bounded_rows("ACCEPTED", previous.verifications, limits)
+    curr_delta_verifs = _bounded_rows("ACCEPTED", current.verifications, limits)
+    curr_epoch_verifs = tuple(
+        row
+        for row in _bounded_rows("ACCEPTED", _epoch_accepted_rows(state), limits)
+        if row.startswith("  verification[")
+    )
+    if prev_verifs not in (curr_delta_verifs, curr_epoch_verifs):
         rows += current.verifications or ["  verification: none"]
     return rows
 
@@ -725,12 +758,28 @@ def render_delta_situation_frame(
     new_anchors = [
         anchor for anchor in sorted(state.anchors) if _text(anchor) not in previous.anchors
     ]
+    active_limits = limits or SituationFrameLimits()
     raw_sections = {
-        "MISSION": _changed_or_cleared(current.mission_rows, previous.mission_rows),
-        "AUTHORITY": _changed_or_cleared(current.authority_rows, previous.authority_rows),
-        "ACCEPTED": _delta_accepted_rows(current, previous, include_git_state=include_git_state),
+        "MISSION": _changed_or_cleared(
+            current.mission_rows, previous.mission_rows, section="MISSION", limits=active_limits
+        ),
+        "AUTHORITY": _changed_or_cleared(
+            current.authority_rows,
+            previous.authority_rows,
+            section="AUTHORITY",
+            limits=active_limits,
+        ),
+        "ACCEPTED": _delta_accepted_rows(
+            state,
+            current,
+            previous,
+            include_git_state=include_git_state,
+            limits=active_limits,
+        ),
         "DELTA": _compact_delta_rows(state),
-        "OPEN": _changed_or_cleared(current.open_rows, previous.open_rows),
+        "OPEN": _changed_or_cleared(
+            current.open_rows, previous.open_rows, section="OPEN", limits=active_limits
+        ),
         "CHILDREN": _delta_children_rows(current, previous),
         "RESOURCES": [
             *_compact_resource_timers(state),
@@ -742,7 +791,7 @@ def render_delta_situation_frame(
         ],
         "ANCHORS": _collection("anchor", new_anchors),
     }
-    return _render_compact_frame(state, "delta", raw_sections, limits)
+    return _render_compact_frame(state, "delta", raw_sections, active_limits)
 
 
 __all__ = [

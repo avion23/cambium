@@ -50,6 +50,7 @@ MAX_OBSERVATION_BYTES = 64 * 1024
 MAX_CONTEXT_MESSAGES = 512
 MAX_TOOL_CALLS_PER_BATCH = 16
 MAX_CONSECUTIVE_COMPACTION_DEFERRALS = 2
+MAX_CHECKPOINT_BYTES = MAX_LINE_BYTES * 4
 
 # A chunk is deliberately far below the 1 MiB IPC line cap. The provider's
 # response ingress cap is the resource guard for one finish response; it is
@@ -96,8 +97,10 @@ _PROVIDER_BOUNDARY_KEYS = frozenset(
         "tier",
         "reasoning_effort",
         "provider_config_path",
+        "supports_native_tools",
     }
 )
+_LEGACY_PROVIDER_BOUNDARY_KEYS = _PROVIDER_BOUNDARY_KEYS - {"supports_native_tools"}
 _PROVIDER_BOUNDARY_REQUIRED_STRINGS = (
     "provider",
     "endpoint",
@@ -177,6 +180,10 @@ _TURN_CHECKPOINT_OPTIONAL_KEYS = frozenset(
         "code_changed",
         "suspension_reason",
         "budget_window",
+        "context_epoch",
+        "verified_after_change",
+        "verification_failed",
+        "epoch_checkpoint_ref",
     }
 )
 
@@ -456,6 +463,8 @@ def validate_exact_keys(
 def _validate_boundary_keys(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ContextForkError("provider_boundary must be an object")
+    if set(value) == _LEGACY_PROVIDER_BOUNDARY_KEYS:
+        return value
     validate_exact_keys(value, _PROVIDER_BOUNDARY_KEYS, "provider_boundary", ContextForkError)
     return value
 
@@ -505,6 +514,9 @@ def validate_provider_boundary(value: Any) -> dict[str, Any]:
     reasoning = boundary.get("reasoning_effort")
     if reasoning is not None and (not isinstance(reasoning, str) or not reasoning):
         raise ContextForkError("provider_boundary 'reasoning_effort' must be a string or null")
+    supports_native_tools = boundary.get("supports_native_tools", False)
+    if type(supports_native_tools) is not bool:
+        raise ContextForkError("provider_boundary 'supports_native_tools' must be a boolean")
     return {
         "provider": boundary["provider"],
         "endpoint": boundary["endpoint"],
@@ -518,6 +530,7 @@ def validate_provider_boundary(value: Any) -> dict[str, Any]:
         "tier": boundary["tier"],
         "reasoning_effort": reasoning,
         "provider_config_path": boundary["provider_config_path"],
+        "supports_native_tools": supports_native_tools,
     }
 
 
@@ -560,7 +573,17 @@ def default_provider_boundary(
         "tier": "unknown-tier",
         "reasoning_effort": reasoning_effort,
         "provider_config_path": "unknown-provider-config",
+        "supports_native_tools": False,
     }
+
+
+def _normalized_endpoint(provider: Any) -> Any:
+    raw = getattr(provider, "base_url", None)
+    if raw is None or raw == "":
+        return "codex-profile"
+    if isinstance(raw, str):
+        return raw.rstrip("/")
+    return raw
 
 
 def provider_boundary(
@@ -575,7 +598,7 @@ def provider_boundary(
     tier = getattr(provider, "tier", None)
     boundary = {
         "provider": getattr(provider, "name", None),
-        "endpoint": getattr(provider, "base_url", None) or "codex-profile",
+        "endpoint": _normalized_endpoint(provider),
         "authmode": getattr(auth, "value", auth),
         "api_key_env": getattr(provider, "api_key_env", None) or "",
         "provider_env_keys": list(config.provider_env_keys),
@@ -588,6 +611,7 @@ def provider_boundary(
         "tier": getattr(tier, "value", tier),
         "reasoning_effort": getattr(provider, "reasoning_effort", None),
         "provider_config_path": str(provider_config_path),
+        "supports_native_tools": bool(getattr(provider, "supports_native_tools", False)),
     }
     return validate_provider_boundary(boundary)
 
@@ -769,10 +793,66 @@ def _normalized_reasoning(protocol_raw: Any, effort: Any) -> Any:
     return normalize_protocol_reasoning_effort(proto, effort)
 
 
+def _check_fork_cache_ttl(
+    epoch: Mapping[str, Any], max_age_s: float | None, now: float | None
+) -> str | None:
+    if max_age_s is None:
+        return None
+    if not _is_finite_number(max_age_s) or max_age_s < 0:
+        return "checkpoint cache TTL expired"
+    created_at = epoch.get("created_at")
+    if created_at is None and isinstance(epoch.get("meta"), Mapping):
+        created_at = epoch["meta"].get("created_at")
+    if created_at is None:
+        return None
+    if not _is_finite_number(created_at):
+        return "checkpoint cache TTL expired"
+    current_time = time.time() if now is None else now
+    if not _is_finite_number(current_time):
+        return "checkpoint cache TTL expired"
+    if float(current_time) - float(created_at) > float(max_age_s):
+        return "checkpoint cache TTL expired"
+    return None
+
+
+def _check_fork_boundary_fields(
+    fanout: Mapping[str, Any],
+    cache_key: Mapping[str, Any],
+    provider: str,
+    model: str,
+) -> str | None:
+    boundary = cache_key.get("provider_boundary")
+    if not isinstance(boundary, dict):
+        return "epoch provider boundary is missing"
+    if boundary.get("provider") != provider or boundary.get("model") != model:
+        return "provider boundary differs from the epoch"
+    child_protocol = fanout.get("protocol")
+    if child_protocol is not None and child_protocol != cache_key.get("protocol"):
+        return "child provider protocol differs from the epoch"
+    proto_raw = cache_key.get("protocol")
+    child_reasoning = _normalized_reasoning(proto_raw, fanout.get("reasoning_effort"))
+    epoch_reasoning = _normalized_reasoning(proto_raw, cache_key.get("reasoning_effort"))
+    if child_reasoning is not None and child_reasoning != epoch_reasoning:
+        return "child reasoning effort differs from the epoch"
+    epoch_native = boundary.get("supports_native_tools")
+    if epoch_native is not None and type(epoch_native) is not bool:
+        return "provider boundary differs from the epoch"
+    child_native = fanout.get("supports_native_tools")
+    if child_native is not None:
+        if type(child_native) is not bool:
+            return "child native tool mode differs from the epoch"
+        effective_epoch_native = False if epoch_native is None else epoch_native
+        if child_native != effective_epoch_native:
+            return "child native tool mode differs from the epoch"
+    return None
+
+
 def fork_cache_compatible(
     child_spec: dict[str, Any],
     epoch: Mapping[str, Any],
     authorized_providers: frozenset[str],
+    max_age_s: float | None = None,
+    now: float | None = None,
 ) -> tuple[bool, str | None]:
     """Check cache-key compatibility of one child with one epoch (plan §5.5)."""
     cache_key = epoch.get("cache_key")
@@ -791,6 +871,9 @@ def fork_cache_compatible(
         return False, "epoch cache_key is incomplete"
     if cache_key.get("redacted") is True:
         return False, "checkpoint redacted"
+    ttl_reason = _check_fork_cache_ttl(epoch, max_age_s, now)
+    if ttl_reason is not None:
+        return False, ttl_reason
     provider = cache_key.get("provider")
     if isinstance(provider, str) and authorized_providers and provider not in authorized_providers:
         return False, f"provider {provider!r} not authorized"
@@ -803,19 +886,9 @@ def fork_cache_compatible(
     shell_permission = _child_shell_permission(child_spec)
     if cache_key.get("tools_sha256") != provider_task_tools_hash(shell_permission=shell_permission):
         return False, "child tool schema differs from the epoch"
-    boundary = cache_key.get("provider_boundary")
-    if not isinstance(boundary, dict):
-        return False, "epoch provider boundary is missing"
-    if boundary.get("provider") != provider or boundary.get("model") != model:
-        return False, "provider boundary differs from the epoch"
-    child_protocol = fanout.get("protocol")
-    if child_protocol is not None and child_protocol != cache_key.get("protocol"):
-        return False, "child provider protocol differs from the epoch"
-    proto_raw = cache_key.get("protocol")
-    child_reasoning = _normalized_reasoning(proto_raw, fanout.get("reasoning_effort"))
-    epoch_reasoning = _normalized_reasoning(proto_raw, cache_key.get("reasoning_effort"))
-    if child_reasoning is not None and child_reasoning != epoch_reasoning:
-        return False, "child reasoning effort differs from the epoch"
+    boundary_reason = _check_fork_boundary_fields(fanout, cache_key, provider, model)
+    if boundary_reason is not None:
+        return False, boundary_reason
     return True, None
 
 
@@ -1130,6 +1203,17 @@ def publish_immutable_checkpoint(path: Path, content: str) -> None:
             raise
 
 
+def _serialize_epoch_checkpoint(payload: dict[str, Any]) -> str:
+    content = json.dumps(
+        split_checkpoint_payload(payload),
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    if len(content.encode("utf-8")) > MAX_CHECKPOINT_BYTES:
+        raise ContextForkError("checkpoint exceeds the size cap")
+    return content
+
+
 def write_epoch_checkpoint(
     config: Any,
     *,
@@ -1236,9 +1320,7 @@ def write_epoch_checkpoint(
     checkpoint_ref = f"{safe_task}/{prefix}-{address_persisted}.json"
     payload["checkpoint_ref"] = checkpoint_ref
     path = config.checkpoint_root / safe_task / f"{prefix}-{address_persisted}.json"
-    publish_immutable_checkpoint(
-        path, json.dumps(split_checkpoint_payload(payload), sort_keys=True, indent=2)
-    )
+    publish_immutable_checkpoint(path, _serialize_epoch_checkpoint(payload))
     return replace(
         checkpoint,
         checkpoint_ref=checkpoint_ref,
@@ -1496,7 +1578,7 @@ def checkpoint_path(root: Path, checkpoint_ref: str) -> Path:
 
 def _read_checkpoint_file(path: Path) -> Any:
     try:
-        if path.stat().st_size > MAX_LINE_BYTES * 4:
+        if path.stat().st_size > MAX_CHECKPOINT_BYTES:
             raise ContextForkError("checkpoint exceeds the size cap")
         return json.loads(
             path.read_text(encoding="utf-8"),
@@ -1685,6 +1767,27 @@ def _validate_turn_body(
     }
 
 
+def _validate_turn_metadata(data: Mapping[str, Any]) -> dict[str, Any]:
+    context_epoch = data.get("context_epoch", 0)
+    if not is_non_negative_int(context_epoch):
+        raise ContextForkError("checkpoint context_epoch invalid")
+    verified_after_change = data.get("verified_after_change", False)
+    if type(verified_after_change) is not bool:
+        raise ContextForkError("checkpoint verified_after_change invalid")
+    verification_failed = data.get("verification_failed", False)
+    if type(verification_failed) is not bool:
+        raise ContextForkError("checkpoint verification_failed invalid")
+    epoch_checkpoint_ref = data.get("epoch_checkpoint_ref")
+    if epoch_checkpoint_ref is not None:
+        validate_checkpoint_ref_shape(epoch_checkpoint_ref)
+    return {
+        "context_epoch": context_epoch,
+        "verified_after_change": verified_after_change,
+        "verification_failed": verification_failed,
+        "epoch_checkpoint_ref": epoch_checkpoint_ref,
+    }
+
+
 def load_turn_checkpoint(config: Any, checkpoint_ref: str) -> dict[str, Any]:
     """Load one ordinary turn checkpoint for a checkpoint-bound restart."""
     root = config.checkpoint_root
@@ -1695,7 +1798,11 @@ def load_turn_checkpoint(config: Any, checkpoint_ref: str) -> dict[str, Any]:
         raise ContextForkError("invalid checkpoint_ref path")
     data = read_checkpoint_json(root, checkpoint_ref)
     compaction_deferred, suspension_reason = _validate_turn_header(data, config, ref_turn)
-    state = {"turn": ref_turn, **_validate_turn_body(data, compaction_deferred, suspension_reason)}
+    state = {
+        "turn": ref_turn,
+        **_validate_turn_body(data, compaction_deferred, suspension_reason),
+        **_validate_turn_metadata(data),
+    }
     if suspension_reason is not None:
         state["suspension_reason"] = suspension_reason
     if "budget_window" in data:

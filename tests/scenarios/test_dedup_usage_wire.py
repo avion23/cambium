@@ -183,7 +183,7 @@ def test_tariff_and_marginal_budget_remain_distinct(provider: ProviderConfig) ->
         "input_tokens_details": {"cached_tokens": 4},
         "cached_tokens": 5,
     }
-    assert usage_budget_charge(usage, previous_prompt_tokens=5) == (4, 7)
+    assert usage_budget_charge(usage, previous_prompt_tokens=5) == (9, 10)
     assert estimate_cost(provider, usage) == pytest.approx((7 * 2 + 3 * 0.5 + 2 * 8) / 1_000_000)
     # Tariff arithmetic preserves provider fractions; discrete token projections truncate.
     assert estimate_cost(provider, {"input_tokens": 0.5}) == pytest.approx(0.000001)

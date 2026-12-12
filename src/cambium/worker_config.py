@@ -78,13 +78,21 @@ MAX_ACTION_CONTENT_BYTES = 16 * 1024
 MAX_CMD_BYTES = 512
 MAX_TRANSCRIPT_CHARS = 120_000
 TRANSCRIPT_KEEP_TURNS = 6
+# Envelope/wire field caps are enforced in UTF-8 bytes (names retained for
+# wire/module compatibility).
 MAX_ENVELOPE_FIELD_CHARS = 2_000
 # User-facing completion text can use the full existing result-envelope field.
 MAX_SUMMARY_CHARS = MAX_ENVELOPE_FIELD_CHARS
 # Supervisor-authored correction appended to a resumed parent's context when
-# every child of one delegate batch was rejected before spawn. Bounded so a
-# pathological reject-retry loop cannot bloat the parent context.
+# every child of one delegate batch was rejected before spawn. Bounded in UTF-8
+# bytes so a pathological reject-retry loop cannot bloat the parent context.
 MAX_REJECTION_FEEDBACK_CHARS = 1_200
+_TRUNCATED_SUFFIX = "\n... [truncated]"
+_TRUNCATED_SUFFIX_BYTES = len(_TRUNCATED_SUFFIX.encode("utf-8"))
+_ELLIPSIS = "…"
+_ELLIPSIS_BYTES = len(_ELLIPSIS.encode("utf-8"))
+_DIFF_TRUNCATED_SUFFIX = "\n... [diff truncated]"
+_DIFF_TRUNCATED_SUFFIX_BYTES = len(_DIFF_TRUNCATED_SUFFIX.encode("utf-8"))
 
 
 class TaskStatus(StrEnum):
@@ -206,23 +214,41 @@ def resume_checkpoint_kind(checkpoint_ref: str) -> str:
     return "epoch"
 
 
+def _utf8_byte_len(text: str, error_cls: type[Exception], message: str) -> int:
+    try:
+        return len(text.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise error_cls(message) from exc
+
+
 def bounded_text(text: str, limit: int) -> str:
+    """Bound ``text`` to at most ``limit`` UTF-8 bytes, never splitting a codepoint."""
+    if limit <= 0:
+        return ""
     raw = text.encode("utf-8")
     if len(raw) <= limit:
         return text
-    return raw[:limit].decode("utf-8", errors="ignore") + "\n... [truncated]"
+    if limit <= _TRUNCATED_SUFFIX_BYTES:
+        return raw[:limit].decode("utf-8", errors="ignore")
+    prefix = raw[: limit - _TRUNCATED_SUFFIX_BYTES].decode("utf-8", errors="ignore")
+    return prefix + _TRUNCATED_SUFFIX
 
 
 def bounded_user_text(text: str, limit: int) -> str:
+    """Bound trimmed user-facing text to at most ``limit`` UTF-8 bytes."""
+    if limit <= 0:
+        return ""
     clean = text.strip()
     raw = clean.encode("utf-8")
     if len(raw) <= limit:
         return clean
-    clipped = raw[: limit - 3].decode("utf-8", errors="ignore").rstrip()
+    if limit < _ELLIPSIS_BYTES:
+        return raw[:limit].decode("utf-8", errors="ignore")
+    clipped = raw[: limit - _ELLIPSIS_BYTES].decode("utf-8", errors="ignore").rstrip()
     boundary = max(clipped.rfind("\n"), clipped.rfind(". "))
     if boundary >= max(80, len(clipped) // 2):
         clipped = clipped[: boundary + 1].rstrip()
-    return clipped + "…"
+    return clipped + _ELLIPSIS
 
 
 def user_summary(text: str) -> str:
@@ -369,6 +395,26 @@ def _validate_resume_child_usage(child_usage: Any, expected_len: int) -> list[An
     return child_usage
 
 
+def _validate_resume_rejection_feedback(feedback: Any) -> None:
+    if feedback is None:
+        return
+    if type(feedback) is not str or not feedback:
+        raise ContextForkError(
+            "resume 'rejection_feedback' must be None or a non-empty string "
+            f"of at most {MAX_REJECTION_FEEDBACK_CHARS} UTF-8 bytes"
+        )
+    size = _utf8_byte_len(
+        feedback,
+        ContextForkError,
+        "resume 'rejection_feedback' must be valid UTF-8",
+    )
+    if size > MAX_REJECTION_FEEDBACK_CHARS:
+        raise ContextForkError(
+            "resume 'rejection_feedback' must be None or a non-empty string "
+            f"of at most {MAX_REJECTION_FEEDBACK_CHARS} UTF-8 bytes"
+        )
+
+
 def validate_resume(value: Any) -> dict[str, Any] | None:
     """Strictly validate the run_task ``resume`` payload, or return None.
 
@@ -395,16 +441,7 @@ def validate_resume(value: Any) -> dict[str, Any] | None:
     for key in ("child_results_truncated", "workspace_changed"):
         if type(value.get(key)) is not bool:
             raise ContextForkError(f"resume {key!r} must be a boolean")
-    feedback = value.get("rejection_feedback")
-    if feedback is not None and (
-        not isinstance(feedback, str)
-        or not feedback
-        or len(feedback) > MAX_REJECTION_FEEDBACK_CHARS
-    ):
-        raise ContextForkError(
-            "resume 'rejection_feedback' must be None or a non-empty string "
-            f"of at most {MAX_REJECTION_FEEDBACK_CHARS} characters"
-        )
+    _validate_resume_rejection_feedback(value.get("rejection_feedback"))
     return {
         **value,
         "child_ids": child_ids,
@@ -438,6 +475,20 @@ def validate_finite_json(value: Any, location: str, *, depth: int = 0) -> None:
     raise ParentEnvelopeError(f"{location} contains an unsupported JSON value")
 
 
+def _validate_parent_task_id(parent_task_id: Any) -> None:
+    if parent_task_id is None:
+        return
+    if type(parent_task_id) is not str or not parent_task_id:
+        raise ParentEnvelopeError("parent_envelope 'parent_task_id' must be a string or null")
+    size = _utf8_byte_len(
+        parent_task_id,
+        ParentEnvelopeError,
+        "parent_envelope 'parent_task_id' must be valid UTF-8",
+    )
+    if size > MAX_ENVELOPE_FIELD_CHARS:
+        raise ParentEnvelopeError("parent_envelope 'parent_task_id' exceeds the field cap")
+
+
 def _validate_envelope_text_fields(value: dict[str, Any]) -> None:
     for key in _ENVELOPE_TEXT_KEYS:
         field = value[key]
@@ -445,7 +496,12 @@ def _validate_envelope_text_fields(value: dict[str, Any]) -> None:
             raise ParentEnvelopeError(
                 f"parent_envelope {key!r} must be a string, got {type(field).__name__}"
             )
-        if len(field.encode("utf-8")) > MAX_ENVELOPE_FIELD_CHARS:
+        size = _utf8_byte_len(
+            field,
+            ParentEnvelopeError,
+            f"parent_envelope {key!r} must be valid UTF-8",
+        )
+        if size > MAX_ENVELOPE_FIELD_CHARS:
             raise ParentEnvelopeError(f"parent_envelope {key!r} exceeds the field cap")
 
 
@@ -462,7 +518,12 @@ def _validate_envelope_list_fields(value: dict[str, Any]) -> dict[str, list[str]
         for item in field:
             if type(item) is not str:
                 raise ParentEnvelopeError(f"parent_envelope {key!r} must contain only strings")
-            if len(item.encode("utf-8")) > MAX_ENVELOPE_FIELD_CHARS:
+            size = _utf8_byte_len(
+                item,
+                ParentEnvelopeError,
+                f"parent_envelope {key!r} item must be valid UTF-8",
+            )
+            if size > MAX_ENVELOPE_FIELD_CHARS:
                 raise ParentEnvelopeError(f"parent_envelope {key!r} item exceeds the field cap")
         result[key] = list(field)
     return result
@@ -501,9 +562,7 @@ def validate_parent_envelope(value: Any) -> dict[str, Any] | None:
     if not isinstance(value, dict):
         raise ParentEnvelopeError(f"parent_envelope must be an object, got {type(value).__name__}")
     validate_exact_keys(value, _ENVELOPE_KEYS, "parent_envelope", ParentEnvelopeError)
-    parent_task_id = value["parent_task_id"]
-    if parent_task_id is not None and not (type(parent_task_id) is str and parent_task_id):
-        raise ParentEnvelopeError("parent_envelope 'parent_task_id' must be a string or null")
+    _validate_parent_task_id(value["parent_task_id"])
     diff_truncated = value["diff_truncated"]
     if type(diff_truncated) is not bool:
         raise ParentEnvelopeError("parent_envelope 'diff_truncated' must be a boolean")
@@ -587,8 +646,9 @@ def cap_diff(diff: str) -> tuple[str, bool]:
     raw = diff.encode("utf-8")
     if len(raw) <= MAX_DIFF_BYTES:
         return diff, False
-    truncated = raw[:MAX_DIFF_BYTES].decode("utf-8", errors="ignore")
-    return truncated + "\n... [diff truncated]", True
+    prefix_budget = MAX_DIFF_BYTES - _DIFF_TRUNCATED_SUFFIX_BYTES
+    truncated = raw[:prefix_budget].decode("utf-8", errors="ignore")
+    return truncated + _DIFF_TRUNCATED_SUFFIX, True
 
 
 def provider_fanout_config(run: dict[str, Any]) -> dict[str, Any] | None:
@@ -735,6 +795,17 @@ def _codex_credential_source(providers: list[Any]) -> CredentialSource | None:
     return CredentialSource(access_token=access, account_id=account or None)
 
 
+def _diffundo_options(config: dict[str, Any], section: dict[str, Any]) -> dict[str, Any]:
+    options: dict[str, Any] = {}
+    for key in _DIFFUNDO_OPTIONS:
+        value = fanout_value(config, section, key)
+        if value is not None:
+            options[key] = value
+    if "strict_pin" in options:
+        options["strict_pin"] = _strict_bool(options["strict_pin"], "fanout_config strict_pin")
+    return options
+
+
 def _router_options(
     config: dict[str, Any],
     section: dict[str, Any],
@@ -745,11 +816,7 @@ def _router_options(
     task_id: str | None,
     requirements: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    options: dict[str, Any] = {}
-    for key in _DIFFUNDO_OPTIONS:
-        value = fanout_value(config, section, key)
-        if value is not None:
-            options[key] = value
+    options = _diffundo_options(config, section)
     # Seed the per-subagent sticky primary from the task id: separate worker
     # processes (separate Diffundo instances, one task each) pick different
     # primary providers, spreading requests across providers at task
@@ -919,17 +986,27 @@ def _wall_deadline_pair(values: Mapping[str, Any], source: str) -> tuple[float, 
     return admission, hard
 
 
+def _normalize_compact_threshold(value: Any, max_transcript_chars: int) -> int:
+    """Validate and clamp the rolling compaction threshold to ``max_transcript_chars``."""
+    if type(value) is not int or value < 0:
+        raise ValueError("invalid rolling compaction threshold")
+    if value == 0 or value > max_transcript_chars:
+        return max_transcript_chars
+    return value
+
+
 def _rolling_compact_threshold(
     values: Mapping[str, Any],
     max_transcript_chars: int,
     source: str,
 ) -> int:
-    """Parse the rolling-fold character threshold."""
-    return _positive_int(
+    """Parse and clamp the rolling-fold character threshold."""
+    parsed = _positive_int(
         values.get("rolling_compact_threshold_high"),
         f"{source} rolling_compact_threshold_high",
         max_transcript_chars,
     )
+    return min(parsed, max_transcript_chars)
 
 
 def _cast_policy(value: Any, source: str) -> CastPolicy:
@@ -1004,27 +1081,36 @@ class AgentConfig:
     prompt_policy: dict[str, str] | None = None
 
     def __post_init__(self) -> None:
-        """Derive threshold defaults for direct in-process configurations."""
+        """Derive and enforce config invariants for every construction path."""
         if not isinstance(self.cast_policy, CastPolicy):
             raise ValueError("cast_policy must be a CastPolicy")
         if type(self.requires_commit) is not bool:
             raise ValueError("requires_commit must be a boolean")
-        threshold_high = self.rolling_compact_threshold_high
-        if threshold_high == 0:
-            threshold_high = self.max_transcript_chars
-        if threshold_high <= 0:
-            raise ValueError("invalid rolling compaction threshold")
-        object.__setattr__(self, "rolling_compact_threshold_high", threshold_high)
+        if type(self.max_transcript_chars) is not int or self.max_transcript_chars <= 0:
+            raise ValueError("invalid max_transcript_chars")
+        object.__setattr__(
+            self,
+            "rolling_compact_threshold_high",
+            _normalize_compact_threshold(
+                self.rolling_compact_threshold_high, self.max_transcript_chars
+            ),
+        )
         progress_window = self.progress_window
+        if type(progress_window) is not int or progress_window < 0:
+            raise ValueError("invalid progress window")
         if progress_window == 0:
             progress_window = DEFAULT_PROGRESS_WINDOW
-        if (
-            isinstance(progress_window, bool)
-            or not isinstance(progress_window, int)
-            or progress_window <= 0
-        ):
-            raise ValueError("invalid progress window")
         object.__setattr__(self, "progress_window", progress_window)
+        if (
+            self.required_context_mode == "trunk"
+            and isinstance(self.fanout_config, dict)
+            and self.fanout_config
+        ):
+            _strict_bool(self.fanout_config.get("strict_pin"), "fanout_config strict_pin")
+            if self.fanout_config.get("strict_pin") is not True:
+                object.__setattr__(
+                    self, "fanout_config", {**self.fanout_config, "strict_pin": True}
+                )
 
     @classmethod
     def from_init(cls, init: dict[str, Any]) -> AgentConfig:
@@ -1214,6 +1300,14 @@ def merge_task_config(
             overrides[key] = _strict_bool(run.get(key), f"run_task {key}")
     if "cast_policy" not in init and "cast_policy" in run:
         overrides["cast_policy"] = _cast_policy(run.get("cast_policy"), "run_task")
+    max_transcript_chars = config.max_transcript_chars
+    if "max_transcript_chars" not in init and "max_transcript_chars" in run:
+        max_transcript_chars = _positive_int(
+            run.get("max_transcript_chars"),
+            "run_task max_transcript_chars",
+            config.max_transcript_chars,
+        )
+        overrides["max_transcript_chars"] = max_transcript_chars
     worktree = config.worktree
     if worktree is None and isinstance(run.get("worktree_path"), str):
         worktree = Path(run["worktree_path"])
@@ -1242,7 +1336,7 @@ def merge_task_config(
         parent_envelope=config.parent_envelope
         or validate_parent_envelope(run.get("parent_envelope")),
         rolling_compact_threshold_high=_rolling_compact_threshold(
-            threshold_values, config.max_transcript_chars, "run_task"
+            threshold_values, max_transcript_chars, "run_task"
         ),
         summary_trunk_ref=config.summary_trunk_ref
         or validate_summary_trunk_ref(run.get("summary_trunk_ref")),

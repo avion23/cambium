@@ -27,8 +27,7 @@ from .branch_history import session_event_stores
 from .branch_model import finite_nonnegative
 from .event_replay import is_recoverable_merge_failure
 from .prompts import load_policy
-from .stats import percentile, row_input, row_output
-from .stats import row_cached as stats_row_cached
+from .stats import percentile, usage_breakdown
 from .store import iter_event_pages
 
 DEFAULT_EVAL_SUITE = Path(__file__).with_name("benchmarks") / "eval_suite.jsonl"
@@ -76,12 +75,14 @@ def _discover_event_stores(session_dir: Path) -> tuple[Path, tuple[Path, ...]]:
 @dataclass(slots=True)
 class _SessionAccumulator:
     event_count: int = 0
-    mono_count: int = 0
-    min_mono_ms: float | None = None
-    max_mono_ms: float | None = None
+    wall_s: float = 0.0
     max_turn: int = 0
     input_tokens: int = 0
+    uncached_input_tokens: int = 0
     cached_tokens: int = 0
+    cache_write_tokens: int = 0
+    cache_known_input_tokens: int = 0
+    cache_unknown_calls: int = 0
     output_tokens: int = 0
     cache_evidence_events: int = 0
     cache_hit_events: int = 0
@@ -98,31 +99,22 @@ class _SessionAccumulator:
     task_states: dict[str, str] = field(default_factory=dict)
 
 
-def _record_timestamp_and_turn(
-    acc: _SessionAccumulator, event: Mapping[str, Any], payload: Mapping[str, Any]
-) -> None:
-    mono = finite_nonnegative(event.get("monotonic_ms"))
-    if mono is not None:
-        acc.mono_count += 1
-        acc.min_mono_ms = mono if acc.min_mono_ms is None else min(acc.min_mono_ms, mono)
-        acc.max_mono_ms = mono if acc.max_mono_ms is None else max(acc.max_mono_ms, mono)
-    turn = _non_neg_int(payload.get("turn"))
-    if turn is not None and turn > acc.max_turn:
-        acc.max_turn = turn
-
-
-def _record_usage(acc: _SessionAccumulator, payload: Mapping[str, Any]) -> None:
+def _record_usage(acc: _SessionAccumulator, payload: Mapping[str, Any]) -> float:
     call_kind = payload.get("call_kind")
     kind_label = call_kind if isinstance(call_kind, str) and call_kind else "agent"
 
     usage = payload.get("usage")
     usage_map = usage if isinstance(usage, Mapping) else {}
-    row_in = row_input(usage_map)
-    row_cached = min(stats_row_cached(usage_map), row_in)
-    row_out = row_output(usage_map)
-    acc.input_tokens += row_in
-    acc.cached_tokens += row_cached
-    acc.output_tokens += row_out
+    breakdown = usage_breakdown(usage_map)
+    acc.input_tokens += breakdown.total_input
+    acc.uncached_input_tokens += breakdown.uncached_input
+    acc.cached_tokens += breakdown.cache_read
+    acc.cache_write_tokens += breakdown.cache_write
+    acc.output_tokens += breakdown.output
+    if breakdown.cache_known:
+        acc.cache_known_input_tokens += breakdown.total_input
+    else:
+        acc.cache_unknown_calls += 1
 
     cache_hit = payload.get("provider_cache_hit")
     if type(cache_hit) is bool:
@@ -158,6 +150,11 @@ def _record_usage(acc: _SessionAccumulator, payload: Mapping[str, Any]) -> None:
     if fell_back_str is not None:
         acc.fallbacks += 1
 
+    turn_hit_rate = (
+        breakdown.cache_read / breakdown.total_input
+        if breakdown.cache_known and breakdown.total_input > 0
+        else None
+    )
     acc.turn_rows.append(
         {
             "index": len(acc.turn_rows) + 1,
@@ -166,15 +163,18 @@ def _record_usage(acc: _SessionAccumulator, payload: Mapping[str, Any]) -> None:
             "provider": provider_str,
             "model": model_str,
             "latency_s": latency,
-            "input_tokens": row_in,
-            "cached_tokens": row_cached,
-            "output_tokens": row_out,
-            "cache_hit_rate": (row_cached / row_in) if row_in > 0 else None,
+            "input_tokens": breakdown.total_input,
+            "uncached_input_tokens": breakdown.uncached_input,
+            "cached_tokens": breakdown.cache_read,
+            "cache_write_tokens": breakdown.cache_write,
+            "output_tokens": breakdown.output,
+            "cache_hit_rate": turn_hit_rate,
             "raw_tail_bytes": raw_tail,
             "summary_trunk_bytes": trunk,
             "fell_back_from": fell_back_str,
         }
     )
+    return latency if latency is not None else 0.0
 
 
 def _record_tool(acc: _SessionAccumulator, payload: Mapping[str, Any]) -> None:
@@ -269,31 +269,52 @@ def _resolve_session_status(
     return "failed"
 
 
+def _scan_store(acc: _SessionAccumulator, counts: EventCounts, store_path: Path) -> None:
+    """Fold one event store into ``acc``, bounding wall time strictly to that store."""
+    mono_count = 0
+    min_mono_ms: float | None = None
+    max_mono_ms: float | None = None
+    store_latency_s = 0.0
+    for page in iter_event_pages(store_path):
+        for event in page:
+            acc.event_count += 1
+            kind = str(event.get("kind") or "")
+            raw_payload = event.get("payload")
+            payload: Mapping[str, Any] = raw_payload if isinstance(raw_payload, Mapping) else {}
+            counts.observe(kind, payload)
+            mono = finite_nonnegative(event.get("monotonic_ms"))
+            if mono is not None:
+                mono_count += 1
+                min_mono_ms = mono if min_mono_ms is None else min(min_mono_ms, mono)
+                max_mono_ms = mono if max_mono_ms is None else max(max_mono_ms, mono)
+            turn = _non_neg_int(payload.get("turn"))
+            if turn is not None and turn > acc.max_turn:
+                acc.max_turn = turn
+            _record_task_state(acc, event, kind, payload)
+            if kind == "usage_event":
+                store_latency_s += _record_usage(acc, payload)
+            elif kind == "tool_event":
+                _record_tool(acc, payload)
+    if mono_count >= 2 and min_mono_ms is not None and max_mono_ms is not None:
+        acc.wall_s += max(0.0, (max_mono_ms - min_mono_ms) / 1000.0)
+    else:
+        acc.wall_s += store_latency_s
+
+
 def inspect_session(session_dir: Path | str) -> dict[str, Any]:
     """Scan a session's durable event stores in one O(E) pass and return metrics."""
     resolved, stores = _discover_event_stores(Path(session_dir))
     acc = _SessionAccumulator()
     counts = EventCounts()
     for store_path in stores:
-        for page in iter_event_pages(store_path):
-            for event in page:
-                acc.event_count += 1
-                kind = str(event.get("kind") or "")
-                raw_payload = event.get("payload")
-                payload: Mapping[str, Any] = raw_payload if isinstance(raw_payload, Mapping) else {}
-                counts.observe(kind, payload)
-                _record_timestamp_and_turn(acc, event, payload)
-                _record_task_state(acc, event, kind, payload)
-                if kind == "usage_event":
-                    _record_usage(acc, payload)
-                elif kind == "tool_event":
-                    _record_tool(acc, payload)
+        _scan_store(acc, counts, store_path)
 
-    if acc.mono_count >= 2 and acc.min_mono_ms is not None and acc.max_mono_ms is not None:
-        wall_s = max(0.0, (acc.max_mono_ms - acc.min_mono_ms) / 1000.0)
-    else:
-        wall_s = acc.total_latency_s
-    effective_tokens_d10 = 10 * acc.input_tokens + 10 * acc.output_tokens - 9 * acc.cached_tokens
+    effective_tokens_d10 = (
+        10 * acc.uncached_input_tokens
+        + acc.cached_tokens
+        + 13 * acc.cache_write_tokens
+        + 10 * acc.output_tokens
+    )
     kinds = counts.kinds
     tasks_started = kinds["task_assigned"] or kinds["task_started"] or kinds["run_task"]
     tasks_succeeded = sum(1 for state in acc.task_states.values() if state == "succeeded")
@@ -313,16 +334,23 @@ def inspect_session(session_dir: Path | str) -> dict[str, Any]:
         "merges_started": kinds["merge_started"],
         "merges_committed": kinds["merge_committed"],
         "status": _resolve_session_status(counts, tasks_succeeded, tasks_failed, tasks_suspended),
-        "wall_s": round(wall_s, 3),
+        "wall_s": round(acc.wall_s, 3),
         "turns": acc.max_turn if acc.max_turn > 0 else agent_calls,
         "calls_total": kinds["usage_event"],
         "agent_calls": agent_calls,
         "summary_calls": counts.summary_calls,
         "input_tokens": acc.input_tokens,
         "cached_tokens": acc.cached_tokens,
-        "uncached_input_tokens": max(0, acc.input_tokens - acc.cached_tokens),
+        "cache_write_tokens": acc.cache_write_tokens,
+        "uncached_input_tokens": acc.uncached_input_tokens,
+        "cache_known_input_tokens": acc.cache_known_input_tokens,
+        "cache_unknown_calls": acc.cache_unknown_calls,
         "output_tokens": acc.output_tokens,
-        "cache_hit_rate": (acc.cached_tokens / acc.input_tokens if acc.input_tokens > 0 else None),
+        "cache_hit_rate": (
+            acc.cached_tokens / acc.cache_known_input_tokens
+            if acc.cache_known_input_tokens > 0
+            else None
+        ),
         "cache_evidence_events": acc.cache_evidence_events,
         "cache_hit_events": acc.cache_hit_events,
         "reported_hit_rate": (
@@ -928,6 +956,8 @@ def _eval_verdict(
     median_delta_d_pct: float | None,
     ci_lower: float | None,
     ci_upper: float | None,
+    *,
+    min_case_repeats: int | None = None,
 ) -> str:
     if not math.isclose(cand_pass_rate, base_pass_rate, rel_tol=0.0, abs_tol=1e-12):
         return (
@@ -935,7 +965,8 @@ def _eval_verdict(
             if cand_pass_rate < base_pass_rate
             else "BETTER (quality gain)"
         )
-    if paired_observations < 3:
+    effective_repeats = paired_observations if min_case_repeats is None else min_case_repeats
+    if paired_observations < 3 or effective_repeats < 3:
         return LOW_N_VERDICT
     if median_delta_d_pct is not None and ci_upper is not None:
         if median_delta_d_pct <= -10.0 and ci_upper < 0:
@@ -1053,11 +1084,17 @@ def _compare_evals(
     base_pass_rate = sum(base_case_rates) / len(base_case_rates) if base_case_rates else 0.0
     cand_pass_rate = sum(cand_case_rates) / len(cand_case_rates) if cand_case_rates else 0.0
     paired_obs = sum(min(len(b_vals), len(c_vals)) for b_vals, c_vals in case_d_samples)
+    min_case_repeats = (
+        min(min(len(b_vals), len(c_vals)) for b_vals, c_vals in case_d_samples)
+        if case_d_samples
+        else 0
+    )
     med_d_pct = median(case_d_deltas) if case_d_deltas else None
     med_wall_pct = median(case_wall_deltas) if case_wall_deltas else None
     delta_cache_pp = median(case_cache_deltas) if case_cache_deltas else None
+    sufficient_repeats = paired_obs >= 3 and min_case_repeats >= 3
     ci_lower, ci_upper = (
-        _bootstrap_case_median_ci(case_d_samples) if paired_obs >= 3 else (None, None)
+        _bootstrap_case_median_ci(case_d_samples) if sufficient_repeats else (None, None)
     )
     verdict = _eval_verdict(
         base_pass_rate,
@@ -1066,6 +1103,7 @@ def _compare_evals(
         med_d_pct,
         ci_lower,
         ci_upper,
+        min_case_repeats=min_case_repeats,
     )
     return {
         "mode": "eval",
@@ -1073,6 +1111,7 @@ def _compare_evals(
         "candidate_tag": cand_summary.get("tag"),
         "shared_cases": len(shared_ids),
         "paired_observations": paired_obs,
+        "min_case_repeats": min_case_repeats,
         "base_passed": base_passed_sum,
         "base_total": base_total_sum,
         "cand_passed": cand_passed_sum,

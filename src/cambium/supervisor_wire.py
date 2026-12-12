@@ -551,9 +551,15 @@ def invalid_context_epoch_advanced_fields(msg: dict[str, Any]) -> list[str]:
     invalid.extend(
         _invalid_fields(msg, ("request_id", "task_id", "checkpoint_ref"), _nonempty_string)
     )
-    invalid.extend(
-        _invalid_fields(msg, ("generation", "epoch", "turn", "folded_from_epoch"), _positive_int)
-    )
+    invalid.extend(_invalid_fields(msg, ("generation", "epoch", "turn"), _positive_int))
+    folded_from = msg.get("folded_from_epoch")
+    epoch = msg.get("epoch")
+    if (
+        type(folded_from) is not int
+        or folded_from < 0
+        or (type(epoch) is int and folded_from >= epoch)
+    ):
+        invalid.append("folded_from_epoch")
     if "reason" not in msg or (msg["reason"] is not None and not isinstance(msg["reason"], str)):
         invalid.append("reason")
     return sorted(set(invalid))

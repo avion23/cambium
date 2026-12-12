@@ -143,11 +143,13 @@ from .diffundo_wire import (
     codex_stream_progress,
     codex_tools,
     codex_usage,
+    inject_anthropic_cache_control,
     notify_observer,
     notify_provider_error,
     parse_codex_sse,
     read_provider_response,
     read_provider_sse,
+    supports_anthropic_cache_control,
     touch_stream_activity,
 )
 from .provider_config import CODEX_CHATGPT_PROFILE, AuthMode, Protocol
@@ -232,6 +234,7 @@ __all__ = [
     "codex_usage",
     "error_message_text",
     "estimate_cost",
+    "inject_anthropic_cache_control",
     "is_opencode_destination",
     "notify_observer",
     "notify_provider_error",
@@ -248,6 +251,7 @@ __all__ = [
     "structured_error_outcome",
     "structured_http_outcome",
     "summary_reasoning_effort",
+    "supports_anthropic_cache_control",
     "tool_call_arguments",
     "tool_call_name",
     "touch_stream_activity",
@@ -271,14 +275,13 @@ class _StreamActivity:
 def _summary_provider(provider: ProviderConfig) -> ProviderConfig:
     """The provider configuration an isolated summary router serves.
 
-    A chat-completions summary runs at capped reasoning effort: the copy
-    carries its own ``ProviderConfig``, so the parent's configured effort
-    is untouched. A codex summary keeps the provider unchanged and lowers
-    effort in-band (see ``codex_request_body``), because changing the
-    top-level reasoning field would miss the coding session's cached prefix.
+    Both protocols keep ``provider`` (and its top-level ``reasoning_effort``)
+    unchanged so summary calls stay prefix-cache compatible with the coding
+    lane. Codex lowers effort in-band via ``configuration_update`` immediately
+    before the final input item (see ``codex_request_body``); chat-completions
+    has no in-band effort override, so mutating top-level ``reasoning_effort``
+    would invalidate the coding session's KV prefix cache.
     """
-    if provider.protocol is Protocol.CHAT_COMPLETIONS:
-        return provider.with_reasoning_effort(summary_reasoning_effort(provider.reasoning_effort))
     return provider
 
 

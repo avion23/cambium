@@ -547,7 +547,11 @@ def test_strict_envelope_and_apply_spread_are_pure() -> None:
 
     pinned = {"_provider_pinned": True, "assigned_provider": "codex"}
     apply_spread(pinned, "codex")
-    assert pinned == {"_provider_pinned": True, "assigned_provider": "codex"}
+    assert pinned == {
+        "_provider_pinned": True,
+        "assigned_provider": "codex",
+        "_supervisor_pinned_lane": True,
+    }
 
     child = {
         "assigned_provider": "codex",

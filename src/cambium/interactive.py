@@ -18,7 +18,7 @@ from __future__ import annotations
 import copy
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -32,7 +32,6 @@ from .interactive_state import (
     INTERACTIVE_TASK_ID,
     LOCK_NAME,
     MANIFEST_NAME,
-    TURN_DIR_RE,
     ContextSeed,
     InteractiveSessionError,
     InteractiveSessionLock,
@@ -62,10 +61,12 @@ from .interactive_state import (
     InteractiveSessionBusyError as InteractiveSessionBusyError,
 )
 from .oneshot import OneShotConfig, SessionMode
-from .provider_config import load_providers
+from .provider_config import Protocol, load_providers, normalize_protocol_reasoning_effort
 from .store import EventStore, StoreError
 from .summary_trunk import (
+    SummaryEntry,
     SummaryTrunkError,
+    entry_mapping,
     is_k0_entry,
     partition_summary_trunk,
     rollover_summary_trunk,
@@ -74,6 +75,57 @@ from .summary_trunk import (
 
 if TYPE_CHECKING:
     from .diffundo import ProviderConfig
+
+
+def _normalized_reasoning(protocol_raw: Any, effort: Any) -> str | None:
+    if not isinstance(effort, str) or not effort.strip():
+        return None
+    stripped = effort.strip()
+    if not isinstance(protocol_raw, str):
+        return stripped
+    try:
+        proto = Protocol(protocol_raw)
+    except ValueError:
+        return stripped
+    return normalize_protocol_reasoning_effort(proto, stripped)
+
+
+def _write_rollover_manifest(
+    checkpoint_root: Path,
+    *,
+    task_id: str,
+    generation: int,
+    k0: SummaryEntry,
+    source_entries: Sequence[SummaryEntry],
+    redacted: bool,
+) -> Path:
+    """Durably retain the exact source projection before publishing K0."""
+    from .checkpoints import (
+        canonical_json_bytes,
+        publish_immutable_checkpoint,
+        safe_task_id,
+        sha256_hex,
+    )
+
+    payload: dict[str, Any] = {
+        "schema": "cambium.cast-rollover.v1",
+        "task_id": task_id,
+        "generation": generation,
+        "source_sha256": k0.source_sha256,
+        "through_turn": k0.through_turn,
+        "entries": [entry_mapping(entry) for entry in source_entries],
+        "redacted": redacted,
+    }
+    content_bytes = canonical_json_bytes(payload)
+    content_digest = sha256_hex(content_bytes)[:16]
+    path = (
+        checkpoint_root
+        / safe_task_id(task_id)
+        / "rollovers"
+        / f"k0-{k0.through_turn:06d}-{k0.source_sha256[:16]}-{content_digest}.json"
+    )
+    publish_immutable_checkpoint(path, content_bytes.decode("utf-8"))
+    return path
 
 
 @dataclass(frozen=True, slots=True)
@@ -363,50 +415,30 @@ class InteractiveSession:
         self._seed = None
         self._last_epoch = 0
         self._last_checkpoint = None
-
-        turn_dirs = list(self.active_turn_dirs())
-        listed_sources = {turn_dir.resolve() for _number, turn_dir in listed_turn_dirs(self.root)}
-        source_resolved = manifest_seed.source_session.resolve() if manifest_seed else None
-        if manifest_seed is not None and source_resolved not in listed_sources:
+        if manifest_seed is None:
             return
-        if manifest_seed is not None and all(
-            turn_dir.resolve() != source_resolved for turn_dir in turn_dirs
-        ):
-            turn_dirs.append(manifest_seed.source_session)
 
-        latest: tuple[tuple[int, int], ContextSeed] | None = None
+        listed_sources = {turn_dir.resolve() for _number, turn_dir in listed_turn_dirs(self.root)}
+        source_resolved = manifest_seed.source_session.resolve()
+        if source_resolved not in listed_sources:
+            return
+
         manifest_anchor: ContextSeed | None = None
-        manifest_anchor_seen = manifest_seed is None
-        for turn_dir in turn_dirs:
-            source_matches_manifest = (
-                manifest_seed is not None and turn_dir.resolve() == source_resolved
+        manifest_anchor_seen = False
+        for event, payload, candidate in iter_durable_context_seeds(manifest_seed.source_session):
+            manifest_anchor, manifest_anchor_seen = advance_manifest_anchor(
+                manifest_seed,
+                manifest_anchor,
+                manifest_anchor_seen,
+                event,
+                payload,
+                candidate,
             )
-            match = TURN_DIR_RE.fullmatch(turn_dir.name)
-            turn_number = int(match.group(1)) if match is not None else -1
-            for event, payload, candidate in iter_durable_context_seeds(turn_dir):
-                order = (turn_number, int(event["seq"]))
-                if latest is None or order > latest[0]:
-                    latest = (order, candidate)
-                if source_matches_manifest and manifest_seed is not None:
-                    manifest_anchor, manifest_anchor_seen = advance_manifest_anchor(
-                        manifest_seed,
-                        manifest_anchor,
-                        manifest_anchor_seen,
-                        event,
-                        payload,
-                        candidate,
-                    )
 
-        if manifest_seed is not None:
+        if manifest_anchor is not None:
             self._seed = manifest_anchor
-        if self._seed is not None:
-            self._last_epoch = self._seed.epoch
-            self._last_checkpoint = self._seed.checkpoint_ref
-        elif latest is not None:
-            # Keep diagnostics useful without promoting an unreferenced event
-            # into a continuation seed.
-            self._last_epoch = latest[1].epoch
-            self._last_checkpoint = latest[1].checkpoint_ref
+            self._last_epoch = manifest_anchor.epoch
+            self._last_checkpoint = manifest_anchor.checkpoint_ref
 
     def resume_summary(self) -> str:
         """Describe the durable state that will be attached on startup."""
@@ -752,11 +784,11 @@ class InteractiveSession:
                 new_cache_identity_for_boundary,
                 write_epoch_checkpoint,
             )
-            from .worker import AgentConfig
+            from .worker_config import AgentConfig
 
             checkpoint_root = seed.source_session / ".cambium" / "checkpoints"
             config = AgentConfig(
-                task_id="interactive-main",
+                task_id=INTERACTIVE_TASK_ID,
                 generation=1,
                 task="interactive compaction",
                 worktree=None,
@@ -780,24 +812,35 @@ class InteractiveSession:
                 return "compact: no semantic summary segments are available"
             if len(entries) == 1 and is_k0_entry(entries[0]):
                 return f"compact: already at K0 epoch={checkpoint.epoch}"
-            rolled_messages, _projection, _history = rollover_summary_trunk(trunk)
+            rolled_messages, _projection, source_entries = rollover_summary_trunk(trunk)
+            k0_entry = summary_entries(rolled_messages)[0]
             cache_key = checkpoint.cache_key
             provider = cache_key.provider
             if not isinstance(provider, str) or not provider:
                 return "compact: checkpoint provider is unavailable"
+            _write_rollover_manifest(
+                checkpoint_root,
+                task_id=checkpoint.task_id,
+                generation=checkpoint.generation,
+                k0=k0_entry,
+                source_entries=source_entries,
+                redacted=cache_key.redacted,
+            )
             provider_compat = {provider: (cache_key.protocol, cache_key.reasoning_effort)}
             rolled = write_epoch_checkpoint(
-                replace(config, generation=checkpoint.generation),
+                replace(config, task_id=checkpoint.task_id, generation=checkpoint.generation),
                 turn=checkpoint.turn,
                 epoch=checkpoint.epoch + 1,
                 provider_messages=rolled_messages,
                 continuation_suffix=raw_tail,
+                admitted_child_task_ids=checkpoint.admitted_child_task_ids,
                 provider=provider,
                 model=cache_key.model,
                 tools_sha256=cache_key.tools_sha256,
                 cache_identity=new_cache_identity_for_boundary(cache_key.provider_boundary),
                 provider_compat=provider_compat,
                 provider_boundary=cache_key.provider_boundary,
+                inherited_redacted=cache_key.redacted,
                 code_changed=checkpoint.code_changed,
                 verified_after_change=checkpoint.verified_after_change,
                 verification_failed=checkpoint.verification_failed,
@@ -817,6 +860,9 @@ class InteractiveSession:
                 provider=rolled.cache_key.provider,
                 model=rolled.cache_key.model,
                 epoch=rolled.epoch,
+                redacted=rolled.cache_key.redacted,
+                reasoning_effort=rolled.cache_key.reasoning_effort,
+                message_count=rolled.cache_key.message_count,
             )
             event_store = EventStore(seed.source_session / ".cambium" / "events.db")
             try:
@@ -843,12 +889,60 @@ class InteractiveSession:
             self._last_epoch = new_seed.epoch
             self._last_checkpoint = new_seed.checkpoint_ref
             self._write_manifest()
+            tail_note = (
+                f" (preserved {len(raw_tail)} trailing raw message(s) untouched)"
+                if raw_tail
+                else ""
+            )
             return (
                 f"compacted: K0 rollover epoch={checkpoint.epoch}->{rolled.epoch} "
-                f"checkpoint={rolled.checkpoint_ref}"
+                f"checkpoint={rolled.checkpoint_ref}{tail_note}"
             )
         except (OSError, StoreError, SummaryTrunkError, ValueError) as exc:
             return f"compact: unavailable ({exc})"
+
+    def _session_reasoning_effort(self, provider: str | None) -> tuple[bool, str | None]:
+        """Return ``(specified, effort)`` for the active session configuration."""
+        if self._base_config.reasoning_effort is not None:
+            return True, self._base_config.reasoning_effort
+        fanout = self._base_config.fanout_config
+        if isinstance(fanout, Mapping):
+            effort = fanout.get("reasoning_effort")
+            if isinstance(effort, str) and effort.strip():
+                return True, effort.strip()
+        if provider is not None:
+            try:
+                for candidate in self._load_configured_providers():
+                    if candidate.name == provider:
+                        return True, candidate.reasoning_effort
+            except (OSError, ValueError):
+                pass
+        return False, None
+
+    def _seed_fork_compatible(self, seed: ContextSeed) -> bool:
+        """Return whether ``seed`` can attach an exact ``context_fork`` descriptor."""
+        if not seed.descriptor or seed.redacted:
+            return False
+        if (
+            seed.provider is None
+            or seed.model is None
+            or self.provider != seed.provider
+            or self.model != seed.model
+        ):
+            return False
+        specified, session_effort = self._session_reasoning_effort(self.provider)
+        if not specified:
+            return True
+        boundary = seed.descriptor.get("provider_boundary")
+        protocol_raw = boundary.get("protocol") if isinstance(boundary, Mapping) else None
+        seed_effort = seed.reasoning_effort
+        if seed_effort is None and isinstance(boundary, Mapping):
+            raw_boundary_effort = boundary.get("reasoning_effort")
+            if isinstance(raw_boundary_effort, str) and raw_boundary_effort.strip():
+                seed_effort = raw_boundary_effort.strip()
+        return _normalized_reasoning(protocol_raw, session_effort) == _normalized_reasoning(
+            protocol_raw, seed_effort
+        )
 
     def _turn_dir(self, number: int) -> Path:
         return self.root / f"turn-{number:04d}"
@@ -879,8 +973,8 @@ class InteractiveSession:
         if self._seed is not None:
             copy_seed(self._seed, session_dir)
             summary_trunk_ref = self._seed.checkpoint_ref
-            if self.provider == self._seed.provider and self.model == self._seed.model:
-                context_fork = self._seed.descriptor or None
+            if self._seed_fork_compatible(self._seed):
+                context_fork = self._seed.descriptor
             if self._seed.provider is not None:
                 changes.update(provider=self._seed.provider, assigned_provider=self._seed.provider)
             if self._seed.model is not None:

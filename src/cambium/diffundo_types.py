@@ -20,7 +20,13 @@ from urllib.parse import urlsplit
 from . import __version__
 from .provider_config import AuthMode, Protocol
 from .provider_scheduler import BillingMode, CacheCapability, QuotaWindowSpec
-from .stats import INPUT_TOKEN_FIELDS, OUTPUT_TOKEN_FIELDS, cached_token_fields, valid_usage_count
+from .stats import (
+    INPUT_TOKEN_FIELDS,
+    OUTPUT_TOKEN_FIELDS,
+    cached_token_fields,
+    usage_breakdown,
+    valid_usage_count,
+)
 from .stats import reported_cached as cached_tokens
 
 _TIMESTAMP_PATTERN = (
@@ -204,6 +210,8 @@ class ProviderConfig:
     supports_native_tools: bool = False
     supports_python_tool: bool = True
     allow_model_substitution: bool = False
+    supports_cache_control: bool = False
+    supports_prompt_cache_key: bool = False
     # This marker lets routing distinguish an explicitly separated capacity
     # declaration from an rpm-only legacy provider without changing the
     # public dataclass shape or equality of existing provider values.
@@ -291,13 +299,21 @@ def attempt_budget(base: float, provider: ProviderConfig) -> float:
     return base * REASONING_EFFORT_MULTIPLIERS.get(effort, 1.0)
 
 
-def summary_reasoning_effort(effort: str | None) -> str:
-    """Cap a summary call's reasoning effort at ``low``.
+def summary_reasoning_effort(effort: str | None) -> str | None:
+    """Cap an explicit summary call's reasoning effort at ``low``.
 
-    An explicit ``none`` is never raised to ``low``; every other configured
-    effort (including an absent one) summarizes at ``low``.
+    Absent effort (``None`` or blank) stays ``None`` so non-reasoning providers
+    never receive a synthetic ``reasoning_effort`` field. Explicit ``none``,
+    ``minimal``, and ``low`` efforts are preserved unchanged rather than raised.
     """
-    return "none" if (effort or "").strip().casefold() == "none" else "low"
+    if effort is None:
+        return None
+    normalized = effort.strip().casefold()
+    if not normalized:
+        return None
+    if normalized in {"none", "minimal", "low"}:
+        return normalized
+    return "low"
 
 
 @dataclass(frozen=True, slots=True)
@@ -483,24 +499,44 @@ def estimate_cost(provider: ProviderConfig, usage: dict[str, Any] | None) -> flo
     prompt = _first_usage_count(usage, *INPUT_TOKEN_FIELDS)
     completion = _first_usage_count(usage, *OUTPUT_TOKEN_FIELDS)
     raw_cached = next(cached_token_fields(usage), None)
-    cached = (
-        min(_usage_token_count(raw_cached[1], raw_cached[0]), prompt)
-        if raw_cached is not None
+    cached_raw_count = (
+        _usage_token_count(raw_cached[1], raw_cached[0]) if raw_cached is not None else 0.0
+    )
+    cache_creation_raw = usage.get("cache_creation_input_tokens")
+    cache_write_raw_count = (
+        _usage_token_count(cache_creation_raw, "cache_creation_input_tokens")
+        if cache_creation_raw is not None
         else 0.0
     )
-    cached_price = (
-        provider.price_per_1m_in
-        if provider.price_per_1m_cached_in is None
-        else provider.price_per_1m_cached_in
-    )
-    if cached > 0:
-        return (
-            (prompt - cached) / 1_000_000 * provider.price_per_1m_in
-            + cached / 1_000_000 * cached_price
-            + completion / 1_000_000 * provider.price_per_1m_out
+    breakdown = usage_breakdown(usage)
+    cache_read_price = (
+        provider.price_per_1m_cached_in
+        if provider.price_per_1m_cached_in is not None
+        else (
+            provider.cache_capability.cache_read_price
+            if provider.cache_capability.cache_read_price > 0
+            else provider.price_per_1m_in
         )
+    )
+    cache_write_price = (
+        provider.cache_capability.cache_write_price
+        if provider.cache_capability.cache_write_price > 0
+        else provider.price_per_1m_in
+    )
+    if breakdown.disjoint:
+        uncached_in = prompt
+        cache_read = _usage_token_count(
+            usage.get("cache_read_input_tokens"), "cache_read_input_tokens"
+        )
+        cache_write = cache_write_raw_count
+    else:
+        cache_read = min(cached_raw_count, prompt)
+        uncached_in = max(0.0, prompt - cache_read)
+        cache_write = 0.0
     return (
-        prompt / 1_000_000 * provider.price_per_1m_in
+        uncached_in / 1_000_000 * provider.price_per_1m_in
+        + cache_read / 1_000_000 * cache_read_price
+        + cache_write / 1_000_000 * cache_write_price
         + completion / 1_000_000 * provider.price_per_1m_out
     )
 

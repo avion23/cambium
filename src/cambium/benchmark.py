@@ -240,7 +240,7 @@ class EventCounts:
             reason = str(payload.get("reason") or "").casefold()
             rollover = "k0" in reason or "rollover" in reason
             self.k0_rollovers += rollover
-            self.folds_succeeded += not rollover
+            self.folds_succeeded += 1
             self.manual_rollovers += payload.get("reason") == "manual K0 rollover"
         elif kind == "log":
             message = payload.get("message")
