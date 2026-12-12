@@ -452,7 +452,7 @@ def test_hot_path_optimizations_preserve_isolation_and_exactness(
     monkeypatch.setattr(worker_context, "extract_epoch_snapshot", counting_extract)
 
     # Turn 1: epoch frame rendered; prompt shares tools, isolates messages from sent_prompt.
-    prompt1, sent1, _prov1 = runner._build_turn_prompt(1)
+    prompt1, sent1, _prov1 = asyncio.run(runner._build_turn_prompt(1))
     assert prompt1 == sent1
     assert prompt1["tools"] is sent1["tools"] is runner.tools
     prompt1["messages"][0]["content"] = "TAMPERED"
@@ -487,7 +487,7 @@ def test_hot_path_optimizations_preserve_isolation_and_exactness(
                 {"role": "user", "content": "tool read_file ok=True\nhello"},
             ]
         )
-        runner._build_turn_prompt(turn_num)
+        asyncio.run(runner._build_turn_prompt(turn_num))
         assert extract_calls == calls_after_turn1
         assert runner.situation_tracker._epoch_snapshot == real_extract(
             runner.state.context_continuation,

@@ -802,20 +802,23 @@ async def _emit_proposed_children(
 
 
 async def emit_child_proposal(
-    writer: asyncio.StreamWriter, task_id: str, proposal: dict[str, Any]
+    writer: asyncio.StreamWriter,
+    task_id: str,
+    proposal: dict[str, Any],
+    checkpoint_ref: str | None = None,
 ) -> None:
     """Emit a validated plan or model child proposal with a fresh request ID."""
-    await send(
-        writer,
-        {
-            "type": "propose_child",
-            "request_id": make_request_id("propose"),
-            "parent_task_id": task_id,
-            "child_task_id": proposal["child_task_id"],
-            "kind": proposal["kind"],
-            "spec": proposal["spec"],
-        },
-    )
+    payload: dict[str, Any] = {
+        "type": "propose_child",
+        "request_id": make_request_id("propose"),
+        "parent_task_id": task_id,
+        "child_task_id": proposal["child_task_id"],
+        "kind": proposal["kind"],
+        "spec": proposal["spec"],
+    }
+    if checkpoint_ref is not None:
+        payload["checkpoint_ref"] = checkpoint_ref
+    await send(writer, payload)
 
 
 async def run_task(

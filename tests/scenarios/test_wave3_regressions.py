@@ -1495,12 +1495,30 @@ def test_parse_provider_action_non_str_content_and_turn_limit_guards(tmp_path: P
     assert "wall hard deadline" in (expired["failure_reason"] or "")
 
     # Mid-continuation finalization does NOT mutate/strip already-sent FINAL_SYNTHESIS_DIRECTIVE.
-    runner.wall_deadline = time.monotonic() + 60.0
-    runner.state.base_messages = ({"role": "system", "content": "sys"}, cp_mod.task_message("t"))
+    fresh_runner = worker._AgentLoopRunner(
+        config=_agent_config(wt, checkpoint_root=cp_root, max_turns=2),
+        router=_ScriptedRouter([]),  # type: ignore[arg-type]
+        tier=ProviderTier.BALANCED,
+        model="m",
+        model_identity="",
+        worktree=wt,
+        writer=_FakeWriter(),  # type: ignore[arg-type]
+        stop=threading.Event(),
+        progress=worker.AgentProgress(),
+        provider_compat=None,
+        provider_boundaries=None,
+        run_request_id=None,
+        defer_terminal_checkpoint=False,
+        lifecycle_ack_waiters=None,
+    )
+    fresh_runner.state.base_messages = (
+        {"role": "system", "content": "sys"},
+        cp_mod.task_message("t"),
+    )
     final_msg = worker_actions.final_synthesis_message()
     later_msg = {"role": "assistant", "content": "working"}
-    runner.state.context_continuation = [final_msg, later_msg]
-    runner.state.finalized = True
-    early = asyncio.run(runner._prepare_turn_context(2))
+    fresh_runner.state.context_continuation = [final_msg, later_msg]
+    fresh_runner.state.finalized = True
+    early = asyncio.run(fresh_runner._prepare_turn_context(2))
     assert early is None
-    assert runner.state.context_continuation == [final_msg, later_msg]
+    assert fresh_runner.state.context_continuation == [final_msg, later_msg]

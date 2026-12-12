@@ -719,25 +719,35 @@ def test_repeated_invalid_summaries_pause_with_resumable_work(
     ]
     saved_payload["commits_so_far"] = prior_commits
     checkpoint_path.write_text(json.dumps(saved_payload))
-    # A resumed fold can fail before making any agent call. It must update
-    # usage on the same completed-turn checkpoint, not invent a completed turn.
-    still_invalid = _SummaryFlushRouter(**{invalid_field: 2}, responses=[])
+    # Compaction resume steps ResumePause and resets deferrals=0, giving the
+    # resumed run a fresh deferral budget before pausing again on the last
+    # completed turn checkpoint (never inventing a turn for the failed fold).
+    still_invalid = _SummaryFlushRouter(
+        **{invalid_field: 4},
+        responses=[_tool_action("read_batch", paths=["beta.txt"])],
+    )
     paused_again = asyncio.run(_drive_loop(resumed_config, worktree, still_invalid, _FakeWriter()))
     assert paused_again["status"] == "suspended", paused_again
-    assert all(_is_summary_prompt(prompt) for prompt in still_invalid.prompts)
-    assert len(still_invalid.prompts) == 2
-    assert paused_again["turn"] == outcome["turn"]
-    assert paused_again["checkpoint_ref"] == outcome["checkpoint_ref"]
-    assert paused_again["usage"]["total_tokens"] == outcome["usage"]["total_tokens"] + 20
-    repeated_checkpoint = worker.load_turn_checkpoint(config, outcome["checkpoint_ref"])
-    assert repeated_checkpoint["turn"] == checkpoint["turn"]
-    assert repeated_checkpoint["transcript"] == checkpoint["transcript"]
+    assert paused_again["suspension_reason"] == "compaction"
+    summary_again = [prompt for prompt in still_invalid.prompts if _is_summary_prompt(prompt)]
+    assert len(summary_again) == 4
+    assert len(still_invalid.prompts) == 5  # 2 failed summary retries + 1 agent turn + 2 retries.
+    assert paused_again["turn"] == outcome["turn"] + 1
+    assert paused_again["usage"]["total_tokens"] == outcome["usage"]["total_tokens"] + 50
+    repeated_checkpoint = worker.load_turn_checkpoint(config, paused_again["checkpoint_ref"])
+    assert repeated_checkpoint["turn"] == paused_again["turn"]
+    assert repeated_checkpoint["consecutive_compaction_deferrals"] == 2
     assert repeated_checkpoint["usage"] == paused_again["usage"]
     assert repeated_checkpoint["commits_so_far"] == prior_commits
+    resumed_again_config = _compact_config(
+        worktree, checkpoint_root, resume=_resume_from(paused_again)
+    )
     resumed_router = _SummaryFlushRouter()
-    resumed = asyncio.run(_drive_loop(resumed_config, worktree, resumed_router, _FakeWriter()))
+    resumed = asyncio.run(
+        _drive_loop(resumed_again_config, worktree, resumed_router, _FakeWriter())
+    )
     assert resumed["status"] == "succeeded", resumed
-    assert resumed["turn"] == outcome["turn"] + 1
+    assert resumed["turn"] == paused_again["turn"] + 1
     assert resumed["commits_so_far"] == prior_commits
     assert len(resumed_router.prompts) == 2  # One successful fold, then finish.
     assert resumed["usage"]["total_tokens"] == paused_again["usage"]["total_tokens"] + 20

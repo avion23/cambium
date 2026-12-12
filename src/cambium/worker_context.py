@@ -1008,6 +1008,27 @@ async def emit_usage_event(
     await send_task_event(writer, config, "usage_event", **payload)
 
 
+def _apply_optional_turn_metadata(
+    payload: dict[str, Any],
+    *,
+    context_epoch: int | None,
+    verified_after_change: bool | None,
+    verification_failed: bool | None,
+) -> None:
+    if context_epoch is not None:
+        if not is_non_negative_int(context_epoch):
+            raise ValueError("invalid context epoch")
+        payload["context_epoch"] = context_epoch
+    if verified_after_change is not None:
+        if type(verified_after_change) is not bool:
+            raise ValueError("invalid verified_after_change")
+        payload["verified_after_change"] = verified_after_change
+    if verification_failed is not None:
+        if type(verification_failed) is not bool:
+            raise ValueError("invalid verification_failed")
+        payload["verification_failed"] = verification_failed
+
+
 def write_checkpoint_file(
     config: AgentConfig,
     turn: int,
@@ -1023,6 +1044,9 @@ def write_checkpoint_file(
     budget_new_tokens: int | None = None,
     previous_prompt_tokens: int | None = None,
     previous_usage_source: tuple[str, str] | None = None,
+    context_epoch: int | None = None,
+    verified_after_change: bool | None = None,
+    verification_failed: bool | None = None,
 ) -> Path | None:
     if config.checkpoint_root is None:
         return None
@@ -1093,6 +1117,12 @@ def write_checkpoint_file(
         }
     if suspension_reason is not None:
         payload["suspension_reason"] = suspension_reason
+    _apply_optional_turn_metadata(
+        payload,
+        context_epoch=context_epoch,
+        verified_after_change=verified_after_change,
+        verification_failed=verification_failed,
+    )
     content = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     if len(content.encode("utf-8")) > MAX_LINE_BYTES * 4:
         raise ContextForkError("checkpoint exceeds the size cap")
@@ -1133,6 +1163,9 @@ async def persist_checkpoint(
     budget_new_tokens: int,
     previous_prompt_tokens: int,
     previous_usage_source: tuple[str, str] | None,
+    context_epoch: int | None = None,
+    verified_after_change: bool | None = None,
+    verification_failed: bool | None = None,
 ) -> Path | None:
     path = await asyncio.to_thread(
         write_checkpoint_file,
@@ -1149,6 +1182,9 @@ async def persist_checkpoint(
         budget_new_tokens=budget_new_tokens,
         previous_prompt_tokens=previous_prompt_tokens,
         previous_usage_source=previous_usage_source,
+        context_epoch=context_epoch,
+        verified_after_change=verified_after_change,
+        verification_failed=verification_failed,
     )
     if path is not None:
         await emit_checkpoint(writer, config, turn, path, commits_so_far)
@@ -1971,6 +2007,8 @@ async def _defer_compaction(
     raw_tail_len: int,
     commits_so_far: list[str],
     code_changed: bool,
+    verified_after_change: bool = False,
+    verification_failed: bool = False,
     no_progress_actions: int,
     request_id: str,
     prior_epoch: int,
@@ -2004,6 +2042,9 @@ async def _defer_compaction(
         budget_new_tokens=state.budget_new_tokens,
         previous_prompt_tokens=state.previous_prompt_tokens,
         previous_usage_source=state.previous_usage_source,
+        context_epoch=state.cast_state.epoch,
+        verified_after_change=verified_after_change,
+        verification_failed=verification_failed,
     )
     pause = None
     if should_pause:
@@ -2358,7 +2399,7 @@ async def _commit_compaction_epoch(
         cache_identity=coding_cache_identity,
         provider_compat=env.provider_compat,
         provider_boundary=checkpoint_boundary,
-        inherited_redacted=env.inherited_redacted,
+        inherited_redacted=False if rollover_reason is not None else env.inherited_redacted,
         code_changed=code_changed,
         verified_after_change=verified_after_change,
         verification_failed=verification_failed,
@@ -2463,6 +2504,8 @@ async def _execute_compaction_fold(
             raw_tail_len=raw_tail_len,
             commits_so_far=commits_so_far,
             code_changed=code_changed,
+            verified_after_change=verified_after_change,
+            verification_failed=verification_failed,
             no_progress_actions=no_progress_actions,
             request_id=request_id,
             prior_epoch=prior_epoch,

@@ -994,7 +994,9 @@ def test_explicit_budget_resume_keeps_window_across_restart_and_reallocates(
         _assert_allocated_turn_limit(window2, resumed_turn_limit)
         _assert_allocated_turn_limit(window3, resumed_turn_limit)
         assert checkpoint4["suspension_reason"] == pause_reason
-        assert checkpoint4["budget_window"]["new_tokens"] == 35
+        # Restarted gen 3 begins a cold session (previous_prompt_tokens=0), so
+        # turn 4 pays its full uncached prompt (17) + completion (9) = 26 on top of 26.
+        assert checkpoint4["budget_window"]["new_tokens"] == 52
         assert checkpoint4["budget_window"]["previous_prompt_tokens"] == 17
 
         third = asyncio.run(run_plan(session, saved_plan, context_reuse=True))

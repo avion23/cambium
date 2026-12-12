@@ -1479,7 +1479,7 @@ def resolve_fork_prefix(
     model: str,
     *,
     active_boundaries: Mapping[str, Mapping[str, Any]] | None = None,
-    expected_prompt_policy: str | None = None,
+    expected_prompt_policy: Mapping[str, str] | str | None = None,
 ) -> tuple[ContextCheckpoint | None, dict[str, Any] | None, str | None]:
     """Resolve the validated fork checkpoint and child task message, or a skip reason."""
     if config.context_fork is None:
