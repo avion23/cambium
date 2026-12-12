@@ -26,6 +26,7 @@ from cambium.checkpoints import (
     CHECKPOINT_EPOCH_SCHEMA,
     CHECKPOINT_SCHEMA,
     MAX_CONTEXT_MESSAGES,
+    MAX_ENVELOPE_ITEMS,
     SUSPENSION_REASONS,
     ContextCheckpoint,
     ContextForkError,
@@ -46,6 +47,27 @@ from cambium.checkpoints import (
     tools_sha256,
     workspace_hash,
     write_epoch_checkpoint,
+)
+from cambium.context_policy import (
+    ArmFinalization,
+    BudgetExceeded,
+    CastEffect,
+    CastEffectKind,
+    CastEvent,
+    CastLineage,
+    CastPauseReason,
+    CastPhase,
+    CastState,
+    InitContext,
+    ResumePause,
+    StartFold,
+    SummaryDeferrableError,
+    SummaryFatalError,
+    SummaryRetryableError,
+    SummarySucceeded,
+    TurnBelowFoldThreshold,
+    cast_step,
+    should_fold_amortized,
 )
 from cambium.diffundo import (
     AllProvidersFailed,
@@ -74,6 +96,7 @@ from cambium.summary_trunk import (
     append_summary_entry,
     build_summary_request,
     entry_mapping,
+    estimate_message_tokens,
     parse_summary_response,
     partition_summary_trunk,
     rollover_summary_trunk,
@@ -92,7 +115,6 @@ from cambium.worker_actions import (
     final_synthesis_message,
     is_content_flagged,
     omit_verbatim_evidence_item,
-    phase_failure,
     strip_finalization_directive,
     success_usage_event,
     summarize_transcript,
@@ -314,7 +336,11 @@ def bind_router_provider(router: Any, result: CallResult, task_id: str) -> None:
 
 
 def bind_router_checkpoint_lineage(
-    router: Any, checkpoint: ContextCheckpoint, task_id: str
+    router: Any,
+    checkpoint: ContextCheckpoint,
+    task_id: str,
+    *,
+    strict_pin: bool = False,
 ) -> None:
     """Bind a validated exact checkpoint before its first provider request."""
     if checkpoint.schema != CHECKPOINT_EPOCH_SCHEMA:
@@ -330,15 +356,19 @@ def bind_router_checkpoint_lineage(
         cache_key.provider_boundary
     ):
         raise ContextForkError("exact checkpoint has no provider cache identity")
+    bind_kwargs: dict[str, Any] = {
+        "root_task_id": task_id,
+        "cache_identity": cache_key.cache_identity,
+    }
+    strict_pin_supported = _callback_keyword(binder, "strict_pin") is not None
+    if strict_pin_supported:
+        bind_kwargs["strict_pin"] = strict_pin
     try:
-        binder(
-            provider,
-            cache_key.model,
-            root_task_id=task_id,
-            cache_identity=cache_key.cache_identity,
-        )
+        binder(provider, cache_key.model, **bind_kwargs)
     except (RuntimeError, ValueError) as exc:
         raise ContextForkError(f"exact checkpoint provider lineage unavailable: {exc}") from exc
+    if strict_pin and not strict_pin_supported and hasattr(router, "_strict_pin"):
+        router._strict_pin = True
 
 
 def router_cache_identity(router: Any) -> str:
@@ -393,6 +423,11 @@ def situation_git_snapshot(worktree: Path) -> tuple[str | None, bool | None]:
         "status", "--porcelain=v1", "--untracked-files=all", cwd=worktree
     )
     return (head if head_rc == 0 else None, bool(status) if status_rc == 0 else None)
+
+
+async def async_situation_git_snapshot(worktree: Path) -> tuple[str | None, bool | None]:
+    """Read the validated Git facts off the event loop."""
+    return await asyncio.to_thread(situation_git_snapshot, worktree)
 
 
 def situation_git_identity(worktree: Path) -> tuple[Path | None, str | None]:
@@ -564,6 +599,14 @@ def _advance_epoch_snapshot(previous: SituationSnapshot, state: BranchState) -> 
     )
 
 
+def _usage_event_turn(event: Mapping[str, Any]) -> int | None:
+    payload = event.get("payload")
+    turn = payload.get("turn") if isinstance(payload, Mapping) else None
+    if turn is None:
+        turn = event.get("turn")
+    return turn if type(turn) is int else None
+
+
 @dataclass
 class SituationTracker:
     """Incremental BranchState reducer and epoch snapshot cache."""
@@ -572,9 +615,9 @@ class SituationTracker:
     state: BranchState = field(default_factory=BranchState)
     prior_usage_state: BranchState | None = None
     _reduced_count: int = 0
+    _last_usage_turn: int | None = None
     _epoch_snapshot: SituationSnapshot | None = None
-    _snapshot_epoch: int | None = None
-    _snapshot_base_id: int | None = None
+    _snapshot_key: tuple[str, int, tuple[dict[str, Any], ...]] | None = None
     _snapshot_tail_len: int = 0
 
     def sync(self, task_id: str) -> BranchState:
@@ -583,18 +626,21 @@ class SituationTracker:
             self.state = BranchState()
             self.prior_usage_state = None
             self._reduced_count = 0
+            self._last_usage_turn = None
         while self._reduced_count < len(self.events):
             event = self.events[self._reduced_count]
             if event.get("kind") == "usage_event" and event.get("task_id") == task_id:
-                self.prior_usage_state = self.state
+                event_turn = _usage_event_turn(event)
+                if event_turn is None or event_turn != self._last_usage_turn:
+                    self.prior_usage_state = self.state
+                    self._last_usage_turn = event_turn
             self.state = reduce(self.state, event)
             self._reduced_count += 1
         return self.state
 
     def reset_epoch_snapshot(self) -> None:
         self._epoch_snapshot = None
-        self._snapshot_epoch = None
-        self._snapshot_base_id = None
+        self._snapshot_key = None
         self._snapshot_tail_len = 0
 
     def resolve_epoch_snapshot(
@@ -611,8 +657,10 @@ class SituationTracker:
             return None
         tail_len = len(context_continuation)
         cache_valid = (
-            self._snapshot_epoch == context_epoch
-            and self._snapshot_base_id == id(base_messages)
+            self._snapshot_key is not None
+            and self._snapshot_key[0] == branch_id
+            and self._snapshot_key[1] == context_epoch
+            and self._snapshot_key[2] is base_messages
             and tail_len >= self._snapshot_tail_len
             and not _has_loop_state_message(context_continuation[self._snapshot_tail_len :])
         )
@@ -624,8 +672,7 @@ class SituationTracker:
             branch_id=branch_id,
             context_epoch=context_epoch,
         )
-        self._snapshot_epoch = context_epoch
-        self._snapshot_base_id = id(base_messages)
+        self._snapshot_key = (branch_id, context_epoch, base_messages)
         self._snapshot_tail_len = tail_len
         return self._epoch_snapshot
 
@@ -654,8 +701,7 @@ class SituationTracker:
             )
         else:
             self._epoch_snapshot = _advance_epoch_snapshot(self._epoch_snapshot, state)
-        self._snapshot_epoch = context_epoch
-        self._snapshot_base_id = id(base_messages)
+        self._snapshot_key = (branch_id, context_epoch, base_messages)
         self._snapshot_tail_len = len(context_continuation)
 
 
@@ -698,6 +744,15 @@ def _prior_worker_epoch_snapshot(
         )
         if last_usage_index is None:
             return None, False
+        last_turn = _usage_event_turn(events[last_usage_index])
+        if last_turn is not None:
+            for index in range(last_usage_index - 1, -1, -1):
+                ev = events[index]
+                if ev.get("kind") == "usage_event" and ev.get("task_id") == config.task_id:
+                    if _usage_event_turn(ev) == last_turn:
+                        last_usage_index = index
+                        continue
+                    break
         prior_state = inspect_state(events[:last_usage_index])
     prior_anchors = list(prior_state.anchors)
     if config.base_commit:
@@ -743,6 +798,7 @@ def worker_situation_state(
     reduced_state: BranchState | None = None,
     prior_usage_state: BranchState | None = None,
     prior_snapshot: SituationSnapshot | None = None,
+    git_snapshot: tuple[str | None, bool | None] | None = None,
 ) -> BranchState:
     """Project the latest local event prefix plus the validated Git snapshot."""
     state = reduced_state if reduced_state is not None else inspect_state(events)
@@ -759,7 +815,7 @@ def worker_situation_state(
                 for child in state.children
             ),
         )
-    head, dirty = situation_git_snapshot(worktree)
+    head, dirty = git_snapshot if git_snapshot is not None else situation_git_snapshot(worktree)
     checkpoint_ref = (
         current_epoch_checkpoint.checkpoint_ref if current_epoch_checkpoint is not None else None
     )
@@ -1037,7 +1093,7 @@ def write_checkpoint_file(
         }
     if suspension_reason is not None:
         payload["suspension_reason"] = suspension_reason
-    content = json.dumps(payload, sort_keys=True, indent=2)
+    content = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     if len(content.encode("utf-8")) > MAX_LINE_BYTES * 4:
         raise ContextForkError("checkpoint exceeds the size cap")
     atomic_json_write(path, content)
@@ -1223,6 +1279,36 @@ def sync_context_transcript(
     return transcript
 
 
+def _is_task_mission_message(
+    message: Mapping[str, Any],
+    expected: Mapping[str, Any],
+) -> bool:
+    """Match ``M`` even when ``fit_checkpoint_messages`` truncated its prose."""
+    if message == expected:
+        return True
+    if message.get("role") != "user" or expected.get("role") != "user":
+        return False
+    content = message.get("content")
+    expected_content = expected.get("content")
+    if not isinstance(content, str) or not isinstance(expected_content, str):
+        return False
+    prefix = "<cambium-task>\nTask: "
+    suffix = "\n</cambium-task>"
+    if not (
+        content.startswith(prefix)
+        and content.endswith(suffix)
+        and expected_content.startswith(prefix)
+        and expected_content.endswith(suffix)
+    ):
+        return False
+    if message == fit_checkpoint_messages([expected])[0]:
+        return True
+    marker = "…[truncated]"
+    body = content[len(prefix) : -len(suffix)]
+    expected_body = expected_content[len(prefix) : -len(suffix)]
+    return body.endswith(marker) and expected_body.startswith(body[: -len(marker)])
+
+
 def restore_turn_context(
     transcript_snapshot: list[dict[str, Any]],
     config: AgentConfig,
@@ -1239,7 +1325,7 @@ def restore_turn_context(
     )
     initial_trunk, initial_tail = partition_summary_trunk(initial_prompt["messages"])
     rest = copy.deepcopy(transcript_snapshot)
-    if len(initial_trunk) > 1 and rest and rest[0] == initial_trunk[1]:
+    if len(initial_trunk) > 1 and rest and _is_task_mission_message(rest[0], initial_trunk[1]):
         rest = rest[1:]
     else:
         rest = [*copy.deepcopy(initial_tail), *rest]
@@ -1302,7 +1388,17 @@ def arm_finalization(
     ):
         return
     state.append_message(final_synthesis_message(), config)
-    state.finalized = True
+    if state.cast_state.phase is CastPhase.UNINITIALIZED:
+        state.ensure_cast_active()
+    if state.cast_state.phase in {CastPhase.ACTIVE, CastPhase.SUMMARIZING}:
+        reason = (
+            "soft_cap"
+            if soft_cap is not None and state.budget_new_tokens >= soft_cap
+            else "turn_limit"
+        )
+        state.step_cast(ArmFinalization(reason=reason))
+    else:
+        state.finalized = True
 
 
 def drop_finalization_directive(
@@ -1333,6 +1429,15 @@ class WallPause:
     turn: int
 
 
+@dataclass(frozen=True)
+class BudgetPause:
+    turn: int
+    reason: str = "token budget exceeded during summary flush"
+
+    def __str__(self) -> str:
+        return self.reason
+
+
 @dataclass(frozen=True, slots=True)
 class CompactionEnv:
     """Loop-invariant execution environment shared across compaction attempts."""
@@ -1356,6 +1461,8 @@ class CompactionEnv:
     finalization_cap: int | None = None
     soft_cap: int | None = None
     max_context_messages: int = MAX_CONTEXT_MESSAGES
+    remaining_turns: int | None = None
+    context_window: int | None = None
 
 
 @dataclass
@@ -1373,6 +1480,79 @@ class ContinuationState:
     consecutive_compaction_deferrals: int = 0
     finalized: bool = False
     transcript: list[dict[str, Any]] = field(default_factory=list)
+    cast_state: CastState = field(default_factory=CastState)
+
+    def _sync_fields_from_cast(self) -> None:
+        self.epoch_count = self.cast_state.epoch
+        self.consecutive_compaction_deferrals = min(
+            self.cast_state.deferrals, MAX_CONSECUTIVE_COMPACTION_DEFERRALS
+        )
+        self.compaction_deferred = self.cast_state.deferrals > 0
+        self.finalized = self.cast_state.finalization_armed
+
+    def ensure_cast_active(
+        self,
+        *,
+        lineage: CastLineage | None = None,
+        redacted: bool = False,
+    ) -> CastState:
+        """Ensure ``cast_state`` is ACTIVE and synchronized with legacy attributes."""
+        if self.cast_state.phase is CastPhase.UNINITIALIZED:
+            resolved_lineage = (
+                lineage
+                if lineage is not None
+                else (
+                    CastLineage.SEMANTIC
+                    if redacted
+                    else CastLineage.EXACT
+                    if self.current_epoch_checkpoint is not None
+                    else CastLineage.FRESH
+                )
+            )
+            self.cast_state, _ = cast_step(
+                self.cast_state,
+                InitContext(
+                    epoch=self.epoch_count,
+                    lineage=resolved_lineage,
+                    redacted=redacted,
+                ),
+            )
+        elif self.cast_state.phase is CastPhase.PAUSED:
+            self.cast_state, _ = cast_step(self.cast_state, ResumePause(epoch=self.epoch_count))
+        if self.cast_state.phase is CastPhase.ACTIVE:
+            deferrals = max(
+                self.consecutive_compaction_deferrals,
+                1 if self.compaction_deferred else 0,
+            )
+            if (
+                self.cast_state.epoch != self.epoch_count
+                or self.cast_state.deferrals != deferrals
+                or self.cast_state.finalization_armed != self.finalized
+            ):
+                self.cast_state = replace(
+                    self.cast_state,
+                    epoch=self.epoch_count,
+                    deferrals=deferrals,
+                    finalization_armed=self.finalized,
+                )
+        return self.cast_state
+
+    def step_cast(
+        self,
+        event: CastEvent,
+        *,
+        max_deferrals: int = MAX_CONSECUTIVE_COMPACTION_DEFERRALS,
+        max_summary_attempts: int = 2,
+    ) -> tuple[CastEffect, ...]:
+        """Advance ``cast_state`` through :func:`cast_step` and sync legacy fields."""
+        self.cast_state, effects = cast_step(
+            self.cast_state,
+            event,
+            max_deferrals=max_deferrals,
+            max_summary_attempts=max_summary_attempts,
+        )
+        self._sync_fields_from_cast()
+        return effects
 
     def sync_transcript(self) -> None:
         self.transcript = sync_context_transcript(
@@ -1409,10 +1589,20 @@ class ContinuationState:
 
     def adopt_epoch(self, epoch: int) -> None:
         self.epoch_count = self.usage_epoch = epoch
+        if self.cast_state.phase is CastPhase.UNINITIALIZED:
+            self.cast_state, _ = cast_step(self.cast_state, InitContext(epoch=epoch))
+        elif self.cast_state.epoch != epoch:
+            self.cast_state = replace(self.cast_state, epoch=epoch)
 
 
-def account_usage(state: ContinuationState, result: CallResult) -> None:
+def account_usage(
+    state: ContinuationState, result: CallResult, *, is_summary: bool = False
+) -> None:
     state.cumulative_usage = accumulate_usage(state.cumulative_usage, result.usage)
+    if is_summary:
+        charge, _ = usage_budget_charge(result.usage, 0)
+        state.budget_new_tokens += charge
+        return
     source = (result.provider, result.model)
     if state.previous_usage_source != source:
         state.previous_prompt_tokens = 0
@@ -1537,7 +1727,7 @@ async def _record_summary_usage_and_parse(
     expectation: Any,
     turn: int,
     state: ContinuationState,
-) -> SummaryEntry:
+) -> tuple[SummaryEntry | None, BudgetPause | None]:
     if summary_result is None:
         raise ContextForkError("summary provider call returned no result")
     # A served call was paid for even when its content is about to be rejected:
@@ -1558,20 +1748,22 @@ async def _record_summary_usage_and_parse(
             epoch=state.usage_epoch,
             fork_of=env.usage_fork_of,
         )
-    account_usage(state, summary_result)
+    account_usage(state, summary_result, is_summary=True)
     arm_finalization(turn, state=state, config=env.config, soft_cap=env.soft_cap, turn_limit=False)
     if (
         env.finalization_cap is not None
         and state.finalized
         and state.budget_new_tokens > env.finalization_cap
     ):
-        raise ContextForkError(
-            phase_failure("token budget exceeded during summary flush", final_synthesis=True)
+        budget_reason = "token budget exceeded during summary flush"
+        state.step_cast(
+            BudgetExceeded(pause_reason=CastPauseReason.TOKEN_BUDGET, reason=budget_reason)
         )
+        return None, BudgetPause(turn, budget_reason)
     declared_summary_model = env.router.declared_model(summary_result.provider)
     if declared_summary_model and summary_result.model != declared_summary_model:
         raise ContextForkError("summary response model mismatch")
-    return parse_summary_response(summary_result.content, expectation)
+    return parse_summary_response(summary_result.content, expectation), None
 
 
 async def _handle_summary_contract_error(
@@ -1582,6 +1774,8 @@ async def _handle_summary_contract_error(
     summary_attempt: int,
     expectation: Any,
     turn: int,
+    at_message_cap: bool,
+    state: ContinuationState,
 ) -> tuple[SummaryEntry | None, str | None, str | None, WallPause | None]:
     """Handle one summary contract failure; returns ``(entry, retry_reason, deferred, pause)``."""
     if isinstance(exc, InvalidVerbatimEvidence) and summary_result is not None:
@@ -1604,10 +1798,21 @@ async def _handle_summary_contract_error(
             message=f"summary_contract_failure: attempt={summary_attempt + 1}; {safe_reason}",
         )
     if time.monotonic() >= env.wall_deadline:
-        raise ContextForkError("wall hard deadline exceeded during summary flush") from exc
+        wall_reason = "wall hard deadline exceeded during summary flush"
+        state.step_cast(SummaryFatalError(reason=wall_reason))
+        raise ContextForkError(wall_reason) from exc
     if time.monotonic() >= env.admission_deadline:
+        state.step_cast(
+            BudgetExceeded(
+                pause_reason=CastPauseReason.WALL_CLOCK,
+                reason="wall admission deadline exceeded during summary flush",
+            )
+        )
         return None, None, None, WallPause(turn)
-    if summary_attempt == 0:
+    effects = state.step_cast(
+        SummaryRetryableError(reason=safe_reason, at_message_cap=at_message_cap)
+    )
+    if any(effect.kind is CastEffectKind.RETRY_SUMMARY for effect in effects):
         return None, reason, None, None
     return None, None, safe_reason, None
 
@@ -1618,20 +1823,39 @@ def _classify_summary_call_error(
     env: CompactionEnv,
     turn: int,
     force: bool,
-    summary_attempt: int,
+    at_message_cap: bool,
+    state: ContinuationState,
 ) -> tuple[bool, str | None, WallPause | None]:
     """Return ``(retry_attempt, deferred_reason, wall_pause)`` or raise ``ContextForkError``."""
     if time.monotonic() >= env.wall_deadline:
-        raise ContextForkError("wall hard deadline exceeded during summary flush") from call_error
+        wall_reason = "wall hard deadline exceeded during summary flush"
+        state.step_cast(SummaryFatalError(reason=wall_reason))
+        raise ContextForkError(wall_reason) from call_error
     if time.monotonic() >= env.admission_deadline:
+        state.step_cast(
+            BudgetExceeded(
+                pause_reason=CastPauseReason.WALL_CLOCK,
+                reason="wall admission deadline exceeded during summary flush",
+            )
+        )
         return False, None, WallPause(turn)
     if is_content_flagged(call_error):
-        if summary_attempt == 0:
+        flagged_reason = "summary flagged by provider content filter"
+        effects = state.step_cast(
+            SummaryRetryableError(reason=flagged_reason, at_message_cap=at_message_cap)
+        )
+        if any(effect.kind is CastEffectKind.RETRY_SUMMARY for effect in effects):
             return True, None, None
-        raise ContextForkError("summary flagged by provider content filter") from call_error
+        if force:
+            raise ContextForkError(flagged_reason) from call_error
+        return False, flagged_reason, None
     deferred_reason = _summary_provider_error_detail(call_error)
     if _is_deferrable_summary_provider_error(call_error, force=force):
+        state.step_cast(
+            SummaryDeferrableError(reason=deferred_reason, at_message_cap=at_message_cap)
+        )
         return False, deferred_reason, None
+    state.step_cast(SummaryFatalError(reason=deferred_reason))
     raise ContextForkError(deferred_reason) from call_error
 
 
@@ -1642,8 +1866,9 @@ async def _run_summary_attempts(
     expectation: Any,
     turn: int,
     force: bool,
+    at_message_cap: bool,
     state: ContinuationState,
-) -> tuple[SummaryEntry | None, str | None, WallPause | None]:
+) -> tuple[SummaryEntry | None, str | None, WallPause | BudgetPause | None]:
     deferred_reason: str | None = None
     summary_caller = getattr(env.router, "summary_call", None)
     caller = summary_caller if callable(summary_caller) else env.router.call
@@ -1653,8 +1878,16 @@ async def _run_summary_attempts(
         now = time.monotonic()
         remaining_wall_s = env.wall_deadline - now
         if remaining_wall_s <= 0:
-            raise ContextForkError("wall hard deadline exceeded during summary flush")
+            wall_reason = "wall hard deadline exceeded during summary flush"
+            state.step_cast(SummaryFatalError(reason=wall_reason))
+            raise ContextForkError(wall_reason)
         if now >= env.admission_deadline:
+            state.step_cast(
+                BudgetExceeded(
+                    pause_reason=CastPauseReason.WALL_CLOCK,
+                    reason="wall admission deadline exceeded during summary flush",
+                )
+            )
             return None, None, WallPause(turn)
         summary_result: CallResult | None = None
         call_error: Exception | None = None
@@ -1683,7 +1916,12 @@ async def _run_summary_attempts(
         )
         if call_error is not None:
             retry, deferred_reason, wall_pause = _classify_summary_call_error(
-                call_error, env=env, turn=turn, force=force, summary_attempt=summary_attempt
+                call_error,
+                env=env,
+                turn=turn,
+                force=force,
+                at_message_cap=at_message_cap,
+                state=state,
             )
             if wall_pause is not None:
                 return None, None, wall_pause
@@ -1691,7 +1929,7 @@ async def _run_summary_attempts(
                 continue
             break
         try:
-            entry = await _record_summary_usage_and_parse(
+            entry, budget_pause = await _record_summary_usage_and_parse(
                 env=env,
                 summary_result=summary_result,
                 sent_summary_prompt=sent_summary_prompt,
@@ -1699,6 +1937,8 @@ async def _run_summary_attempts(
                 turn=turn,
                 state=state,
             )
+            if budget_pause is not None:
+                return None, None, budget_pause
             return entry, None, None
         except SummaryTrunkError as exc:
             repaired, retry_reason, deferred, wall_pause = await _handle_summary_contract_error(
@@ -1708,6 +1948,8 @@ async def _run_summary_attempts(
                 summary_attempt=summary_attempt,
                 expectation=expectation,
                 turn=turn,
+                at_message_cap=at_message_cap,
+                state=state,
             )
             if repaired is not None or wall_pause is not None:
                 return repaired, None, wall_pause
@@ -1734,15 +1976,19 @@ async def _defer_compaction(
     prior_epoch: int,
     state: ContinuationState,
 ) -> CompactionPause | None:
-    state.compaction_deferred = True
-    state.consecutive_compaction_deferrals = min(
-        state.consecutive_compaction_deferrals + 1, MAX_CONSECUTIVE_COMPACTION_DEFERRALS
-    )
+    if state.cast_state.phase is CastPhase.SUMMARIZING:
+        state.step_cast(
+            SummaryDeferrableError(
+                reason=deferred_reason,
+                at_message_cap=trunk_len + raw_tail_len >= env.max_context_messages,
+            )
+        )
     should_pause = (
-        state.consecutive_compaction_deferrals >= MAX_CONSECUTIVE_COMPACTION_DEFERRALS
+        state.cast_state.phase is CastPhase.PAUSED
+        or state.consecutive_compaction_deferrals >= MAX_CONSECUTIVE_COMPACTION_DEFERRALS
         or trunk_len + raw_tail_len >= env.max_context_messages
     )
-    checkpoint_turn = last_turn_checkpoint if last_turn_checkpoint is not None else turn
+    checkpoint_turn = last_turn_checkpoint if last_turn_checkpoint is not None else max(0, turn - 1)
     state_ref = await asyncio.to_thread(
         write_checkpoint_file,
         env.config,
@@ -1813,8 +2059,7 @@ async def _apply_cast_rollover_if_due(
     *,
     new_trunk: list[dict[str, Any]],
     config: AgentConfig,
-    router: Diffundo,
-    state: ContinuationState,
+    writer: asyncio.StreamWriter | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     before_entries = summary_entries(new_trunk)
     before_tokens = summary_trunk_tokens(new_trunk)
@@ -1823,19 +2068,23 @@ async def _apply_cast_rollover_if_due(
     rolled_trunk, _projection, source_entries = rollover_summary_trunk(new_trunk)
     after_entries = summary_entries(rolled_trunk)
     after_tokens = summary_trunk_tokens(rolled_trunk)
-    config.cast_policy.validate_rollover(
+    should_apply, warning = config.cast_policy.rollover_decision(
         before_segments=len(before_entries),
         before_tokens=before_tokens,
         after_segments=len(after_entries),
         after_tokens=after_tokens,
     )
+    if warning and writer is not None:
+        prefix = "cast_k0_rollover_warning" if should_apply else "cast_k0_rollover_skipped"
+        await send_task_event(
+            writer,
+            config,
+            "log",
+            message=bounded_text(f"{prefix}: {warning}", 256),
+        )
+    if not should_apply:
+        return new_trunk, None
     await asyncio.to_thread(write_cast_rollover_manifest, config, after_entries[0], source_entries)
-    # K0 starts a new cache lineage. The next provider call must account its
-    # complete prompt instead of subtracting the old lineage's prompt length.
-    state.previous_prompt_tokens = 0
-    rotate_cache_identity = getattr(router, "rotate_cache_identity", None)
-    if callable(rotate_cache_identity):
-        rotate_cache_identity()
     return rolled_trunk, "cast_k0_rollover"
 
 
@@ -1847,8 +2096,10 @@ def _check_compaction_gate(
     raw_tail: list[dict[str, Any]],
     max_context_messages: int,
     state: ContinuationState,
-) -> tuple[bool, bool]:
-    """Return ``(proceed_with_flush, legacy_trimmed)`` before calling the summary model."""
+    remaining_turns: int | None = None,
+    context_window: int | None = None,
+) -> tuple[bool, bool, str]:
+    """Return ``(proceed_with_flush, legacy_trimmed, gate_reason)`` before summarizing."""
     rolling_gate = (
         config.rolling_compact and config.context_reuse and config.checkpoint_root is not None
     )
@@ -1860,19 +2111,40 @@ def _check_compaction_gate(
                 max_messages=max_context_messages,
             )
             if bounded == state.context_continuation:
-                return False, False
+                return False, False, "legacy_within_bounds"
             state.context_continuation = bounded
             state.sync_transcript()
-            return False, True
+            return False, True, "legacy_trimmed"
         raw_size = transcript_chars(raw_tail)
-        if not (
-            raw_size > config.rolling_compact_threshold_high
-            or len(trunk_messages) + len(raw_tail) >= max_context_messages
-        ):
-            return False, False
-    elif not config.context_reuse or config.checkpoint_root is None:
-        return False, False
-    return bool(raw_tail), False
+        raw_tokens = estimate_message_tokens(raw_tail)
+        trunk_tokens = (
+            summary_trunk_tokens(trunk_messages)
+            if len(trunk_messages) >= 2
+            else estimate_message_tokens(trunk_messages)
+        )
+        should_fold, gate_reason = should_fold_amortized(
+            raw_tail_chars=raw_size,
+            raw_tail_tokens=raw_tokens,
+            threshold_chars=config.rolling_compact_threshold_high,
+            total_messages=len(trunk_messages) + len(raw_tail),
+            max_messages=max_context_messages,
+            remaining_turns=remaining_turns,
+            finalized=state.finalized,
+            context_window=context_window,
+            active_trunk_tokens=trunk_tokens,
+            force=False,
+        )
+        if not should_fold:
+            if gate_reason == "below_threshold" or (
+                raw_size <= config.rolling_compact_threshold_high
+                and len(trunk_messages) + len(raw_tail) < max_context_messages
+            ):
+                state.step_cast(TurnBelowFoldThreshold(reason=gate_reason))
+            return False, False, gate_reason
+        return bool(raw_tail), False, gate_reason
+    if not config.context_reuse or config.checkpoint_root is None:
+        return False, False, "context_reuse_disabled"
+    return bool(raw_tail), False, "forced"
 
 
 def _strip_loop_state_messages(messages: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1899,10 +2171,9 @@ def _select_fold_range(
 
     During ordinary rolling compaction (``force=False``), preserve the latest
     turn starting at the last assistant message so the model always sees the
-    tool observations from turn ``t`` before they can be folded away. Mandatory
-    semantic delegate folds (``force=True``) and hard context-ceiling breaches
-    fall back to folding the complete raw tail when keeping the latest turn
-    would still exceed the hard ceiling.
+    tool observations from turn ``t`` before they can be folded away—even when
+    ``kept_tail`` alone exceeds ``max_transcript_chars``, provided ``fold_tail``
+    is non-empty and keeping ``kept_tail`` fits ``max_context_messages``.
     """
     if force:
         return raw_tail, []
@@ -1917,15 +2188,15 @@ def _select_fold_range(
     split = last_assistant_idx if last_assistant_idx is not None else 0
     fold_tail, kept_tail = raw_tail[:split], raw_tail[split:]
 
+    has_substantive_fold = bool(_strip_loop_state_messages(fold_tail))
+    kept_fits_messages = trunk_len + 1 + len(kept_tail) < max_context_messages
+    if has_substantive_fold and kept_fits_messages:
+        return fold_tail, kept_tail
     at_hard_ceiling = (
         trunk_len + len(raw_tail) >= max_context_messages
         or transcript_chars(raw_tail) > max_transcript_chars
     )
-    if at_hard_ceiling and not (
-        _strip_loop_state_messages(fold_tail)
-        and trunk_len + 1 + len(kept_tail) < max_context_messages
-        and transcript_chars(kept_tail) <= max_transcript_chars
-    ):
+    if at_hard_ceiling:
         return raw_tail, []
     return fold_tail, kept_tail
 
@@ -1938,12 +2209,13 @@ def _fold_tail_ready(
     trunk_len: int,
     max_context_messages: int,
     config: AgentConfig,
+    hard_capacity: bool = False,
 ) -> bool:
     """Return True when ``fold_tail`` has real content and warrants a summary fold."""
     substantive_fold = _strip_loop_state_messages(fold_tail)
     if not substantive_fold:
         return False
-    if force:
+    if force or hard_capacity:
         return True
     at_hard_ceiling = (
         trunk_len + len(raw_tail) >= max_context_messages
@@ -1982,25 +2254,53 @@ def _compute_summary_through_turn(
     return candidate
 
 
-def _ensure_rollover_cache_identity(
+def _compute_rollover_cache_identity(
     *,
     config: AgentConfig,
     coding_provider: str | None,
     checkpoint_model: str,
-    coding_cache_identity: str,
-    rollover_reason: str | None,
+    prior_cache_identity: str,
     checkpoint_boundary: Mapping[str, Any] | None,
     provider_compat: Mapping[str, tuple[str, str | None]],
 ) -> str:
-    if rollover_reason is None or coding_cache_identity:
-        return coding_cache_identity
+    """Mint a fresh cache identity for a K0 checkpoint without mutating the live router."""
     protocol, reasoning_effort = provider_compat.get(coding_provider or "", ("unknown", None))
     effective_boundary = checkpoint_boundary or default_provider_boundary(
         config, coding_provider, checkpoint_model, protocol, reasoning_effort
     )
-    if provider_boundary_supports_cache_identity(effective_boundary):
-        return new_cache_identity_for_boundary(effective_boundary)
-    return coding_cache_identity
+    if not provider_boundary_supports_cache_identity(effective_boundary):
+        return ""
+    for _ in range(4):
+        candidate = new_cache_identity_for_boundary(effective_boundary)
+        if candidate != prior_cache_identity:
+            return candidate
+    return new_cache_identity_for_boundary(effective_boundary)
+
+
+def _rotate_router_cache_identity(router: Any, expected_identity: str) -> None:
+    """Rotate the live router cache identity only after K0 verification succeeds."""
+    rotate = getattr(router, "rotate_cache_identity", None)
+    if callable(rotate):
+        if keyword := _callback_keyword(rotate, "cache_identity"):
+            rotate(**{keyword: expected_identity})
+            return
+        rotate()
+    if not expected_identity or router_cache_identity(router) == expected_identity:
+        return
+    if isinstance(router, Diffundo):
+        if expected_identity.startswith("cambium-"):
+            router._opencode_session_id = expected_identity
+        else:
+            router._codex_session_id = expected_identity
+        lease = router.provider_lease
+        if lease is not None:
+            router._provider_lease = replace(lease, cache_identity=expected_identity)
+
+
+def _bounded_admitted_child_task_ids(messages: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Deduplicate preserving order and retain the most recent ``MAX_ENVELOPE_ITEMS`` ids."""
+    deduped = list(dict.fromkeys(extract_delegate_child_task_ids(messages)))
+    return deduped[-MAX_ENVELOPE_ITEMS:]
 
 
 async def _commit_compaction_epoch(
@@ -2022,8 +2322,7 @@ async def _commit_compaction_epoch(
     new_trunk, rollover_reason = await _apply_cast_rollover_if_due(
         new_trunk=append_summary_entry(trunk_messages, summary_entry),
         config=env.config,
-        router=env.router,
-        state=state,
+        writer=env.writer,
     )
     coding_provider, checkpoint_model, coding_cache_identity = _resolve_coding_lease(
         env.router, state.current_epoch_checkpoint, rollover_reason, env.model
@@ -2031,15 +2330,20 @@ async def _commit_compaction_epoch(
     checkpoint_boundary = (
         env.provider_boundaries.get(coding_provider) if coding_provider is not None else None
     )
-    coding_cache_identity = _ensure_rollover_cache_identity(
-        config=env.config,
-        coding_provider=coding_provider,
-        checkpoint_model=checkpoint_model,
-        coding_cache_identity=coding_cache_identity,
-        rollover_reason=rollover_reason,
-        checkpoint_boundary=checkpoint_boundary,
-        provider_compat=env.provider_compat,
-    )
+    if rollover_reason is not None:
+        prior_cache_identity = coding_cache_identity or (
+            state.current_epoch_checkpoint.cache_key.cache_identity
+            if state.current_epoch_checkpoint is not None
+            else ""
+        )
+        coding_cache_identity = _compute_rollover_cache_identity(
+            config=env.config,
+            coding_provider=coding_provider,
+            checkpoint_model=checkpoint_model,
+            prior_cache_identity=prior_cache_identity,
+            checkpoint_boundary=checkpoint_boundary,
+            provider_compat=env.provider_compat,
+        )
     checkpoint = await asyncio.to_thread(
         write_epoch_checkpoint,
         env.config,
@@ -2047,7 +2351,7 @@ async def _commit_compaction_epoch(
         epoch=prior_epoch + 1,
         provider_messages=copy.deepcopy(new_trunk),
         continuation_suffix=copy.deepcopy(kept_tail),
-        admitted_child_task_ids=extract_delegate_child_task_ids([*fold_tail, *kept_tail]),
+        admitted_child_task_ids=_bounded_admitted_child_task_ids([*fold_tail, *kept_tail]),
         provider=coding_provider,
         model=checkpoint_model,
         tools_sha256=tools_sha256(env.tools),
@@ -2060,7 +2364,7 @@ async def _commit_compaction_epoch(
         verification_failed=verification_failed,
         no_progress_actions=no_progress_actions,
         budget_new_tokens=state.budget_new_tokens,
-        previous_prompt_tokens=state.previous_prompt_tokens,
+        previous_prompt_tokens=0,
         cumulative_usage=state.cumulative_usage,
         wall_deadline=env.absolute_wall_deadline,
     )
@@ -2075,7 +2379,7 @@ async def _commit_compaction_epoch(
 async def _emit_compaction_published(
     env: CompactionEnv,
     *,
-    local_checkpoint: bool,
+    emit_epoch_advanced: bool,
     request_id: str,
     checkpoint: ContextCheckpoint,
     prior_epoch: int,
@@ -2083,7 +2387,7 @@ async def _emit_compaction_published(
 ) -> None:
     if env.writer is None:
         return
-    if local_checkpoint:
+    if emit_epoch_advanced:
         await emit_context_epoch_advanced(
             env.writer,
             env.config,
@@ -2116,7 +2420,7 @@ async def _execute_compaction_fold(
     state: ContinuationState,
 ) -> tuple[
     tuple[list[dict[str, Any]], ContextCheckpoint, str | None] | None,
-    CompactionPause | WallPause | None,
+    CompactionPause | WallPause | BudgetPause | None,
 ]:
     existing_entries = summary_entries(trunk_messages)
     summary_through_turn = _compute_summary_through_turn(
@@ -2129,23 +2433,28 @@ async def _execute_compaction_fold(
         summary_policy=(env.config.prompt_policy or {}).get("summary"),
         tools=env.tools,
     )
-    summary_entry, deferred_reason, wall_pause = await _run_summary_attempts(
+    at_message_cap = len(trunk_messages) + raw_tail_len >= env.max_context_messages
+    summary_entry, deferred_reason, pause = await _run_summary_attempts(
         env=env,
         summary_prompt=summary_prompt,
         expectation=expectation,
         turn=turn,
         force=force,
+        at_message_cap=at_message_cap,
         state=state,
     )
-    if wall_pause is not None:
-        return None, wall_pause
+    if pause is not None:
+        return None, pause
     if time.monotonic() >= env.wall_deadline:
-        raise ContextForkError("wall hard deadline exceeded during summary flush")
+        wall_reason = "wall hard deadline exceeded during summary flush"
+        if state.cast_state.phase is CastPhase.SUMMARIZING:
+            state.step_cast(SummaryFatalError(reason=wall_reason))
+        raise ContextForkError(wall_reason)
     if summary_entry is None:
         assert deferred_reason is not None
         if force:
             raise ContextForkError(deferred_reason)
-        pause = await _defer_compaction(
+        compaction_pause = await _defer_compaction(
             env=env,
             deferred_reason=deferred_reason,
             turn=turn,
@@ -2159,7 +2468,7 @@ async def _execute_compaction_fold(
             prior_epoch=prior_epoch,
             state=state,
         )
-        return None, pause
+        return None, compaction_pause
     committed = await _commit_compaction_epoch(
         env=env,
         turn=turn,
@@ -2189,7 +2498,7 @@ async def bound_context_continuation(
     verified_after_change: bool = False,
     verification_failed: bool = False,
     last_turn_checkpoint: int | None = None,
-) -> tuple[bool, str | CompactionPause | WallPause | None, ContinuationState]:
+) -> tuple[bool, str | CompactionPause | WallPause | BudgetPause | None, ContinuationState]:
     """Flush only the raw tail into one immutable semantic summary entry."""
     # Keep field reassignment local until the fold returns; preserve shared message objects.
     state = replace(state)
@@ -2199,14 +2508,21 @@ async def bound_context_continuation(
         trunk_messages, legacy_tail = partition_summary_trunk(state.base_messages)
     except SummaryTrunkError as exc:
         return False, str(exc), state
+    inherited_redacted = env.inherited_redacted or (
+        state.current_epoch_checkpoint is not None
+        and state.current_epoch_checkpoint.cache_key.redacted
+    )
+    state.ensure_cast_active(redacted=inherited_redacted)
     raw_tail = [*legacy_tail, *copy.deepcopy(state.context_continuation)]
-    proceed, legacy_trimmed = _check_compaction_gate(
+    proceed, legacy_trimmed, gate_reason = _check_compaction_gate(
         force=force,
         config=env.config,
         trunk_messages=trunk_messages,
         raw_tail=raw_tail,
         max_context_messages=env.max_context_messages,
         state=state,
+        remaining_turns=env.remaining_turns,
+        context_window=env.context_window,
     )
     if not proceed:
         return legacy_trimmed, None, state
@@ -2225,6 +2541,7 @@ async def bound_context_continuation(
         trunk_len=len(trunk_messages),
         max_context_messages=env.max_context_messages,
         config=env.config,
+        hard_capacity=gate_reason == "hard_capacity",
     ):
         return False, None, state
 
@@ -2239,6 +2556,10 @@ async def bound_context_continuation(
         and state.current_epoch_checkpoint.task_id == env.config.task_id
         and state.current_epoch_checkpoint.generation == env.config.generation
     )
+    emit_epoch_advanced = local_checkpoint or (
+        state.current_epoch_checkpoint is None and prior_epoch == 0
+    )
+    state.step_cast(StartFold(forced=force, reason=gate_reason))
     try:
         committed, pause = await _execute_compaction_fold(
             env=env,
@@ -2262,6 +2583,8 @@ async def bound_context_continuation(
         failure_reason = cap_utf8(
             str(exc).strip() or exc.__class__.__name__, MAX_ENVELOPE_FIELD_CHARS
         )
+        if state.cast_state.phase is CastPhase.SUMMARIZING:
+            state.step_cast(SummaryFatalError(reason=failure_reason))
         if env.writer is not None:
             await _emit_compaction_event(
                 env.writer,
@@ -2276,16 +2599,25 @@ async def bound_context_continuation(
     if committed is None:
         return False, pause, state
     new_trunk, checkpoint, rollover_reason = committed
+    effects = state.step_cast(
+        SummarySucceeded(
+            k0_rollover=rollover_reason is not None,
+            redacted=checkpoint.cache_key.redacted,
+            lineage=(CastLineage.SEMANTIC if checkpoint.cache_key.redacted else CastLineage.EXACT),
+        )
+    )
+    if any(effect.kind is CastEffectKind.ROTATE_CACHE_IDENTITY for effect in effects):
+        _rotate_router_cache_identity(env.router, checkpoint.cache_key.cache_identity)
     state.base_messages = tuple(copy.deepcopy(new_trunk))
     state.context_continuation = copy.deepcopy(kept_tail)
     state.current_epoch_checkpoint = checkpoint
     state.adopt_epoch(checkpoint.epoch)
-    state.compaction_deferred = False
-    state.consecutive_compaction_deferrals = 0
+    state.previous_prompt_tokens = 0
+    state.previous_usage_source = None
     state.sync_transcript()
     await _emit_compaction_published(
         env,
-        local_checkpoint=local_checkpoint,
+        emit_epoch_advanced=emit_epoch_advanced,
         request_id=request_id,
         checkpoint=checkpoint,
         prior_epoch=prior_epoch,
