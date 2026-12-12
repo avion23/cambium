@@ -520,11 +520,15 @@ def _apply_child_placement(
     cache_key: Any,
     *,
     inherit_provider: bool,
-) -> None:
+) -> str:
     if placement == "spread":
         apply_spread(child_spec, parent_provider)
-    elif inherit_provider:
+        if child_spec.get("_provider_pinned"):
+            return "inherit"
+        return "spread"
+    if inherit_provider:
         pin_parent_provider(child_spec, parent_provider, cache_key)
+    return placement
 
 
 async def _pin_declared_child(
@@ -539,11 +543,16 @@ async def _pin_declared_child(
 ) -> None:
     context_mode, placement = declared
     parent_provider = cache_key.get("provider") if isinstance(cache_key, dict) else None
+    if parent_provider is None:
+        parent_spec = session_spec(host.session_tasks, parent_task_id)
+        if isinstance(parent_spec, Mapping):
+            parent_provider = parent_spec.get("assigned_provider")
     if context_mode == "trunk":
         if not pin_exact_fork(
             child_spec,
             epoch,
             provider_environment=host.provider_environment,
+            strict_pin=True,
         ):
             raise ChildPolicyError(
                 "child context_mode=trunk requires an exact compatible "
@@ -564,7 +573,7 @@ async def _pin_declared_child(
         child_spec.pop("parent_envelope", None)
         compatible, semantic_reuse, inherit_provider = False, False, True
     child_spec["_required_context_mode"] = context_mode
-    _apply_child_placement(
+    resolved_placement = _apply_child_placement(
         child_spec,
         placement,
         parent_provider,
@@ -581,7 +590,8 @@ async def _pin_declared_child(
         semantic_reuse=semantic_reuse,
         context_mode=context_mode,
         placement=placement,
-        spread_from_provider=(parent_provider if placement == "spread" else None),
+        resolved_placement=resolved_placement,
+        spread_from_provider=(parent_provider if resolved_placement == "spread" else None),
     )
 
 
@@ -608,6 +618,27 @@ def _pin_without_context_reuse(
         )
         apply_spread(child_spec, parent_provider)
     child_spec["_required_context_mode"] = declared[0]
+
+
+def _validated_legacy_semantic_ref(
+    host: ChildAdmissionHost,
+    parent_task_id: str,
+    epoch: Mapping[str, Any],
+    cache_key: Any,
+) -> str | None:
+    """Return a verified summary-only checkpoint ref for legacy semantic reuse."""
+    checkpoint_ref = epoch.get("checkpoint_ref")
+    if (
+        not isinstance(cache_key, dict)
+        or type(cache_key.get("redacted")) is not bool
+        or not isinstance(checkpoint_ref, str)
+        or not checkpoint_ref
+    ):
+        return None
+    try:
+        return validate_semantic_checkpoint(host, parent_task_id, checkpoint_ref)
+    except ChildPolicyError:
+        return None
 
 
 async def pin_fork_child(
@@ -647,13 +678,12 @@ async def pin_fork_child(
     compatible, reason = fork_cache_compatible_supervisor(
         child_spec, epoch, authorized, provider_environment=host.provider_environment
     )
-    semantic_reuse = (
-        not compatible
-        and isinstance(cache_key, dict)
-        and type(cache_key.get("redacted")) is bool
-        and isinstance(epoch.get("checkpoint_ref"), str)
-        and bool(epoch.get("checkpoint_ref"))
+    summary_ref = (
+        None
+        if compatible
+        else _validated_legacy_semantic_ref(host, parent_task_id, epoch, cache_key)
     )
+    semantic_reuse = summary_ref is not None
     fork_payload: dict[str, Any] = {
         "parent_task_id": parent_task_id,
         "child_task_id": child_task_id,
@@ -669,7 +699,7 @@ async def pin_fork_child(
         task_id=parent_task_id,
         **fork_payload,
     )
-    if semantic_reuse:
+    if summary_ref is not None:
         # Cold semantic children choose an independent provider lane. Only
         # exact cache-compatible forks inherit the parent provider/model.
         child_spec.pop("assigned_provider", None)
@@ -677,7 +707,7 @@ async def pin_fork_child(
         if isinstance(fanout, dict):
             fanout.pop("provider", None)
             fanout.pop("assigned_provider", None)
-        child_spec["summary_trunk_ref"] = epoch["checkpoint_ref"]
+        child_spec["summary_trunk_ref"] = summary_ref
         return
     if not compatible or not isinstance(cache_key, dict):
         await host.emit(
@@ -697,6 +727,7 @@ def pin_exact_fork(
     epoch: dict[str, Any] | None,
     *,
     provider_environment: Mapping[str, str] | None = None,
+    strict_pin: bool = False,
 ) -> bool:
     """Pin an exact cache-compatible fork; return False when impossible."""
     if not isinstance(epoch, dict):
@@ -710,7 +741,7 @@ def pin_exact_fork(
     )
     if not compatible:
         return False
-    apply_exact_fork(child_spec, epoch, cache_key)
+    apply_exact_fork(child_spec, epoch, cache_key, strict_pin=strict_pin)
     return True
 
 
@@ -718,6 +749,8 @@ def apply_exact_fork(
     child_spec: dict[str, Any],
     epoch: dict[str, Any],
     cache_key: dict[str, Any],
+    *,
+    strict_pin: bool = False,
 ) -> None:
     """Pin the child to the epoch's provider/model with a context fork."""
     provider = cache_key.get("provider")
@@ -743,6 +776,12 @@ def apply_exact_fork(
     if not isinstance(fanout, dict):
         fanout = child_spec["fanout_config"] = {}
     fanout["model"] = descriptor["model"]
+    if (
+        strict_pin
+        or child_spec.get("_required_context_mode") == "trunk"
+        or child_spec.get("context_mode") == "trunk"
+    ):
+        fanout["strict_pin"] = True
     child_spec["assigned_provider"] = provider
     child_spec["context_fork"] = descriptor
     # The exact-fork provider pin is supervisor-owned. Admission must
@@ -773,6 +812,10 @@ def pin_parent_provider(
 def apply_spread(child_spec: dict[str, Any], parent_provider: Any) -> None:
     """Prefer another feasible provider; parent remains the fallback."""
     if child_spec.get("_provider_pinned"):
+        assigned = child_spec.get("assigned_provider")
+        if isinstance(assigned, str) and assigned:
+            child_spec["_supervisor_pinned_lane"] = True
+        child_spec.pop("spread_from_provider", None)
         return
     child_spec.pop("assigned_provider", None)
     fanout = child_spec.get("fanout_config")
@@ -796,6 +839,7 @@ async def _emit_child_fork_event(
     placement: str,
     spread_from_provider: str | None,
     resolved_context_mode: str | None = None,
+    resolved_placement: str | None = None,
     reason: str | None = None,
 ) -> None:
     """Emit one context_fork event with requested and resolved policy."""
@@ -810,7 +854,7 @@ async def _emit_child_fork_event(
         "context_mode": context_mode,
         "placement": placement,
         "resolved_context_mode": resolved_context_mode or context_mode,
-        "resolved_placement": placement,
+        "resolved_placement": resolved_placement or placement,
         "spread_from_provider": spread_from_provider,
     }
     if reason is not None:

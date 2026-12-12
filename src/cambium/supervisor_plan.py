@@ -57,7 +57,7 @@ from .tasktree import (
     build_tree,
     topological_order,
 )
-from .worker_config import MAX_ENVELOPE_FIELD_CHARS
+from .worker_config import MAX_ENVELOPE_FIELD_CHARS, apply_fanout_reasoning_effort
 
 MAX_SALVAGE_BYTES = 1_000_000
 
@@ -960,6 +960,45 @@ def _record_alternative_lane_evidence(
         spec["_alternative_lane_available"] = True
 
 
+def _derive_spread_candidates(
+    providers: Sequence[Any],
+    pinned_tier: str | None,
+    fallback_model: Any,
+) -> tuple[list[str], str | None]:
+    """Derive model candidates from feasible providers for spread without explicit candidates."""
+    models = [
+        provider.model
+        for provider in providers
+        if isinstance(getattr(provider, "model", None), str)
+        and provider.model
+        and (pinned_tier is None or provider.tier.value == pinned_tier)
+    ]
+    resolved_tier = pinned_tier
+    if not models and pinned_tier is not None:
+        models = [
+            provider.model
+            for provider in providers
+            if isinstance(getattr(provider, "model", None), str) and provider.model
+        ]
+        resolved_tier = None
+    deduped = list(dict.fromkeys(models))
+    if not deduped and isinstance(fallback_model, str) and fallback_model:
+        return [fallback_model], resolved_tier
+    return deduped, resolved_tier
+
+
+def _is_spread_derived_candidate_spec(
+    spec: Mapping[str, Any], fanout_config: Any, candidates: Any
+) -> bool:
+    return (
+        isinstance(fanout_config, dict)
+        and not spec.get("_provider_pinned")
+        and (bool(spec.get("spread_from_provider")) or spec.get("placement") == "spread")
+        and not (isinstance(candidates, list) and candidates)
+        and (not bool(fanout_config.get("model")) or bool(spec.get("_spread_fallback_model")))
+    )
+
+
 def resolve_model_candidates(
     spec: dict[str, Any],
     debt: Mapping[str, Any],
@@ -973,13 +1012,15 @@ def resolve_model_candidates(
     """
     fanout_config = spec.get("fanout_config")
     candidates = spec.get("model_candidates")
-    if (
+    spread_derived = _is_spread_derived_candidate_spec(spec, fanout_config, candidates)
+    if not spread_derived and (
         not isinstance(fanout_config, dict)
         or bool(fanout_config.get("model"))
         or not isinstance(candidates, list)
         or not candidates
     ):
         return False
+    assert isinstance(fanout_config, dict)
     raw_providers = load_providers(
         provider_config_path(merged_provider_env(provider_environment), spec)
     )
@@ -989,6 +1030,13 @@ def resolve_model_candidates(
     )
     raw_pinned_tier = fanout_config.get("tier")
     pinned_tier = raw_pinned_tier if isinstance(raw_pinned_tier, str) and raw_pinned_tier else None
+    if spread_derived:
+        candidates, pinned_tier = _derive_spread_candidates(
+            providers, pinned_tier, fanout_config.get("model")
+        )
+        if not candidates:
+            return False
+    assert isinstance(candidates, list)
     ensure_lanes(lanes, providers)
     try:
         quota_windows = read_quota_snapshots()
@@ -1054,6 +1102,7 @@ def resolve_model_candidates(
         "tier": assignment.tier,
     }
     spec["assigned_provider"] = assignment.provider
+    spec.pop("_spread_fallback_model", None)
     return True
 
 
@@ -1201,6 +1250,9 @@ def fork_cache_compatible_supervisor(
         return False, "epoch provider is disabled"
 
     try:
+        configured = apply_fanout_reasoning_effort(
+            [configured], child_spec_data.get("fanout_config")
+        )[0]
         active_boundary = provider_boundary(
             SimpleNamespace(
                 provider_env_keys=tuple(sorted(provider_env_keys(child_spec_data))),
@@ -1252,9 +1304,19 @@ def _inherit_parent_fields(
         fanout = child_data.get("fanout_config")
         explicit = raw.get("fanout_config", {})
         if isinstance(fanout, dict) and isinstance(explicit, dict):
-            for field_name in ("model", "tier", "provider", "assigned_provider"):
+            has_candidates = isinstance(child_data.get("model_candidates"), list | tuple) and bool(
+                child_data.get("model_candidates")
+            )
+            fields_to_strip = (
+                ("model", "tier", "provider", "assigned_provider")
+                if has_candidates
+                else ("provider", "assigned_provider")
+            )
+            for field_name in fields_to_strip:
                 if field_name not in explicit:
                     fanout.pop(field_name, None)
+            if not has_candidates and "model" not in explicit and "model" in fanout:
+                child_data["_spread_fallback_model"] = True
 
 
 def _narrow_child_env_keys(child_data: dict[str, Any], parent_spec: Mapping[str, Any]) -> set[str]:
@@ -1422,6 +1484,7 @@ def _apply_parent_provider_pin(
         if child_assigned is not None and child_assigned != parent_assigned:
             raise ValueError("child assigned_provider conflicts with the run's pinned provider")
         child_data["assigned_provider"] = parent_assigned
+        child_data["_supervisor_pinned_lane"] = True
     elif isinstance(parent_assigned, str) and child_assigned is None:
         child_data["assigned_provider"] = parent_assigned
     if (

@@ -611,10 +611,8 @@ class ProviderRuntime:
             if self.health is HealthState.DISABLED:
                 return
             now = time.monotonic()
-            if source.health is HealthState.OPEN or self.health is HealthState.OPEN:
-                self.health = HealthState.OPEN
-                source_until = source.open_until if source.health is HealthState.OPEN else 0.0
-                self.open_until = max(self.open_until, source_until, now + retry_after_s)
+            if self.health is HealthState.OPEN:
+                self.open_until = max(self.open_until, now + retry_after_s)
                 return
             self.health = HealthState.COOLDOWN
             self.cooldown_until = max(

@@ -29,6 +29,21 @@ class UsageStats:
 
 
 @dataclass(frozen=True, slots=True)
+class TokenUsageBreakdown:
+    """Canonical per-call input/cache/output breakdown across inclusive & disjoint schemas."""
+
+    uncached_input: int
+    cache_read: int
+    cache_write: int
+    output: int
+    total_input: int
+    total_tokens: int
+    cache_known: bool
+    disjoint: bool
+    reported_total: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class UsageBreakdown:
     """Per-task and per-provider usage totals over one session's event log."""
 
@@ -71,6 +86,60 @@ def reported_total(usage: Mapping[str, Any] | None) -> int | None:
     return _first_count(usage, ("total_tokens",))
 
 
+def reported_cache_creation(usage: Mapping[str, Any] | None) -> int | None:
+    """Valid ``cache_creation_input_tokens`` count, preserving explicit zero."""
+    return _first_count(usage, ("cache_creation_input_tokens",))
+
+
+def _has_inclusive_cache_fields(usage: Mapping[str, Any]) -> bool:
+    for details_key in ("prompt_tokens_details", "input_tokens_details"):
+        details = usage.get(details_key)
+        if isinstance(details, Mapping) and valid_usage_count(details.get("cached_tokens")):
+            return True
+    return any(
+        valid_usage_count(usage.get(key)) for key in ("cached_tokens", "cached_input_tokens")
+    )
+
+
+def usage_breakdown(usage: Mapping[str, Any] | None) -> TokenUsageBreakdown:
+    """Decompose one provider usage mapping into canonical disjoint/inclusive counts."""
+    if not isinstance(usage, Mapping):
+        return TokenUsageBreakdown(0, 0, 0, 0, 0, 0, False, False, None)
+    raw_input = reported_input(usage) or 0
+    output = reported_output(usage) or 0
+    explicit_total = reported_total(usage)
+    anthropic_read = _first_count(usage, ("cache_read_input_tokens",))
+    anthropic_write = reported_cache_creation(usage)
+    disjoint = (
+        anthropic_read is not None or anthropic_write is not None
+    ) and not _has_inclusive_cache_fields(usage)
+    if disjoint:
+        uncached_input = raw_input
+        cache_read = anthropic_read or 0
+        cache_write = anthropic_write or 0
+        total_input = uncached_input + cache_read + cache_write
+        cache_known = True
+    else:
+        raw_cached = reported_cached(usage)
+        cache_known = raw_cached is not None
+        cache_read = min(raw_cached or 0, raw_input)
+        cache_write = 0
+        uncached_input = max(0, raw_input - cache_read)
+        total_input = raw_input
+    total_tokens = explicit_total if explicit_total is not None else total_input + output
+    return TokenUsageBreakdown(
+        uncached_input=uncached_input,
+        cache_read=cache_read,
+        cache_write=cache_write,
+        output=output,
+        total_input=total_input,
+        total_tokens=total_tokens,
+        cache_known=cache_known,
+        disjoint=disjoint,
+        reported_total=explicit_total,
+    )
+
+
 def cached_token_fields(usage: Mapping[str, Any]) -> Iterator[tuple[str, Any]]:
     """Present cache counters in provider-shape order, before numeric validation."""
     for details_key in ("prompt_tokens_details", "input_tokens_details"):
@@ -109,8 +178,7 @@ def row_cached(usage: Mapping[str, Any]) -> int:
 
 def row_total(usage: Mapping[str, Any]) -> int:
     """Recorded total, or the sum of available input/output counts for display."""
-    total = reported_total(usage)
-    return row_input(usage) + row_output(usage) if total is None else total
+    return usage_breakdown(usage).total_tokens
 
 
 @dataclass(slots=True)
@@ -248,10 +316,12 @@ def percentile(values: Sequence[float], quantile: float) -> float:
 __all__ = [
     "INPUT_TOKEN_FIELDS",
     "OUTPUT_TOKEN_FIELDS",
+    "TokenUsageBreakdown",
     "UsageBreakdown",
     "UsageStats",
     "cached_token_fields",
     "percentile",
+    "reported_cache_creation",
     "reported_cached",
     "reported_input",
     "reported_output",
@@ -262,6 +332,7 @@ __all__ = [
     "row_total",
     "session_usage_breakdown",
     "session_usage_stats",
+    "usage_breakdown",
     "usage_breakdown_from_events",
     "valid_usage_count",
 ]

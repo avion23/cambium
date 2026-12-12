@@ -19,6 +19,7 @@ import urllib.request
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, NamedTuple, cast
 from typing import Protocol as TypingProtocol
+from urllib.parse import urlsplit
 
 from .diffundo_errors import (
     ProviderError,
@@ -56,6 +57,8 @@ from .provider_config import (
 )
 from .provider_config import NoRedirectHandler as NoRedirectHandler
 from .schemas import NATIVE_CONTROL_TOOL_SCHEMAS, TOOL_SCHEMAS, exposed_tool_schemas
+from .stats import usage_breakdown
+from .summary_trunk import SUMMARY_ENTRY_OPEN
 
 STREAM_ACTIVITY_TOUCH: contextvars.ContextVar[Callable[[], None] | None] = contextvars.ContextVar(
     "_cambium_stream_activity_touch", default=None
@@ -217,6 +220,8 @@ def _normalized_chat_usage(usage: Any) -> dict[str, Any] | None:
     """Copy provider usage with one normalized top-level cached-token count."""
     if not isinstance(usage, dict):
         return None
+    if usage_breakdown(usage).disjoint:
+        return dict(usage)
     cached = cached_tokens(usage)
     normalized = {key: value for key, value in usage.items() if key != "cached_tokens"}
     if cached is not None:
@@ -681,12 +686,118 @@ def _codex_agent_tools(tools: list[dict[str, Any]]) -> bool:
     return names in {_CODEX_AGENT_TOOL_NAMES, _CODEX_AGENT_TOOL_NAMES | {"run_shell"}}
 
 
+_EPHEMERAL_CACHE_CONTROL: Mapping[str, str] = {"type": "ephemeral"}
+_MAX_ANTHROPIC_CACHE_BREAKPOINTS = 4
+
+
+def supports_anthropic_cache_control(provider: ProviderConfig, *, model: str | None = None) -> bool:
+    """Return whether a chat-completions provider accepts Anthropic cache_control breakpoints."""
+    if provider.protocol is not Protocol.CHAT_COMPLETIONS:
+        return False
+    if provider.supports_cache_control:
+        return True
+    hostname = (urlsplit(provider.base_url).hostname or "").casefold()
+    effective_model = (model or provider.model or "").casefold()
+    return "anthropic" in hostname or "claude" in effective_model
+
+
+def _is_summary_entry_message(message: Any) -> bool:
+    if not isinstance(message, Mapping) or message.get("role") != "user":
+        return False
+    content = message.get("content")
+    if isinstance(content, str):
+        return content.startswith(SUMMARY_ENTRY_OPEN)
+    if isinstance(content, list) and content:
+        first = content[0]
+        if isinstance(first, Mapping) and isinstance(first.get("text"), str):
+            return str(first["text"]).startswith(SUMMARY_ENTRY_OPEN)
+    return False
+
+
+def _mark_message_cache_control(message: Mapping[str, Any]) -> dict[str, Any] | None:
+    content = message.get("content")
+    if isinstance(content, str):
+        if not content:
+            return None
+        return {
+            **message,
+            "content": [
+                {"type": "text", "text": content, "cache_control": dict(_EPHEMERAL_CACHE_CONTROL)}
+            ],
+        }
+    if isinstance(content, list) and content:
+        for index in range(len(content) - 1, -1, -1):
+            block = content[index]
+            if not isinstance(block, Mapping):
+                continue
+            if block.get("type") == "text" and not block.get("text"):
+                continue
+            copied_blocks = list(content)
+            copied_blocks[index] = {**block, "cache_control": dict(_EPHEMERAL_CACHE_CONTROL)}
+            return {**message, "content": copied_blocks}
+    return None
+
+
+def _inject_message_breakpoints(messages: list[Any], remaining: int) -> list[Any]:
+    copied = list(messages)
+    marked: set[int] = set()
+
+    def _try_mark(index: int) -> bool:
+        nonlocal remaining
+        if remaining <= 0 or index in marked or not (0 <= index < len(copied)):
+            return False
+        candidate = copied[index]
+        if not isinstance(candidate, Mapping):
+            return False
+        updated = _mark_message_cache_control(candidate)
+        if updated is None:
+            return False
+        copied[index] = updated
+        marked.add(index)
+        remaining -= 1
+        return True
+
+    first = copied[0]
+    if isinstance(first, Mapping) and first.get("role") in {"system", "developer"}:
+        _try_mark(0)
+
+    last_summary_idx = max(
+        (idx for idx in range(1, len(copied)) if _is_summary_entry_message(copied[idx])),
+        default=None,
+    )
+    if last_summary_idx is not None:
+        _try_mark(last_summary_idx)
+
+    floor_idx = last_summary_idx if last_summary_idx is not None else 0
+    for idx in range(len(copied) - 2, floor_idx, -1):
+        if _try_mark(idx):
+            break
+    return copied
+
+
+def inject_anthropic_cache_control(body: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a copy of ``body`` with up to 4 ephemeral Anthropic cache_control breakpoints."""
+    result = dict(body)
+    remaining = _MAX_ANTHROPIC_CACHE_BREAKPOINTS
+    tools = result.get("tools")
+    if isinstance(tools, list) and tools and isinstance(tools[-1], Mapping):
+        copied_tools = list(tools)
+        copied_tools[-1] = {**tools[-1], "cache_control": dict(_EPHEMERAL_CACHE_CONTROL)}
+        result["tools"] = copied_tools
+        remaining -= 1
+    messages = result.get("messages")
+    if isinstance(messages, list) and messages and remaining > 0:
+        result["messages"] = _inject_message_breakpoints(messages, remaining)
+    return result
+
+
 def codex_request_body(
     provider: ProviderConfig,
     prompt: dict[str, Any],
     *,
     model: str | None = None,
     summary_low_effort: bool = False,
+    prompt_cache_key: str | None = None,
 ) -> dict[str, Any]:
     """Convert a chat-completions prompt to the codex Responses-API request body.
 
@@ -740,6 +851,7 @@ def codex_request_body(
         body["reasoning"] = {"effort": provider.reasoning_effort}
     if summary_low_effort and (provider.reasoning_effort or "").strip().casefold() not in {
         "none",
+        "minimal",
         "low",
     }:
         low_reasoning = {"effort": "low"}
@@ -747,6 +859,12 @@ def codex_request_body(
             body["input"].insert(-1, {"type": "configuration_update", "reasoning": low_reasoning})
         else:
             body["reasoning"] = low_reasoning
+    if (
+        provider.supports_prompt_cache_key
+        and isinstance(prompt_cache_key, str)
+        and prompt_cache_key
+    ):
+        body["prompt_cache_key"] = prompt_cache_key
     return body
 
 
@@ -1407,7 +1525,11 @@ class ChatCompletionsTransport:
 
     @staticmethod
     def _build_body(
-        provider: ProviderConfig, prompt: dict[str, Any], *, model: str | None = None
+        provider: ProviderConfig,
+        prompt: dict[str, Any],
+        *,
+        model: str | None = None,
+        prompt_cache_key: str | None = None,
     ) -> dict[str, Any]:
         wire_prompt = (
             _strip_embedded_tool_schema(prompt) if provider.supports_native_tools else prompt
@@ -1439,6 +1561,14 @@ class ChatCompletionsTransport:
             effort = provider.reasoning_effort.strip()
             if effort:
                 body["reasoning_effort"] = effort
+        if (
+            provider.supports_prompt_cache_key
+            and isinstance(prompt_cache_key, str)
+            and prompt_cache_key
+        ):
+            body["prompt_cache_key"] = prompt_cache_key
+        if supports_anthropic_cache_control(provider, model=model):
+            body = inject_anthropic_cache_control(body)
         return body
 
     def post_sync(
@@ -1464,7 +1594,12 @@ class ChatCompletionsTransport:
                 f"env var {provider.api_key_env!r} not set",
             )
         url = f"{provider.base_url.rstrip('/')}/chat/completions"
-        body = self._build_body(provider, prompt)
+        cache_key = (
+            (getattr(router, "cache_identity", "") or router.opencode_session_id)
+            if provider.supports_prompt_cache_key
+            else None
+        )
+        body = self._build_body(provider, prompt, prompt_cache_key=cache_key)
         data = json.dumps(body).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
@@ -1541,10 +1676,12 @@ class CodexResponsesTransport:
             )
         access_token = credential.access_token
         url = f"{origin}{path}"
+        cache_key = router.codex_session_id if provider.supports_prompt_cache_key else None
         body = codex_request_body(
             provider,
             prompt,
             summary_low_effort=bool(getattr(router, "is_summary_router", False)),
+            prompt_cache_key=cache_key,
         )
         data = json.dumps(body).encode("utf-8")
         headers: dict[str, str] = {

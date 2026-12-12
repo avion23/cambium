@@ -887,8 +887,10 @@ def test_apply_fanout_reasoning_effort_overrides_provider_config() -> None:
 @pytest.mark.parametrize(
     ("configured", "capped"),
     [
-        (None, "low"),
-        ("", "low"),
+        (None, None),
+        ("", None),
+        ("   ", None),
+        ("minimal", "minimal"),
         ("low", "low"),
         ("medium", "low"),
         ("max", "low"),
@@ -898,18 +900,15 @@ def test_apply_fanout_reasoning_effort_overrides_provider_config() -> None:
     ],
 )
 def test_summary_reasoning_effort_caps_at_low_and_never_raises_none(
-    configured: str | None, capped: str
+    configured: str | None, capped: str | None
 ) -> None:
     assert summary_reasoning_effort(configured) == capped
     assert summary_reasoning_effort(capped) == capped
 
 
-@pytest.mark.parametrize(
-    ("configured", "summary_effort"),
-    [(None, "low"), ("max", "low"), ("xhigh", "low"), ("none", "none")],
-)
-def test_summary_call_chat_caps_reasoning_effort_and_leaves_coding_calls_unchanged(
-    configured: str | None, summary_effort: str
+@pytest.mark.parametrize("configured", [None, "minimal", "low", "max", "xhigh", "none"])
+def test_summary_call_chat_preserves_reasoning_effort_for_prefix_cache(
+    configured: str | None,
 ) -> None:
     with FakeServer([(200, _ok_payload("ok"), 0.0)]) as server:
         provider = _config("zai", server, "K_SUMMARY_EFFORT", reasoning_effort=configured)
@@ -920,12 +919,9 @@ def test_summary_call_chat_caps_reasoning_effort_and_leaves_coding_calls_unchang
         coding_body, summary_body, next_coding_body = server.calls
 
     assert coding_body.get("reasoning_effort") == configured
-    assert summary_body["reasoning_effort"] == summary_effort
+    assert summary_body.get("reasoning_effort") == configured
+    assert summary_body == coding_body
     assert next_coding_body == coding_body
-    # Effort is the only wire difference, and the parent's config is untouched.
-    assert {k: v for k, v in summary_body.items() if k != "reasoning_effort"} == {
-        k: v for k, v in coding_body.items() if k != "reasoning_effort"
-    }
     assert router.router_config_snapshot().providers == (provider,)
 
 
