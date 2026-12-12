@@ -66,6 +66,11 @@ _FORK_FIELDS = (
     "prefix_bytes",
     "provider_boundary",
 )
+_SEED_METADATA_FIELDS = (
+    "redacted",
+    "reasoning_effort",
+    "message_count",
+)
 
 
 class InteractiveSessionError(ValueError):
@@ -86,6 +91,9 @@ class ContextSeed:
     provider: str | None
     model: str | None
     epoch: int
+    redacted: bool = False
+    reasoning_effort: str | None = None
+    message_count: int | None = None
 
 
 def event_payload(event: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -379,6 +387,25 @@ def parse_manifest_model_preferences(raw: Any) -> dict[str, str]:
     return parsed
 
 
+def _parse_seed_metadata(
+    seed: Mapping[str, Any], descriptor: Mapping[str, Any]
+) -> tuple[bool, str | None, int | None]:
+    raw_redacted = seed.get("redacted", False)
+    if type(raw_redacted) is not bool:
+        raise InteractiveSessionError("interactive seed redacted is invalid")
+    if "reasoning_effort" in seed:
+        raw_effort = seed.get("reasoning_effort")
+    else:
+        boundary = descriptor.get("provider_boundary")
+        raw_effort = boundary.get("reasoning_effort") if isinstance(boundary, Mapping) else None
+    if raw_effort is not None and (not isinstance(raw_effort, str) or not raw_effort.strip()):
+        raise InteractiveSessionError("interactive seed reasoning_effort is invalid")
+    raw_count = seed.get("message_count")
+    if raw_count is not None and (type(raw_count) is not int or raw_count < 0):
+        raise InteractiveSessionError("interactive seed message_count is invalid")
+    return raw_redacted, raw_effort, raw_count
+
+
 def parse_manifest_seed(seed: Any) -> ContextSeed | None:
     if seed is None:
         return None
@@ -402,6 +429,7 @@ def parse_manifest_seed(seed: Any) -> ContextSeed | None:
         raise InteractiveSessionError("interactive seed checkpoint is missing")
     provider = seed.get("provider")
     model = seed.get("model")
+    redacted, reasoning_effort, message_count = _parse_seed_metadata(seed, descriptor)
     return ContextSeed(
         source_session=source_session,
         checkpoint_ref=checkpoint_ref,
@@ -409,6 +437,9 @@ def parse_manifest_seed(seed: Any) -> ContextSeed | None:
         provider=provider if isinstance(provider, str) and provider else None,
         model=model if isinstance(model, str) and model else None,
         epoch=epoch,
+        redacted=redacted,
+        reasoning_effort=reasoning_effort,
+        message_count=message_count,
     )
 
 
@@ -665,6 +696,74 @@ def advance_manifest_anchor(
     return manifest_anchor, True
 
 
+def _validated_checkpoint_cache_key(
+    checkpoint: Path,
+    checkpoint_ref: str,
+    event: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    cache_key: Mapping[str, Any],
+) -> tuple[dict[str, Any], bool, str | None, int] | None:
+    try:
+        from .checkpoints import validate_epoch_checkpoint_data
+        from .ipc import MAX_LINE_BYTES
+
+        if checkpoint.stat().st_size > MAX_LINE_BYTES * 4:
+            return None
+        checkpoint_data = json.loads(
+            checkpoint.read_text(encoding="utf-8"),
+            object_pairs_hook=reject_duplicate_keys(
+                lambda _key: ValueError("checkpoint contains duplicate JSON fields")
+            ),
+            parse_constant=reject_json_constant(
+                lambda value: ValueError(
+                    f"checkpoint contains non-standard JSON constant {value!r}"
+                )
+            ),
+        )
+        validated = validate_epoch_checkpoint_data(
+            checkpoint_data,
+            checkpoint_ref,
+            expected_task_id=INTERACTIVE_TASK_ID,
+            expected_generation=event.get("generation"),
+        )
+    except (
+        OSError,
+        UnicodeDecodeError,
+        ValueError,
+        TypeError,
+        KeyError,
+        RecursionError,
+    ):
+        return None
+    if payload.get("epoch") != validated.epoch:
+        return None
+    for field in (*_FORK_FIELDS, *_SEED_METADATA_FIELDS):
+        if field not in cache_key or cache_key.get(field) != getattr(validated.cache_key, field):
+            return None
+    return (
+        {field: getattr(validated.cache_key, field) for field in _FORK_FIELDS},
+        validated.cache_key.redacted,
+        validated.cache_key.reasoning_effort,
+        validated.cache_key.message_count,
+    )
+
+
+def _extract_unverified_seed_metadata(
+    cache_key: Mapping[str, Any],
+) -> tuple[bool, str | None, int | None]:
+    raw_redacted = cache_key.get("redacted")
+    redacted = raw_redacted if type(raw_redacted) is bool else False
+    raw_effort = cache_key.get("reasoning_effort")
+    if raw_effort is None:
+        boundary = cache_key.get("provider_boundary")
+        if isinstance(boundary, Mapping):
+            raw_effort = boundary.get("reasoning_effort")
+    reasoning_effort = raw_effort if isinstance(raw_effort, str) and raw_effort.strip() else None
+    raw_count = cache_key.get("message_count")
+    message_count = raw_count if type(raw_count) is int and raw_count >= 0 else None
+    return redacted, reasoning_effort, message_count
+
+
 def context_seed_from_event(
     source_session: Path,
     event: Mapping[str, Any],
@@ -690,48 +789,18 @@ def context_seed_from_event(
         return None
     if not checkpoint.is_file() or checkpoint.is_symlink():
         return None
-    descriptor_cache_key = cache_key
+    descriptor_cache_key: Mapping[str, Any]
+    message_count: int | None
     if strict:
-        try:
-            from .checkpoints import validate_epoch_checkpoint_data
-            from .ipc import MAX_LINE_BYTES
-
-            if checkpoint.stat().st_size > MAX_LINE_BYTES * 4:
-                return None
-            checkpoint_data = json.loads(
-                checkpoint.read_text(encoding="utf-8"),
-                object_pairs_hook=reject_duplicate_keys(
-                    lambda _key: ValueError("checkpoint contains duplicate JSON fields")
-                ),
-                parse_constant=reject_json_constant(
-                    lambda value: ValueError(
-                        f"checkpoint contains non-standard JSON constant {value!r}"
-                    )
-                ),
-            )
-            validated = validate_epoch_checkpoint_data(
-                checkpoint_data,
-                checkpoint_ref,
-                expected_task_id=INTERACTIVE_TASK_ID,
-                expected_generation=event.get("generation"),
-            )
-            if payload.get("epoch") != validated.epoch:
-                return None
-            for field in _FORK_FIELDS:
-                if cache_key.get(field) != getattr(validated.cache_key, field):
-                    return None
-            descriptor_cache_key = {
-                field: getattr(validated.cache_key, field) for field in _FORK_FIELDS
-            }
-        except (
-            OSError,
-            UnicodeDecodeError,
-            ValueError,
-            TypeError,
-            KeyError,
-            RecursionError,
-        ):
+        validated = _validated_checkpoint_cache_key(
+            checkpoint, checkpoint_ref, event, payload, cache_key
+        )
+        if validated is None:
             return None
+        descriptor_cache_key, redacted, reasoning_effort, message_count = validated
+    else:
+        descriptor_cache_key = cache_key
+        redacted, reasoning_effort, message_count = _extract_unverified_seed_metadata(cache_key)
     descriptor = fork_descriptor(checkpoint_ref, descriptor_cache_key)
     provider = cache_key.get("provider")
     model = cache_key.get("model")
@@ -742,6 +811,9 @@ def context_seed_from_event(
         provider=provider if isinstance(provider, str) and provider else None,
         model=model if isinstance(model, str) and model else None,
         epoch=epoch,
+        redacted=redacted,
+        reasoning_effort=reasoning_effort,
+        message_count=message_count,
     )
 
 
