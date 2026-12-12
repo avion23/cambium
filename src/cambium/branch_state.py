@@ -45,6 +45,7 @@ from .branch_model import (
     terminal_action_from_value,
 )
 from .branch_refs import tool_ref
+from .stats import row_cached, row_input, row_output, row_total
 
 _LIFECYCLE_RANK = {
     **{
@@ -736,26 +737,7 @@ def _reduce_result(state: BranchState, values: Mapping[str, Any]) -> BranchState
 def _usage_counts(value: Any) -> tuple[int, int, int, int]:
     usage = value if isinstance(value, Mapping) else {}
 
-    def first_count(*keys: str) -> int:
-        for key in keys:
-            if key in usage and (number := _nonnegative_int(usage[key])) is not None:
-                return number
-        return 0
-
-    input_tokens = first_count("input_tokens", "prompt_tokens")
-    output_tokens = first_count("output_tokens", "completion_tokens")
-    for details_key in ("input_tokens_details", "prompt_tokens_details"):
-        details = usage.get(details_key)
-        if isinstance(details, Mapping) and "cached_tokens" in details:
-            cached_tokens = _nonnegative_int(details["cached_tokens"])
-            if cached_tokens is not None:
-                break
-    else:
-        cached_tokens = first_count("cache_read_input_tokens", "cached_tokens")
-    total_tokens = first_count("total_tokens")
-    if total_tokens == 0 and (input_tokens or output_tokens):
-        total_tokens = input_tokens + output_tokens
-    return input_tokens, output_tokens, cached_tokens, total_tokens
+    return row_input(usage), row_output(usage), row_cached(usage), row_total(usage)
 
 
 def _usage_update(usage: Usage, values: Mapping[str, Any]) -> Usage:

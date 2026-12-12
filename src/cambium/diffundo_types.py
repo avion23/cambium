@@ -20,6 +20,8 @@ from urllib.parse import urlsplit
 from . import __version__
 from .provider_config import AuthMode, Protocol
 from .provider_scheduler import BillingMode, CacheCapability, QuotaWindowSpec
+from .stats import INPUT_TOKEN_FIELDS, OUTPUT_TOKEN_FIELDS, cached_token_fields, valid_usage_count
+from .stats import reported_cached as cached_tokens
 
 _TIMESTAMP_PATTERN = (
     r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}"
@@ -449,39 +451,12 @@ def provider_cache_hit(usage: dict[str, Any] | None) -> bool | None:
     return None if cached is None else cached > 0
 
 
-def _token_count(value: Any) -> int | None:
-    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-        return value
-    return None
-
-
-def _iter_cached_token_fields(usage: Mapping[str, Any]) -> Iterator[tuple[str, Any]]:
-    for details_key in ("prompt_tokens_details", "input_tokens_details"):
-        details = usage.get(details_key)
-        if isinstance(details, Mapping) and details.get("cached_tokens") is not None:
-            yield f"{details_key}.cached_tokens", details["cached_tokens"]
-    for key in ("cache_read_input_tokens", "cached_input_tokens", "cached_tokens"):
-        if usage.get(key) is not None:
-            yield key, usage[key]
-
-
-def cached_tokens(usage: Mapping[str, Any] | None) -> int | None:
-    """Return the first valid cached-token count in provider-shape order."""
-    if not isinstance(usage, Mapping):
-        return None
-    for _key, value in _iter_cached_token_fields(usage):
-        count = _token_count(value)
-        if count is not None:
-            return count
-    return None
-
-
 def _usage_token_count(value: Any, key: str) -> float:
     if value is None:
         return 0.0
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise ValueError(f"usage.{key} must be numeric")
-    if not math.isfinite(value) or value < 0:
+    if not valid_usage_count(value):
         raise ValueError(f"usage.{key} must be finite and non-negative")
     return float(value)
 
@@ -496,9 +471,9 @@ def _first_usage_count(usage: Mapping[str, Any], *keys: str) -> float:
 def estimate_cost(provider: ProviderConfig, usage: dict[str, Any] | None) -> float:
     if not usage:
         return 0.0
-    prompt = _first_usage_count(usage, "prompt_tokens", "input_tokens")
-    completion = _first_usage_count(usage, "completion_tokens", "output_tokens")
-    raw_cached = next(_iter_cached_token_fields(usage), None)
+    prompt = _first_usage_count(usage, *INPUT_TOKEN_FIELDS)
+    completion = _first_usage_count(usage, *OUTPUT_TOKEN_FIELDS)
+    raw_cached = next(cached_token_fields(usage), None)
     cached = (
         min(_usage_token_count(raw_cached[1], raw_cached[0]), prompt)
         if raw_cached is not None

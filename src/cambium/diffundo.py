@@ -1763,9 +1763,7 @@ class Diffundo:
 # Underscore names predate the layer split; scripts and tests still import them.
 _ChatCompletionsTransport = ChatCompletionsTransport
 _CodexRawResponse = CodexRawResponse
-_NoRedirectHandler = NoRedirectHandler
 _body_retry_after = body_retry_after
-_cached_tokens = cached_tokens
 _chat_stream_error = chat_stream_error
 _chat_stream_progress = chat_stream_progress
 _chat_wire_tools = chat_wire_tools
@@ -1774,7 +1772,6 @@ _codex_stream_error = codex_stream_error
 _codex_stream_progress = codex_stream_progress
 _codex_tools = codex_tools
 _estimate_cost = estimate_cost
-_notify_observer = notify_observer
 _parse_codex_sse = parse_codex_sse
 _parse_retry_after = parse_retry_after
 _structured_error_outcome = structured_error_outcome

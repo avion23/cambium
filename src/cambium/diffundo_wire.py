@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextvars
 import copy
 import http.client
+import io
 import json
 import os
 import time
@@ -849,19 +850,6 @@ def _codex_answer(payload: Mapping[str, Any]) -> dict[str, Any] | None:
     return final or last
 
 
-def _codex_sse_events(stream: str) -> Iterator[dict[str, Any]]:
-    """Yield the JSON object of every ``data:`` line, skipping non-events."""
-    for line in stream.splitlines():
-        if not line.startswith("data:"):
-            continue
-        data = line[len("data:") :].strip()
-        if not data or data == "[DONE]":
-            continue
-        event = _decode_sse_object(data)
-        if event is not None:
-            yield event
-
-
 def _codex_event_error(event: Mapping[str, Any]) -> dict[str, Any] | None:
     """Return the error object of an ``error`` or ``response.failed`` event."""
     event_type = event.get("type")
@@ -976,9 +964,11 @@ def parse_codex_sse(
     ``response.completed`` event carries the full response incl. usage. An
     in-stream ``error`` or ``response.failed`` event short-circuits with a
     classified ``ProviderError``; a stream that ends without completion is
-    malformed.
+    malformed. Framing and size errors raise ``ProviderError``, as in the live transport.
     """
-    return _parse_codex_events(provider, _codex_sse_events(stream), access_token)
+    with io.BytesIO(stream.encode("utf-8")) as response:
+        _body, events = read_provider_sse(response, provider.name)
+    return _parse_codex_events(provider, events, access_token)
 
 
 def codex_stream_progress(
