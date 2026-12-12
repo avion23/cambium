@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import math
 import os
 import re
 import subprocess
@@ -22,7 +23,7 @@ from typing import Any
 from cambium.fencing import read_generation
 
 from .checkpoints import MAX_ENVELOPE_ITEMS, cap_utf8
-from .merge import MergeConflictError, MergeSequencer
+from .merge import UNMERGED_STATUS_PAIRS, MergeConflictError, MergeSequencer
 from .supervisor_children import session_spec, strict_envelope
 from .supervisor_plan import (
     ResolverJoinInvariantError,
@@ -36,6 +37,7 @@ from .supervisor_worktree import (
     defer_worktree_salvage,
     git_commit,
     git_status,
+    normalize_branch_ref,
     probe_worktree_status,
     prune_worktree,
     resync_primary_worktree,
@@ -46,11 +48,6 @@ from .supervisor_worktree import (
 from .worker_config import MAX_ENVELOPE_FIELD_CHARS
 
 DURABLE_EVENT_TIMEOUT_S = 5.0
-
-# Index status pairs that porcelain v1 reports for unmerged (conflicted) paths.
-# Kept local to the merge layer because resolver staging uses a normal merge
-# worktree rather than the merge sequencer's rebase worktree.
-_RESOLVER_UNMERGED_PAIRS = frozenset({"DD", "AU", "UD", "UA", "DU", "AA", "UU"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,7 +87,13 @@ def durable_event_timeout_s() -> float:
         timeout = float(value)
     except ValueError:
         return DURABLE_EVENT_TIMEOUT_S
-    return timeout if timeout > 0 else DURABLE_EVENT_TIMEOUT_S
+    return timeout if math.isfinite(timeout) and timeout > 0 else DURABLE_EVENT_TIMEOUT_S
+
+
+def staging_worktree_path(session_dir: Path, task_id: str) -> Path:
+    """Return the per-task throwaway staging worktree path under ``session_dir``."""
+    task_key = hashlib.sha256(task_id.encode()).hexdigest()[:16]
+    return session_dir / ".cambium" / "merge-wt" / f"task-{task_key}"
 
 
 def make_sequencer(
@@ -138,14 +141,20 @@ async def flush_sequencer_events(
 ) -> set[str]:
     if not hasattr(seq, "drain_events"):
         return set()
-    prior = {
-        (event["kind"], event["payload"].get("quarantine_id"))
-        for event in await asyncio.to_thread(host.store.events_after, 0)
-        if event["kind"] in ("merge_staging_quarantined", "merge_staging_pruned")
-        and event["payload"].get("quarantine_id") is not None
-    }
+    drained = seq.drain_events()
+    if not drained:
+        return set()
+    quarantine_kinds = ("merge_staging_quarantined", "merge_staging_pruned")
+    prior: set[tuple[str, Any]] = set()
+    if any(kind in quarantine_kinds for kind, _ in drained):
+        prior = {
+            (event["kind"], event["payload"].get("quarantine_id"))
+            for event in await asyncio.to_thread(host.store.events_after, 0)
+            if event["kind"] in quarantine_kinds
+            and event["payload"].get("quarantine_id") is not None
+        }
     emitted: set[str] = set()
-    for kind, payload in seq.drain_events():
+    for kind, payload in drained:
         artifact = (kind, payload.get("quarantine_id"))
         if artifact in prior:
             continue
@@ -173,7 +182,9 @@ async def reconcile(host: MergeHost, specs: list[dict[str, Any]]) -> None:
     """Reconcile staging moves and the git-ref/event publish gap on startup."""
     scanned_repos: set[Path] = set()
     durable_quarantines_by_id: dict[str, dict[str, Any]] = {}
-    for event in await asyncio.to_thread(host.store.events_after, 0):
+    events = await asyncio.to_thread(host.store.events_after, 0)
+    events_stale = False
+    for event in events:
         quarantine_id = event["payload"].get("quarantine_id")
         if not isinstance(quarantine_id, str):
             continue
@@ -188,8 +199,7 @@ async def reconcile(host: MergeHost, specs: list[dict[str, Any]]) -> None:
     for spec in specs:
         repo = Path(spec["repo"])
         task_id = spec["task_id"]
-        task_key = hashlib.sha256(task_id.encode()).hexdigest()[:16]
-        throwaway = host.session_dir / ".cambium" / "merge-wt" / f"task-{task_key}"
+        throwaway = staging_worktree_path(host.session_dir, task_id)
         seq = make_sequencer(host, task_id)
         current = await asyncio.to_thread(
             seq.reconcile,
@@ -202,10 +212,14 @@ async def reconcile(host: MergeHost, specs: list[dict[str, Any]]) -> None:
         emitted = await flush_sequencer_events(host, seq, task_keys)
         if "merge_committed" in emitted and getattr(seq, "staging_ref", None) is not None:
             await asyncio.to_thread(seq.cleanup_staging, repo)
-            await flush_sequencer_events(host, seq, task_keys)
+            emitted |= await flush_sequencer_events(host, seq, task_keys)
+        if emitted:
+            events_stale = True
         if current is None:
             continue
-        events = await asyncio.to_thread(host.store.events_after, 0)
+        if events_stale:
+            events = await asyncio.to_thread(host.store.events_after, 0)
+            events_stale = False
         terminal = next(
             (
                 event
@@ -250,6 +264,7 @@ async def reconcile(host: MergeHost, specs: list[dict[str, Any]]) -> None:
                 repo=str(repo),
                 reason="ref-advanced-before-event",
             )
+            events_stale = True
             host.results[owner] = TaskResult(
                 task_id=owner,
                 status="succeeded",
@@ -499,7 +514,7 @@ def build_resolver_spec(
             "parent_task_id": parent_task_id,
             "parent_envelope": parent_envelope,
             "resolver_child_enabled": False,
-            "resolver_max_attempts": 0,
+            "resolver_max_attempts": max_attempts,
             "max_restarts": 0,
             "resolver_attempt": attempt,
             "resolver_integration_head": integration_head,
@@ -516,9 +531,6 @@ def build_resolver_spec(
             "_retain_worktree": False,
         }
     )
-    # A resolver is not a provider-scheduling escape hatch: it inherits
-    # the parent's authorization and any already-assigned provider.
-    resolver_spec["resolver_max_attempts"] = max_attempts
     return validate_plan_task(host.session_dir, resolver_spec)
 
 
@@ -607,7 +619,7 @@ async def prepare_resolver_worktree(host: MergeHost, spec: dict[str, Any]) -> No
         conflicted = [
             record[3:]
             for record in status.stdout.split("\0")
-            if len(record) >= 4 and record[:2] in _RESOLVER_UNMERGED_PAIRS and record[3:]
+            if len(record) >= 4 and record[:2] in UNMERGED_STATUS_PAIRS and record[3:]
         ]
         if merge.returncode != 0 and not conflicted:
             raise RuntimeError(
@@ -948,6 +960,47 @@ async def _cleanup_merge_staging(
     return False
 
 
+async def _finalize_merge_attempt(
+    host: MergeHost,
+    *,
+    task_id: str,
+    generation: int,
+    staging_tip: str | None,
+    persisted: bool,
+    merge_failed: bool,
+    cleanup_failed: bool,
+    deferred: list[tuple[dict[str, Any], bool]],
+) -> str | None:
+    """Deliver deferred observers and settle the merge return value."""
+    try:
+        await host.notify_deferred_observers(deferred)
+    except (
+        OSError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+        subprocess.SubprocessError,
+    ) as exc:
+        merge_failure_payload: dict[str, Any] = {
+            "merge_error": exc.__class__.__name__,
+            "message": str(exc)[:512],
+            "generation": generation,
+            "internal": True,
+        }
+        if persisted:
+            # The durable commit/integration already landed. Surface the
+            # observer failure as a recoverable diagnostic instead of rejecting
+            # an already-published artifact.
+            merge_failure_payload["recoverable"] = True
+        await host.emit("merge_failed", task_id=task_id, **merge_failure_payload)
+        if not persisted:
+            return None
+    # Cleanup cannot revoke a published, durably recorded artifact.
+    if merge_failed or (cleanup_failed and not persisted):
+        return None
+    return staging_tip
+
+
 async def _emit_merge_failure(
     host: MergeHost,
     exc: Exception,
@@ -1043,8 +1096,7 @@ async def _integrate_child_into_suspended_parent(
         target="suspended_parent",
         parent_task_id=parent_task_id,
     )
-    task_key = hashlib.sha256(task_id.encode()).hexdigest()[:16]
-    throwaway = host.session_dir / ".cambium" / "merge-wt" / f"task-{task_key}"
+    throwaway = staging_worktree_path(host.session_dir, task_id)
     deferred: list[tuple[dict[str, Any], bool]] = []
     seq = make_sequencer(host, task_id, deferred)
     prepared_persisted = False
@@ -1052,7 +1104,7 @@ async def _integrate_child_into_suspended_parent(
     merge_failed = False
     staging_tip: str | None = None
     parent_head: str | None = None
-    branch_ref = branch if branch.startswith("refs/") else f"refs/heads/{branch}"
+    branch_ref = normalize_branch_ref(branch)
     try:
         async with host.merge_lock:
             integrity = await host.worker_success_integrity(parent_spec, parent_worktree)
@@ -1122,32 +1174,16 @@ async def _integrate_child_into_suspended_parent(
             committed=integrated_persisted,
             deferred=deferred,
         )
-    try:
-        await host.notify_deferred_observers(deferred)
-    except (
-        OSError,
-        RuntimeError,
-        TypeError,
-        ValueError,
-        subprocess.SubprocessError,
-    ) as exc:
-        merge_failure_payload: dict[str, Any] = {
-            "merge_error": exc.__class__.__name__,
-            "message": str(exc)[:512],
-            "generation": handle.generation,
-            "internal": True,
-        }
-        if integrated_persisted:
-            # The private integration already advanced the parent's durable
-            # head. A deferred observer failure is diagnostic, not a
-            # rejection of the successful task result.
-            merge_failure_payload["recoverable"] = True
-        await host.emit("merge_failed", task_id=task_id, **merge_failure_payload)
-        if not integrated_persisted:
-            return None
-    if merge_failed or (cleanup_failed and not integrated_persisted):
-        return None
-    return staging_tip
+    return await _finalize_merge_attempt(
+        host,
+        task_id=task_id,
+        generation=handle.generation,
+        staging_tip=staging_tip,
+        persisted=integrated_persisted,
+        merge_failed=merge_failed,
+        cleanup_failed=cleanup_failed,
+        deferred=deferred,
+    )
 
 
 async def _prepare_publish_staging_tip(
@@ -1184,7 +1220,7 @@ async def _prepare_publish_staging_tip(
     # staging worktree. Rebasing that merge commit would replay the source
     # parent and recreate the conflict, so publish its verified tip directly
     # through the same atomic fast-forward primitive.
-    staging_tip = await git_commit(host.git_stdout, repo, f"refs/heads/{branch}")
+    staging_tip = await git_commit(host.git_stdout, repo, normalize_branch_ref(branch))
     if not staging_tip:
         raise RuntimeError("resolver branch has no commit to publish")
     return staging_tip
@@ -1206,8 +1242,7 @@ async def merge_task(host: MergeHost, spec: dict[str, Any], handle: Any) -> str 
     repo = Path(spec["repo"])
     branch = spec["branch"]
     await host.emit("merge_started", task_id=task_id, branch=branch, generation=handle.generation)
-    task_key = hashlib.sha256(task_id.encode()).hexdigest()[:16]
-    throwaway = host.session_dir / ".cambium" / "merge-wt" / f"task-{task_key}"
+    throwaway = staging_worktree_path(host.session_dir, task_id)
     deferred: list[tuple[dict[str, Any], bool]] = []
     seq = make_sequencer(host, task_id, deferred)
     ref_published = False
@@ -1215,7 +1250,7 @@ async def merge_task(host: MergeHost, spec: dict[str, Any], handle: Any) -> str 
     merge_failed = False
     staging_tip: str | None = None
     current_main: str | None = None
-    branch_ref = branch if branch.startswith("refs/") else f"refs/heads/{branch}"
+    branch_ref = normalize_branch_ref(branch)
     host.merge_conflicts.pop(task_id, None)
     try:
         async with host.merge_lock:  # Unio single-writer: serialized merges
@@ -1293,30 +1328,13 @@ async def merge_task(host: MergeHost, spec: dict[str, Any], handle: Any) -> str 
             committed=committed_persisted,
             deferred=deferred,
         )
-    try:
-        await host.notify_deferred_observers(deferred)
-    except (
-        OSError,
-        RuntimeError,
-        TypeError,
-        ValueError,
-        subprocess.SubprocessError,
-    ) as exc:
-        merge_failure_payload: dict[str, Any] = {
-            "merge_error": exc.__class__.__name__,
-            "message": str(exc)[:512],
-            "generation": handle.generation,
-            "internal": True,
-        }
-        if committed_persisted:
-            # The merge ref and durable commit event already landed. Surface
-            # the observer failure as a recoverable diagnostic instead of
-            # rejecting an already-published artifact.
-            merge_failure_payload["recoverable"] = True
-        await host.emit("merge_failed", task_id=task_id, **merge_failure_payload)
-        if not committed_persisted:
-            return None
-    # Cleanup cannot revoke a published, durably recorded artifact.
-    if merge_failed or (cleanup_failed and not committed_persisted):
-        return None
-    return staging_tip
+    return await _finalize_merge_attempt(
+        host,
+        task_id=task_id,
+        generation=handle.generation,
+        staging_tip=staging_tip,
+        persisted=committed_persisted,
+        merge_failed=merge_failed,
+        cleanup_failed=cleanup_failed,
+        deferred=deferred,
+    )

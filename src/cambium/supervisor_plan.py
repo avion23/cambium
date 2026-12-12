@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import fcntl
 import json
+import math
 import os
 import re
 import subprocess
@@ -40,7 +41,7 @@ from .oauth import (
     TokenManager,
 )
 from .provider_scheduler import QuotaLedgerError, read_quota_snapshots
-from .results import EXIT_CODES, Result
+from .results import EXIT_CODES, SUSPENSION_REASONS, Result
 from .routing import (
     LaneCapacityExhausted,
     LaneState,
@@ -52,7 +53,6 @@ from .routing import (
     validate_requirements,
 )
 from .tasktree import (
-    ENVELOPE_KEYS,
     MAX_WIDTH,
     TaskTree,
     build_tree,
@@ -404,7 +404,8 @@ def require_oauth_document(provider: str, oauth_store: OAuthStore | None) -> Non
         )
 
 
-def _merged_provider_env(provider_environment: Mapping[str, str] | None) -> Mapping[str, str]:
+def merged_provider_env(provider_environment: Mapping[str, str] | None) -> Mapping[str, str]:
+    """Overlay explicit provider overrides onto ``os.environ`` without mutating it."""
     if provider_environment is None:
         return os.environ
     return {**os.environ, **provider_environment}
@@ -417,7 +418,7 @@ def validate_provider_environment(
     oauth_store: OAuthStore | None = None,
 ) -> None:
     """Validate every non-missing value a declared provider key can forward."""
-    merged_env = _merged_provider_env(provider_environment)
+    merged_env = merged_provider_env(provider_environment)
     for spec in specs:
         for key in provider_env_keys(spec):
             value = provider_environment_value(key, provider_environment)
@@ -898,6 +899,19 @@ def _matching_capability_providers(
     ]
 
 
+def lane_slot_reset_at(lane: LaneState, now: float) -> float | None:
+    """Return when a depleted request-slot bucket refills to 1.0, or None."""
+    if (
+        lane.request_slots is None
+        or lane.request_slots >= 1.0
+        or lane.requests_per_minute is None
+        or not math.isfinite(lane.requests_per_minute)
+        or lane.requests_per_minute <= 0
+    ):
+        return None
+    return now + (1.0 - lane.request_slots) * 60.0 / lane.requests_per_minute
+
+
 def _earliest_lane_reset(
     providers: Sequence[Any],
     candidates: Sequence[str],
@@ -916,13 +930,11 @@ def _earliest_lane_reset(
         ready = max(retry_at or 0.0, blocked or 0.0)
         lane = lanes[provider.name]
         if lane.request_slots is not None and lane.request_slots < 1:
-            if lane.requests_per_minute is None:
-                # Explicit slots without a rate never refill: no lane reset exists.
+            slot_reset = lane_slot_reset_at(lane, timestamp)
+            if slot_reset is None:
+                # Explicit slots without a positive rate never refill: no lane reset exists.
                 continue
-            ready = max(
-                ready,
-                timestamp + (1 - lane.request_slots) * 60 / lane.requests_per_minute,
-            )
+            ready = max(ready, slot_reset)
         if ready > timestamp:
             resets.append(ready)
     return min(resets) if resets else None
@@ -988,7 +1000,7 @@ def resolve_model_candidates(
     ):
         return False
     raw_providers = load_providers(
-        provider_config_path(_merged_provider_env(provider_environment), spec)
+        provider_config_path(merged_provider_env(provider_environment), spec)
     )
     authorized = _authorized_provider_names(spec, raw_providers)
     providers, authorized = _filter_feasible_providers(
@@ -1197,7 +1209,7 @@ def fork_cache_compatible_supervisor(
         if provider not in provider_names:
             return False, "epoch provider is not an active child candidate"
 
-    config_path = provider_config_path(_merged_provider_env(provider_environment), child_spec_data)
+    config_path = provider_config_path(merged_provider_env(provider_environment), child_spec_data)
     try:
         configured = next(
             item for item in load_providers(Path(config_path)) if item.name == provider
@@ -1515,7 +1527,7 @@ def has_suspended_recovery(result: TaskResult) -> bool:
     return (
         result.status == "suspended"
         and result.resumable is True
-        and result.suspension_reason in {"compaction", "turn_limit", "token_budget", "wall_clock"}
+        and result.suspension_reason in SUSPENSION_REASONS
         and all(
             isinstance(value, str) and value
             for value in (result.checkpoint_ref, result.salvage_ref, result.resume_command)
@@ -1860,22 +1872,3 @@ def resolve_hierarchy(
     tree = build_tree(tree_payload)
     topological_order(tree)
     return tree, resolve_width(max_width, plan)
-
-
-def strict_parent_envelope(
-    envelope: Mapping[str, Any] | None, parent_task_id: str | None
-) -> dict[str, Any]:
-    """Project a retained worker envelope into the strict upward key set."""
-    src = envelope or {}
-    values = {
-        "parent_task_id": parent_task_id,
-        "unified_diff": src.get("unified_diff", src.get("diff", "")),
-        "diff_truncated": src.get("diff_truncated", False),
-        "summary": src.get("summary", ""),
-        "metric_score": src.get("metric_score", None),
-        "metric_breakdown": src.get("metric_breakdown", {}),
-        "commits": list(src.get("commits", ())),
-        "files_changed": list(src.get("files_changed", ())),
-        "status": src.get("status", ""),
-    }
-    return {key: copy.deepcopy(values[key]) for key in ENVELOPE_KEYS}

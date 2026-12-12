@@ -30,6 +30,7 @@ from .checkpoints import (
     validate_checkpoint_ref_shape,
     validate_epoch_checkpoint_data,
 )
+from .results import SUSPENSION_REASONS
 from .situation import SECTION_ORDER
 from .stats import valid_usage_count as valid_usage_count
 from .worker_config import MAX_ENVELOPE_FIELD_CHARS, MAX_REJECTION_FEEDBACK_CHARS
@@ -127,10 +128,8 @@ _TOOL_EVENT_INT_FIELDS = ("batch_index", "batch_size", "turn", "output_bytes")
 _TOOL_EVENT_DURATION_FIELDS = ("duration_ms",)
 TOOL_OUTPUT_ARTIFACT_FIELDS = ("output_ref", "output_sha256", "output_bytes")
 _TOOL_OUTPUT_REF_RE = re.compile(r"\.cambium/spill/run-[0-9]+-[0-9]+\.txt\Z")
-_TOOL_OUTPUT_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 TOOL_OUTPUT_DELTA_MAX_BYTES = 2048
 _TOOL_OUTPUT_STREAMS = frozenset({"stdout", "stderr"})
-_TOOL_LIFECYCLE_TOOL_ID_RE = re.compile(r"[0-9a-f]{64}\Z")
 TOOL_LIFECYCLE_KINDS = frozenset({"tool_started", "tool_finished"})
 
 USAGE_EVENT_FORWARD_FIELDS = frozenset(
@@ -556,7 +555,7 @@ def invalid_context_epoch_advanced_fields(msg: dict[str, Any]) -> list[str]:
     )
     if "reason" not in msg or (msg["reason"] is not None and not isinstance(msg["reason"], str)):
         invalid.append("reason")
-    return invalid
+    return sorted(set(invalid))
 
 
 def invalid_compaction_notice_fields(msg: dict[str, Any], expected_type: str) -> list[str]:
@@ -700,9 +699,7 @@ def _invalid_result_response_meta(msg: Mapping[str, Any]) -> list[str]:
 def _invalid_result_suspension_meta(msg: Mapping[str, Any]) -> list[str]:
     invalid: list[str] = []
     if "suspension_reason" in msg and (
-        msg.get("status") != "suspended"
-        or msg["suspension_reason"]
-        not in {"compaction", "turn_limit", "token_budget", "wall_clock"}
+        msg.get("status") != "suspended" or msg["suspension_reason"] not in SUSPENSION_REASONS
     ):
         invalid.append("suspension_reason")
     invalid.extend(_invalid_fields(msg, ("checkpoint_ref",), _nonempty_string, optional=True))
@@ -1112,7 +1109,7 @@ def invalid_tool_event_fields(msg: dict[str, Any]) -> list[str]:
         invalid.append("output_ref")
     if "output_sha256" in msg and (
         not isinstance(msg["output_sha256"], str)
-        or _TOOL_OUTPUT_SHA256_RE.fullmatch(msg["output_sha256"]) is None
+        or SHA256_HEX_RE.fullmatch(msg["output_sha256"]) is None
     ):
         invalid.append("output_sha256")
     return sorted(set(invalid))
@@ -1141,8 +1138,7 @@ def invalid_tool_lifecycle_fields(msg: dict[str, Any]) -> list[str]:
         _invalid_fields(
             msg,
             ("tool_id", "batch_id"),
-            lambda value: isinstance(value, str)
-            and _TOOL_LIFECYCLE_TOOL_ID_RE.fullmatch(value) is not None,
+            lambda value: isinstance(value, str) and SHA256_HEX_RE.fullmatch(value) is not None,
         )
     )
     invalid.extend(_invalid_fields(msg, ("generation", "batch_size"), _positive_int))
@@ -1153,12 +1149,7 @@ def invalid_tool_lifecycle_fields(msg: dict[str, Any]) -> list[str]:
     if msg.get("type") == "tool_finished":
         if type(msg.get("ok")) is not bool:
             invalid.append("ok")
-        duration = msg.get("duration_ms")
-        if (
-            type(duration) not in (int, float)
-            or not math.isfinite(cast(int | float, duration))
-            or cast(int | float, duration) < 0
-        ):
+        if not _finite_nonnegative_number(msg.get("duration_ms")):
             invalid.append("duration_ms")
     elif "ok" in msg or "duration_ms" in msg:
         invalid.extend(field_name for field_name in ("ok", "duration_ms") if field_name in msg)
@@ -1451,17 +1442,19 @@ def bounded_metric_breakdown(value: Any) -> dict[str, Any]:
     return bounded
 
 
-def bounded_strict_envelope(envelope: Mapping[str, Any]) -> dict[str, Any]:
+def bounded_strict_envelope(
+    envelope: Mapping[str, Any], *, default_status: str = "failed"
+) -> dict[str, Any]:
     """Produce the bounded, exact nine-key parent-result envelope."""
     diff = wire_str(envelope.get("unified_diff", envelope.get("diff"))) or ""
     bounded_diff = cap_utf8(diff, MAX_ENVELOPE_FIELD_CHARS)
     summary = wire_str(envelope.get("summary")) or ""
     status = wire_str(envelope.get("status"))
     if status is None:
-        status = "failed"
+        status = default_status
 
     def bounded_strings(value: Any) -> list[str]:
-        if not isinstance(value, list):
+        if not isinstance(value, list | tuple):
             return []
         return [
             cap_utf8(item, MAX_ENVELOPE_FIELD_CHARS)
@@ -1470,7 +1463,7 @@ def bounded_strict_envelope(envelope: Mapping[str, Any]) -> dict[str, Any]:
         ]
 
     return {
-        "parent_task_id": wire_str(envelope.get("parent_task_id")),
+        "parent_task_id": wire_str(envelope.get("parent_task_id")) or None,
         "unified_diff": bounded_diff,
         "diff_truncated": bool(envelope.get("diff_truncated", False)) or bounded_diff != diff,
         "summary": cap_utf8(summary, MAX_ENVELOPE_FIELD_CHARS),
@@ -1480,11 +1473,6 @@ def bounded_strict_envelope(envelope: Mapping[str, Any]) -> dict[str, Any]:
         "files_changed": bounded_strings(envelope.get("files_changed")),
         "status": cap_utf8(status, MAX_ENVELOPE_FIELD_CHARS),
     }
-
-
-def bounded_resume_envelope(envelope: Mapping[str, Any]) -> dict[str, Any]:
-    """Normalize one child-result envelope to the strict parent-envelope caps."""
-    return bounded_strict_envelope(envelope)
 
 
 def success_invariant_violation(
@@ -1520,7 +1508,7 @@ def _record_tool_lifecycle_event(
     turn = payload.get("turn")
     if (
         not isinstance(tool_id, str)
-        or _TOOL_LIFECYCLE_TOOL_ID_RE.fullmatch(tool_id) is None
+        or SHA256_HEX_RE.fullmatch(tool_id) is None
         or type(turn) is not int
         or turn < 0
     ):

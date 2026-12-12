@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
@@ -36,13 +35,14 @@ from .supervisor_plan import (
     declared_child_policy,
     ensure_lanes,
     fork_cache_compatible_supervisor,
+    lane_slot_reset_at,
+    merged_provider_env,
     provider_config_path,
     reject_duplicate_task_ownership,
     release_lane,
     resolve_model_candidates,
 )
 from .supervisor_wire import (
-    bounded_resume_envelope,
     bounded_strict_envelope,
     prepare_child_budget,
     wire_str,
@@ -112,7 +112,7 @@ def strict_envelope(spec: dict[str, Any], msg: dict[str, Any]) -> dict[str, Any]
         {
             **msg,
             "parent_task_id": spec.get("parent_task_id"),
-            "unified_diff": msg.get("diff", ""),
+            "unified_diff": msg.get("unified_diff", msg.get("diff", "")),
         }
     )
     return {key: values[key] for key in ENVELOPE_KEYS}
@@ -443,7 +443,7 @@ def child_results_for_resume(
         if len(child_results) >= MAX_ENVELOPE_ITEMS:
             truncated = True
             continue
-        child_results.append(bounded_resume_envelope(envelope))
+        child_results.append(bounded_strict_envelope(envelope))
         emitted_child_ids.append(child_id)
         usage = usage_by_child.get(child_id)
         snapshot = usage.to_dict() if usage is not None and usage.calls else None
@@ -544,9 +544,6 @@ async def _pin_declared_child(
         if not pin_exact_fork(
             child_spec,
             epoch,
-            parent_task_id,
-            child_task_id,
-            kind,
             provider_environment=host.provider_environment,
         ):
             raise ChildPolicyError(
@@ -693,15 +690,12 @@ async def pin_fork_child(
             reason=reason or "incompatible epoch",
         )
         return
-    apply_exact_fork(child_spec, epoch, parent_task_id, child_task_id, kind, cache_key)
+    apply_exact_fork(child_spec, epoch, cache_key)
 
 
 def pin_exact_fork(
     child_spec: dict[str, Any],
     epoch: dict[str, Any] | None,
-    parent_task_id: str,
-    child_task_id: str,
-    kind: str | None,
     *,
     provider_environment: Mapping[str, str] | None = None,
 ) -> bool:
@@ -717,16 +711,13 @@ def pin_exact_fork(
     )
     if not compatible:
         return False
-    apply_exact_fork(child_spec, epoch, parent_task_id, child_task_id, kind, cache_key)
+    apply_exact_fork(child_spec, epoch, cache_key)
     return True
 
 
 def apply_exact_fork(
     child_spec: dict[str, Any],
     epoch: dict[str, Any],
-    parent_task_id: str,
-    child_task_id: str,
-    kind: str | None,
     cache_key: dict[str, Any],
 ) -> None:
     """Pin the child to the epoch's provider/model with a context fork."""
@@ -931,11 +922,7 @@ def reserve_assigned_lane(host: ChildAdmissionHost, spec: dict[str, Any]) -> Non
         raise ValueError("assigned provider lane reservation requires a provider")
     lane = host.lanes.get(provider_name)
     if lane is None:
-        env_source = (
-            {**os.environ, **host.provider_environment}
-            if host.provider_environment is not None
-            else os.environ
-        )
+        env_source = merged_provider_env(host.provider_environment)
         providers = load_providers(provider_config_path(env_source, spec))
         configured = next(
             (provider for provider in providers if provider.name == provider_name),
@@ -959,15 +946,8 @@ def reserve_assigned_lane(host: ChildAdmissionHost, spec: dict[str, Any]) -> Non
     if lane.reserve(retry_after_count):
         spec["_lane_reserved"] = True
         return
-    retry_at: float | None = None
     lane.has_request_slot(retry_after_count)
-    if (
-        lane.request_slots is not None
-        and lane.requests_per_minute is not None
-        and lane.requests_per_minute > 0
-        and lane.request_slots < 1.0
-    ):
-        retry_at = time.time() + (1.0 - lane.request_slots) * 60.0 / lane.requests_per_minute
+    retry_at = lane_slot_reset_at(lane, time.time())
     raise LaneCapacityExhausted(
         f"waiting for assigned provider lane {provider_name!r}",
         retry_at=retry_at,
@@ -1119,7 +1099,7 @@ async def publish_child_result(
         task_id=task_id,
         request_id=request_id,
         generation=generation,
-        **bounded_resume_envelope(envelope),
+        **bounded_strict_envelope(envelope),
     )
 
 

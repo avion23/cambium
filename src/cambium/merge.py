@@ -35,7 +35,7 @@ CONFLICT_EVIDENCE_MAX_BYTES = 4 * 1024
 ZERO_SHA = "0" * 40
 _HEX_OID_RE = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?\Z")
 
-_IN_PROGRESS_GIT_PATH_ARGS = tuple(
+GIT_OP_MARKER_ARGS = tuple(
     arg
     for name in (
         "rebase-merge",
@@ -48,7 +48,7 @@ _IN_PROGRESS_GIT_PATH_ARGS = tuple(
     )
     for arg in ("--git-path", name)
 )
-_UNMERGED_PAIRS = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
+UNMERGED_STATUS_PAIRS = frozenset({"DD", "AU", "UD", "UA", "DU", "AA", "UU"})
 _QUARANTINE_ENV = "GIT_QUARANTINE_PATH"
 
 
@@ -336,7 +336,7 @@ class MergeSequencer:
         return total
 
     def _in_progress(self, worktree_path: Path) -> bool:
-        result = run_git(worktree_path, "rev-parse", *_IN_PROGRESS_GIT_PATH_ARGS, check=False)
+        result = run_git(worktree_path, "rev-parse", *GIT_OP_MARKER_ARGS, check=False)
         if result.returncode != 0:
             return False
         return any(
@@ -741,7 +741,7 @@ class MergeSequencer:
             conflicts = [
                 record[3:]
                 for record in status.stdout.split("\0")
-                if len(record) >= 3 and record[:2] in _UNMERGED_PAIRS and record[3:]
+                if len(record) >= 3 and record[:2] in UNMERGED_STATUS_PAIRS and record[3:]
             ]
             if conflicts:
                 return list(dict.fromkeys(conflicts))

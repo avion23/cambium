@@ -30,6 +30,8 @@ from cambium.fencing import (
 from .atomic_file import replace_bytes
 from .auth import scrub_environment
 from .checkpoints import MAX_ENVELOPE_ITEMS, cap_utf8, safe_task_id
+from .merge import GIT_OP_MARKER_ARGS
+from .results import SUSPENSION_REASONS
 from .store import StoreError
 from .supervisor_plan import (
     MAX_SALVAGE_BYTES,
@@ -40,15 +42,6 @@ from .supervisor_plan import (
 from .worker_config import MAX_ENVELOPE_FIELD_CHARS
 
 _SALVAGE_TRUNCATION_MARKER = b"\n... [salvage truncated]\n"
-_GIT_OP_MARKERS = (
-    "rebase-merge",
-    "rebase-apply",
-    "MERGE_HEAD",
-    "CHERRY_PICK_HEAD",
-    "REVERT_HEAD",
-    "BISECT_LOG",
-    "sequencer",
-)
 _HISTORY_DEFER_REASONS = frozenset(
     {
         "head_unknown",
@@ -232,13 +225,38 @@ def worktree_processes_remain(
     return None if groups is None else bool(groups)
 
 
+def normalize_branch_ref(branch: str) -> str:
+    """Return ``branch`` as a full Git ref, defaulting bare names to ``refs/heads/``."""
+    return branch if branch.startswith("refs/") else f"refs/heads/{branch}"
+
+
+def parse_worktree_porcelain_z(listing: str) -> list[tuple[Path, str | None]]:
+    """Parse ``git worktree list --porcelain -z`` into ``(resolved_path, branch_ref)`` pairs."""
+    entries: list[tuple[Path, str | None]] = []
+    current_path: Path | None = None
+    current_branch: str | None = None
+    for field in listing.split("\0"):
+        if not field:
+            if current_path is not None:
+                entries.append((current_path, current_branch))
+                current_path = None
+                current_branch = None
+            continue
+        if field.startswith("worktree "):
+            if current_path is not None:
+                entries.append((current_path, current_branch))
+                current_branch = None
+            current_path = Path(field.removeprefix("worktree ")).resolve()
+        elif field.startswith("branch "):
+            current_branch = field.removeprefix("branch ")
+    if current_path is not None:
+        entries.append((current_path, current_branch))
+    return entries
+
+
 def registered_worktree_paths(listing: str) -> set[Path]:
     """Parse ``git worktree list --porcelain -z`` into resolved paths."""
-    paths: set[Path] = set()
-    for field in listing.split("\0"):
-        if field.startswith("worktree "):
-            paths.add(Path(field.removeprefix("worktree ")).resolve())
-    return paths
+    return {path for path, _branch in parse_worktree_porcelain_z(listing)}
 
 
 # ---------------------------------------------------------------------------
@@ -317,45 +335,23 @@ async def probe_worktree_status(
 
 
 async def _check_active_git_operation(host: WorktreeHost, worktree: Path) -> str | None:
-    git_dir_result = await host.git(
-        worktree, "rev-parse", "--path-format=absolute", "--git-dir", check=False
-    )
-    if git_dir_result.returncode != 0 or not git_dir_result.stdout.strip():
-        return "history_unknown"
-    git_dir = Path(git_dir_result.stdout.strip())
-    common_result = await host.git(
+    result = await host.git(
         worktree,
         "rev-parse",
         "--path-format=absolute",
-        "--git-common-dir",
+        *GIT_OP_MARKER_ARGS,
         check=False,
     )
-    if common_result.returncode != 0 or not common_result.stdout.strip():
+    if result.returncode != 0:
         return "history_unknown"
-    common_dir = Path(common_result.stdout.strip())
-    for marker in _GIT_OP_MARKERS:
-        result = await host.git(
-            worktree,
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-path",
-            marker,
-            check=False,
-        )
-        if result.returncode != 0 or not result.stdout.strip():
-            return "history_unknown"
-        marker_path = Path(result.stdout.strip())
-        candidates = (
-            (marker_path,)
-            if marker_path.is_absolute()
-            else (
-                marker_path,
-                git_dir / marker_path,
-                common_dir / marker_path,
-                worktree / marker_path,
-            )
-        )
-        if any(path.exists() for path in candidates):
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if len(lines) != len(GIT_OP_MARKER_ARGS) // 2:
+        return "history_unknown"
+    for raw_path in lines:
+        marker_path = Path(raw_path)
+        if not marker_path.is_absolute():
+            marker_path = worktree / marker_path
+        if marker_path.exists():
             return "git_operation"
     return None
 
@@ -472,7 +468,7 @@ async def worktree_history_guard(
             if op_reason is not None:
                 return op_reason
 
-        branch_ref = branch if branch.startswith("refs/") else f"refs/heads/{branch}"
+        branch_ref = normalize_branch_ref(branch)
         commits: list[str] = []
         if has_worktree:
             head = await host.git(worktree, "rev-parse", "--verify", "HEAD^{commit}", check=False)
@@ -928,6 +924,45 @@ async def defer_worktree_salvage(
     return salvage_ref
 
 
+async def guard_unpublished_history(
+    host: WorktreeHost,
+    spec: dict[str, Any],
+    *,
+    repo: Path,
+    worktree: Path,
+    salvage_generation: int,
+    allow_missing_branch: bool = False,
+    write_metadata: bool = True,
+    deferred_observers: list[tuple[dict[str, Any], bool]] | None = None,
+    before_defer: Callable[[], Awaitable[Any]] | None = None,
+) -> str | None:
+    """Defer cleanup with salvage when a worktree or branch holds unpublished history."""
+    reason = await worktree_history_guard(
+        host,
+        repo,
+        worktree,
+        spec["branch"],
+        spec["base_commit"],
+        allow_missing_branch=allow_missing_branch,
+        base_is_published=bool(spec.get("_base_is_published", True)),
+    )
+    if reason is None:
+        return None
+    if before_defer is not None:
+        await before_defer()
+    await defer_worktree_salvage(
+        host,
+        spec,
+        salvage_generation=salvage_generation,
+        reason=reason,
+        mark_defer_cleanup=True,
+        retain_ref=True,
+        write_metadata=write_metadata,
+        deferred_observers=deferred_observers,
+    )
+    return reason
+
+
 # ---------------------------------------------------------------------------
 # Worktree lifecycle: reuse, ensure, recover, prune, orphan reclaim
 # ---------------------------------------------------------------------------
@@ -977,25 +1012,16 @@ async def _prepare_existing_unregistered_worktree(
             f"worktree replacement deferred ({reason}); changes left in {worktree}"
         )
 
-    history_reason = await worktree_history_guard(
+    history_reason = await guard_unpublished_history(
         host,
-        repo,
-        worktree,
-        spec["branch"],
-        spec["base_commit"],
+        spec,
+        repo=repo,
+        worktree=worktree,
+        salvage_generation=salvage_generation,
         allow_missing_branch=True,
-        base_is_published=bool(spec.get("_base_is_published", True)),
+        write_metadata=False,
     )
     if history_reason:
-        await defer_worktree_salvage(
-            host,
-            spec,
-            salvage_generation=salvage_generation,
-            reason=history_reason,
-            mark_defer_cleanup=True,
-            retain_ref=True,
-            write_metadata=False,
-        )
         raise WorktreeRecoveryError(
             f"worktree replacement deferred ({history_reason}); changes left in {worktree}"
         )
@@ -1198,16 +1224,11 @@ async def recover_worktree_locked(
 def _branch_in_use_elsewhere(listing: str, worktree: Path, branch: str) -> bool:
     if branch == "main":
         return False
-    branch_ref = f"branch refs/heads/{branch}"
-    for block in listing.split("\n\n"):
-        lines = block.splitlines()
-        path_line = next((line for line in lines if line.startswith("worktree ")), None)
-        if path_line is None:
-            continue
-        registered_path = Path(path_line[len("worktree ") :].strip()).resolve()
-        if registered_path != worktree and branch_ref in lines:
-            return True
-    return False
+    branch_ref = normalize_branch_ref(branch)
+    return any(
+        registered_path != worktree and registered_branch == branch_ref
+        for registered_path, registered_branch in parse_worktree_porcelain_z(listing)
+    )
 
 
 async def _emit_cleanup_deferred(
@@ -1289,16 +1310,11 @@ async def _preflight_prune_registration(
     deferred: list[tuple[dict[str, Any], bool]],
 ) -> bool:
     task_id = spec["task_id"]
-    listing = await host.git(repo, "worktree", "list", "--porcelain", check=False)
+    listing = await host.git(repo, "worktree", "list", "--porcelain", "-z", check=False)
     if listing.returncode != 0:
         await _emit_cleanup_deferred(host, task_id, "list_failed", deferred)
         return False
-    registered = any(
-        line.startswith("worktree ")
-        and Path(line[len("worktree ") :].strip()).resolve() == worktree
-        for line in listing.stdout.splitlines()
-    )
-    if not registered:
+    if worktree not in registered_worktree_paths(listing.stdout):
         return False
     await host.git(repo, "worktree", "prune", check=False)
     if worktree == repo:
@@ -1318,8 +1334,8 @@ async def _terminate_task_processes_for_prune(
     if handle is not None and handle.proc is not None:
         await host.kill_worker_fn(handle.proc)
         try:
-            await handle.proc.wait()
-        except (ProcessLookupError, OSError):
+            await asyncio.wait_for(handle.proc.wait(), host.worker_exit_wait_s)
+        except (TimeoutError, ProcessLookupError, OSError):
             pass
     pooled_pgids = frozenset(entry.proc.pid for entry in host.pool if entry.proc.returncode is None)
     await asyncio.to_thread(host.kill_process_groups_fn, worktree, pooled_pgids)
@@ -1359,25 +1375,15 @@ async def _remove_worktree_and_branch(
         await _emit_cleanup_deferred(host, task_id, "remove_failed", deferred)
         return
     if branch != "main":
-        history_reason = await worktree_history_guard(
+        if await guard_unpublished_history(
             host,
-            repo,
-            worktree,
-            branch,
-            spec["base_commit"],
-            base_is_published=bool(spec.get("_base_is_published", True)),
-        )
-        if history_reason:
-            await _restore_worktree_for_branch(host, repo, worktree, branch)
-            await defer_worktree_salvage(
-                host,
-                spec,
-                salvage_generation=salvage_generation,
-                reason=history_reason,
-                mark_defer_cleanup=True,
-                retain_ref=True,
-                deferred_observers=deferred,
-            )
+            spec,
+            repo=repo,
+            worktree=worktree,
+            salvage_generation=salvage_generation,
+            deferred_observers=deferred,
+            before_defer=lambda: _restore_worktree_for_branch(host, repo, worktree, branch),
+        ):
             return
         deleted = await host.git(repo, "branch", "-D", branch, check=False)
         if deleted.returncode != 0:
@@ -1416,32 +1422,28 @@ async def _prune_worktree_locked(
     handle = host.handles.get(task_id)
     cleanup_generation = handle.generation if handle is not None else read_generation(worktree)
     salvage_generation = cleanup_generation or 1
-    base_is_published = bool(spec.get("_base_is_published", True))
-
-    async def defer_unpublished_history() -> bool:
-        reason = await worktree_history_guard(
-            host, repo, worktree, branch, spec["base_commit"], base_is_published=base_is_published
-        )
-        if reason is None:
-            return False
-        await defer_worktree_salvage(
-            host,
-            spec,
-            salvage_generation=salvage_generation,
-            reason=reason,
-            mark_defer_cleanup=True,
-            retain_ref=True,
-            deferred_observers=deferred,
-        )
-        return True
 
     if not force:
-        if await defer_unpublished_history():
+        if await guard_unpublished_history(
+            host,
+            spec,
+            repo=repo,
+            worktree=worktree,
+            salvage_generation=salvage_generation,
+            deferred_observers=deferred,
+        ):
             return
         await salvage_worktree(
             host, spec, generation=salvage_generation, deferred_observers=deferred
         )
-        if await defer_unpublished_history():
+        if await guard_unpublished_history(
+            host,
+            spec,
+            repo=repo,
+            worktree=worktree,
+            salvage_generation=salvage_generation,
+            deferred_observers=deferred,
+        ):
             return
 
     if force and not await _invalidate_worktree_fence(host, task_id, worktree, deferred):
@@ -1460,7 +1462,14 @@ async def _prune_worktree_locked(
     if not force and (spec.get("_defer_cleanup") is True or dirty_paths):
         await _emit_cleanup_deferred(host, task_id, "dirty", deferred)
         return
-    if await defer_unpublished_history():
+    if await guard_unpublished_history(
+        host,
+        spec,
+        repo=repo,
+        worktree=worktree,
+        salvage_generation=salvage_generation,
+        deferred_observers=deferred,
+    ):
         return
     if not force and not await _invalidate_worktree_fence(host, task_id, worktree, deferred):
         return
@@ -1494,15 +1503,10 @@ async def _cleanup_unregistered_orphan(
     salvage_generation: int,
 ) -> None:
     repo = Path(spec["repo"]).resolve()
-    listing = await host.git(repo, "worktree", "list", "--porcelain", check=False)
+    listing = await host.git(repo, "worktree", "list", "--porcelain", "-z", check=False)
     if listing.returncode != 0:
         return
-    registered = any(
-        line.startswith("worktree ")
-        and Path(line.removeprefix("worktree ").strip()).resolve() == worktree
-        for line in listing.stdout.splitlines()
-    )
-    if registered:
+    if worktree in registered_worktree_paths(listing.stdout):
         return
     identity_verified, status_known, dirty = await probe_worktree_status(host, spec)
     if not identity_verified or not status_known or dirty:
@@ -1511,41 +1515,29 @@ async def _cleanup_unregistered_orphan(
             host, spec, salvage_generation=salvage_generation, reason=reason
         )
         return
-    base_is_published = bool(spec.get("_base_is_published", True))
-
-    async def defer_unpublished_history() -> bool:
-        reason = await worktree_history_guard(
-            host,
-            repo,
-            worktree,
-            spec["branch"],
-            spec["base_commit"],
-            base_is_published=base_is_published,
-        )
-        if reason is None:
-            return False
-        await defer_worktree_salvage(
-            host,
-            spec,
-            salvage_generation=salvage_generation,
-            reason=reason,
-            mark_defer_cleanup=True,
-            retain_ref=True,
-        )
-        return True
-
-    if await defer_unpublished_history():
+    if await guard_unpublished_history(
+        host,
+        spec,
+        repo=repo,
+        worktree=worktree,
+        salvage_generation=salvage_generation,
+    ):
         return
     shutil.rmtree(worktree, ignore_errors=True)
     await host.git(repo, "worktree", "prune", check=False)
-    if await defer_unpublished_history():
+    if await guard_unpublished_history(
+        host,
+        spec,
+        repo=repo,
+        worktree=worktree,
+        salvage_generation=salvage_generation,
+    ):
         return
     await host.git(repo, "branch", "-D", spec["branch"], check=False)
 
 
 def _cleanly_suspended_task_ids(events: Sequence[Mapping[str, Any]]) -> set[str]:
     """Return tasks whose latest durable lifecycle state is a clean pause."""
-    pause_reasons = {"compaction", "turn_limit", "token_budget", "wall_clock"}
     clear_kinds = {
         "task_assigned",
         "spawned",
@@ -1567,7 +1559,7 @@ def _cleanly_suspended_task_ids(events: Sequence[Mapping[str, Any]]) -> set[str]
                 and isinstance(payload, Mapping)
                 and payload.get("status") == "suspended"
                 and payload.get("response_valid") is not False
-                and payload.get("suspension_reason") in pause_reasons
+                and payload.get("suspension_reason") in SUSPENSION_REASONS
                 and isinstance(payload.get("checkpoint_ref"), str)
             ):
                 suspended.add(task_id)

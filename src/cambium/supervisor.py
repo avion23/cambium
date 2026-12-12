@@ -96,7 +96,7 @@ from .merge import run_git
 from .oauth import (
     OAuthStore,
 )
-from .results import EXIT_CODES, write_result
+from .results import EXIT_CODES, SUSPENSION_REASONS, write_result
 from .routing import (
     DebtStore,
     LaneState,
@@ -170,7 +170,6 @@ from .supervisor_plan import (
     release_lane,
     resolve_hierarchy,
     slice_to_plan_task,
-    strict_parent_envelope,
     strip_sensitive_env,
     validate_plan_task,
     validate_provider_environment,
@@ -193,6 +192,7 @@ from .supervisor_wire import (
     MAX_RESPONSE_DURABLE_SESSION_BYTES,
     MAX_RESPONSE_SESSION_BYTES,
     batch_rejection_feedback,
+    bounded_strict_envelope,
     cfg_float,
     envelope_text,
     make_sequenced_request_id,
@@ -827,16 +827,21 @@ class _Runtime:
             and budget_window.get("turn_limit") == window.get("turn_limit")
         )
 
-    def _validated_suspended_checkpoint(
+    async def _verify_pause_checkpoint(
         self,
-        spec: Mapping[str, Any],
+        spec: dict[str, Any],
+        *,
         checkpoint_ref: str,
         generation: int,
-        reason: str,
-    ) -> dict[str, Any] | None:
-        """Validate the worker's complete durable pause checkpoint before replay."""
-        checkpoint = self._latest_turn_checkpoint(spec)
+        suspension_reason: str,
+        expected_turn: int | None = None,
+        verify_identity: bool = False,
+        require_worktree_generation: bool = False,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]:
+        """Verify one durable pause checkpoint and its workspace once, off the loop."""
         task_id = spec.get("task_id")
+        worktree = Path(spec["worktree_path"]).resolve()
+        checkpoint = await asyncio.to_thread(self._latest_turn_checkpoint, spec)
         stale_exhausted = (
             checkpoint is not None
             and type(checkpoint[1].get("generation")) is int
@@ -851,18 +856,20 @@ class _Runtime:
             or checkpoint[1].get("task") != spec.get("task")
             or (checkpoint[1].get("generation") != generation and not stale_exhausted)
             or (
-                checkpoint[1].get("suspension_reason") != reason
-                and not (stale_exhausted and reason == "turn_limit")
+                checkpoint[1].get("suspension_reason") != suspension_reason
+                and not (stale_exhausted and suspension_reason == "turn_limit")
             )
+            or (expected_turn is not None and checkpoint[1].get("turn") != expected_turn)
         ):
-            return None
+            return None, None, "checkpoint_mismatch"
         try:
-            load_turn_checkpoint(
+            await asyncio.to_thread(
+                load_turn_checkpoint,
                 AgentConfig(
                     task_id=task_id,
                     generation=1,
                     task=str(spec.get("task", "")),
-                    worktree=Path(spec["worktree_path"]),
+                    worktree=worktree,
                     base_commit=None,
                     fanout_config=None,
                     max_turns=0,
@@ -876,8 +883,25 @@ class _Runtime:
                 checkpoint_ref,
             )
         except (ContextForkError, OSError, ValueError):
-            return None
-        return checkpoint[1]
+            return None, None, "checkpoint_validation_failed"
+        if verify_identity:
+            await verify_worktree_identity(self._worktree_host(), spec)
+        worktree_generation: int | None = None
+        if require_worktree_generation or not stale_exhausted:
+            worktree_generation = await asyncio.to_thread(read_generation, worktree)
+            if require_worktree_generation and worktree_generation != generation:
+                return None, None, "generation_mismatch"
+        resume_payload = await self._checkpoint_resume_payload(
+            spec,
+            expected_checkpoint_ref=checkpoint_ref,
+            expected_generation=None if stale_exhausted else generation,
+            suspension_reason=None if stale_exhausted else suspension_reason,
+            _checkpoint=checkpoint,
+            _worktree_generation=worktree_generation,
+        )
+        if resume_payload is None:
+            return None, None, "workspace_mismatch"
+        return checkpoint[1], resume_payload, None
 
     async def reject_ambiguous_tool_recovery(self, specs: Sequence[Mapping[str, Any]]) -> None:
         """Block persisted tasks whose effectful tool result lacks a checkpoint."""
@@ -899,6 +923,8 @@ class _Runtime:
         expected_checkpoint_ref: str | None = None,
         expected_generation: int | None = None,
         suspension_reason: str | None = None,
+        _checkpoint: tuple[str, dict[str, Any]] | None = None,
+        _worktree_generation: int | None = None,
     ) -> dict[str, Any] | None:
         """Build a resume envelope only when the worktree matches its checkpoint."""
         worktree = Path(spec["worktree_path"]).resolve()
@@ -911,17 +937,27 @@ class _Runtime:
         if current_branch != expected_branch:
             return None
         current_hash = await asyncio.to_thread(workspace_hash, worktree)
-        checkpoint = self._latest_turn_checkpoint(spec)
+        checkpoint = (
+            _checkpoint
+            if _checkpoint is not None
+            else await asyncio.to_thread(self._latest_turn_checkpoint, spec)
+        )
         if current_hash is None or checkpoint is None:
             return None
         checkpoint_ref, payload = checkpoint
         if expected_checkpoint_ref is not None and checkpoint_ref != expected_checkpoint_ref:
             return None
-        if expected_generation is not None and (
-            payload.get("generation") != expected_generation
-            or await asyncio.to_thread(read_generation, worktree) != expected_generation
-        ):
-            return None
+        if expected_generation is not None:
+            worktree_gen = (
+                _worktree_generation
+                if _worktree_generation is not None
+                else await asyncio.to_thread(read_generation, worktree)
+            )
+            if (
+                payload.get("generation") != expected_generation
+                or worktree_gen != expected_generation
+            ):
+                return None
         if suspension_reason is not None and payload.get("suspension_reason") != suspension_reason:
             return None
         if payload.get("task") != spec.get("task"):
@@ -1272,7 +1308,6 @@ class _Runtime:
         pause_record: tuple[str, Mapping[str, Any]] | None = None
         pause_generation: Any = None
         completed_session = False
-        pause_reasons = {"compaction", "turn_limit", "token_budget", "wall_clock"}
         for event in events:
             kind = event.get("kind")
             if event.get("task_id") == task_id and kind in {"compaction_paused", "task_suspended"}:
@@ -1286,7 +1321,7 @@ class _Runtime:
                     isinstance(payload, Mapping)
                     and payload.get("status") == "suspended"
                     and payload.get("response_valid") is not False
-                    and payload.get("suspension_reason") in pause_reasons
+                    and payload.get("suspension_reason") in SUSPENSION_REASONS
                     and isinstance(payload.get("checkpoint_ref"), str)
                 ):
                     pause_record = ("result", payload)
@@ -1301,7 +1336,10 @@ class _Runtime:
                 completed_session = True
         if pause_record is None and not completed_session:
             checkpoint = self._latest_turn_checkpoint(spec)
-            if checkpoint is not None and checkpoint[1].get("suspension_reason") in pause_reasons:
+            if (
+                checkpoint is not None
+                and checkpoint[1].get("suspension_reason") in SUSPENSION_REASONS
+            ):
                 pause = dict(checkpoint[1])
                 pause["checkpoint_ref"] = checkpoint[0]
                 pause_record = ("checkpoint_pause", pause)
@@ -1323,7 +1361,6 @@ class _Runtime:
             if kind in {"result", "checkpoint_pause"}
             else pause.get("reason")
         )
-        allowed_reasons = {"compaction", "turn_limit", "token_budget", "wall_clock"}
         checkpoint_ref = pause.get("checkpoint_ref")
         generation_at_pause = pause.get("generation", pause_generation)
         paused_turn = pause.get("turn")
@@ -1337,7 +1374,7 @@ class _Runtime:
         )
         if (
             not isinstance(reason, str)
-            or reason not in allowed_reasons
+            or reason not in SUSPENSION_REASONS
             or not isinstance(checkpoint_ref, str)
             or not checkpoint_ref
             or type(generation_at_pause) is not int
@@ -1370,48 +1407,35 @@ class _Runtime:
         reason, checkpoint_ref, generation_at_pause, paused_turn = self._validate_pause_coordinates(
             spec, worktree, kind, pause, pause_generation
         )
-        checkpoint = self._latest_turn_checkpoint(spec)
-        stale_exhausted = (
-            checkpoint is not None
-            and type(checkpoint[1].get("generation")) is int
-            and checkpoint[1]["generation"] < generation_at_pause
-            and self._checkpoint_is_exhausted_window(checkpoint[1])
-        )
-        if (
-            checkpoint is None
-            or checkpoint[0] != checkpoint_ref
-            or checkpoint[1].get("task") != spec.get("task")
-            or (
-                checkpoint[1].get("suspension_reason") != reason
-                and not (stale_exhausted and reason == "turn_limit")
-            )
-            or (checkpoint[1].get("generation") != generation_at_pause and not stale_exhausted)
-            or (paused_turn is not None and checkpoint[1].get("turn") != paused_turn)
-        ):
-            raise WorktreeRecoveryError(
-                f"durable pause checkpoint mismatch; worktree retained at {worktree}"
-            )
-        validated_checkpoint = self._validated_suspended_checkpoint(
-            spec, checkpoint_ref, generation_at_pause, reason
-        )
-        if validated_checkpoint is None:
-            raise WorktreeRecoveryError(
-                f"durable pause checkpoint failed validation; worktree retained at {worktree}"
-            )
-        await verify_worktree_identity(self._worktree_host(), spec)
-        if await asyncio.to_thread(read_generation, worktree) != generation_at_pause:
-            raise WorktreeRecoveryError(
-                f"durable pause generation mismatch; worktree retained at {worktree}"
-            )
-        resume_payload = await self._checkpoint_resume_payload(
+        validated_checkpoint, resume_payload, verify_error = await self._verify_pause_checkpoint(
             spec,
-            expected_checkpoint_ref=checkpoint_ref,
-            expected_generation=None if stale_exhausted else generation_at_pause,
-            suspension_reason=None if stale_exhausted else reason,
+            checkpoint_ref=checkpoint_ref,
+            generation=generation_at_pause,
+            suspension_reason=reason,
+            expected_turn=paused_turn,
+            verify_identity=True,
+            require_worktree_generation=True,
         )
-        if resume_payload is None:
+        if verify_error is not None or validated_checkpoint is None or resume_payload is None:
+            messages = {
+                "checkpoint_mismatch": (
+                    f"durable pause checkpoint mismatch; worktree retained at {worktree}"
+                ),
+                "checkpoint_validation_failed": (
+                    f"durable pause checkpoint failed validation; worktree retained at {worktree}"
+                ),
+                "generation_mismatch": (
+                    f"durable pause generation mismatch; worktree retained at {worktree}"
+                ),
+                "workspace_mismatch": (
+                    f"durable pause checkpoint/workspace mismatch; retained at {worktree}"
+                ),
+            }
             raise WorktreeRecoveryError(
-                f"durable pause checkpoint/workspace mismatch; retained at {worktree}"
+                messages.get(
+                    verify_error or "",
+                    f"durable pause checkpoint/workspace mismatch; retained at {worktree}",
+                )
             )
         lifecycle_reason = tool_lifecycle_recovery_reason(events, spec["task_id"])
         if lifecycle_reason is not None:
@@ -1516,47 +1540,24 @@ class _Runtime:
     ) -> tuple[dict[str, Any] | None, str | None, int | None, str | None]:
         task_id = spec["task_id"]
         checkpoint_ref = envelope.get("checkpoint_ref")
-        checkpoint = self._latest_turn_checkpoint(spec)
-        stale_exhausted = (
-            checkpoint is not None
-            and type(checkpoint[1].get("generation")) is int
-            and checkpoint[1]["generation"] < generation
-            and self._checkpoint_is_exhausted_window(checkpoint[1], spec.get("_budget_window"))
-        )
         envelope_turn = envelope.get("turn", envelope.get("epoch"))
-        identity_ok = (
+        valid_coords = (
             isinstance(checkpoint_ref, str)
+            and bool(checkpoint_ref)
             and type(envelope_turn) is int
             and envelope_turn >= 0
-            and checkpoint is not None
-            and checkpoint[0] == checkpoint_ref
-            and checkpoint[1].get("task_id") == task_id
-            and checkpoint[1].get("turn") == envelope_turn
-            and ("epoch" not in envelope or envelope.get("epoch") == checkpoint[1].get("turn"))
-            and (checkpoint[1].get("generation") == generation or stale_exhausted)
-            and (
-                checkpoint[1].get("suspension_reason") == suspension_reason
-                or (stale_exhausted and suspension_reason == "turn_limit")
-            )
-            and checkpoint[1].get("task") == spec.get("task")
+            and ("epoch" not in envelope or envelope.get("epoch") == envelope_turn)
         )
-        checkpoint_payload = (
-            self._validated_suspended_checkpoint(
-                spec, cast(str, checkpoint_ref), generation, suspension_reason
-            )
-            if identity_ok
-            else None
-        )
-        resume_payload = (
-            await self._checkpoint_resume_payload(
+        checkpoint_payload: dict[str, Any] | None = None
+        resume_payload: dict[str, Any] | None = None
+        if valid_coords:
+            checkpoint_payload, resume_payload, _verify_error = await self._verify_pause_checkpoint(
                 spec,
-                expected_checkpoint_ref=checkpoint_ref,
-                expected_generation=None if stale_exhausted else generation,
-                suspension_reason=None if stale_exhausted else suspension_reason,
+                checkpoint_ref=cast(str, checkpoint_ref),
+                generation=generation,
+                suspension_reason=suspension_reason,
+                expected_turn=cast(int, envelope_turn),
             )
-            if checkpoint_payload is not None
-            else None
-        )
         lifecycle_events = await asyncio.to_thread(self._store.events_after, 0)
         lifecycle_reason = tool_lifecycle_recovery_reason(lifecycle_events, task_id)
         if checkpoint_payload is None or resume_payload is None or lifecycle_reason is not None:
@@ -1973,8 +1974,7 @@ class _Runtime:
             envelope_status == "suspended"
             and self._context_reuse
             and outcome.envelope is not None
-            and outcome.envelope.get("suspension_reason")
-            in {"compaction", "turn_limit", "token_budget", "wall_clock"}
+            and outcome.envelope.get("suspension_reason") in SUSPENSION_REASONS
         ):
             await self._handle_durable_pause_outcome(
                 spec,
@@ -2701,7 +2701,10 @@ async def _dispatch_static_waves(
                 spec = dict(node.spec)
             parent_id = node.parent_task_id
             envelope = runtime.task_envelopes.get(parent_id) if parent_id else None
-            spec["parent_envelope"] = strict_parent_envelope(envelope, parent_id)
+            spec["parent_envelope"] = bounded_strict_envelope(
+                {**(envelope or {}), "parent_task_id": parent_id},
+                default_status="" if envelope is None else "failed",
+            )
             wave_specs.append(spec)
 
         await _run_wave_bounded(runtime, wave_specs, width_limit)
@@ -2924,7 +2927,6 @@ async def run_plan(
             check_unused_session(session_dir)
         await asyncio.to_thread(write_plan, session_dir, {"tasks": specs})
         started_at = time.time()
-        validate_provider_environment(specs, provider_environment, oauth_store=oauth_store)
         store = EventStore(session_dir / ".cambium" / "events.db")
         # Usage-debt ledger for admission balancing (solution C): load the
         # persisted state once, feed it live from usage_event rows, and
@@ -3125,13 +3127,6 @@ def main(argv: list[str] | None = None) -> int:
             task_spec = _builtin_demo_spec(session_dir)
             _bootstrap_demo_repo(Path(task_spec["repo"]), task_spec["target_file"])
             plan = {"tasks": [slice_to_plan_task(task_spec)]}
-        tasks = plan_tasks(plan)
-        reject_duplicate_task_ids(tasks)
-        if not tasks:
-            raise ValueError("plan contains no tasks")
-        specs = [validate_plan_task(session_dir, task) for task in tasks]
-        reject_duplicate_task_ownership(specs)
-        validate_task_repositories(specs)
         try:
             return asyncio.run(
                 _amain_plan(

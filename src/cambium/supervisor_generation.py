@@ -100,7 +100,7 @@ def _stdin_write_timeout_s() -> float:
         timeout = float(value)
     except ValueError:
         return STDIN_WRITE_TIMEOUT_S
-    return max(0.0, timeout)
+    return max(0.0, timeout) if math.isfinite(timeout) else STDIN_WRITE_TIMEOUT_S
 
 
 def _stdin_deadline(wall_deadline: float) -> float:
@@ -1296,7 +1296,7 @@ def _build_result_event_payload(
         # Response text and any other envelope field never enter the
         # durable result event.
         for field in ("suspension_reason", "checkpoint_ref", "epoch"):
-            if field in msg and field not in invalid_fields:
+            if field in msg:
                 result_payload[field] = msg[field]
     terminal_action = terminal_action_for_event(msg.get("terminal_action"))
     if terminal_action is not None:
@@ -1374,7 +1374,7 @@ async def handle_result_message(
             ("response_chunk_count", "response_expected_count"),
             ("response_bytes", "response_expected_bytes"),
         ):
-            if field in msg and field not in invalid_fields:
+            if field in msg:
                 setattr(state, attr, msg[field])
         # Failed/cancelled results can arrive with only a durable prefix;
         # flush that prefix through the same publication path. A succeeded
@@ -2179,6 +2179,36 @@ async def _cleanup_generation(host: GenerationHost, state: GenerationState) -> N
         raise cancelled
 
 
+def _generation_outcome_reason(
+    state: GenerationState, *, clean: bool, exit_code: int | None
+) -> str | None:
+    if state.protocol_failure is not None:
+        return state.protocol_failure
+    if state.protocol_reason is not None:
+        return state.protocol_reason
+    if clean:
+        if state.envelope is None or state.envelope.get("status") == "succeeded":
+            return None
+        return worker_failure_reason(state.envelope, None, state.stderr_tail)
+    if state.message_too_long:
+        fallback: str | None = "message_too_long"
+    elif state.timeout_phase is not None:
+        fallback = state.timeout_phase
+    elif exit_code != 0:
+        fallback = state.sandbox_failure_reason or (
+            f"sandbox_restricted: worker_exit_{exit_code}"
+            if exit_code in (126, 127)
+            else f"worker_exit_{exit_code}"
+        )
+    elif state.exit_reason is None:
+        fallback = "missing_exit_message"
+    elif state.envelope is None:
+        fallback = "missing_result_envelope"
+    else:
+        fallback = "result_request_id_mismatch"
+    return worker_failure_reason(state.envelope, fallback, state.stderr_tail)
+
+
 async def _finalize_generation(host: GenerationHost, state: GenerationState) -> GenerationOutcome:
     generation_proposals = take_generation_proposals(
         host.child_host(), state.task_id, state.generation
@@ -2203,19 +2233,10 @@ async def _finalize_generation(host: GenerationHost, state: GenerationState) -> 
         # is clean because terminal_verdict verified the correlated envelope.
         await _pool_return(host, state.proc, state.cmd, state.env)
         state.handle.proc = None
-        reuse_reason = (
-            worker_failure_reason(
-                dict(state.envelope) if state.envelope is not None else None,
-                None,
-                state.stderr_tail,
-            )
-            if state.envelope is not None and state.envelope.get("status") != "succeeded"
-            else None
-        )
         return GenerationOutcome(
             clean=True,
             fatal=False,
-            reason=reuse_reason,
+            reason=_generation_outcome_reason(state, clean=True, exit_code=None),
             exit_code=None,
             exit_reason=None,
             envelope=state.envelope,
@@ -2229,51 +2250,16 @@ async def _finalize_generation(host: GenerationHost, state: GenerationState) -> 
     state.handle.exit_code = exit_code
     state.handle.state = "EXITED"
     clean = (
-        not protocol_failed
+        not state.message_too_long
+        and not protocol_failed
         and state.exit_reason is not None
         and terminal_verdict
         and (exit_code == 0 or cast(dict[str, Any], state.envelope).get("status") != "succeeded")
     )
-    reason: str | None
-    if state.message_too_long:
-        clean = False
-        reason = "message_too_long"
-    elif clean:
-        reason = (
-            worker_failure_reason(
-                dict(state.envelope) if state.envelope is not None else None,
-                None,
-                state.stderr_tail,
-            )
-            if state.envelope is not None and state.envelope.get("status") != "succeeded"
-            else None
-        )
-    elif state.timeout_phase is not None:
-        reason = state.timeout_phase
-    elif state.protocol_reason is not None:
-        reason = state.protocol_reason
-    elif exit_code != 0:
-        reason = state.sandbox_failure_reason or (
-            f"sandbox_restricted: worker_exit_{exit_code}"
-            if exit_code in (126, 127)
-            else f"worker_exit_{exit_code}"
-        )
-    elif state.exit_reason is None:
-        reason = "missing_exit_message"
-    elif state.envelope is None:
-        reason = "missing_result_envelope"
-    else:
-        reason = "result_request_id_mismatch"
-    if not clean:
-        reason = worker_failure_reason(
-            dict(state.envelope) if state.envelope is not None else None,
-            reason,
-            state.stderr_tail,
-        )
     return GenerationOutcome(
         clean=clean,
         fatal=protocol_failed,
-        reason=state.protocol_failure or state.protocol_reason or reason,
+        reason=_generation_outcome_reason(state, clean=clean, exit_code=exit_code),
         timeout_phase=state.timeout_phase,
         exit_code=exit_code,
         exit_reason=state.exit_reason,

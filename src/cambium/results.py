@@ -70,7 +70,7 @@ ROOT_RESULT_KEYS: tuple[str, ...] = (
     "resume_command",
 )
 
-_SUSPENSION_REASONS = frozenset({"compaction", "turn_limit", "token_budget", "wall_clock"})
+SUSPENSION_REASONS = frozenset({"compaction", "turn_limit", "token_budget", "wall_clock"})
 _CHECKPOINT_TASK_COMPONENT = re.compile(r"[A-Za-z0-9_.-]+\Z")
 _TURN_CHECKPOINT_NAME = re.compile(r"turn-[0-9]{3,}\.json\Z")
 _EPOCH_CHECKPOINT_NAME = re.compile(r"epoch-[0-9]{3,}-[0-9a-f]{16}-[0-9a-f]{16}\.json\Z")
@@ -673,7 +673,7 @@ def validate_recovery_fields(
     if suspension_reason is not None and (
         not isinstance(suspension_reason, str)
         or status != "suspended"
-        or suspension_reason not in _SUSPENSION_REASONS
+        or suspension_reason not in SUSPENSION_REASONS
     ):
         raise ValueError("suspension_reason is invalid for this result")
     if status == "suspended" and suspension_reason is None:
@@ -703,7 +703,7 @@ def validate_recovery_fields(
     validated_progress = _final_progress(progress)
     if resumable is True and (
         status != "suspended"
-        or suspension_reason not in _SUSPENSION_REASONS
+        or suspension_reason not in SUSPENSION_REASONS
         or not checkpoint_ref
         or not worktree_path
         or validated_progress is None
@@ -786,10 +786,6 @@ class Result:
             val = getattr(self, field_name)
             if val is not None and not isinstance(val, str):
                 raise TypeError(f"{field_name} must be a string or None")
-        for field_name in ("checkpoint_ref", "salvage_ref", "worktree_path", "resume_command"):
-            val = getattr(self, field_name)
-            if val is not None and (not isinstance(val, str) or not val):
-                raise ValueError(f"{field_name} must be a non-empty string or None")
         if status == "done" and self.failure_reason is not None:
             raise ValueError("done results must not have a failure_reason")
         progress = validate_recovery_fields(
@@ -1004,6 +1000,7 @@ __all__ = [
     "EXIT_CODES",
     "ROOT_RESULT_KEYS",
     "Result",
+    "SUSPENSION_REASONS",
     "final_diff",
     "result_to_dict",
     "root_result_from_wire",
