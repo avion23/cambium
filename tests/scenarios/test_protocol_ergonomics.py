@@ -632,7 +632,7 @@ def test_finish_tolerates_harmless_metadata_and_salvages_misplaced_schema_kwargs
 
 def test_system_prompts_state_finish_auto_commit_and_post_join_scope_audit() -> None:
     native = adapt_system_prompt_for_native_tools(CODING_AGENT)
-    assert PROMPTS_VERSION == 31
+    assert PROMPTS_VERSION == 32
     assert native.startswith("You are Cambium's coding agent")
     assert '{"calls":' not in native
     for prompt in (CODING_AGENT, native):

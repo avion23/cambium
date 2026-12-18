@@ -341,6 +341,7 @@ def test_oneshot_preserves_flock_file_and_passes_max_workers(
         prompt="hello",
         repo=repo,
         session_root=session_dir,
+        routing_state_path=routing_path,
         target_file="a.txt",
         marker="m",
         branch="keep-branch",

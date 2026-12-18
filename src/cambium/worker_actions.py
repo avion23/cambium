@@ -83,10 +83,11 @@ FINAL_SYNTHESIS_HEADROOM_RATIO = 0.1
 FINAL_SYNTHESIS_MIN_HEADROOM_TOKENS = 4_000
 FINAL_SYNTHESIS_DIRECTIVE = (
     "Budget nearly exhausted. Complete the current step and its verification; "
-    "do not start new work or delegate. Then return finish. Default the user-facing summary to "
-    "one sentence: outcome plus only a material change, meaningful check, or blocker. Omit tool "
-    "names, commands, hashes, routine paths, lint chatter, and task restatement. Set "
-    "objective_met=false when the task is incomplete."
+    "do not start new work or delegate. Then return finish. For read-only audits, reviews, or "
+    "questions, put the requested findings, evidence, and recommendations in summary. For code "
+    "changes, default the user-facing summary to one sentence: outcome plus only a material "
+    "change, meaningful check, or blocker. Omit tool names, commands, hashes, routine paths, "
+    "lint chatter, and task restatement. Set objective_met=false when the task is incomplete."
 )
 REPEATED_EVIDENCE_DIRECTIVE = (
     "The completed read matched a prior successful result for the same evidence scope. "

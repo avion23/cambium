@@ -33,7 +33,12 @@ FINISH_ACTION_SCHEMA: dict[str, Any] = {
             "type": "string",
             "minLength": 1,
             "pattern": "\\S",
-            "description": "Completion summary.",
+            "description": (
+                "User-facing completion response. For code changes: concise result, key changes, "
+                "and verification outcome. For read-only audits, reviews, or questions: include "
+                "the complete requested findings, file/line evidence, and recommendations—this "
+                "field is the only deliverable returned to the caller."
+            ),
         },
         "objective_met": {
             "type": "boolean",

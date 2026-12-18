@@ -33,7 +33,7 @@ Core invariants:
 
 CAST is **active by default** on all worker runs (`rolling_compact=True`, `context_reuse=True`):
 
-- `MAX_TRANSCRIPT_CHARS = 120_000` (default `rolling_compact_threshold_high`)
+- `MAX_TRANSCRIPT_CHARS = 240_000` (default `rolling_compact_threshold_high`)
 - `MAX_CONTEXT_MESSAGES = 512`
 - `CastPolicy.max_segments = 16` (`max_trunk_tokens=0`, `min_rollover_savings_tokens=0`)
 

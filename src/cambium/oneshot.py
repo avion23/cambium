@@ -587,9 +587,15 @@ def authorized_providers(
 
 
 def routing_state_path(config: OneShotConfig, repo: Path) -> Path:
+    del repo
     if config.routing_state_path is not None:
         return Path(config.routing_state_path).expanduser().resolve()
-    return repo / ".cambium" / "routing-state.json"
+    env_path = os.environ.get("CAMBIUM_ROUTING_STATE")
+    if env_path:
+        return Path(env_path).expanduser().resolve()
+    from .routing import DEFAULT_ROUTING_STATE_PATH
+
+    return DEFAULT_ROUTING_STATE_PATH
 
 
 def _routing_debt(config: OneShotConfig, repo: Path) -> dict[str, Any]:

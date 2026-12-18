@@ -91,6 +91,7 @@ class _SessionAccumulator:
     max_raw_tail_bytes: int = 0
     max_summary_trunk_bytes: int = 0
     fallbacks: int = 0
+    active_fallbacks: dict[str, tuple[str, str | None]] = field(default_factory=dict)
     read_repeats: int = 0
     seen_reads: set[tuple[str, str]] = field(default_factory=set)
     providers: set[str] = field(default_factory=set)
@@ -99,7 +100,9 @@ class _SessionAccumulator:
     task_states: dict[str, str] = field(default_factory=dict)
 
 
-def _record_usage(acc: _SessionAccumulator, payload: Mapping[str, Any]) -> float:
+def _record_usage(
+    acc: _SessionAccumulator, payload: Mapping[str, Any], task_id: str = "__default__"
+) -> float:
     call_kind = payload.get("call_kind")
     kind_label = call_kind if isinstance(call_kind, str) and call_kind else "agent"
 
@@ -148,7 +151,12 @@ def _record_usage(acc: _SessionAccumulator, payload: Mapping[str, Any]) -> float
     fell_back_from = payload.get("fell_back_from")
     fell_back_str = fell_back_from if isinstance(fell_back_from, str) and fell_back_from else None
     if fell_back_str is not None:
-        acc.fallbacks += 1
+        transition = (fell_back_str, provider_str)
+        if acc.active_fallbacks.get(task_id) != transition:
+            acc.fallbacks += 1
+            acc.active_fallbacks[task_id] = transition
+    elif kind_label == "agent":
+        acc.active_fallbacks.pop(task_id, None)
 
     turn_hit_rate = (
         breakdown.cache_read / breakdown.total_input
@@ -293,7 +301,7 @@ def _scan_store(acc: _SessionAccumulator, counts: EventCounts, store_path: Path)
                 acc.max_turn = turn
             _record_task_state(acc, event, kind, payload)
             if kind == "usage_event":
-                store_latency_s += _record_usage(acc, payload)
+                store_latency_s += _record_usage(acc, payload, _event_task_id(event, payload))
             elif kind == "tool_event":
                 _record_tool(acc, payload)
     if mono_count >= 2:

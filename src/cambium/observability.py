@@ -1144,7 +1144,12 @@ class ObservabilityState:
                         _set_state(self._ensure_agent(status_task_id), status)
         elif kind in {"session_cancelled", "shutdown"}:
             self._session_status = "cancelled"
-        elif self._session_status == "idle" and task_id is not None and not historical_usage:
+        elif (
+            self._session_status in {"idle", "suspended"}
+            and task_id is not None
+            and not historical_usage
+            and kind not in {"task_suspended", "result", "exit", "worktree_salvaged"}
+        ):
             self._session_status = "running"
 
     def _record_clock_bounds(self, event: Mapping[str, Any]) -> None:

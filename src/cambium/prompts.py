@@ -12,7 +12,7 @@ from .summary_trunk import (
     SUMMARY_FINDING_PRESERVATION_CONTRACT,
 )
 
-PROMPTS_VERSION = 31
+PROMPTS_VERSION = 32
 
 FINISH_ACTION_EXAMPLE = '{"type":"finish","summary":"...","objective_met":true}'
 
@@ -76,10 +76,10 @@ _ACTION_PROTOCOL_BODY = (
     "or delete them. Joined child commits advance HEAD, so git status/diff omit "
     "them; after joins, audit child files_changed (or git diff <task_base>) against scope and "
     "delete strays.\n"
-    "Final summary: result first, then material findings, requested evidence/next actions; concise "
-    "Markdown where helpful. No task restatement or process narration. Report check outcomes, not "
-    "commands. Unless asked, omit tool names, hashes, checkpoint/worktree details, routine paths, "
-    "lint/dependency chatter and no-change boilerplate."
+    "Final summary: result first, then findings/evidence/next actions; concise Markdown. "
+    "For read-only audits/reviews, put the full requested report in summary (sole deliverable). "
+    "Report check outcomes, not commands; skip restatement, narration, and unless asked, "
+    "tool names, hashes, routine paths, lint or no-change boilerplate."
 )
 _ACTION_PROTOCOL = _TEXTUAL_ACTION_PROTOCOL_HEADER + _ACTION_PROTOCOL_BODY
 

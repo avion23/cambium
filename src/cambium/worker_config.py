@@ -76,7 +76,7 @@ DEFAULT_MAX_WALL_S = 18_000.0
 WALL_STOP_GRACE_S = 120.0
 MAX_ACTION_CONTENT_BYTES = 16 * 1024
 MAX_CMD_BYTES = 512
-MAX_TRANSCRIPT_CHARS = 120_000
+MAX_TRANSCRIPT_CHARS = 240_000
 TRANSCRIPT_KEEP_TURNS = 6
 # Envelope/wire field caps are enforced in UTF-8 bytes (names retained for
 # wire/module compatibility).

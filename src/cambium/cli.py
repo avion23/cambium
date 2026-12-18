@@ -292,6 +292,7 @@ def _add_session_parser(commands: Any) -> None:
         "re-spawned from their base commit.",
     )
     resume.add_argument("--session-dir", metavar="DIR", help="session directory")
+    resume.add_argument("--json", action="store_true", help="print the result as JSON")
     resume.add_argument(
         "session_id",
         metavar="SESSION",
@@ -772,6 +773,16 @@ async def _run_oneshot(args: argparse.Namespace) -> int:
     except (AuthError, OSError, ValueError) as exc:
         print(f"cambium run: {exc}", file=sys.stderr)
         return ExitCode.FAILURE
+    if provider is not None or model is not None:
+        for entry in result.results:
+            origin = getattr(entry, "fell_back_from", None)
+            serving = getattr(entry, "provider", None)
+            if isinstance(origin, str) and origin:
+                print(
+                    f"cambium run: WARNING: pinned provider {origin!r} fell back to "
+                    f"{serving or 'another provider'!r}",
+                    file=sys.stderr,
+                )
     if args.json:
         session_dir = (
             Path(args.session_dir).expanduser().resolve()
@@ -781,7 +792,11 @@ async def _run_oneshot(args: argparse.Namespace) -> int:
         print(_finite_json(_run_json_payload(result, session_dir)))
         return result.exit_code
     print(render.render_text_result(result))
-    summaries = [entry.summary for entry in result.results if getattr(entry, "summary", None)]
+    summaries = [
+        summary
+        for entry in result.results
+        if isinstance((summary := getattr(entry, "summary", None)), str) and summary
+    ]
     if summaries:
         from .ui.render_markdown import render_markdown_if_tty
 
@@ -965,7 +980,19 @@ def _run_session_resume(args: argparse.Namespace) -> int:
     except supervisor.SessionAlreadyRunningError as exc:
         print(f"cambium session: {exc}", file=sys.stderr)
         return ExitCode.TEMPORARY_FAILURE
+    if getattr(args, "json", False):
+        print(_finite_json(_run_json_payload(result, path)))
+        return result.exit_code
     print(render.render_text_result(result))
+    summaries = [
+        summary
+        for entry in result.results
+        if isinstance((summary := getattr(entry, "summary", None)), str) and summary
+    ]
+    if summaries:
+        from .ui.render_markdown import render_markdown_if_tty
+
+        print(render_markdown_if_tty("\n\n".join(summaries), sys.stdout))
     return result.exit_code
 
 
