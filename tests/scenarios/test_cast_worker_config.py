@@ -15,6 +15,7 @@ from cambium.worker_config import (
     MAX_DIFF_BYTES,
     MAX_ENVELOPE_FIELD_CHARS,
     MAX_REJECTION_FEEDBACK_CHARS,
+    MAX_SUMMARY_CHARS,
     MAX_TRANSCRIPT_CHARS,
     AgentConfig,
     ParentEnvelopeError,
@@ -371,18 +372,24 @@ def test_cap_diff_enforces_exact_byte_cap_and_is_idempotent() -> None:
 
 
 def test_user_summary_and_validate_parent_envelope_utf8_byte_alignment() -> None:
-    huge_emoji = "😀" * (MAX_ENVELOPE_FIELD_CHARS + 50)
+    huge_emoji = "😀" * (MAX_SUMMARY_CHARS + 50)
     summary = user_summary(huge_emoji)
-    assert len(summary.encode("utf-8")) <= MAX_ENVELOPE_FIELD_CHARS
+    assert MAX_ENVELOPE_FIELD_CHARS < len(summary.encode("utf-8")) <= MAX_SUMMARY_CHARS
     assert validate_parent_envelope(_valid_envelope(summary=summary)) is not None
 
     over_bytes = "😀" * (MAX_ENVELOPE_FIELD_CHARS // 4 + 1)
     assert len(over_bytes) < MAX_ENVELOPE_FIELD_CHARS
     assert len(over_bytes.encode("utf-8")) > MAX_ENVELOPE_FIELD_CHARS
 
-    for field in ("parent_task_id", "summary", "unified_diff", "status"):
+    for field in ("parent_task_id", "unified_diff", "status"):
         with pytest.raises(ParentEnvelopeError, match="exceeds the field cap"):
             validate_parent_envelope(_valid_envelope(**{field: over_bytes}))
+
+    over_summary_bytes = "😀" * (MAX_SUMMARY_CHARS // 4 + 1)
+    assert len(over_summary_bytes) < MAX_SUMMARY_CHARS
+    assert len(over_summary_bytes.encode("utf-8")) > MAX_SUMMARY_CHARS
+    with pytest.raises(ParentEnvelopeError, match="exceeds the field cap"):
+        validate_parent_envelope(_valid_envelope(summary=over_summary_bytes))
 
     for list_field in ("files_changed", "commits"):
         with pytest.raises(ParentEnvelopeError, match="exceeds the field cap"):

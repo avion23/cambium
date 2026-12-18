@@ -28,7 +28,7 @@ vocabulary.
 | `heartbeat` | `worker.py`; forwarded by `supervisor.py` | Worker liveness/progress: `turn`, current `tool`, status, provider phase (`waiting`, `thinking`, `streaming`) and a monotonic `phase_revision`. Only visible streaming may carry a bounded tail; private reasoning text is not emitted. |
 | `tool_started` | `supervisor.py` | Records the start of an effectful-tool invocation with its tool id, batch, tool, turn, and batch position. |
 | `tool_finished` | `supervisor.py` | Records the finish of an effectful-tool invocation, including its outcome and duration. |
-| `tool_event` | `worker.py`; forwarded by `supervisor.py` | Bounded tool invocation/result with turn, outcome, command, and duration. |
+| `tool_event` | `worker.py`; forwarded by `supervisor.py` | Bounded tool invocation/result with turn, outcome, command, duration, and (on failure) a bounded single-line sanitized `error` snippet. |
 | `tool_output_artifact` | `supervisor.py` | Records a durable pointer to the stored tool-output artifact, with its SHA-256 digest and byte count. |
 | `tool_output_delta` | `worker.py`; forwarded by `supervisor.py` | Records a bounded, terminal-safe tool-output tail with tool, turn, and stream name. Process output streams while the command runs. Output above the inline limit is kept whole in a spill artifact. |
 | `usage_event` | `worker.py`; forwarded by `supervisor.py` | Provider call usage, cost, latency, rate, quota, and context accounting. |

@@ -20,6 +20,7 @@ from cambium.supervisor import (
     _build_session_result,
     _Runtime,
 )
+from cambium.worker_config import MAX_SUMMARY_CHARS
 
 
 def _wire(**overrides: object) -> dict[str, object]:
@@ -98,7 +99,7 @@ def test_compaction_suspension_keeps_status_when_reason_mentions_provider_timeou
 
 
 def test_child_result_producer_caps_non_ascii_resume_envelope(tmp_path: Path) -> None:
-    huge = "😀" * (MAX_ENVELOPE_FIELD_CHARS // 4 + 1)
+    huge = "😀" * (MAX_SUMMARY_CHARS // 4 + 1)
     runtime = _Runtime(tmp_path, None)
     runtime._child_result_by_task["child"] = _wire(
         parent_task_id="root",
@@ -124,7 +125,7 @@ def test_child_result_producer_caps_non_ascii_resume_envelope(tmp_path: Path) ->
     }
     assert envelope["parent_task_id"] == "root"
     assert envelope["summary"] and envelope["unified_diff"]
-    assert len(envelope["summary"].encode("utf-8")) <= MAX_ENVELOPE_FIELD_CHARS
+    assert MAX_ENVELOPE_FIELD_CHARS < len(envelope["summary"].encode("utf-8")) <= MAX_SUMMARY_CHARS
     assert len(envelope["unified_diff"].encode("utf-8")) <= MAX_ENVELOPE_FIELD_CHARS
     assert envelope["diff_truncated"] is True
     assert len(envelope["commits"]) == len(envelope["files_changed"]) == MAX_ENVELOPE_ITEMS

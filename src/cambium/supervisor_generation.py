@@ -1890,7 +1890,7 @@ async def handle_tool_or_pong_message(
         event_turn = msg.get("turn")
         if type(event_turn) is int and event_turn >= 0:
             state.turn = max(state.turn, event_turn)
-        for field in ("batch_index", "batch_size", "ok", "duration_ms", "turn"):
+        for field in ("batch_index", "batch_size", "ok", "duration_ms", "turn", "error"):
             if field in msg:
                 forwarded[field] = msg[field]
         if all(field in msg for field in TOOL_OUTPUT_ARTIFACT_FIELDS):

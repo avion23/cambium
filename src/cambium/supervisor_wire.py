@@ -34,7 +34,12 @@ from .event_replay import is_recoverable_merge_failure
 from .results import SUSPENSION_REASONS
 from .situation import SECTION_ORDER
 from .stats import valid_usage_count as valid_usage_count
-from .worker_config import MAX_ENVELOPE_FIELD_CHARS, MAX_REJECTION_FEEDBACK_CHARS
+from .worker_config import (
+    MAX_ENVELOPE_FIELD_CHARS,
+    MAX_REJECTION_FEEDBACK_CHARS,
+    MAX_SUMMARY_CHARS,
+    MAX_TOOL_EVENT_ERROR_CHARS,
+)
 
 PROTO = 1
 DEFAULT_WALL_BUDGET_S = 18_000.0
@@ -1125,6 +1130,11 @@ def invalid_tool_event_fields(msg: dict[str, Any]) -> list[str]:
         or SHA256_HEX_RE.fullmatch(msg["output_sha256"]) is None
     ):
         invalid.append("output_sha256")
+    if "error" in msg and (
+        not isinstance(msg["error"], str)
+        or len(msg["error"].encode("utf-8", errors="replace")) > MAX_TOOL_EVENT_ERROR_CHARS
+    ):
+        invalid.append("error")
     return sorted(set(invalid))
 
 
@@ -1479,7 +1489,7 @@ def bounded_strict_envelope(
         "parent_task_id": wire_str(envelope.get("parent_task_id")) or None,
         "unified_diff": bounded_diff,
         "diff_truncated": bool(envelope.get("diff_truncated", False)) or bounded_diff != diff,
-        "summary": cap_utf8(summary, MAX_ENVELOPE_FIELD_CHARS),
+        "summary": cap_utf8(summary, MAX_SUMMARY_CHARS),
         "metric_score": finite_metric_score(envelope.get("metric_score")),
         "metric_breakdown": bounded_metric_breakdown(envelope.get("metric_breakdown")),
         "commits": bounded_strings(envelope.get("commits")),

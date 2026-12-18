@@ -193,7 +193,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "text; symbols lists declarations; references finds identifier uses (not semantic "
             "references); window reads nearby lines; lsp uses the configured language server and "
             "reports unavailable rather than guessing. search/symbols/references need query; "
-            "window needs path+line; lsp needs path+method."
+            "window needs path (line is an optional 1-based integer, defaults to 1); "
+            "lsp needs path+method."
         ),
         "parameters": _parameters(
             {

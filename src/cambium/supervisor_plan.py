@@ -110,6 +110,31 @@ class TaskResult:
     is_dynamic_child: bool = False
 
 
+def primary_task_result(results: Sequence[Any]) -> Any | None:
+    """Select the verdict-driving task result, preferring planned tasks.
+
+    Dynamic children remain in ``results`` for inspection, but planned tasks
+    (``not is_dynamic_child``) determine the session verdict and CLI summary.
+    """
+    planned = tuple(result for result in results if not getattr(result, "is_dynamic_child", False))
+    effective = planned or tuple(results)
+    if not effective:
+        return None
+    for result in effective:
+        if (
+            result.status not in {"succeeded", "suspended"}
+            and getattr(result, "timeout_phase", None) is None
+        ):
+            return result
+    for result in effective:
+        if getattr(result, "timeout_phase", None) is not None:
+            return result
+    for result in effective:
+        if result.status == "suspended":
+            return result
+    return effective[0]
+
+
 @dataclass(frozen=True, slots=True)
 class PlanResult:
     """Aggregate outcome of a run_plan session."""
@@ -121,19 +146,14 @@ class PlanResult:
         # The session exit code is the verdict over the planned tasks: a
         # dynamic child that failed or timed out but was recovered by its
         # succeeded parent must not fail the session.
-        planned = tuple(result for result in self.results if not result.is_dynamic_child)
-        results = planned or self.results
-        if not results:
+        primary = primary_task_result(self.results)
+        if primary is None:
             return 1
-        if any(
-            result.status not in {"succeeded", "suspended"} and result.timeout_phase is None
-            for result in results
-        ):
+        if primary.status not in {"succeeded", "suspended"} and primary.timeout_phase is None:
             return EXIT_CODES["failed"]
-        if any(result.timeout_phase is not None for result in results):
+        if primary.timeout_phase is not None:
             return EXIT_CODES["timeout"]
-        # All remaining results are succeeded or suspended, without timeouts.
-        return EXIT_CODES["suspended" if any(r.status == "suspended" for r in results) else "done"]
+        return EXIT_CODES["suspended" if primary.status == "suspended" else "done"]
 
 
 class DuplicateTaskIDError(ValueError):

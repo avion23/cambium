@@ -27,8 +27,10 @@ from cambium.checkpoints import (
     split_response_chunks,
     write_epoch_checkpoint,
 )
+from cambium.diffundo_errors import redact_error_text
 from cambium.fencing import is_cache_artifact_path
 from cambium.ipc import MAX_LINE_BYTES, MessageTooLong, make_request_id, read_message, write_message
+from cambium.textutil import sanitize_terminal_text
 from cambium.tools import ToolContext, ToolResult, run_tool
 from cambium.worker_actions import EFFECTFUL_TOOL_NAMES, cumulative_provider_metadata
 from cambium.worker_config import (
@@ -38,6 +40,7 @@ from cambium.worker_config import (
     MAX_CMD_BYTES,
     MAX_ENVELOPE_FIELD_CHARS,
     MAX_SUMMARY_CHARS,
+    MAX_TOOL_EVENT_ERROR_CHARS,
     PHASE_HEARTBEAT_INTERVAL_S,
     PROTO,
     TOOL_OUTPUT_DELTA_INTERVAL_S,
@@ -133,6 +136,23 @@ def _display_cmd(name: str, args: dict[str, Any]) -> str:
     return ""
 
 
+def _tool_event_error_snippet(error: Any, config: AgentConfig) -> str | None:
+    if not isinstance(error, str):
+        return None
+    text = error.strip()
+    if not text:
+        return None
+    text = redact_error_text(text, "")
+    for env_key in config.provider_env_keys:
+        secret = os.environ.get(env_key, "")
+        if len(secret) >= 8:
+            text = redact_error_text(text, secret)
+    clean = sanitize_terminal_text(text, single_line=True).strip()
+    if not clean:
+        return None
+    return cap_utf8(clean, MAX_TOOL_EVENT_ERROR_CHARS)
+
+
 async def emit_tool_event(
     writer: asyncio.StreamWriter,
     config: AgentConfig,
@@ -153,6 +173,10 @@ async def emit_tool_event(
         "ok": bool(tool_result.ok),
         "duration_ms": int(tool_result.duration_ms),
     }
+    if not tool_result.ok:
+        error_snippet = _tool_event_error_snippet(tool_result.error, config)
+        if error_snippet is not None:
+            message["error"] = error_snippet
     if (
         tool_result.output_ref is not None
         and tool_result.output_sha256 is not None

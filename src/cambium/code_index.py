@@ -646,7 +646,7 @@ def query_repository(root: str | Path, arguments: dict[str, Any]) -> str:
         "search": ("query",),
         "symbols": ("query",),
         "references": ("query",),
-        "window": ("path", "line"),
+        "window": ("path",),
         "lsp": ("path", "method"),
     }.get(action, ())
     missing = [field for field in required if field not in arguments]
@@ -671,7 +671,7 @@ def query_repository(root: str | Path, arguments: dict[str, Any]) -> str:
         )
     if action == "window":
         return json.dumps(
-            read_symbol(resolved, arguments["path"], arguments["line"], context_lines=limit),
+            read_symbol(resolved, arguments["path"], arguments.get("line", 1), context_lines=limit),
             ensure_ascii=False,
         )
     if action == "lsp":

@@ -709,29 +709,35 @@ def _finite_json(value: Any) -> str:
 def _run_json_payload(result: Any, session_dir: Path | None) -> dict[str, Any]:
     """The structured ``cambium run --json`` record of one finished run."""
     from . import eval_harness
+    from .supervisor_plan import primary_task_result
 
-    entries = result.results
+    entries = tuple(result.results)
+    planned = tuple(entry for entry in entries if not getattr(entry, "is_dynamic_child", False))
+    effective = planned or entries
     metrics = eval_harness.inspect_session(session_dir) if session_dir is not None else None
-    primary = entries[0] if entries else None
+    primary = primary_task_result(entries)
     status = getattr(primary, "status", None)
     if not isinstance(status, str) or not status:
         if isinstance(metrics, dict) and metrics.get("status") not in (None, "empty"):
             status = metrics["status"]
         else:
             status = "succeeded" if result.exit_code == 0 else "failed"
-    summaries = [entry.summary for entry in entries if getattr(entry, "summary", None)]
-    payload = {
+    summaries = [entry.summary for entry in effective if getattr(entry, "summary", None)]
+    payload: dict[str, Any] = {
         "exit_code": result.exit_code,
         "status": status,
         "session_dir": None if session_dir is None else str(session_dir),
         "accepted_commit": next(
-            (entry.merge_sha for entry in entries if getattr(entry, "merge_sha", None)), None
+            (entry.merge_sha for entry in effective if getattr(entry, "merge_sha", None)), None
         ),
         "summary": "\n\n".join(summaries) or None,
         "metrics": metrics,
     }
     if status != "succeeded":
         payload["failure_reason"] = failure_reason(primary, session_dir)
+        resume_cmd = getattr(primary, "resume_command", None)
+        if isinstance(resume_cmd, str) and resume_cmd:
+            payload["resume_command"] = resume_cmd
     return payload
 
 

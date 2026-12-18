@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import difflib
 import hashlib
 import os
 import re
@@ -533,10 +534,104 @@ async def _write_file(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     return await _write_or_edit_finish(ctx, path, "wrote")
 
 
+_EDIT_CONTEXT_MAX_CHARS = 480
+_EDIT_CONTEXT_MAX_LINES = 8
+_EDIT_CONTEXT_ANCHORS = 5
+_EDIT_CONTEXT_FUZZY_LIMIT = 2_000
+
+
+def _format_numbered_window(lines: list[str], start: int, end: int) -> str:
+    lo = max(0, start)
+    hi = min(len(lines), end, lo + _EDIT_CONTEXT_MAX_LINES)
+    snippet = "\n".join(f"{idx + 1}: {lines[idx]}" for idx in range(lo, hi))
+    if len(snippet) > _EDIT_CONTEXT_MAX_CHARS:
+        return snippet[: _EDIT_CONTEXT_MAX_CHARS - 1] + "…"
+    return snippet
+
+
+def _score_anchor_window(
+    lines: list[str], start: int, window_len: int, target_set: set[str], first_target: str
+) -> tuple[int, int, int]:
+    hi = min(len(lines), start + window_len)
+    matched = {
+        stripped for idx in range(start, hi) if (stripped := lines[idx].strip()) in target_set
+    }
+    first_match = 1 if 0 <= start < len(lines) and lines[start].strip() == first_target else 0
+    return (sum(len(item) for item in matched), len(matched), first_match)
+
+
+def _best_anchor_range(lines: list[str], target_lines: list[str]) -> tuple[int, int] | None:
+    target_set = set(target_lines)
+    first_target = target_lines[0]
+    first_index: dict[str, int] = {}
+    for offset, target in enumerate(target_lines):
+        first_index.setdefault(target, offset)
+    # Pick up to the 5 longest distinct target lines as anchors so repeated
+    # braces or short keywords cannot trigger quadratic window re-scoring.
+    anchors = set(
+        sorted(first_index, key=lambda item: (-len(item), first_index[item]))[
+            :_EDIT_CONTEXT_ANCHORS
+        ]
+    )
+    window_len = min(len(target_lines) + 2, _EDIT_CONTEXT_MAX_LINES)
+    best_score = (0, 0, 0)
+    best_start: int | None = None
+    seen_starts: set[int] = set()
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped not in anchors:
+            continue
+        offset = first_index[stripped]
+        start = max(0, idx - offset) if offset < window_len else max(0, idx - window_len // 2)
+        if start in seen_starts:
+            continue
+        seen_starts.add(start)
+        score = _score_anchor_window(lines, start, window_len, target_set, first_target)
+        if score > best_score:
+            best_score = score
+            best_start = start
+    if best_start is None:
+        return None
+    return max(0, best_start - 1), min(len(lines), best_start + window_len)
+
+
+def _best_fuzzy_range(lines: list[str], target_lines: list[str]) -> tuple[int, int] | None:
+    if len(lines) > _EDIT_CONTEXT_FUZZY_LIMIT:
+        return None
+    query = max(target_lines, key=len)
+    if len(query) < 4:
+        return None
+    matcher = difflib.SequenceMatcher(None, query, "")
+    best_ratio = 0.5
+    best_idx: int | None = None
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        matcher.set_seq2(stripped)
+        if matcher.quick_ratio() <= best_ratio:
+            continue
+        ratio = matcher.ratio()
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_idx = idx
+    if best_idx is None:
+        return None
+    return max(0, best_idx - 2), min(len(lines), best_idx + 4)
+
+
 def _edit_context(content: str, old_string: str) -> str:
+    if not content:
+        return "<empty file>"
     if old_string and (pos := content.find(old_string)) >= 0:
         return repr(content[max(0, pos - 80) : min(len(content), pos + len(old_string) + 80)])
-    return repr(content[:160]) if content else "<empty file>"
+    lines = content.splitlines()
+    target_lines = [line.strip() for line in old_string.splitlines() if line.strip()]
+    if target_lines:
+        bounds = _best_anchor_range(lines, target_lines) or _best_fuzzy_range(lines, target_lines)
+        if bounds is not None:
+            return f"nearest lines:\n{_format_numbered_window(lines, bounds[0], bounds[1])}"
+    return f"file head:\n{_format_numbered_window(lines, 0, 4)}"
 
 
 async def _edit_file(args: dict[str, Any], ctx: ToolContext) -> ToolResult:

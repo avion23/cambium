@@ -1151,6 +1151,28 @@ class _Runtime:
 
     # -- per-task supervision ------------------------------------------------
 
+    async def _emit_typed_task_failure(
+        self,
+        spec: dict[str, Any],
+        task_id: str,
+        exc: NoCredentialFeasibleProvidersError | InvalidBaseCommitError | WorktreeRecoveryError,
+    ) -> None:
+        if isinstance(exc, NoCredentialFeasibleProvidersError):
+            reason = "no credential-feasible providers"
+        elif isinstance(exc, InvalidBaseCommitError):
+            reason = "invalid_base_commit"
+        else:
+            reason = "worktree_recovery_failed"
+        await emit_provider_infeasible(self._child_host(), spec)
+        if isinstance(exc, WorktreeRecoveryError):
+            detail = str(exc).strip().replace("\n", " ")[:512]
+            if detail:
+                await self.emit("worker_failed", task_id=task_id, reason=reason, detail=detail)
+                self._record_failure(task_id, reason)
+                return
+        await self.emit("worker_failed", task_id=task_id, reason=reason)
+        self._record_failure(task_id, reason)
+
     async def supervise_task(self, spec: dict[str, Any]) -> None:
         task_id = spec["task_id"]
         cancelled = False
@@ -1164,15 +1186,7 @@ class _Runtime:
                 InvalidBaseCommitError,
                 WorktreeRecoveryError,
             ) as exc:
-                if isinstance(exc, NoCredentialFeasibleProvidersError):
-                    reason = "no credential-feasible providers"
-                elif isinstance(exc, InvalidBaseCommitError):
-                    reason = "invalid_base_commit"
-                else:
-                    reason = "worktree_recovery_failed"
-                await emit_provider_infeasible(self._child_host(), spec)
-                await self.emit("worker_failed", task_id=task_id, reason=reason)
-                self._record_failure(task_id, reason)
+                await self._emit_typed_task_failure(spec, task_id, exc)
             except TimeoutError as exc:
                 reason = str(exc).strip().replace("\n", " ")[:512] or "wall admission timed out"
                 await self.emit("timeout", task_id=task_id, phase="wall", detail=reason)
@@ -1349,6 +1363,44 @@ class _Runtime:
                 pause_generation = pause.get("generation")
         return pause_record, pause_generation
 
+    @staticmethod
+    def _replayed_task_base(
+        events: Sequence[Mapping[str, Any]],
+        task_id: str,
+        branch: Any,
+        initial_base: Any,
+        initial_published: bool,
+    ) -> tuple[Any, bool]:
+        """Replay durable snapshot/child-integration advances for one task branch."""
+        effective_base = initial_base
+        base_is_published = initial_published
+        if not isinstance(branch, str) or not isinstance(effective_base, str):
+            return effective_base, base_is_published
+        for event in events:
+            kind = event.get("kind")
+            payload = event.get("payload")
+            if not isinstance(payload, Mapping):
+                continue
+            old = payload.get("old")
+            new = payload.get("new")
+            if not isinstance(new, str) or not new or old != effective_base:
+                continue
+            if (
+                kind == "parent_snapshot"
+                and event.get("task_id") == task_id
+                and payload.get("branch") == branch
+            ):
+                base_is_published = base_is_published and (new == old)
+                effective_base = new
+            elif (
+                kind == "child_integrated"
+                and payload.get("parent_task_id") == task_id
+                and payload.get("parent_branch") == branch
+            ):
+                effective_base = new
+                base_is_published = False
+        return effective_base, base_is_published
+
     def _validate_pause_coordinates(
         self,
         spec: dict[str, Any],
@@ -1356,7 +1408,8 @@ class _Runtime:
         kind: str,
         pause: Mapping[str, Any],
         pause_generation: Any,
-    ) -> tuple[str, str, int, int | None]:
+        events: Sequence[Mapping[str, Any]] = (),
+    ) -> tuple[str, str, int, int | None, Any, bool]:
         reason = (
             "compaction"
             if kind == "compaction_paused"
@@ -1368,10 +1421,17 @@ class _Runtime:
         generation_at_pause = pause.get("generation", pause_generation)
         paused_turn = pause.get("turn")
         worktree_at_pause = pause.get("worktree")
+        effective_base, effective_published = self._replayed_task_base(
+            events,
+            spec["task_id"],
+            spec.get("branch"),
+            spec.get("base_commit"),
+            bool(spec.get("_base_is_published", True)),
+        )
         invalid_task_suspended = kind == "task_suspended" and (
             pause.get("resumable") is not True
             or pause.get("branch") != spec.get("branch")
-            or pause.get("base") != spec.get("base_commit")
+            or pause.get("base") != effective_base
             or not isinstance(worktree_at_pause, str)
             or Path(worktree_at_pause).resolve() != worktree.resolve()
         )
@@ -1390,7 +1450,14 @@ class _Runtime:
             raise WorktreeRecoveryError(
                 f"durable pause coordinates are invalid; worktree retained at {worktree}"
             )
-        return reason, checkpoint_ref, generation_at_pause, paused_turn
+        return (
+            reason,
+            checkpoint_ref,
+            generation_at_pause,
+            paused_turn,
+            effective_base,
+            effective_published,
+        )
 
     async def _resume_from_durable_pause(
         self,
@@ -1407,9 +1474,14 @@ class _Runtime:
             raise WorktreeRecoveryError(
                 f"durable pause requires its retained workspace and context reuse: {worktree}"
             )
-        reason, checkpoint_ref, generation_at_pause, paused_turn = self._validate_pause_coordinates(
-            spec, worktree, kind, pause, pause_generation
-        )
+        (
+            reason,
+            checkpoint_ref,
+            generation_at_pause,
+            paused_turn,
+            effective_base,
+            effective_published,
+        ) = self._validate_pause_coordinates(spec, worktree, kind, pause, pause_generation, events)
         validated_checkpoint, resume_payload, verify_error = await self._verify_pause_checkpoint(
             spec,
             checkpoint_ref=checkpoint_ref,
@@ -1445,6 +1517,8 @@ class _Runtime:
             raise WorktreeRecoveryError(
                 f"durable pause has {lifecycle_reason}; worktree retained at {worktree}"
             )
+        spec["base_commit"] = effective_base
+        spec["_base_is_published"] = effective_published
         spec["resume"] = resume_payload
         spec["_fresh_budget_window"] = True
         spec["_budget_window"] = {

@@ -81,8 +81,11 @@ TRANSCRIPT_KEEP_TURNS = 6
 # Envelope/wire field caps are enforced in UTF-8 bytes (names retained for
 # wire/module compatibility).
 MAX_ENVELOPE_FIELD_CHARS = 2_000
-# User-facing completion text can use the full existing result-envelope field.
-MAX_SUMMARY_CHARS = MAX_ENVELOPE_FIELD_CHARS
+# User-facing completion summaries carry full Markdown reports while staying
+# bounded far below MAX_RESPONSE_TOTAL_BYTES and MAX_LINE_BYTES.
+MAX_SUMMARY_CHARS = 16_384
+# Single-line sanitized error snippet attached to failed tool_event records.
+MAX_TOOL_EVENT_ERROR_CHARS = 200
 # Supervisor-authored correction appended to a resumed parent's context when
 # every child of one delegate batch was rejected before spawn. Bounded in UTF-8
 # bytes so a pathological reject-retry loop cannot bloat the parent context.
@@ -501,7 +504,8 @@ def _validate_envelope_text_fields(value: dict[str, Any]) -> None:
             ParentEnvelopeError,
             f"parent_envelope {key!r} must be valid UTF-8",
         )
-        if size > MAX_ENVELOPE_FIELD_CHARS:
+        limit = MAX_SUMMARY_CHARS if key == "summary" else MAX_ENVELOPE_FIELD_CHARS
+        if size > limit:
             raise ParentEnvelopeError(f"parent_envelope {key!r} exceeds the field cap")
 
 
@@ -550,7 +554,8 @@ def validate_parent_envelope(value: Any) -> dict[str, Any] | None:
     """Validate a strict-key parent envelope, or return None for no parent.
 
     The supervisor sends the strict ``_ENVELOPE_KEYS`` set with exact types
-    and fields bounded to ``MAX_ENVELOPE_FIELD_CHARS`` / ``MAX_ENVELOPE_ITEMS``.
+    and fields bounded to ``MAX_ENVELOPE_FIELD_CHARS`` (``MAX_SUMMARY_CHARS``
+    for ``summary``) / ``MAX_ENVELOPE_ITEMS``.
     A ``None`` or absent value means the task has no parent (valid). A present
     dict must match the schema exactly: every expected key present with the
     declared type, list items all strings, no unknown keys, and no overlong
