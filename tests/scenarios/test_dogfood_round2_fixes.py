@@ -393,3 +393,24 @@ def test_validate_pause_coordinates_replays_child_integrated_base(tmp_path: Path
         runtime._validate_pause_coordinates(
             spec, worktree, "task_suspended", pause, 1, broken_events
         )
+
+
+def test_lint_diag_skips_non_python_files_for_ruff(tmp_path: Path) -> None:
+    from cambium.lint_diag import LintDiag
+
+    linter = LintDiag()
+    if not linter.is_available():
+        pytest.skip("ruff not installed")
+
+    txt = tmp_path / "SUMMARY.txt"
+    txt.write_text("3 passed in 0.01s\n", encoding="utf-8")
+    assert linter.lint_file(txt) == []
+
+    md = tmp_path / "NOTES.md"
+    md.write_text("# Heading\nnot valid: python syntax (\n", encoding="utf-8")
+    assert linter.lint_file(md) == []
+
+    bad_py = tmp_path / "bad.py"
+    bad_py.write_text("def broken(:\n", encoding="utf-8")
+    diags = linter.lint_file(bad_py)
+    assert any(d.get("code") == "E999" for d in diags)

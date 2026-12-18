@@ -22,6 +22,11 @@ from typing import Any
 from .auth import scrub_environment
 
 LINT_TIMEOUT_S = 10
+RUFF_LINT_SUFFIXES = frozenset({".py", ".pyi", ".pyw"})
+
+
+def _is_ruff_command(cmd: list[str]) -> bool:
+    return bool(cmd) and Path(cmd[0]).stem.casefold() == "ruff"
 
 
 def _location_value(diagnostic: dict[str, Any], direct: str, nested: str) -> Any:
@@ -110,6 +115,8 @@ class LintDiag:
     def lint_file(self, path: Path) -> list[dict]:
         """Run Ruff against exactly one file and return at most 50 findings."""
         if self.lint_cmd is None:
+            return []
+        if _is_ruff_command(self.lint_cmd) and path.suffix.casefold() not in RUFF_LINT_SUFFIXES:
             return []
         try:
             result = subprocess.run(
