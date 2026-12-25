@@ -37,6 +37,7 @@ from .supervisor_plan import (
     MAX_SALVAGE_BYTES,
     TaskResult,
     WorktreeRecoveryError,
+    read_store_events,
     strip_sensitive_env,
 )
 from .worker_config import MAX_ENVELOPE_FIELD_CHARS
@@ -385,7 +386,7 @@ async def accepted_publication_matches(
     if result is None or result.status != "succeeded" or not result.merge_sha:
         return False
     try:
-        events = await asyncio.to_thread(host.store.events_after, 0)
+        events = await asyncio.to_thread(read_store_events, host.store)
         for event in events:
             if event.get("task_id") != task_id:
                 continue
@@ -1596,7 +1597,7 @@ async def reclaim_orphaned_worktrees(
     """Reclaim worktrees left by a supervisor that died without cleanup."""
     if owner_pid is None or process_is_alive(owner_pid):
         return
-    events = await asyncio.to_thread(host.store.events_after, 0)
+    events = await asyncio.to_thread(read_store_events, host.store)
     suspended_tasks = _cleanly_suspended_task_ids(events)
     last_session_end = max(
         (

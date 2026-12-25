@@ -58,6 +58,7 @@ _OVERRIDE_NAMES = frozenset(
 
 _FIXED_NAMES = frozenset(
     {
+        "GIT_CONFIG_GLOBAL",
         "GIT_CONFIG_COUNT",
         "GIT_CONFIG_KEY_0",
         "GIT_CONFIG_VALUE_0",
@@ -89,6 +90,9 @@ def operator_git_identity() -> tuple[tuple[str, str], ...]:
             ["git", "config", "--global", "--get", key],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5.0,
             check=False,
         )
         if proc.returncode == 1:
@@ -150,6 +154,7 @@ def build_subprocess_env(
         "LC_ALL": "C",
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_CONFIG_COUNT": "1",
         "GIT_CONFIG_KEY_0": "core.hooksPath",
         "GIT_CONFIG_VALUE_0": "/dev/null",

@@ -405,6 +405,7 @@ class _AgentLoopRunner:
             else None
         )
         self.final_synthesis_call = False
+        self._final_synthesis_attempted = False
         self.tools = exposed_tool_schemas(config)
         self.repository, self.branch = situation_git_identity(worktree)
         self.situation_events = initial_situation_events(
@@ -851,6 +852,20 @@ class _AgentLoopRunner:
                 self.config, max_turns=self.config.max_turns + resume_checkpoint.turn
             )
 
+    def _completed_turn_before(self, turn: int) -> int:
+        return turn - 1 if self.last_turn_checkpoint is None else self.last_turn_checkpoint
+
+    def _token_budget_exhausted_for_turn(self, *, at_prepare: bool = False) -> bool:
+        if self.config.max_tokens <= 0:
+            return False
+        if (
+            self.state.cast_state.finalization_armed
+            and self.finalization_cap is not None
+            and (at_prepare or not self._final_synthesis_attempted)
+        ):
+            return self.state.budget_new_tokens > self.finalization_cap
+        return self.state.budget_new_tokens >= self.config.max_tokens
+
     def _check_initial_turn_limit(self, resume: dict[str, Any] | None) -> dict[str, Any] | None:
         if not (self.config.max_turns > 0 and self.first_turn > self.config.max_turns):
             return None
@@ -872,7 +887,9 @@ class _AgentLoopRunner:
             return self._result(
                 "failed",
                 "turn limit exhausted without a matching resumable checkpoint",
-                self.last_turn_checkpoint or self.first_turn - 1,
+                self.first_turn - 1
+                if self.last_turn_checkpoint is None
+                else self.last_turn_checkpoint,
             )
         assert self.last_turn_checkpoint is not None
         assert resume is not None
@@ -1086,9 +1103,9 @@ class _AgentLoopRunner:
     async def _check_turn_entry_budgets(self, turn: int) -> dict[str, Any] | None:
         if self.stop.is_set():
             return self._result("cancelled", None, turn - 1)
-        if self.config.max_tokens > 0 and self.state.budget_new_tokens >= self.config.max_tokens:
+        if self._token_budget_exhausted_for_turn(at_prepare=False):
             return await self._pause_or_fail_budget(
-                "token_budget", turn - 1, completed_turn=self.last_turn_checkpoint or turn - 1
+                "token_budget", turn - 1, completed_turn=self._completed_turn_before(turn)
             )
         if time.monotonic() >= self.wall_deadline:
             return self._result(
@@ -1102,7 +1119,7 @@ class _AgentLoopRunner:
             return await self._pause_or_fail_budget(
                 "wall_clock",
                 turn - 1,
-                completed_turn=self.last_turn_checkpoint or turn - 1,
+                completed_turn=self._completed_turn_before(turn),
                 fallback_message=phase_failure(
                     "wall admission deadline exceeded", final_synthesis=self.final_synthesis_call
                 ),
@@ -1116,6 +1133,25 @@ class _AgentLoopRunner:
         # boundary. No later turn can rewrite the epoch prefix in place.
         _folded, compaction_failure = await self._bound_context(turn)
         if isinstance(compaction_failure, CompactionPause):
+            resumed_turn0_compaction = (
+                self.turn_checkpoint_resumed
+                and self.turn_checkpoint is not None
+                and self.turn_checkpoint.get("turn") == 0
+                and self.turn_checkpoint.get("suspension_reason") == "compaction"
+            )
+            if (
+                resumed_turn0_compaction
+                and compaction_failure.turn == 0
+                and compaction_failure.at_message_cap
+            ):
+                return self._result(
+                    "failed",
+                    phase_failure(
+                        f"compaction_failed: {compaction_failure.reason}",
+                        final_synthesis=self.final_synthesis_call,
+                    ),
+                    0,
+                )
             return self._result(
                 "suspended",
                 compaction_failure.reason,
@@ -1130,11 +1166,11 @@ class _AgentLoopRunner:
             )
         if isinstance(compaction_failure, BudgetPause):
             return await self._pause_or_fail_budget(
-                "token_budget", turn - 1, completed_turn=self.last_turn_checkpoint or turn - 1
+                "token_budget", turn - 1, completed_turn=self._completed_turn_before(turn)
             )
         if isinstance(compaction_failure, WallPause):
             return await self._pause_or_fail_budget(
-                "wall_clock", turn - 1, completed_turn=self.last_turn_checkpoint or turn - 1
+                "wall_clock", turn - 1, completed_turn=self._completed_turn_before(turn)
             )
         if compaction_failure is not None:
             return self._result(
@@ -1145,9 +1181,9 @@ class _AgentLoopRunner:
                 ),
                 turn - 1,
             )
-        if self.config.max_tokens > 0 and self.state.budget_new_tokens >= self.config.max_tokens:
+        if self._token_budget_exhausted_for_turn(at_prepare=True):
             return await self._pause_or_fail_budget(
-                "token_budget", turn - 1, completed_turn=self.last_turn_checkpoint or turn - 1
+                "token_budget", turn - 1, completed_turn=self._completed_turn_before(turn)
             )
         if self.state.cast_state.finalization_armed and not any(
             message.get("content") == FINAL_SYNTHESIS_DIRECTIVE
@@ -1227,6 +1263,8 @@ class _AgentLoopRunner:
             context_epoch=self.state.epoch_count,
         )
         self.final_synthesis_call = self.state.cast_state.finalization_armed
+        if self.final_synthesis_call:
+            self._final_synthesis_attempted = True
         # Keep the object handed to the router isolated from sent_prompt and
         # durable state without deep-copying read-only tool schemas each turn.
         prompt: dict[str, Any] = {
@@ -1254,9 +1292,9 @@ class _AgentLoopRunner:
             model=self.model,
         )
         budget_failure = (
-            self.soft_cap is not None
+            self.config.max_tokens > 0
             and self.final_synthesis_call
-            and self.state.budget_new_tokens >= self.soft_cap
+            and self.state.budget_new_tokens >= self.config.max_tokens
         )
         wall_failure = time.monotonic() >= self.wall_deadline
         failure_reason = (
@@ -1287,7 +1325,7 @@ class _AgentLoopRunner:
             return await self._pause_or_fail_budget(
                 "wall_clock",
                 turn - 1,
-                completed_turn=self.last_turn_checkpoint or turn - 1,
+                completed_turn=self._completed_turn_before(turn),
                 fallback_message=phase_failure(
                     "wall admission deadline exceeded without a resumable checkpoint",
                     final_synthesis=self.final_synthesis_call,
@@ -1321,7 +1359,7 @@ class _AgentLoopRunner:
             )
         if time.monotonic() >= self.admission_deadline:
             paused = await self._pause_or_fail_budget(
-                "wall_clock", turn - 1, completed_turn=self.last_turn_checkpoint or turn - 1
+                "wall_clock", turn - 1, completed_turn=self._completed_turn_before(turn)
             )
             return None, [], paused
         provider_errors: list[ProviderError] = []
@@ -1957,7 +1995,7 @@ class _AgentLoopRunner:
         return batch_checkpoint, None
 
     async def _write_delegate_pre_fold_checkpoint(
-        self, turn: int, result: Any
+        self, turn: int, result: Any, *, emit_event: bool = True
     ) -> ContextCheckpoint | None:
         assert self.state.base_messages is not None
         next_epoch = self.state.epoch_count + 1
@@ -1976,9 +2014,11 @@ class _AgentLoopRunner:
             return None
         self.state.current_epoch_checkpoint = checkpoint
         self.state.adopt_epoch(checkpoint.epoch)
+        if checkpoint.cache_key.redacted and not self.state.cast_state.redacted:
+            self.state.cast_state = replace(self.state.cast_state, redacted=True)
         # The checkpoint event records whether persistence had to fit the
         # content; exact fork/cache paths keep rejecting that flag independently.
-        if self.writer is not None:
+        if emit_event and self.writer is not None:
             await emit_context_checkpoint(
                 self.writer, self.config, checkpoint, request_id=self.run_request_id
             )
@@ -2022,14 +2062,31 @@ class _AgentLoopRunner:
         is_mixed = has_semantic and has_trunk
         pre_fold_checkpoint: ContextCheckpoint | None = None
         post_fold_checkpoint: ContextCheckpoint | None = None
+        prior_checkpoint = self.state.current_epoch_checkpoint
+        prior_epoch = self.state.epoch_count
+        prior_cast_state = self.state.cast_state
         if not has_semantic or is_mixed:
-            pre_fold_checkpoint = await self._write_delegate_pre_fold_checkpoint(turn, result)
+            pre_fold_checkpoint = await self._write_delegate_pre_fold_checkpoint(
+                turn, result, emit_event=not is_mixed
+            )
             if pre_fold_checkpoint is None:
                 return None
         if has_semantic:
             post_fold_checkpoint, fold_outcome = await self._fold_for_semantic_delegate(turn)
             if fold_outcome is not None:
+                if (
+                    is_mixed
+                    and pre_fold_checkpoint is not None
+                    and self.state.current_epoch_checkpoint == pre_fold_checkpoint
+                ):
+                    self.state.current_epoch_checkpoint = prior_checkpoint
+                    self.state.epoch_count = prior_epoch
+                    self.state.cast_state = prior_cast_state
                 return fold_outcome
+            if is_mixed and pre_fold_checkpoint is not None and self.writer is not None:
+                await emit_context_checkpoint(
+                    self.writer, self.config, pre_fold_checkpoint, request_id=self.run_request_id
+                )
         batch_checkpoint = (
             post_fold_checkpoint if post_fold_checkpoint is not None else pre_fold_checkpoint
         )
@@ -2123,6 +2180,7 @@ class _AgentLoopRunner:
             self.progress_detector.mark_repeat_warning_sent()
         will_suspend_delegate = (
             self.config.context_reuse
+            and self.config.checkpoint_root is not None
             and bool(successful_delegates)
             and not self.final_synthesis_call
         )
@@ -2148,7 +2206,11 @@ class _AgentLoopRunner:
                 return suspended
             self._arm_finalization(turn)
             return None
-        if not self.config.context_reuse and successful_delegates and self.writer is not None:
+        if (
+            (not self.config.context_reuse or self.config.checkpoint_root is None)
+            and successful_delegates
+            and self.writer is not None
+        ):
             for delegate_args in successful_delegates:
                 await emit_child_proposal(self.writer, self.config.task_id, delegate_args)
         return None
@@ -2351,7 +2413,7 @@ def _apply_suspended_outcome(
         failure_reason=None,
         epoch=epoch,
         checkpoint_ref=checkpoint_ref,
-        summary=loop_outcome.get("summary", "")[:MAX_SUMMARY_CHARS],
+        summary=cap_utf8(loop_outcome.get("summary", "") or "", MAX_SUMMARY_CHARS),
     )
     response = loop_outcome.get("response")
     if isinstance(response, str) and response:

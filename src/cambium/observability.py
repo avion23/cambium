@@ -21,7 +21,7 @@ from typing import Any
 from .branch_model import finite_nonnegative
 from .event_replay import is_recoverable_merge_failure
 from .provider_scheduler import QuotaWindowSnapshot
-from .stats import row_cached, row_input, row_output
+from .stats import usage_breakdown
 from .summary_trunk import SUMMARY_ENTRY_OPEN
 
 _TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled", "exited", "rejected"})
@@ -281,12 +281,13 @@ def _usage_counts(payload: Mapping[str, Any]) -> tuple[int, int, int, int]:
     if not isinstance(usage, Mapping):
         return 0, 0, 0, 0
 
-    input_tokens = row_input(usage)
-    output_tokens = row_output(usage)
-    cached_tokens = row_cached(usage)
-    raw_total = finite_nonnegative(usage.get("total_tokens"))
-    total_tokens = int(raw_total) if raw_total is not None else input_tokens + output_tokens
-    return input_tokens, output_tokens, cached_tokens, total_tokens
+    breakdown = usage_breakdown(usage)
+    return (
+        breakdown.total_input,
+        breakdown.output,
+        breakdown.cache_read,
+        breakdown.total_tokens,
+    )
 
 
 def _event_fingerprint(event: Mapping[str, Any]) -> bytes:
@@ -364,6 +365,9 @@ def _apply_assignment(agent: _Agent, kind: str, payload: Mapping[str, Any]) -> N
 
 
 def _event_detail(kind: str, payload: Mapping[str, Any]) -> str:
+    if kind == "tool_event" and payload.get("ok") is False:
+        if value := _string(payload.get("error")):
+            return value.replace("\n", " ")[:160]
     for key in (
         "message",
         "reason",
@@ -886,6 +890,8 @@ class ObservabilityState:
                 kind not in {"context_fork", "context_fork_skipped"} or child_id in {None, task_id}
             ):
                 _set_state(agent, "active")
+        elif kind in {"task_suspended", "compaction_paused"}:
+            _set_state(agent, "suspended")
         elif kind in {"merge_progress", "merge_started"}:
             _set_state(agent, "merging")
         elif kind in _FAILURE_EVENT_KINDS:
@@ -1145,10 +1151,14 @@ class ObservabilityState:
         elif kind in {"session_cancelled", "shutdown"}:
             self._session_status = "cancelled"
         elif (
-            self._session_status in {"idle", "suspended"}
+            self._session_status == "idle"
             and task_id is not None
             and not historical_usage
             and kind not in {"task_suspended", "result", "exit", "worktree_salvaged"}
+        ) or (
+            self._session_status == "suspended"
+            and not historical_usage
+            and kind in {"spawned", "ready", "run_task", "context_resume", "task_assigned"}
         ):
             self._session_status = "running"
 
@@ -1357,6 +1367,12 @@ class ObservabilityState:
                     admission_to_ready_s=_round_optional(agent.admission_to_ready_s),
                     runtime_s=_round_optional(agent.runtime_s),
                     integration_s=_round_optional(agent.integration_s),
+                    compaction_deferrals=agent.compaction_deferrals,
+                    compaction_failures=agent.compaction_failures,
+                    k0_rollovers=agent.k0_rollovers,
+                    context_fork_skipped=agent.context_fork_skipped,
+                    fork_skipped=agent.fork_skipped,
+                    last_compaction_error=agent.last_compaction_error,
                 )
             )
 
@@ -1428,6 +1444,7 @@ class ObservabilityState:
             compaction_failures=context_source.compaction_failures,
             k0_rollovers=context_source.k0_rollovers,
             context_fork_skipped=context_source.context_fork_skipped,
+            fork_skipped=context_source.fork_skipped,
             last_compaction_error=context_source.last_compaction_error,
         )
 

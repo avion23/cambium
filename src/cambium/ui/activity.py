@@ -147,9 +147,12 @@ class ActivityState:
     def _is_tool_end(self, kind: str, data: Mapping[str, Any]) -> bool:
         phase = self._phase(data)
         if kind == "tool_event":
+            error = data.get("error")
+            has_error = isinstance(error, str) and bool(error)
             return (
                 isinstance(data.get("ok"), bool)
                 or isinstance(data.get("duration_ms"), int | float)
+                or has_error
                 or phase in TOOL_PHASE_ENDS
             )
         if kind in TOOL_END_KINDS:
@@ -316,6 +319,15 @@ class ActivityState:
         task_id = self._event_task_id(record, data)
         return task_id is None or task_id == self._root_task_id
 
+    def _enter_suspended(self) -> None:
+        self._state = "SUSPENDED"
+        self._responding = False
+        self._cooldown = None
+        self._tools.clear()
+        self._heartbeat_tool = None
+        self._heartbeat_phase = None
+        self._heartbeat_tail = ""
+
     def _observe_terminal_event(
         self, kind: str, record: Mapping[str, Any], data: Mapping[str, Any]
     ) -> bool:
@@ -348,13 +360,7 @@ class ActivityState:
             if status in FAILURE_STATUSES:
                 self.complete(succeeded=False)
             elif status == "suspended":
-                self._state = "SUSPENDED"
-                self._responding = False
-                self._cooldown = None
-                self._tools.clear()
-                self._heartbeat_tool = None
-                self._heartbeat_phase = None
-                self._heartbeat_tail = ""
+                self._enter_suspended()
             else:
                 self.complete(succeeded=True)
             return True
@@ -400,9 +406,10 @@ class ActivityState:
         data = event_data(record)
         event_now = time.monotonic() if now is None else now
         is_root = self._is_root_or_session_event(record, data)
-        if is_root:
-            self._observe_provider(data)
-            self._observe_cooldown(data)
+        if not is_root:
+            return
+        self._observe_provider(data)
+        self._observe_cooldown(data)
 
         if self._is_tool_start(kind, data):
             self._start_tool(data, event_now)
@@ -410,13 +417,17 @@ class ActivityState:
         if self._is_tool_end(kind, data):
             self._finish_tool(data, event_now)
             return
+        if kind in {"task_suspended", "compaction_paused"}:
+            self._enter_suspended()
+            return
+        if kind in {"context_resume", "ready", "run_task"} and self._state == "SUSPENDED":
+            self._state = "WAITING"
+            self._mark_progress((kind,), event_now)
+            return
         if self._observe_terminal_event(kind, record, data):
             return
         if kind == "heartbeat":
-            if is_root:
-                self._observe_heartbeat(data, event_now)
-            return
-        if not is_root:
+            self._observe_heartbeat(data, event_now)
             return
         self._observe_stream_event(kind, record, data, event_now)
 

@@ -105,6 +105,7 @@ _LIFECYCLE_EVENTS = {
     "context_resume": Lifecycle.ACTIVE,
     "context_checkpoint": Lifecycle.ACTIVE,
     "context_epoch_advanced": Lifecycle.ACTIVE,
+    "k0_rollover": Lifecycle.ACTIVE,
     "context_fork": Lifecycle.ACTIVE,
     "context_fork_skipped": Lifecycle.ACTIVE,
     "restart_scheduled": Lifecycle.STARTING,
@@ -277,6 +278,17 @@ def _ensure_child(
     return replace(state, children=(*state.children, child)), child
 
 
+_SUSPENDED_RESUMABLE = frozenset(
+    {
+        Lifecycle.STARTING,
+        Lifecycle.ACTIVE,
+        Lifecycle.JOINING,
+        Lifecycle.VERIFYING,
+        Lifecycle.PUBLISHING,
+    }
+)
+
+
 def _transition(
     current: Lifecycle,
     desired: Lifecycle,
@@ -289,6 +301,8 @@ def _transition(
         return desired
     if current in TERMINAL_LIFECYCLES:
         return current
+    if current is Lifecycle.SUSPENDED and desired in _SUSPENDED_RESUMABLE:
+        return desired
     if allow_regression or _LIFECYCLE_RANK[desired] >= _LIFECYCLE_RANK[current]:
         return desired
     return current
@@ -855,6 +869,7 @@ def _reduce_tool(
         ok=optional_bool(values.get("ok")),
         duration_ms=finite_nonnegative(values.get("duration_ms")),
         evidence_ref=_tool_anchor(state, values),
+        error=optional_string(values.get("error")),
     )
     branch = _branch(state, task_id)
     if branch is None:
@@ -1065,7 +1080,7 @@ def _progress_artifact(
     )
     if terminal_source is not None:
         state = _record_terminal_failure(state, values, source=terminal_source, reason=reason)
-    if merge_failure:
+    if merge_failure and not recoverable_diagnostic:
         prefix = _merge_marker_prefix(task_id, generation)
         return _add_blocker(state, prefix + reason[: max(0, 512 - len(prefix))])
     if merge_recovery:
@@ -1222,6 +1237,7 @@ _CONTEXT_KINDS = frozenset(
         "checkpoint",
         "context_checkpoint",
         "context_epoch_advanced",
+        "k0_rollover",
         "context_fork_skipped",
         "context_resume",
         "context_resume_failed",

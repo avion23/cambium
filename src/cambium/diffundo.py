@@ -27,6 +27,7 @@ this module orchestrates them and re-exports their public interfaces.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import copy
 import inspect
 import time
@@ -258,6 +259,11 @@ __all__ = [
     "urllib",
     "validate_prompt_structure",
 ]
+
+
+_ATTEMPT_CREDENTIAL: contextvars.ContextVar[tuple[CredentialSource | None] | None] = (
+    contextvars.ContextVar("cambium_attempt_credential", default=None)
+)
 
 
 class _StreamActivity:
@@ -574,7 +580,8 @@ class Diffundo:
         pending: list[ProviderConfig],
     ) -> None:
         """Queue substitutes after a hard failure on the pinned/leased lane."""
-        cascade.fallback_origin = provider.name
+        if cascade.fallback_origin is None:
+            cascade.fallback_origin = provider.name
         existing = {item.name for item in pending}
         if existing:
             cascade.fallback_triggered = True
@@ -768,7 +775,8 @@ class Diffundo:
     @property
     def credential_source(self) -> CredentialSource | None:
         """Injected codex bearer credential, if any."""
-        return self._credential_source
+        bound = _ATTEMPT_CREDENTIAL.get()
+        return self._credential_source if bound is None else bound[0]
 
     @property
     def is_summary_router(self) -> bool:
@@ -832,22 +840,34 @@ class Diffundo:
         self._assign_cache_identity(provider, new_transport_cache_identity(provider))
         self._cache_identity_owner = owner
 
-    def rotate_cache_identity(self) -> None:
+    def rotate_cache_identity(self, cache_identity: str | None = None) -> str:
         """Start a new provider cache/session lineage without changing routing."""
-
+        if cache_identity is not None and not (isinstance(cache_identity, str) and cache_identity):
+            raise ValueError("cache_identity must be a non-empty string")
         lease = self._provider_lease
         if lease is None:
+            if cache_identity is not None:
+                self._opencode_session_id = cache_identity
+                self._codex_session_id = cache_identity
+                return cache_identity
             self._opencode_session_id = f"cambium-{uuid.uuid4().hex}"
             self._codex_session_id = str(uuid.uuid4())
             self._cache_identity_owner = None
-            return
+            return ""
         configured = find_lane(self._providers, lease.provider, lease.model, self._pinned_provider)
         if configured is None:
             raise ValueError("provider lease does not match a configured lane")
-        identity = new_transport_cache_identity(configured)
-        self._assign_cache_identity(configured, identity)
+        identity = (
+            cache_identity
+            if cache_identity is not None
+            else new_transport_cache_identity(configured)
+        )
+        assigned = self._assign_cache_identity(configured, identity)
+        if cache_identity is not None and not assigned:
+            raise ValueError("provider does not support a cache identity")
         self._cache_identity_owner = (lease.provider, lease.model)
         self._provider_lease = replace(lease, cache_identity=identity)
+        return identity
 
     def bind_provider(
         self,
@@ -1199,13 +1219,30 @@ class Diffundo:
             ),
         )
 
-    async def _refresh_codex_credential(self, provider_name: str) -> bool:
+    async def _refresh_codex_credential(
+        self,
+        provider_name: str,
+        *,
+        sent_credential: CredentialSource | None = None,
+    ) -> bool:
         """Attempt one bounded OAuth refresh after a mid-session HTTP 401."""
         refresher = self._credential_refresh
         current = self._credential_source
+        if (
+            sent_credential is not None
+            and sent_credential.access_token
+            and current is not None
+            and current.access_token
+            and current.access_token != sent_credential.access_token
+        ):
+            return True
         if refresher is None or current is None or not current.access_token:
             return False
-        rejected = current.access_token
+        rejected = (
+            sent_credential.access_token
+            if sent_credential is not None and sent_credential.access_token
+            else current.access_token
+        )
         try:
             if inspect.iscoroutinefunction(refresher):
                 refreshed = await refresher(provider_name, rejected)
@@ -1244,7 +1281,10 @@ class Diffundo:
         in-flight stream or backoff sleep.
         """
         runtime = self._runtime(provider.name)
-        owns_probe = await runtime.admit_attempt(provider, admission_deadline)
+        admitted_credential = self._credential_source
+        owns_probe = await runtime.admit_attempt(
+            provider, admission_deadline, credential=admitted_credential
+        )
         state = AttemptState(
             started_wall=time.time(),
             warm_lease_active=(
@@ -1253,6 +1293,8 @@ class Diffundo:
             deadline=deadline,
             admission_deadline=admission_deadline,
             on_status=on_status,
+            owns_probe=owns_probe,
+            sent_credential=admitted_credential,
         )
         try:
             while True:
@@ -1262,6 +1304,7 @@ class Diffundo:
                     await self._raise_attempt_failure(
                         provider, runtime, state, budget_exhausted=True
                     )
+                state.sent_credential = self._credential_source
                 try:
                     result = await self._post_attempt(provider, prompt, state, remaining, on_delta)
                 except ProviderError as exc:
@@ -1288,6 +1331,7 @@ class Diffundo:
                         retry_after_s=state.last_retry_after,
                         outcome=last_exc.outcome,
                         fallback_delay_s=state.prev_backoff_delay,
+                        failed_probe=state.owns_probe,
                     )
             raise
         finally:
@@ -1318,14 +1362,20 @@ class Diffundo:
                 "model": provider.model,
             },
         )
-        raw = await self._post_with_deadline(
-            provider,
-            prompt,
-            timeout_s=timeout_s,
-            deadline=state.deadline,
-            idle_timeout_s=timeout_s,
-            on_delta=on_delta,
+        token = _ATTEMPT_CREDENTIAL.set(
+            (getattr(state, "sent_credential", self._credential_source),)
         )
+        try:
+            raw = await self._post_with_deadline(
+                provider,
+                prompt,
+                timeout_s=timeout_s,
+                deadline=state.deadline,
+                idle_timeout_s=timeout_s,
+                on_delta=on_delta,
+            )
+        finally:
+            _ATTEMPT_CREDENTIAL.reset(token)
         return raw.to_result(
             provider,
             prompt,
@@ -1359,17 +1409,22 @@ class Diffundo:
             and not state.auth_refreshed
         ):
             state.auth_refreshed = True
-            if await self._refresh_codex_credential(provider.name):
+            if await self._refresh_codex_credential(
+                provider.name, sent_credential=state.sent_credential
+            ):
                 return RetryStep.RETRY
 
         if exc.outcome in (ProviderOutcome.AUTH_ERROR, ProviderOutcome.CONFIG_ERROR):
             with runtime.lock:
-                runtime.health = HealthState.DISABLED
-                runtime.auth_quarantine_fingerprint = (
-                    credential_fingerprint(provider, self._credential_source)
-                    if exc.outcome is ProviderOutcome.AUTH_ERROR
-                    else None
-                )
+                if exc.outcome is ProviderOutcome.AUTH_ERROR:
+                    sent_cred = getattr(state, "sent_credential", self._credential_source)
+                    sent_fp = credential_fingerprint(provider, sent_cred)
+                    if credential_fingerprint(provider, self._credential_source) == sent_fp:
+                        runtime.health = HealthState.DISABLED
+                        runtime.auth_quarantine_fingerprint = sent_fp
+                else:
+                    runtime.health = HealthState.DISABLED
+                    runtime.auth_quarantine_fingerprint = None
             return RetryStep.STOP
         if admission_expired or exc.outcome in REQUEST_LEVEL_OUTCOMES:
             return RetryStep.STOP
@@ -1456,6 +1511,7 @@ class Diffundo:
                     retry_after_s=state.last_retry_after,
                     outcome=exc.outcome,
                     fallback_delay_s=state.prev_backoff_delay,
+                    failed_probe=state.owns_probe,
                 )
             raise CallAdmissionDeadlineExceeded("provider admission deadline exceeded") from exc
         remaining = seconds_left(state.deadline)
@@ -1498,6 +1554,7 @@ class Diffundo:
                     retry_after_s=retry_after,
                     outcome=last_exc.outcome,
                     fallback_delay_s=state.prev_backoff_delay,
+                    failed_probe=state.owns_probe,
                 )
             if not budget_exhausted and (
                 last_exc.outcome in (ProviderOutcome.RATE_LIMITED, ProviderOutcome.QUOTA)
@@ -1692,6 +1749,7 @@ class Diffundo:
         retry_after_s: float | None = None,
         outcome: ProviderOutcome | None = None,
         fallback_delay_s: float | None = None,
+        failed_probe: bool | None = None,
     ) -> str:
         """Record one failure; returns the provider's request-rate status."""
         runtime = self._runtime(provider.name)
@@ -1707,6 +1765,7 @@ class Diffundo:
             cooldown_s,
             open_backoff_base=self._open_backoff_base,
             breaker_threshold=self._breaker_threshold,
+            failed_probe=failed_probe,
         )
         if retry_after is not None and self._summary_parent is not None:
             self._summary_parent.merge_summary_retry_after(provider, retry_after, runtime)

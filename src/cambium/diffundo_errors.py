@@ -25,8 +25,23 @@ from .diffundo_types import (
     ProviderOutcome,
 )
 
+_URL_HOST_LOOKAHEAD = (
+    r"(?:localhost|\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-fA-F:]+\]"
+    r"|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)(?::\d+)?"
+)
 _URL_CREDENTIALS_RE = re.compile(
-    r"(?P<scheme>\b[a-z][a-z0-9+.-]*://)[^/\s?#@]*@",
+    r"(?P<scheme>\b[a-z][a-z0-9+.-]*://)"
+    r"(?:"
+    r"[^\s/?#]+@(?=(?:" + _URL_HOST_LOOKAHEAD + r"|(?![^\s?#]*@)[^\s/?#@]+)(?:[/?#\s]|\Z))"
+    r"|[^\s/?#:]+:(?!\d+(?:[/?#\s]|\Z))[^\s?#]*?@(?=" + _URL_HOST_LOOKAHEAD + r"(?:[/?#\s]|\Z))"
+    r")",
+    re.IGNORECASE,
+)
+_AUTH_HEADER_CREDENTIALS_RE = re.compile(
+    r"(\bauthorization\s*[:=]\s*(?:bearer|basic)\s+)[^\s,;\"']+"
+    r"|(\bbearer\s+)[^\s,;\"']{6,}"
+    r"|(\bbasic\s+)(?=[A-Za-z0-9._~+/:=-]*[0-9=:+/]|(?-i:(?=[^\s]*[a-z])(?=[^\s]*[A-Z])))"
+    r"[^\s,;\"']{4,}",
     re.IGNORECASE,
 )
 _REDACTED = "[REDACTED]"
@@ -91,7 +106,7 @@ _HTTP_403_QUOTA_MARKERS = (
     "5-hour limit",
     "daily limit",
 )
-_QUOTA_TEXT_MARKERS = _HTTP_403_QUOTA_MARKERS
+_QUOTA_TEXT_MARKERS = tuple(marker for marker in _HTTP_403_QUOTA_MARKERS if marker != "billing")
 _RATE_LIMIT_TEXT_MARKERS = (
     "rate_limit",
     "rate limit",
@@ -642,7 +657,13 @@ def account_quota_owner(body: str | Mapping[str, Any], api_key: str) -> str | No
 def redact_error_text(message: str, api_key: str) -> str:
     """Remove credentials while retaining safe provider diagnostics."""
     redacted = message.replace(api_key, _REDACTED) if api_key else message
-    return _URL_CREDENTIALS_RE.sub(r"\g<scheme>" + _REDACTED + "@", redacted)
+    redacted = _URL_CREDENTIALS_RE.sub(r"\g<scheme>" + _REDACTED + "@", redacted)
+
+    def _replace_auth(match: re.Match[str]) -> str:
+        prefix = match.group(1) or match.group(2) or match.group(3) or ""
+        return f"{prefix}{_REDACTED}"
+
+    return _AUTH_HEADER_CREDENTIALS_RE.sub(_replace_auth, redacted)
 
 
 _DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m|h|d)", re.IGNORECASE)

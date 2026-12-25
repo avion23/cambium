@@ -55,7 +55,7 @@ from .provider_scheduler import (
     quota_snapshot_json,
 )
 from .selection import Candidate, order_candidates
-from .stats import reported_input, reported_output, reported_total
+from .stats import reported_input, reported_output, reported_total, usage_breakdown
 
 __all__ = [
     "transient_shared_delay",
@@ -279,17 +279,12 @@ def estimated_prompt_tokens(prompt: Any) -> int:
 
 
 def quota_tokens_used(usage: Any, estimated_tokens: int) -> int:
-    """Tokens to reconcile: the reported total, its components, else the estimate."""
-    total = reported_total(usage)
-    if total is not None:
-        return total
-    inputs = reported_input(usage)
-    outputs = reported_output(usage)
-    # A missing total is not missing usage when both components
-    # were reported. Cached input remains part of quota consumption.
-    if inputs is None or outputs is None:
-        return estimated_tokens
-    return inputs + outputs
+    """Tokens to reconcile: the reported total, canonical breakdown total, else the estimate."""
+    if reported_total(usage) is not None or (
+        reported_input(usage) is not None and reported_output(usage) is not None
+    ):
+        return usage_breakdown(usage).total_tokens
+    return estimated_tokens
 
 
 def credential_fingerprint(provider: ProviderConfig, credential: CredentialSource | None) -> str:
@@ -557,11 +552,41 @@ class ProviderRuntime:
         return reset
 
     async def admit_attempt(
-        self, provider: ProviderConfig, admission_deadline: float | None
+        self,
+        provider: ProviderConfig,
+        admission_deadline: float | None,
+        credential: CredentialSource | None = None,
     ) -> bool:
         """Take the probe guard and one bucket token; returns whether this call probes."""
         with self.lock:
             ensure_admission(admission_deadline)
+            if self._disabled_unlocked(credential):
+                raise ProviderError(
+                    provider.name,
+                    ProviderOutcome.AUTH_ERROR
+                    if self.auth_quarantine_fingerprint is not None
+                    else ProviderOutcome.CONFIG_ERROR,
+                    "provider is disabled",
+                )
+            now = time.monotonic()
+            if self.health is HealthState.OPEN:
+                if self.open_until > now:
+                    raise ProviderError(
+                        provider.name,
+                        ProviderOutcome.ERROR,
+                        "circuit breaker is open",
+                        retry_after_s=self.open_until - now,
+                        probe_already_in_flight=True,
+                    )
+                self.health = HealthState.HALF_OPEN
+            if self.health is HealthState.COOLDOWN and self.cooldown_until > now:
+                raise ProviderError(
+                    provider.name,
+                    ProviderOutcome.ERROR,
+                    "provider is in cooldown",
+                    retry_after_s=self.cooldown_until - now,
+                    probe_already_in_flight=True,
+                )
             probing = self.probing
             if probing and self.probe_in_flight:
                 raise ProviderError(
@@ -588,16 +613,21 @@ class ProviderRuntime:
             self.health = HealthState.HEALTHY
 
     def record_failure(
-        self, cooldown_s: float, *, open_backoff_base: float, breaker_threshold: float
+        self,
+        cooldown_s: float,
+        *,
+        open_backoff_base: float,
+        breaker_threshold: float,
+        failed_probe: bool | None = None,
     ) -> None:
         self.outcomes.append(False)
         now = time.monotonic()
-        failed_probe = self.probing
+        is_failed_probe = self.probing if failed_probe is None else failed_probe
         if self.health in (HealthState.UNKNOWN, HealthState.HEALTHY):
             self.health = HealthState.COOLDOWN
             self.cooldown_until = now + cooldown_s
         # Failed probes trip OPEN; a full failure window is the secondary safety net.
-        if failed_probe or (
+        if is_failed_probe or (
             self.health is HealthState.COOLDOWN
             and len(self.outcomes) == self.outcomes.maxlen
             and sum(not ok for ok in self.outcomes) / len(self.outcomes) >= breaker_threshold
@@ -669,6 +699,8 @@ class AttemptState:
     last_retry_after: float | None = None
     last_quota_owner: str | None = None
     attempt_no: int = 0
+    owns_probe: bool = False
+    sent_credential: CredentialSource | None = None
 
     def note_evidence(self, exc: ProviderError) -> None:
         """Keep the latest server Retry-After and account-quota owner seen."""

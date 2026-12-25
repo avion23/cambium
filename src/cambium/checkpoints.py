@@ -302,9 +302,22 @@ def join_checkpoint_payload(data: dict[str, Any]) -> dict[str, Any]:
     """Flatten a disk checkpoint into the internal flat layout."""
     if "provider_messages" in data:
         return dict(data)
-    joined = dict(data.get("meta") or {})
-    joined["schema"] = data.get("schema", CHECKPOINT_EPOCH_SCHEMA)
-    joined.update(data.get("content") or {})
+    validate_exact_keys(
+        data,
+        frozenset({"schema", "content", "meta"}),
+        "checkpoint",
+        ContextForkError,
+    )
+    content = data["content"]
+    meta = data["meta"]
+    if not isinstance(content, dict) or not isinstance(meta, dict):
+        raise ContextForkError("checkpoint content and meta must be objects")
+    validate_exact_keys(content, _CHECKPOINT_CONTENT_KEYS, "checkpoint content", ContextForkError)
+    if (set(meta) & _CHECKPOINT_CONTENT_KEYS) or "schema" in meta:
+        raise ContextForkError("checkpoint meta shadows reserved keys")
+    joined = dict(meta)
+    joined["schema"] = data["schema"]
+    joined.update(content)
     return joined
 
 
@@ -826,6 +839,25 @@ def _check_fork_boundary_fields(
         return "epoch provider boundary is missing"
     if boundary.get("provider") != provider or boundary.get("model") != model:
         return "provider boundary differs from the epoch"
+    child_endpoint = fanout.get("endpoint")
+    epoch_endpoint = boundary.get("endpoint")
+    if child_endpoint is not None and epoch_endpoint is not None:
+        norm_child = (
+            child_endpoint.rstrip("/") if isinstance(child_endpoint, str) else child_endpoint
+        )
+        norm_epoch = (
+            epoch_endpoint.rstrip("/") if isinstance(epoch_endpoint, str) else epoch_endpoint
+        )
+        if norm_child != norm_epoch:
+            return "provider boundary differs from the epoch"
+    child_authmode = fanout.get("authmode")
+    epoch_authmode = boundary.get("authmode")
+    if (
+        child_authmode is not None
+        and epoch_authmode is not None
+        and child_authmode != epoch_authmode
+    ):
+        return "provider boundary differs from the epoch"
     child_protocol = fanout.get("protocol")
     if child_protocol is not None and child_protocol != cache_key.get("protocol"):
         return "child provider protocol differs from the epoch"
@@ -1093,11 +1125,12 @@ def _is_positive_int(value: Any) -> TypeGuard[int]:
 
 
 def _is_finite_number(value: Any) -> TypeGuard[int | float]:
-    return (
-        not isinstance(value, bool)
-        and isinstance(value, int | float)
-        and math.isfinite(float(value))
-    )
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
 def _valid_usage_counts(value: Any) -> TypeGuard[Mapping[str, int]]:
@@ -1136,7 +1169,9 @@ def _validate_epoch_write_children(
     full_messages: list[dict[str, Any]],
 ) -> list[str]:
     if admitted_child_task_ids is None:
-        resolved = extract_delegate_child_task_ids(full_messages)
+        resolved = list(dict.fromkeys(extract_delegate_child_task_ids(full_messages)))[
+            -MAX_ENVELOPE_ITEMS:
+        ]
     elif isinstance(admitted_child_task_ids, str) or any(
         not isinstance(child_id, str) or not child_id for child_id in admitted_child_task_ids
     ):
@@ -1208,6 +1243,7 @@ def _serialize_epoch_checkpoint(payload: dict[str, Any]) -> str:
         split_checkpoint_payload(payload),
         sort_keys=True,
         separators=(",", ":"),
+        ensure_ascii=False,
     )
     if len(content.encode("utf-8")) > MAX_CHECKPOINT_BYTES:
         raise ContextForkError("checkpoint exceeds the size cap")
@@ -1750,7 +1786,11 @@ def _validate_turn_body(
     if not is_non_negative_int(no_progress):
         raise ContextForkError("checkpoint no_progress_actions invalid")
     deferrals = data.get("consecutive_compaction_deferrals", int(compaction_deferred))
-    if not is_non_negative_int(deferrals) or deferrals > MAX_CONSECUTIVE_COMPACTION_DEFERRALS:
+    if (
+        not is_non_negative_int(deferrals)
+        or deferrals > MAX_CONSECUTIVE_COMPACTION_DEFERRALS
+        or (compaction_deferred and deferrals < 1)
+    ):
         raise ContextForkError("checkpoint consecutive compaction deferral count invalid")
     code_changed = data.get("code_changed", False)
     if type(code_changed) is not bool:

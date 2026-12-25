@@ -663,10 +663,13 @@ def timing_line(snapshot: Any) -> str | None:
 
 
 def response_summaries(response: Any) -> str:
+    entries = tuple(getattr(response, "results", ()))
+    planned = tuple(entry for entry in entries if not getattr(entry, "is_dynamic_child", False))
+    effective = planned or entries
     return "\n\n".join(
-        entry.summary
-        for entry in getattr(response, "results", ())
-        if getattr(entry, "summary", None)
+        summary
+        for entry in effective
+        if isinstance((summary := getattr(entry, "summary", None)), str) and summary
     )
 
 

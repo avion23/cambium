@@ -16,6 +16,8 @@ from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from typing import Any
 
+from cambium.jsonutil import reject_duplicate_keys, reject_json_constant
+
 SUMMARY_ENTRY_OPEN = "<cambium-summary-entry>\n"
 SUMMARY_ENTRY_CLOSE = "\n</cambium-summary-entry>"
 SUMMARY_ENTRY_PROVENANCE = "cambium-summary-provenance: rendered-v1\n"
@@ -93,6 +95,9 @@ _SAFE_CONTRACT_MESSAGES = frozenset(
         "summary data is not canonical JSON",
         "supplied raw tail does not match the summary expectation",
         "summary response could not be normalized",
+        "summary response objective must not use the reserved K0 sentinel",
+        "summary entry contains duplicate JSON fields",
+        "summary entry contains non-standard JSON constant",
     }
 )
 _SAFE_CONTRACT_RULES = frozenset(
@@ -609,7 +614,19 @@ def parse_summary_message(message: Mapping[str, Any]) -> SummaryEntry | None:
     if payload is None:
         return None
     try:
-        decoded = json.loads(payload)
+        decoded = json.loads(
+            payload,
+            object_pairs_hook=reject_duplicate_keys(
+                lambda _key: SummaryTrunkError("summary entry contains duplicate JSON fields")
+            ),
+            parse_constant=reject_json_constant(
+                lambda _value: SummaryTrunkError(
+                    "summary entry contains non-standard JSON constant"
+                )
+            ),
+        )
+    except SummaryTrunkError:
+        raise
     except (json.JSONDecodeError, RecursionError, ValueError):
         return None
     return _entry_from_mapping(decoded)
@@ -750,7 +767,10 @@ def _semantic_item_key(item: str, prefix: str) -> str:
     return f"{matched_prefix.upper()}{int(digits)}"
 
 
-def _next_semantic_labels(entries: Sequence[SummaryEntry]) -> str:
+_K0_LABELS_HWM_RE = re.compile(r"labels_hwm:\s*D=(\d+),\s*F=(\d+),\s*O=(\d+),\s*V=(\d+)")
+
+
+def _max_semantic_labels(entries: Sequence[SummaryEntry]) -> dict[str, int]:
     highest = {"D": 0, "F": 0, "O": 0, "V": 0}
     for entry in entries:
         for field, prefix in _LABELED_SUMMARY_FIELDS:
@@ -762,6 +782,18 @@ def _next_semantic_labels(entries: Sequence[SummaryEntry]) -> str:
                 number = int(match.group(2) or match.group(4))
                 if number > highest[prefix]:
                     highest[prefix] = number
+        if is_k0_entry(entry):
+            hwm_match = _K0_LABELS_HWM_RE.search(entry.outcome)
+            if hwm_match is not None:
+                for key, raw_num in zip(("D", "F", "O", "V"), hwm_match.groups(), strict=True):
+                    number = int(raw_num)
+                    if number > highest[key]:
+                        highest[key] = number
+    return highest
+
+
+def _next_semantic_labels(entries: Sequence[SummaryEntry]) -> str:
+    highest = _max_semantic_labels(entries)
     return ", ".join(f"{key}={key}{highest[key] + 1}" for key in ("D", "F", "O", "V"))
 
 
@@ -831,7 +863,11 @@ def _compile_k0_state(
     return full_fields, full_verbatim, projection
 
 
-def _k0_outcome(segment_count: int, loss_notes: Sequence[str]) -> str:
+def _k0_outcome(
+    segment_count: int,
+    loss_notes: Sequence[str],
+    labels_hwm: Mapping[str, int] | None = None,
+) -> str:
     outcome = (
         f"compacted {segment_count} immutable semantic segment(s); "
         "state covers these summaries only. Later raw observations may supersede "
@@ -839,7 +875,17 @@ def _k0_outcome(segment_count: int, loss_notes: Sequence[str]) -> str:
     )
     if loss_notes:
         outcome += f" {SUMMARY_TRUNCATION_MARKER} " + "; ".join(loss_notes) + "."
-    return outcome
+    if labels_hwm is None:
+        return outcome
+    suffix = (
+        f" labels_hwm: D={labels_hwm['D']}, F={labels_hwm['F']}, "
+        f"O={labels_hwm['O']}, V={labels_hwm['V']}"
+    )
+    suffix_bytes = len(suffix.encode("utf-8"))
+    if len(outcome.encode("utf-8")) + suffix_bytes > SUMMARY_MAX_TEXT_BYTES:
+        budget = max(0, SUMMARY_MAX_TEXT_BYTES - suffix_bytes)
+        outcome = _truncate_text(outcome, "outcome", max_bytes=budget)
+    return outcome + suffix
 
 
 def compile_k0_projection(entries: Sequence[SummaryEntry]) -> K0Projection:
@@ -863,12 +909,22 @@ def _k0_fit_loss_notes(base: SummaryEntry, fitted: SummaryEntry) -> list[str]:
     return notes
 
 
+def _hwm_note_if_needed(
+    source_hwm: Mapping[str, int], fitted: SummaryEntry
+) -> dict[str, int] | None:
+    visible_hwm = _max_semantic_labels((replace(fitted, outcome=""),))
+    if any(source_hwm[key] > visible_hwm[key] for key in ("D", "F", "O", "V")):
+        return dict(source_hwm)
+    return None
+
+
 def k0_entry(
     entries: Sequence[SummaryEntry],
     projection: K0Projection | None = None,
 ) -> SummaryEntry:
     """Encode K0 with the existing bounded ``SummaryEntry`` wire shape."""
     normalized = _normalize_entries(entries, "cannot encode K0 from an empty summary trunk")
+    source_hwm = _max_semantic_labels(normalized)
     full_fields, full_verbatim, computed = _compile_k0_state(normalized)
     active = projection if projection is not None else computed
 
@@ -909,16 +965,24 @@ def k0_entry(
         open_items=active.open_work,
         verbatim_evidence=active.verbatim_evidence,
     )
+    hwm_note = _hwm_note_if_needed(source_hwm, entry)
+    if hwm_note is not None:
+        entry = replace(
+            entry,
+            outcome=_bounded_text(_k0_outcome(len(normalized), loss_notes, hwm_note), "outcome"),
+        )
     base_entry = _validated_entry_from_mapping(entry_mapping(entry))
     fitted = _fit_entry_size(base_entry, prefer_newest=True)
-    previous_notes: list[str] = []
+    previous_state: tuple[list[str], dict[str, int] | None] = ([], hwm_note)
     for _ in range(32):
         fit_loss_notes = _k0_fit_loss_notes(base_entry, fitted)
-        if fit_loss_notes == previous_notes:
+        next_hwm_note = _hwm_note_if_needed(source_hwm, fitted)
+        current_state = (fit_loss_notes, next_hwm_note)
+        if current_state == previous_state:
             break
-        previous_notes = fit_loss_notes
+        previous_state = current_state
         updated_outcome = _bounded_text(
-            _k0_outcome(len(normalized), [*loss_notes, *fit_loss_notes]),
+            _k0_outcome(len(normalized), [*loss_notes, *fit_loss_notes], next_hwm_note),
             "outcome",
         )
         fitted = _fit_entry_size(replace(base_entry, outcome=updated_outcome), prefer_newest=True)
@@ -1087,6 +1151,11 @@ def parse_summary_response(
             raise SummaryTrunkError(
                 "summary response contains unknown fields; use only the requested schema fields"
             )
+        objective = _bounded_text(decoded.get("objective"), "objective").strip()
+        if objective == _K0_OBJECTIVE:
+            raise SummaryTrunkError(
+                "summary response objective must not use the reserved K0 sentinel"
+            )
         normalized: dict[str, Any] = {
             **decoded,
             "type": "summary_entry",
@@ -1094,7 +1163,7 @@ def parse_summary_response(
             "source_sha256": expected.source_sha256,
             "source_message_count": expected.source_message_count,
             "through_turn": expected.through_turn,
-            "objective": _bounded_text(decoded.get("objective"), "objective").strip(),
+            "objective": objective,
             "outcome": _bounded_text(decoded.get("outcome"), "outcome").strip(),
         }
         for field in SUMMARY_LIST_FIELDS:

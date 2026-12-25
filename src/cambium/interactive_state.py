@@ -406,7 +406,7 @@ def _parse_seed_metadata(
     return raw_redacted, raw_effort, raw_count
 
 
-def parse_manifest_seed(seed: Any) -> ContextSeed | None:
+def parse_manifest_seed(seed: Any, *, allow_missing: bool = False) -> ContextSeed | None:
     if seed is None:
         return None
     if not isinstance(seed, Mapping):
@@ -425,7 +425,7 @@ def parse_manifest_seed(seed: Any) -> ContextSeed | None:
         raise InteractiveSessionError("interactive seed epoch is invalid")
     source_session = Path(source).expanduser().resolve()
     checkpoint = checkpoint_path(source_session, checkpoint_ref)
-    if not checkpoint.is_file():
+    if not checkpoint.is_file() and not allow_missing:
         raise InteractiveSessionError("interactive seed checkpoint is missing")
     provider = seed.get("provider")
     model = seed.get("model")
@@ -674,7 +674,15 @@ def advance_manifest_anchor(
     event: Mapping[str, Any],
     payload: Mapping[str, Any],
     candidate: ContextSeed,
+    *,
+    expected_generation: int | None = None,
 ) -> tuple[ContextSeed | None, bool]:
+    ev_task_id = event.get("task_id")
+    if ev_task_id is not None and ev_task_id != INTERACTIVE_TASK_ID:
+        return manifest_anchor, manifest_anchor_seen
+    ev_generation = target_generation(event, payload)
+    if ev_generation is None:
+        return manifest_anchor, manifest_anchor_seen
     if not manifest_anchor_seen:
         matches_seed = (
             candidate.checkpoint_ref == manifest_seed.checkpoint_ref
@@ -686,6 +694,8 @@ def advance_manifest_anchor(
         if matches_seed:
             return candidate, True
         return manifest_anchor, False
+    if expected_generation is not None and ev_generation != expected_generation:
+        return manifest_anchor, True
     if (
         event.get("kind") == "context_epoch_advanced"
         and manifest_anchor is not None

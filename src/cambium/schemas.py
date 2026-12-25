@@ -92,7 +92,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "parameters": _parameters(
             {
                 "path": {"type": "string", "description": "Worktree-relative file path."},
-                "old_string": {"type": "string", "description": "Text to replace."},
+                "old_string": {"type": "string", "minLength": 1, "description": "Text to replace."},
                 "new_string": {"type": "string", "description": "Replacement text."},
             },
             ["path", "old_string", "new_string"],
@@ -134,7 +134,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "cmd": {
                     "type": "array",
                     "minItems": 1,
-                    "items": {"type": "string"},
+                    "items": {"type": "string", "minLength": 1},
                     "description": "Command argv to execute without a shell.",
                 },
                 "timeout_s": {
@@ -168,6 +168,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "paths": {
                     "type": "array",
                     "minItems": 1,
+                    "maxItems": 16,
                     "items": {"type": "string"},
                     "description": "File paths to read, in order.",
                 },
@@ -202,7 +203,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "type": "string",
                     "enum": ["tree", "search", "symbols", "references", "window", "lsp"],
                 },
-                "query": {"type": "string", "minLength": 1},
+                "query": {"type": "string", "minLength": 1, "pattern": "\\S"},
                 "path": {"type": "string", "description": "Worktree-relative path."},
                 "line": {"type": "integer", "minimum": 1},
                 "column": {"type": "integer", "minimum": 1},
@@ -281,7 +282,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "child_task_id": {
                     "type": "string",
                     "minLength": 1,
-                    "pattern": r"^\S+$",
+                    "pattern": r"^\S+\Z",
                     "description": "Stable non-whitespace id for the proposed child task.",
                 },
                 "kind": {

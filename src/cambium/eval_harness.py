@@ -86,12 +86,13 @@ class _SessionAccumulator:
     output_tokens: int = 0
     cache_evidence_events: int = 0
     cache_hit_events: int = 0
+    timed_output_tokens: int = 0
     total_latency_s: float = 0.0
     total_cost_usd: float = 0.0
     max_raw_tail_bytes: int = 0
     max_summary_trunk_bytes: int = 0
     fallbacks: int = 0
-    active_fallbacks: dict[str, tuple[str, str | None]] = field(default_factory=dict)
+    active_fallbacks: dict[tuple[str, str], tuple[str, str | None]] = field(default_factory=dict)
     read_repeats: int = 0
     seen_reads: set[tuple[str, str]] = field(default_factory=set)
     providers: set[str] = field(default_factory=set)
@@ -125,8 +126,9 @@ def _record_usage(
         acc.cache_hit_events += cache_hit
 
     latency = finite_nonnegative(payload.get("latency_s"))
-    if latency is not None:
+    if latency is not None and latency > 0:
         acc.total_latency_s += latency
+        acc.timed_output_tokens += breakdown.output
 
     cost = finite_nonnegative(payload.get("estimated_cost_usd"))
     if cost is not None and cost > 0:
@@ -150,13 +152,14 @@ def _record_usage(
 
     fell_back_from = payload.get("fell_back_from")
     fell_back_str = fell_back_from if isinstance(fell_back_from, str) and fell_back_from else None
+    fb_key = (task_id, kind_label)
     if fell_back_str is not None:
         transition = (fell_back_str, provider_str)
-        if acc.active_fallbacks.get(task_id) != transition:
+        if acc.active_fallbacks.get(fb_key) != transition:
             acc.fallbacks += 1
-            acc.active_fallbacks[task_id] = transition
-    elif kind_label == "agent":
-        acc.active_fallbacks.pop(task_id, None)
+            acc.active_fallbacks[fb_key] = transition
+    else:
+        acc.active_fallbacks.pop(fb_key, None)
 
     turn_hit_rate = (
         breakdown.cache_read / breakdown.total_input
@@ -279,6 +282,7 @@ def _resolve_session_status(
 
 def _scan_store(acc: _SessionAccumulator, counts: EventCounts, store_path: Path) -> None:
     """Fold one event store into ``acc``, bounding wall time strictly to that store."""
+    acc.active_fallbacks.clear()
     mono_count = 0
     prev_mono: float | None = None
     wall_ms = 0.0
@@ -370,7 +374,7 @@ def inspect_session(session_dir: Path | str) -> dict[str, Any]:
         "effective_tokens_d10": effective_tokens_d10,
         "effective_tokens_d": effective_tokens_d10 / 10.0,
         "output_tokens_per_s": (
-            acc.output_tokens / acc.total_latency_s if acc.total_latency_s > 0 else None
+            acc.timed_output_tokens / acc.total_latency_s if acc.total_latency_s > 0 else None
         ),
         "cost_usd": round(acc.total_cost_usd, 6) if acc.total_cost_usd > 0 else None,
         "folds_succeeded": counts.folds_succeeded,
@@ -597,8 +601,10 @@ def _build_eval_trial(repeat_idx: int, row: Mapping[str, Any]) -> dict[str, Any]
         "repeat": repeat_idx,
         "passed": bool(row["passed"]),
         "score": float(row["score"]),
-        "wall_s": metrics["wall_s"] or float(row["elapsed_s"]),
-        "calls": metrics["calls_total"] or int(row["calls"]),
+        "wall_s": metrics["wall_s"] if metrics["wall_s"] is not None else float(row["elapsed_s"]),
+        "calls": metrics["calls_total"]
+        if metrics["calls_total"] is not None
+        else int(row["calls"]),
         "effective_tokens_d": metrics["effective_tokens_d"],
         "cache_hit_rate": metrics["cache_hit_rate"],
         "folds_succeeded": metrics["folds_succeeded"],
@@ -659,11 +665,14 @@ def _execute_eval_jobs(
                 (case_idx, repeat_idx, pool.submit(run_one, case, repeat_idx))
                 for case_idx, case, repeat_idx in jobs
             ]
-            for case_idx, repeat_idx, future in futures:
+            for idx, (case_idx, repeat_idx, future) in enumerate(futures):
                 try:
                     trial_grid[(case_idx, repeat_idx)] = future.result()
                 except ExperimentBudgetExceeded:
                     budget_exhausted = True
+                    for _, _, remaining in futures[idx + 1 :]:
+                        remaining.cancel()
+                    break
 
     case_summaries: dict[str, dict[str, Any]] = {}
     for case_idx, case in enumerate(selected):
@@ -781,7 +790,10 @@ def run_eval(args: Any) -> int:
     git_sha, git_dirty = _git_status()
     policy = load_policy()
     max_turns = int(getattr(args, "max_turns", 20))
-    max_wall_s = float(getattr(args, "max_wall_s", 300.0))
+    raw_max_wall_s = getattr(args, "max_wall_s", 300.0)
+    max_wall_s = _finite_float(raw_max_wall_s)
+    if max_wall_s is None or max_wall_s <= 0:
+        raise ValueError("--max-wall-s must be finite and positive")
     max_workers = int(getattr(args, "max_workers", 3))
 
     case_summaries, budget_exhausted = _execute_eval_jobs(
@@ -936,8 +948,12 @@ def _bootstrap_case_median_ci(
     case_d_samples: Sequence[tuple[tuple[float, ...], tuple[float, ...]]],
 ) -> tuple[float | None, float | None]:
     """Hierarchical case-level bootstrap CI, strictly invariant to trial permutation."""
-    rng = random.Random(_BOOTSTRAP_SEED)
     n_cases = len(case_d_samples)
+    if n_cases == 0 or (
+        n_cases < 3 and min(min(len(b_vals), len(c_vals)) for b_vals, c_vals in case_d_samples) < 3
+    ):
+        return None, None
+    rng = random.Random(_BOOTSTRAP_SEED)
     medians: list[float] = []
     for _ in range(_BOOTSTRAP_RESAMPLES):
         chosen = (
@@ -951,9 +967,9 @@ def _bootstrap_case_median_ci(
             if (delta := _rel_pct(_resample_median(rng, b_vals), _resample_median(rng, c_vals)))
             is not None
         ]
-        if deltas:
+        if len(deltas) == len(chosen):
             medians.append(median(deltas))
-    if not medians:
+    if len(medians) < _BOOTSTRAP_RESAMPLES // 2:
         return None, None
     return percentile(medians, 0.025), percentile(medians, 0.975)
 
@@ -1040,6 +1056,8 @@ def _compare_evals(
     base_cases = _extract_case_map(base_summary)
     cand_cases = _extract_case_map(cand_summary)
     shared_ids = [cid for cid in base_cases if cid in cand_cases]
+    base_only_cases = sorted(cid for cid in base_cases if cid not in cand_cases)
+    cand_only_cases = sorted(cid for cid in cand_cases if cid not in base_cases)
     if not shared_ids:
         raise ValueError("baseline and candidate have no shared case_ids")
 
@@ -1119,6 +1137,8 @@ def _compare_evals(
         "baseline_tag": base_summary.get("tag"),
         "candidate_tag": cand_summary.get("tag"),
         "shared_cases": len(shared_ids),
+        "base_only_cases": base_only_cases,
+        "cand_only_cases": cand_only_cases,
         "paired_observations": paired_obs,
         "min_case_repeats": min_case_repeats,
         "base_passed": base_passed_sum,
@@ -1245,13 +1265,26 @@ def format_comparison(report: Mapping[str, Any]) -> str:
         ci_str = "n/a (need >=3 paired obs)"
     pp_agg = report.get("delta_cache_hit_rate_pp")
     pp_agg_str = "n/a" if pp_agg is None else f"{pp_agg:+.1f}pp"
+    base_micro = (
+        report["base_passed"] / report["base_total"] * 100.0 if report["base_total"] else 0.0
+    )
+    cand_micro = (
+        report["cand_passed"] / report["cand_total"] * 100.0 if report["cand_total"] else 0.0
+    )
+    unmatched: list[str] = []
+    if base_only := report.get("base_only_cases"):
+        unmatched.append(f"base_only={len(base_only)}")
+    if cand_only := report.get("cand_only_cases"):
+        unmatched.append(f"cand_only={len(cand_only)}")
+    unmatched_suffix = f" ({', '.join(unmatched)})" if unmatched else ""
     lines.extend(
         [
             (
-                f"Pass rate: {report['base_passed']}/{report['base_total']} "
-                f"({report['base_pass_rate'] * 100:.1f}%) -> "
+                f"Pass rate (macro/micro): {report['base_passed']}/{report['base_total']} "
+                f"(macro={report['base_pass_rate'] * 100:.1f}%, micro={base_micro:.1f}%) -> "
                 f"{report['cand_passed']}/{report['cand_total']} "
-                f"({report['cand_pass_rate'] * 100:.1f}%)"
+                f"(macro={report['cand_pass_rate'] * 100:.1f}%, micro={cand_micro:.1f}%)"
+                f"{unmatched_suffix}"
             ),
             (
                 f"Median paired ΔD%: {_fmt_signed_pct(report.get('median_delta_d_pct'))} "

@@ -29,6 +29,8 @@ from .supervisor_plan import (
     ResolverJoinInvariantError,
     TaskResult,
     WorktreeRecoveryError,
+    iter_store_events,
+    read_store_events,
     validate_plan_task,
 )
 from .supervisor_wire import envelope_text
@@ -147,12 +149,14 @@ async def flush_sequencer_events(
     quarantine_kinds = ("merge_staging_quarantined", "merge_staging_pruned")
     prior: set[tuple[str, Any]] = set()
     if any(kind in quarantine_kinds for kind, _ in drained):
-        prior = {
-            (event["kind"], event["payload"].get("quarantine_id"))
-            for event in await asyncio.to_thread(host.store.events_after, 0)
-            if event["kind"] in quarantine_kinds
-            and event["payload"].get("quarantine_id") is not None
-        }
+        prior = await asyncio.to_thread(
+            lambda: {
+                (event["kind"], event["payload"].get("quarantine_id"))
+                for event in iter_store_events(host.store)
+                if event["kind"] in quarantine_kinds
+                and event["payload"].get("quarantine_id") is not None
+            }
+        )
     emitted: set[str] = set()
     for kind, payload in drained:
         artifact = (kind, payload.get("quarantine_id"))
@@ -182,7 +186,7 @@ async def reconcile(host: MergeHost, specs: list[dict[str, Any]]) -> None:
     """Reconcile staging moves and the git-ref/event publish gap on startup."""
     scanned_repos: set[Path] = set()
     durable_quarantines_by_id: dict[str, dict[str, Any]] = {}
-    events = await asyncio.to_thread(host.store.events_after, 0)
+    events = await asyncio.to_thread(read_store_events, host.store)
     events_stale = False
     for event in events:
         quarantine_id = event["payload"].get("quarantine_id")
@@ -218,7 +222,7 @@ async def reconcile(host: MergeHost, specs: list[dict[str, Any]]) -> None:
         if current is None:
             continue
         if events_stale:
-            events = await asyncio.to_thread(host.store.events_after, 0)
+            events = await asyncio.to_thread(read_store_events, host.store)
             events_stale = False
         terminal = next(
             (
@@ -495,6 +499,13 @@ def build_resolver_spec(
         "context_fork",
         "summary_trunk_ref",
         "_required_context_mode",
+        "_base_is_published",
+        "_provider_infeasible",
+        "_turn_resume_ref",
+        "_delegate_resume_min_turn",
+        "_fresh_budget_window",
+        "_defer_cleanup",
+        "_lane_reserved",
     ):
         resolver_spec.pop(field, None)
     resolver_spec.update(
@@ -786,6 +797,21 @@ async def _try_publish_resolver_attempt(
     return None, False
 
 
+async def _run_resolver_attempt(host: MergeHost, resolver_spec: dict[str, Any]) -> None:
+    coroutine = host.supervise_task(resolver_spec)
+    if host.task_group is None:
+        await coroutine
+        return
+    resolver_task = host.task_group.create_task(coroutine)
+    try:
+        await resolver_task
+    except asyncio.CancelledError:
+        if not resolver_task.done():
+            resolver_task.cancel()
+            await asyncio.gather(resolver_task, return_exceptions=True)
+        raise
+
+
 async def resolve_merge_conflict(
     host: MergeHost,
     spec: dict[str, Any],
@@ -861,11 +887,7 @@ async def resolve_merge_conflict(
                 staging_branch=resolver_spec["branch"],
                 write_authority=True,
             )
-            coroutine = host.supervise_task(resolver_spec)
-            if host.task_group is None:
-                await coroutine
-            else:
-                await host.task_group.create_task(coroutine)
+            await _run_resolver_attempt(host, resolver_spec)
         except asyncio.CancelledError:
             await _cleanup_resolver_worktree(host, resolver_spec)
             raise

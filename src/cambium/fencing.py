@@ -7,8 +7,10 @@ must call :func:`write_generation` *after* ``git reset --hard`` and
 
 from __future__ import annotations
 
+import errno
 import os
 import posixpath
+import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -84,25 +86,48 @@ class GenerationConflictError(RuntimeError):
     pass
 
 
+def _reject_symlink(path: Path, label: str) -> None:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(info.st_mode):
+        raise GenerationConflictError(f"{label} must not be a symlink: {path}")
+
+
 @contextmanager
 def _generation_lock(worktree: Path) -> Iterator[Path]:
-    fence_dir = Path(worktree) / ".cambium"
+    worktree_path = Path(worktree)
+    _reject_symlink(worktree_path, "worktree")
+    fence_dir = worktree_path / ".cambium"
+    _reject_symlink(fence_dir, "fence directory")
     fence_dir.mkdir(parents=True, exist_ok=True)
+    _reject_symlink(fence_dir, "fence directory")
     try:
         os.chmod(fence_dir, 0o700)
     except OSError:
         pass
     lock_path = fence_dir / Path(GENERATION_LOCK_FILE).name
-    fd = os.open(
-        lock_path,
-        os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0),
-        0o600,
-    )
     try:
-        try:
-            os.chmod(lock_path, 0o600)
-        except OSError:
-            pass
+        fd = os.open(
+            lock_path,
+            os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+        )
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise GenerationConflictError(
+                f"generation lock must not be a symlink: {lock_path}"
+            ) from exc
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise GenerationConflictError(f"generation lock must be a regular file: {lock_path}")
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
         if fcntl is not None:
             fcntl.flock(fd, fcntl.LOCK_EX)
         try:
@@ -122,8 +147,36 @@ def _read_generation_path(path: Path) -> int:
     return generation if generation >= 0 else 0
 
 
+def _read_generation_strict(path: Path) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return 0
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise GenerationConflictError(f"generation file must not be a symlink: {path}") from exc
+        raise GenerationConflictError(f"cannot read generation file {path}: {exc}") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise GenerationConflictError(f"generation file must be a regular file: {path}")
+        raw_bytes = os.read(fd, 128)
+        raw = raw_bytes.decode("ascii")
+    except (OSError, UnicodeError) as exc:
+        raise GenerationConflictError(f"cannot read generation file {path}: {exc}") from exc
+    finally:
+        os.close(fd)
+    try:
+        generation = int(raw.strip(), 10)
+    except ValueError as exc:
+        raise GenerationConflictError(f"invalid generation value in {path}") from exc
+    if generation < 0:
+        raise GenerationConflictError(f"negative generation value in {path}: {generation}")
+    return generation
+
+
 def _write_generation_unlocked(fence_dir: Path, generation: int) -> None:
-    replace_text(fence_dir / "generation", f"{generation}\n", encoding="ascii")
+    replace_text(fence_dir / "generation", f"{generation}\n", encoding="ascii", fsync_dir=True)
 
 
 def read_generation(worktree: Path) -> int:
@@ -144,7 +197,7 @@ def write_generation(worktree: Path, generation: int) -> int:
         raise ValueError("generation must be non-negative")
 
     with _generation_lock(worktree) as fence_dir:
-        current = _read_generation_path(fence_dir / "generation")
+        current = _read_generation_strict(fence_dir / "generation")
         if generation < current:
             raise GenerationConflictError(
                 f"generation {generation} is older than persisted generation {current}"
@@ -166,7 +219,7 @@ def next_generation(worktree: Path) -> int:
     locking.
     """
     with _generation_lock(worktree) as fence_dir:
-        generation = _read_generation_path(fence_dir / "generation") + 1
+        generation = _read_generation_strict(fence_dir / "generation") + 1
         _write_generation_unlocked(fence_dir, generation)
         return generation
 

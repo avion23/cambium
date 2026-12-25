@@ -774,11 +774,14 @@ class _CambiumLMMixin(_DspyLMType):
         if not breakdown.disjoint:
             return dict(usage)
         normalized = dict(usage)
+        normalized.pop("cache_read_input_tokens", None)
+        normalized.pop("cache_creation_input_tokens", None)
         normalized["input_tokens"] = breakdown.total_input
         normalized["prompt_tokens"] = breakdown.total_input
         normalized["output_tokens"] = breakdown.output
         normalized["completion_tokens"] = breakdown.output
         normalized["total_tokens"] = breakdown.total_tokens
+        normalized["cached_tokens"] = breakdown.cache_read
         normalized["cache_read_tokens"] = breakdown.cache_read
         normalized["cache_write_tokens"] = breakdown.cache_write
         return normalized
@@ -793,11 +796,19 @@ class _CambiumLMMixin(_DspyLMType):
             parts.append(_CambiumLMMixin._tool_call_part(tool_call, provider=result.provider))
         if not parts:
             parts.append({"type": "text", "text": ""})
+        raw_cost = result.estimated_cost_usd
+        cost = (
+            float(raw_cost)
+            if not isinstance(raw_cost, bool)
+            and isinstance(raw_cost, int | float)
+            and math.isfinite(raw_cost)
+            else None
+        )
         return dspy.LMResponse(
             model=result.model,
             outputs=[{"parts": parts}],
             usage=_CambiumLMMixin._normalized_lm_usage(result.usage),
-            cost=result.estimated_cost_usd,
+            cost=cost,
             cache_hit=(
                 bool(result.provider_cache_hit) if result.provider_cache_hit is not None else False
             ),

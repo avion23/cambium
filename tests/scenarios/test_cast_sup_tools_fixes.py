@@ -900,7 +900,7 @@ def test_branch_history_schema_and_tool_dispatch_checkpoints_and_rollovers(
 
 def test_delegate_rejects_whitespace_child_task_id_in_schema_and_tool(tmp_path: Path) -> None:
     delegate_schema = next(item for item in TOOL_SCHEMAS if item["name"] == "delegate")
-    assert delegate_schema["parameters"]["properties"]["child_task_id"]["pattern"] == r"^\S+$"
+    assert delegate_schema["parameters"]["properties"]["child_task_id"]["pattern"] == r"^\S+\Z"
 
     ctx = ToolContext(tmp_path)
     spec = {"task": "inspect module", "context_mode": "fresh", "placement": "inherit"}

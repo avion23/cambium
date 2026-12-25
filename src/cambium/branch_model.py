@@ -269,6 +269,7 @@ class ToolObservation:
     ok: bool | None = None
     duration_ms: float | None = None
     evidence_ref: str | None = None
+    error: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -978,6 +979,7 @@ def _tool_to_dict(value: ToolObservation) -> dict[str, Any]:
         "ok": value.ok,
         "duration_ms": value.duration_ms,
         "evidence_ref": value.evidence_ref,
+        "error": value.error,
     }
 
 
@@ -992,6 +994,7 @@ def _tool_from_dict(value: Any) -> ToolObservation:
         ok=optional_bool(data.get("ok")),
         duration_ms=_optional_nonnegative_number(data.get("duration_ms")),
         evidence_ref=optional_string(data.get("evidence_ref")),
+        error=optional_string(data.get("error")),
     )
 
 

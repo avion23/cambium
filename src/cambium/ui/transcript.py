@@ -491,10 +491,10 @@ def _failure_cause(kind: str, data: Mapping[str, Any]) -> str | None:
 def _failure_summary(text: str) -> tuple[str | None, str | None] | None:
     """Parse a rendered result summary without exposing its detail twice."""
     clean = sanitize_terminal_text(text)
-    if not clean:
+    if not clean or "\n" in clean or not clean.startswith(("status=", "plan=tasks:")):
         return None
     failed = bool(
-        re.search(r"\bstatus=(?:error|failed|timeout)\b", clean)
+        re.match(r"status=(?:error|failed|timeout)\b", clean)
         or re.search(r"\bplan_status=\{[^}]*\b(?:error|failed|timeout)\b", clean)
         or "plan_failures={" in clean
     )
@@ -810,11 +810,12 @@ class Transcript:
         if final and (summary_failure := _failure_summary(final)) is not None:
             self._record_failure(summary_failure[0], None, summary_failure[1])
             return
-        if final and current and role == "assistant" and not truncated:
-            if final.startswith(current) or current.startswith(final):
-                final = max(final, current, key=len)
-            elif current != final:
-                final = f"{current}\n{final}"
+        if final and current and role == "assistant":
+            if not truncated:
+                if final.startswith(current) or current.startswith(final):
+                    final = max(final, current, key=len)
+                elif current != final:
+                    final = f"{current}\n{final}"
         elif entry is not None:
             self._append_entry(entry)
         if final:

@@ -32,15 +32,26 @@ except ImportError:  # pragma: no cover - exercised on Windows
     fcntl = None
 
 from .atomic_file import replace_text
+from .auth import effective_home
 from .diffundo_types import ProviderTier
 from .provider_scheduler import usable_allowance
 from .selection import DEFAULT_WEIGHTS, QualityWeights, order_candidates
-from .stats import reported_input, reported_output, reported_total
+from .stats import reported_input, reported_output, reported_total, usage_breakdown
 
 # Placeholder weekly-equivalent token window per provider when no measured
 # quota window is active; overridable per provider via ``token_window_allowance``.
 DEFAULT_TOKEN_WINDOW_ALLOWANCE = 20_000_000
 DEFAULT_ROUTING_STATE_PATH = Path.home() / ".config" / "cambium" / "routing-state.json"
+_IMPORT_DEFAULT_ROUTING_STATE_PATH = DEFAULT_ROUTING_STATE_PATH
+
+
+def default_routing_state_path() -> Path:
+    """Return the default routing-state path, honoring test monkeypatches."""
+    if DEFAULT_ROUTING_STATE_PATH != _IMPORT_DEFAULT_ROUTING_STATE_PATH:
+        return DEFAULT_ROUTING_STATE_PATH
+    return effective_home() / ".config" / "cambium" / "routing-state.json"
+
+
 _ROUTING_STATE_VERSION = 1
 # A quarantined provider is excluded from every selector until this interval
 # elapses, allowing a single probe call to either clear or renew the quarantine.
@@ -179,14 +190,11 @@ class ProviderDebt:
     def _record_usage_tokens(self, usage: Any) -> int | None:
         if not isinstance(usage, Mapping):
             return None
-        parsed_total = reported_total(usage)
         parsed_outputs = reported_output(usage)
-        if parsed_total is not None:
-            self.tokens += parsed_total
-        else:
-            parsed_inputs = reported_input(usage)
-            if parsed_inputs is not None and parsed_outputs is not None:
-                self.tokens += parsed_inputs + parsed_outputs
+        if reported_total(usage) is not None or (
+            reported_input(usage) is not None and parsed_outputs is not None
+        ):
+            self.tokens += usage_breakdown(usage).total_tokens
         return parsed_outputs
 
     def _record_failure_and_retry(self, event: Mapping[str, Any], timestamp: float) -> None:
@@ -360,8 +368,12 @@ class DebtStore:
         if path is not None:
             self._path = Path(path)
         else:
-            configured = os.environ.get("CAMBIUM_ROUTING_STATE", "")
-            self._path = Path(configured) if configured else DEFAULT_ROUTING_STATE_PATH
+            configured = os.environ.get("CAMBIUM_ROUTING_STATE", "").strip()
+            self._path = (
+                Path(configured).expanduser().resolve()
+                if configured
+                else default_routing_state_path()
+            )
         self._debts: dict[str, ProviderDebt] = {}
         self._baseline_debts: dict[str, ProviderDebt] = {}
         self._source_debts: dict[str, ProviderDebt] = {}
@@ -925,18 +937,23 @@ class LaneState:
         object.__setattr__(self, "in_flight", self.in_flight + 1)
         return True
 
-    def next_request_slot_at(self, now: float | None = None) -> float | None:
+    def next_request_slot_at(
+        self, now: float | None = None, retry_after_count: int = 0
+    ) -> float | None:
         """Wall-clock epoch when the next request token refills, else None."""
         if (
             self.request_slots is None
-            or self.request_slots >= 1.0
             or self.requests_per_minute is None
             or not math.isfinite(self.requests_per_minute)
             or self.requests_per_minute <= 0
         ):
             return None
+        self._refill_request_slots(retry_after_count=retry_after_count)
+        slots = self.request_slots
+        if slots is None or slots >= 1.0:
+            return None
         timestamp = time.time() if now is None else float(now)
-        return timestamp + (1.0 - self.request_slots) * 60.0 / self.requests_per_minute
+        return timestamp + (1.0 - slots) * 60.0 / self.effective_request_rate(retry_after_count)
 
     def release(self) -> None:
         if self.in_flight > 0:

@@ -15,6 +15,7 @@ import os
 import re
 import threading
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
@@ -1458,6 +1459,7 @@ class CompactionPause:
     reason: str
     checkpoint_ref: str
     turn: int
+    at_message_cap: bool = False
 
 
 @dataclass(frozen=True)
@@ -2054,6 +2056,7 @@ async def _defer_compaction(
             deferred_reason,
             state_ref.relative_to(env.config.checkpoint_root).as_posix(),
             checkpoint_turn,
+            at_message_cap=(trunk_len + raw_tail_len >= env.max_context_messages),
         )
     if env.writer is not None:
         await _emit_compaction_event(
@@ -2295,6 +2298,32 @@ def _compute_summary_through_turn(
     return candidate
 
 
+def _router_supports_prompt_cache_key(
+    router: Any, coding_provider: str | None, checkpoint_model: str
+) -> bool:
+    if router is None:
+        return False
+    providers: Sequence[Any] = ()
+    snapshot_fn = getattr(router, "router_config_snapshot", None)
+    if callable(snapshot_fn):
+        try:
+            snapshot = snapshot_fn()
+            providers = getattr(snapshot, "providers", ()) or ()
+        except Exception:
+            providers = ()
+    if not providers:
+        providers = getattr(router, "_providers", ()) or ()
+    for provider in providers:
+        name = getattr(provider, "name", None)
+        model = getattr(provider, "model", None)
+        if coding_provider is not None and name != coding_provider:
+            continue
+        if model == checkpoint_model or coding_provider is not None:
+            if bool(getattr(provider, "supports_prompt_cache_key", False)):
+                return True
+    return False
+
+
 def _compute_rollover_cache_identity(
     *,
     config: AgentConfig,
@@ -2303,26 +2332,33 @@ def _compute_rollover_cache_identity(
     prior_cache_identity: str,
     checkpoint_boundary: Mapping[str, Any] | None,
     provider_compat: Mapping[str, tuple[str, str | None]],
+    router: Any = None,
 ) -> str:
     """Mint a fresh cache identity for a K0 checkpoint without mutating the live router."""
     protocol, reasoning_effort = provider_compat.get(coding_provider or "", ("unknown", None))
     effective_boundary = checkpoint_boundary or default_provider_boundary(
         config, coding_provider, checkpoint_model, protocol, reasoning_effort
     )
-    if not provider_boundary_supports_cache_identity(effective_boundary):
-        return ""
-    for _ in range(4):
-        candidate = new_cache_identity_for_boundary(effective_boundary)
-        if candidate != prior_cache_identity:
-            return candidate
-    return new_cache_identity_for_boundary(effective_boundary)
+    if provider_boundary_supports_cache_identity(effective_boundary):
+        for _ in range(4):
+            candidate = new_cache_identity_for_boundary(effective_boundary)
+            if candidate != prior_cache_identity:
+                return candidate
+        return new_cache_identity_for_boundary(effective_boundary)
+    if _router_supports_prompt_cache_key(router, coding_provider, checkpoint_model):
+        for _ in range(4):
+            candidate = f"cambium-{uuid.uuid4().hex}"
+            if candidate != prior_cache_identity:
+                return candidate
+        return f"cambium-{uuid.uuid4().hex}"
+    return ""
 
 
 def _rotate_router_cache_identity(router: Any, expected_identity: str) -> None:
     """Rotate the live router cache identity only after K0 verification succeeds."""
     rotate = getattr(router, "rotate_cache_identity", None)
     if callable(rotate):
-        if keyword := _callback_keyword(rotate, "cache_identity"):
+        if expected_identity and (keyword := _callback_keyword(rotate, "cache_identity")):
             rotate(**{keyword: expected_identity})
             return
         rotate()
@@ -2338,9 +2374,13 @@ def _rotate_router_cache_identity(router: Any, expected_identity: str) -> None:
             router._provider_lease = replace(lease, cache_identity=expected_identity)
 
 
-def _bounded_admitted_child_task_ids(messages: Sequence[Mapping[str, Any]]) -> list[str]:
+def _bounded_admitted_child_task_ids(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    prior_ids: Sequence[str] = (),
+) -> list[str]:
     """Deduplicate preserving order and retain the most recent ``MAX_ENVELOPE_ITEMS`` ids."""
-    deduped = list(dict.fromkeys(extract_delegate_child_task_ids(messages)))
+    deduped = list(dict.fromkeys([*prior_ids, *extract_delegate_child_task_ids(messages)]))
     return deduped[-MAX_ENVELOPE_ITEMS:]
 
 
@@ -2384,7 +2424,21 @@ async def _commit_compaction_epoch(
             prior_cache_identity=prior_cache_identity,
             checkpoint_boundary=checkpoint_boundary,
             provider_compat=env.provider_compat,
+            router=env.router,
         )
+    prior_child_ids = (
+        state.current_epoch_checkpoint.admitted_child_task_ids
+        if state.current_epoch_checkpoint is not None
+        else ()
+    )
+    inherited_redacted = (
+        env.inherited_redacted
+        or state.cast_state.redacted
+        or (
+            state.current_epoch_checkpoint is not None
+            and state.current_epoch_checkpoint.cache_key.redacted
+        )
+    )
     checkpoint = await asyncio.to_thread(
         write_epoch_checkpoint,
         env.config,
@@ -2392,14 +2446,16 @@ async def _commit_compaction_epoch(
         epoch=prior_epoch + 1,
         provider_messages=copy.deepcopy(new_trunk),
         continuation_suffix=copy.deepcopy(kept_tail),
-        admitted_child_task_ids=_bounded_admitted_child_task_ids([*fold_tail, *kept_tail]),
+        admitted_child_task_ids=_bounded_admitted_child_task_ids(
+            [*fold_tail, *kept_tail], prior_ids=prior_child_ids
+        ),
         provider=coding_provider,
         model=checkpoint_model,
         tools_sha256=tools_sha256(env.tools),
         cache_identity=coding_cache_identity,
         provider_compat=env.provider_compat,
         provider_boundary=checkpoint_boundary,
-        inherited_redacted=False if rollover_reason is not None else env.inherited_redacted,
+        inherited_redacted=False if rollover_reason is not None else inherited_redacted,
         code_changed=code_changed,
         verified_after_change=verified_after_change,
         verification_failed=verification_failed,

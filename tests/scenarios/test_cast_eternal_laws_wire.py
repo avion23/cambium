@@ -19,8 +19,10 @@ import json
 import math
 import random
 import re
+import sqlite3
 import time
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Thread
@@ -197,6 +199,53 @@ def _write_events(db_path: Path, events: Sequence[Mapping[str, Any]]) -> None:
             store.append(dict(event))
     finally:
         store.close()
+
+
+def _write_events_fast(db_path: Path, events: Sequence[Mapping[str, Any]]) -> None:
+    """Batch-insert events using the exact EventStore schema without per-event fsyncs."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    rows = [
+        (
+            idx,
+            str(event["kind"]),
+            json.dumps(event.get("payload", {}), sort_keys=True, separators=(",", ":")),
+            event.get("ts"),
+            event.get("monotonic_ms"),
+            event.get("task_id"),
+            event.get("worker_id"),
+            event.get("generation"),
+            event.get("request_id"),
+        )
+        for idx, event in enumerate(events, 1)
+    ]
+    with closing(sqlite3.connect(db_path)) as conn:
+        with conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS events ("
+                "seq INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "kind TEXT NOT NULL, "
+                "payload TEXT NOT NULL, "
+                "ts TEXT, "
+                "monotonic_ms INTEGER, "
+                "task_id TEXT, "
+                "worker_id TEXT, "
+                "generation INTEGER, "
+                "request_id TEXT)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS event_store_state ("
+                "id INTEGER PRIMARY KEY CHECK (id = 1), "
+                "next_seq INTEGER NOT NULL)"
+            )
+            conn.executemany(
+                "INSERT INTO events(seq, kind, payload, ts, monotonic_ms, task_id, "
+                "worker_id, generation, request_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO event_store_state(id, next_seq) VALUES(1, ?)",
+                (len(rows) + 1,),
+            )
 
 
 class _LoopbackServer:
@@ -1072,6 +1121,7 @@ def test_law_eval_harness_unknown_cache_never_counted_as_zero_and_conserves_toke
     rng = random.Random(20260406)
 
     for trial in range(20):
+        writer = _write_events if trial == 0 else _write_events_fast
         # 1) Pure UNKNOWN session -> cache_hit_rate MUST be None (never 0.0).
         unknown_events: list[dict[str, Any]] = [
             {"kind": "task_assigned", "task_id": "t", "monotonic_ms": 1_000, "payload": {}}
@@ -1102,7 +1152,7 @@ def test_law_eval_harness_unknown_cache_never_counted_as_zero_and_conserves_toke
             }
         )
         unk_dir = tmp_path / f"unk_{trial}"
-        _write_events(unk_dir / ".cambium" / "events.db", unknown_events)
+        writer(unk_dir / ".cambium" / "events.db", unknown_events)
         m_unk = inspect_session(unk_dir)
         assert m_unk["cache_hit_rate"] is None
         assert m_unk["cache_known_input_tokens"] == 0
@@ -1143,7 +1193,7 @@ def test_law_eval_harness_unknown_cache_never_counted_as_zero_and_conserves_toke
             },
         ]
         known_dir = tmp_path / f"known_{trial}"
-        _write_events(
+        writer(
             known_dir / ".cambium" / "events.db",
             [
                 *known_events,
@@ -1171,7 +1221,7 @@ def test_law_eval_harness_unknown_cache_never_counted_as_zero_and_conserves_toke
             for i in range(1, rng.randint(2, 5))
         ]
         mixed_dir = tmp_path / f"mixed_{trial}"
-        _write_events(
+        writer(
             mixed_dir / ".cambium" / "events.db",
             [
                 *known_events,
@@ -1447,6 +1497,7 @@ def test_law_eval_harness_wall_s_invariant_to_inter_store_idle_gaps_and_resets(
     rng = random.Random(20260408)
 
     for trial in range(15):
+        writer = _write_events if trial == 0 else _write_events_fast
         n_stores = rng.randint(2, 6)
         durations_ms = [rng.randint(250, 15_000) for _ in range(n_stores)]
         expected_wall_s = round(sum(durations_ms) / 1000.0, 3)
@@ -1468,7 +1519,7 @@ def test_law_eval_harness_wall_s_invariant_to_inter_store_idle_gaps_and_resets(
                 zip(durations_ms, offsets, strict=True), 1
             ):
                 mid_ms = base_ms + dur_ms // 2
-                _write_events(
+                writer(
                     sess / f"turn-{store_idx:04d}" / ".cambium" / "events.db",
                     [
                         {

@@ -211,6 +211,8 @@ def _terminal_status(event: _Event) -> str | None:
     match event.kind:
         case "task_failed" | "worker_failed" | "child_failed" | "worker_terminated":
             return "failed"
+        case "task_suspended" | "compaction_paused":
+            return "suspended"
         case "child_rejected":
             return "rejected"
         case "worker_exit":
@@ -293,7 +295,7 @@ def _record_branch_event(
         _set_context_policy(get(child), payload, resolved=False)
     elif event.kind == "context_fork" and child is not None:
         _set_context_policy(get(child), payload, resolved=True)
-    elif event.kind in {"child_failed", "child_rejected"}:
+    elif event.kind in {"child_failed", "child_rejected", "child_result"}:
         target = child if child is not None or event.kind == "child_rejected" else target
         if target is not None and parent is not None and parent != target:
             get(target).parent_task_id = parent
@@ -434,11 +436,14 @@ def _list_tools(
         if offset <= total < offset + limit:
             branch, generation, turn, batch_index = _tool_identity(event)
             payload = event.payload
+            error_text = _name(payload.get("error"))
+            error_part = f" error={error_text}" if error_text is not None else ""
             lines.append(
                 f"{tool_ref(branch, generation, turn, batch_index, session=event.session)} "
                 f"branch={branch_ref(branch)} tool={payload.get('tool', '-')} "
                 f"ok={str(bool(payload.get('ok'))).lower()} "
                 f"duration_ms={_int(payload, 'duration_ms')} cmd={payload.get('cmd', '-')}"
+                f"{error_part}"
             )
         total += 1
     return _page(f"tool_calls={total}", lines, offset, total)

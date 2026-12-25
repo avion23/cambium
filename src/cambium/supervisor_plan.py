@@ -14,7 +14,7 @@ import re
 import subprocess
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -52,6 +52,7 @@ from .routing import (
     resolve_assignment,
     validate_requirements,
 )
+from .store import iter_event_pages
 from .tasktree import (
     MAX_WIDTH,
     TaskTree,
@@ -122,7 +123,7 @@ def primary_task_result(results: Sequence[Any]) -> Any | None:
         return None
     for result in effective:
         if (
-            result.status not in {"succeeded", "suspended"}
+            result.status not in {"succeeded", "suspended", "cancelled"}
             and getattr(result, "timeout_phase", None) is None
         ):
             return result
@@ -130,9 +131,35 @@ def primary_task_result(results: Sequence[Any]) -> Any | None:
         if getattr(result, "timeout_phase", None) is not None:
             return result
     for result in effective:
+        if result.status == "cancelled":
+            return result
+    for result in effective:
         if result.status == "suspended":
             return result
     return effective[0]
+
+
+def iter_store_events(store: Any) -> Iterator[dict[str, Any]]:
+    """Stream durable events from ``store`` without applying the 100k read cap.
+
+    Uses ``iter_event_pages`` when ``store`` exposes a filesystem path and has
+    not overridden ``events_after`` on the instance; otherwise falls back to
+    ``store.events_after(0)`` for fake or instrumented stores.
+    """
+    if store is None:
+        return
+    db_path = getattr(store, "path", None) or getattr(store, "_path", None)
+    has_instance_override = "events_after" in getattr(store, "__dict__", {})
+    if db_path is not None and not has_instance_override:
+        for page in iter_event_pages(db_path, 0):
+            yield from page
+        return
+    yield from store.events_after(0)
+
+
+def read_store_events(store: Any) -> list[dict[str, Any]]:
+    """Materialize all durable events from ``store`` via :func:`iter_store_events`."""
+    return list(iter_store_events(store))
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,10 +176,15 @@ class PlanResult:
         primary = primary_task_result(self.results)
         if primary is None:
             return 1
-        if primary.status not in {"succeeded", "suspended"} and primary.timeout_phase is None:
+        if (
+            primary.status not in {"succeeded", "suspended", "cancelled"}
+            and primary.timeout_phase is None
+        ):
             return EXIT_CODES["failed"]
         if primary.timeout_phase is not None:
             return EXIT_CODES["timeout"]
+        if primary.status == "cancelled":
+            return EXIT_CODES["cancelled"]
         return EXIT_CODES["suspended" if primary.status == "suspended" else "done"]
 
 
@@ -1599,6 +1631,8 @@ def task_canonical_status(result: TaskResult) -> str:
         return "done"
     if result.status == "suspended":
         return "suspended"
+    if result.status == "cancelled":
+        return "cancelled"
     if result.timeout_phase is not None:
         return "timeout"
     return "failed"
@@ -1682,7 +1716,8 @@ def _aggregate_session_status(
 
     canonical = {task_canonical_status(result) for result in results}
     status = next(
-        (item for item in ("failed", "timeout", "suspended") if item in canonical), "done"
+        (item for item in ("failed", "timeout", "cancelled", "suspended") if item in canonical),
+        "done",
     )
     failure_reason = None if status == "done" else aggregate_reason(results)
     task_result: TaskResult | None = None

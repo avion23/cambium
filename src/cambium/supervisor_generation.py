@@ -31,8 +31,9 @@ from .checkpoints import (
     split_response_chunks,
 )
 from .ipc import MAX_LINE_BYTES, encode_message, write_frame
-from .jsonutil import reject_json_constant
+from .jsonutil import reject_duplicate_keys, reject_json_constant
 from .routing import DebtStore, LaneState
+from .stats import row_total
 from .supervisor_children import (
     ChildAdmissionHost,
     take_generation_proposals,
@@ -227,6 +228,7 @@ class GenerationState:
     heartbeat_phase: Any = None
     last_heartbeat: float | None = None
     turn: int = 0
+    tokens_used: int = 0
     run_rid: str | None = None
     envelope: dict[str, Any] | None = None
     exit_reason: str | None = None
@@ -806,6 +808,9 @@ async def _read_generation_stdout(
                     line,
                     parse_constant=reject_json_constant(
                         lambda _value: ValueError("non-standard JSON constant")
+                    ),
+                    object_pairs_hook=reject_duplicate_keys(
+                        lambda key: ValueError(f"duplicate JSON key: {key}")
                     ),
                 )
             except (ValueError, RecursionError) as exc:
@@ -1798,6 +1803,11 @@ async def _handle_usage_event_message(
     if sandbox_reason is not None:
         state.sandbox_failure_reason = sandbox_reason
     forwarded = {field: msg[field] for field in USAGE_EVENT_FORWARD_FIELDS if field in msg}
+    usage_payload = msg.get("usage")
+    if isinstance(usage_payload, Mapping):
+        used = row_total(usage_payload)
+        if used > 0:
+            state.tokens_used += used
     await _emit_generation(host.io, state, "usage_event", **forwarded)
     # Count the lane that actually served a coding/child task, promoting a
     # call-time fallback only with its matching incumbent origin; isolated

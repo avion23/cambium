@@ -669,7 +669,7 @@ def test_dfov_normalization_non_colliding_paths_stripping_and_next_labels() -> N
         .removeprefix(SUMMARY_CONTROL_OPEN)
         .removesuffix(SUMMARY_CONTROL_CLOSE)
     )
-    assert ctrl3["next_labels"] == "D=D3, F=F3, O=O1, V=V1"
+    assert ctrl3["next_labels"] == "D=D3, F=F3, O=O4, V=V3"
 
 
 def test_k0_eviction_keeps_newest_items_and_fit_loss_notes_converge_to_exact_count() -> None:

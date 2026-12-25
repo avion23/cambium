@@ -69,7 +69,7 @@ DEFAULT_EXPIRES_IN_S = 3600.0
 DEFAULT_REFRESH_MARGIN_S = 60.0
 DEFAULT_POLL_EXPIRY_S = 15 * 60.0
 DEFAULT_HTTP_TIMEOUT_S = 30.0
-DEFAULT_LOCK_TIMEOUT_S = 30.0
+DEFAULT_LOCK_TIMEOUT_S = 45.0
 VERIFICATION_PATH = "/codex/device"
 CALLBACK_PATH = "/deviceauth/callback"
 _TEMP_NAME_PREFIX = ".oauth.json.tmp-"
@@ -835,6 +835,7 @@ def refresh_access_token(
     max_retries: int = _REFRESH_MAX_RETRIES,
     retry_base_delay_s: float = _REFRESH_RETRY_BASE_DELAY_S,
     sleep: Callable[[float], None] = time.sleep,
+    deadline: float | None = None,
 ) -> RefreshedTokens:
     """Exchange a refresh token for a new access token.
 
@@ -848,8 +849,12 @@ def refresh_access_token(
     _validate_token(refresh_token, "refresh token")
     validated_issuer = validate_issuer(issuer)
     attempts = max(0, int(max_retries)) + 1
+    overall_deadline = time.monotonic() + timeout_s if deadline is None else deadline
     try:
         for attempt in range(attempts):
+            remaining = overall_deadline - time.monotonic()
+            if remaining <= 0:
+                raise RefreshUnavailableError("refresh unavailable: deadline exceeded")
             status, body = _request(
                 validated_issuer,
                 _REFRESH_ENDPOINT,
@@ -859,7 +864,7 @@ def refresh_access_token(
                     "client_id": client_id,
                 },
                 form=True,
-                timeout_s=timeout_s,
+                timeout_s=min(timeout_s, remaining),
             )
             if status == 200:
                 return _parse_refreshed_tokens(body)
@@ -869,6 +874,9 @@ def refresh_access_token(
             is_transient = status == 429 or 500 <= status <= 599
             if is_transient and attempt + 1 < attempts:
                 delay = _refresh_backoff_delay(attempt, retry_base_delay_s)
+                remaining = overall_deadline - time.monotonic()
+                if remaining <= 0 or delay >= remaining:
+                    raise RefreshUnavailableError("refresh unavailable: deadline exceeded")
                 if delay > 0:
                     sleep(delay)
                 continue
@@ -1188,6 +1196,10 @@ def _is_fresh(doc: OAuthDoc, *, now: float, margin_s: float) -> bool:
 def _validate_lock_file_stat(value: os.stat_result) -> None:
     if not stat.S_ISREG(value.st_mode):
         raise OAuthStoreError("oauth lock file is not a regular file")
+    if value.st_uid != os.geteuid():
+        raise OAuthStoreError("oauth lock file owner is invalid")
+    if value.st_nlink != 1:
+        raise OAuthStoreError("oauth lock file must not have hard links")
     if stat.S_IMODE(value.st_mode) != AUTH_FILE_MODE:
         raise OAuthStoreError("oauth lock file permissions are invalid")
 
@@ -1227,9 +1239,21 @@ class TokenManager:
         if refresh is not None:
             self._refresh = refresh
         else:
-            self._refresh = lambda refresh_token: refresh_access_token(
-                self._issuer, self._client_id, refresh_token, self._refresh_timeout_s
-            )
+
+            def _default_refresh(refresh_token: str) -> RefreshedTokens:
+                budget = min(
+                    self._refresh_timeout_s,
+                    max(self._lock_timeout_s - 1.0, self._lock_timeout_s * 0.5),
+                )
+                return refresh_access_token(
+                    self._issuer,
+                    self._client_id,
+                    refresh_token,
+                    budget,
+                    deadline=time.monotonic() + budget,
+                )
+
+            self._refresh = _default_refresh
 
     @property
     def provider(self) -> str:

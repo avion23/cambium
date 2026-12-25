@@ -341,6 +341,8 @@ class InteractiveSession:
         self._branch_start_turn = 0
         self._seed: ContextSeed | None = None
         self._pending_seed: ContextSeed | None = None
+        self._pending_serving_preference: tuple[str, str | None, bool] | None = None
+        self._stale_seed_error: str | None = None
         self._last_epoch = 0
         self._last_checkpoint: str | None = None
         self._provider_preference: str | None = None
@@ -383,7 +385,14 @@ class InteractiveSession:
         self._model_preferences = parse_manifest_model_preferences(
             document.get("model_preferences", {})
         )
-        self._seed = parse_manifest_seed(document.get("seed"))
+        try:
+            self._seed = parse_manifest_seed(document.get("seed"))
+            self._stale_seed_error = None
+        except InteractiveSessionError as exc:
+            if str(exc) != "interactive seed checkpoint is missing":
+                raise
+            self._seed = None
+            self._stale_seed_error = str(exc)
 
     def _reconcile_successful_orphans(self) -> None:
         """Adopt only contiguous turns proven successful before frontend death."""
@@ -425,7 +434,9 @@ class InteractiveSession:
 
         manifest_anchor: ContextSeed | None = None
         manifest_anchor_seen = False
+        anchor_generation: int | None = None
         for event, payload, candidate in iter_durable_context_seeds(manifest_seed.source_session):
+            was_seen = manifest_anchor_seen
             manifest_anchor, manifest_anchor_seen = advance_manifest_anchor(
                 manifest_seed,
                 manifest_anchor,
@@ -433,7 +444,10 @@ class InteractiveSession:
                 event,
                 payload,
                 candidate,
+                expected_generation=anchor_generation,
             )
+            if not was_seen and manifest_anchor_seen:
+                anchor_generation = target_generation(event, payload)
 
         if manifest_anchor is not None:
             self._seed = manifest_anchor
@@ -456,6 +470,8 @@ class InteractiveSession:
         self._base_config = replace(self._base_config, prompt_policy=load_policy())
         self._seed = None
         self._pending_seed = None
+        self._pending_serving_preference = None
+        self._stale_seed_error = None
         self._last_epoch = 0
         self._last_checkpoint = None
         self._branch_generation += 1
@@ -467,6 +483,7 @@ class InteractiveSession:
         if self._seed is None:
             raise InteractiveSessionError("cannot fork: no successful checkpoint is available")
         self._pending_seed = None
+        self._pending_serving_preference = None
         self._branch_generation += 1
         self._branch_start_turn = self._turn
         self._write_manifest()
@@ -621,7 +638,7 @@ class InteractiveSession:
         *,
         force: bool = False,
     ) -> None:
-        """Record a provider/model that actually served this turn."""
+        """Record a provider/model that served this turn; persist only on success."""
         self._serving_turn = turn.number
         if (
             isinstance(turn.config.model, str)
@@ -635,7 +652,9 @@ class InteractiveSession:
                 model = declared_model
             elif not isinstance(model, str) or not model:
                 model = None
-        self._set_serving_preference(provider, model, force=force)
+        if self._pending_seed is not None:
+            self._pending_seed = replace(self._pending_seed, provider=provider, model=model)
+        self._pending_serving_preference = (provider, model, force)
 
     def _serving_observation_allowed(
         self,
@@ -919,6 +938,64 @@ class InteractiveSession:
                 pass
         return False, None
 
+    @staticmethod
+    def _boundary_scalar_matches(
+        boundary: Mapping[str, Any],
+        key: str,
+        expected: Any,
+        unknown: str,
+        *,
+        strip_slash: bool = False,
+    ) -> bool:
+        value = boundary.get(key)
+        if not isinstance(value, str) or value in {"", unknown}:
+            return True
+        if strip_slash:
+            return value.rstrip("/") == expected
+        return value == expected
+
+    def _find_configured_provider(self, provider_name: str | None) -> ProviderConfig | None:
+        if provider_name is None:
+            return None
+        try:
+            return next(
+                (item for item in self._load_configured_providers() if item.name == provider_name),
+                None,
+            )
+        except (OSError, ValueError):
+            return None
+
+    def _boundary_matches_provider(
+        self, boundary: Mapping[str, Any], provider_name: str | None
+    ) -> bool:
+        candidate = self._find_configured_provider(provider_name)
+        if candidate is None:
+            return True
+        raw_base = getattr(candidate, "base_url", None)
+        expected_endpoint = (
+            "codex-profile" if raw_base is None or raw_base == "" else raw_base.rstrip("/")
+        )
+        auth = getattr(candidate, "auth", None)
+        proto = getattr(candidate, "protocol", None)
+        if not (
+            self._boundary_scalar_matches(
+                boundary, "endpoint", expected_endpoint, "unknown-endpoint", strip_slash=True
+            )
+            and self._boundary_scalar_matches(
+                boundary, "authmode", getattr(auth, "value", auth), "unknown-auth"
+            )
+            and self._boundary_scalar_matches(
+                boundary, "protocol", getattr(proto, "value", proto), "unknown-protocol"
+            )
+        ):
+            return False
+        if "supports_native_tools" in boundary:
+            boundary_native = boundary.get("supports_native_tools")
+            expected_native = bool(getattr(candidate, "supports_native_tools", False))
+            if type(boundary_native) is not bool or boundary_native != expected_native:
+                return False
+        return True
+
     def _seed_fork_compatible(self, seed: ContextSeed) -> bool:
         """Return whether ``seed`` can attach an exact ``context_fork`` descriptor."""
         if not seed.descriptor or seed.redacted:
@@ -930,10 +1007,14 @@ class InteractiveSession:
             or self.model != seed.model
         ):
             return False
+        boundary = seed.descriptor.get("provider_boundary")
+        if isinstance(boundary, Mapping) and not self._boundary_matches_provider(
+            boundary, self.provider
+        ):
+            return False
         specified, session_effort = self._session_reasoning_effort(self.provider)
         if not specified:
             return True
-        boundary = seed.descriptor.get("provider_boundary")
         protocol_raw = boundary.get("protocol") if isinstance(boundary, Mapping) else None
         seed_effort = seed.reasoning_effort
         if seed_effort is None and isinstance(boundary, Mapping):
@@ -951,6 +1032,8 @@ class InteractiveSession:
         """Allocate one new supervisor leaf and attach the latest context seed."""
         if not isinstance(prompt, str) or not prompt.strip():
             raise InteractiveSessionError("interactive prompt must be non-empty")
+        if self._stale_seed_error is not None:
+            raise InteractiveSessionError(self._stale_seed_error)
         self._reconcile_provider_preference()
         max_existing_turn = max(
             (existing for existing, _turn_dir in listed_turn_dirs(self.root)),
@@ -986,6 +1069,7 @@ class InteractiveSession:
         if self._model_preference is not None:
             changes["model"] = self._model_preference
         self._pending_seed = None
+        self._pending_serving_preference = None
         return InteractiveTurn(
             number=number,
             session_dir=session_dir,
@@ -1095,10 +1179,11 @@ class InteractiveSession:
         self._pending_seed = seed
         if (
             self._serving_turn != turn.number
+            and self._pending_serving_preference is None
             and seed.provider is not None
             and seed.model is not None
         ):
-            self._set_serving_preference(seed.provider, seed.model)
+            self._pending_serving_preference = (seed.provider, seed.model, False)
         if seed.epoch >= self._last_epoch:
             self._last_epoch = seed.epoch
             self._last_checkpoint = seed.checkpoint_ref
@@ -1113,7 +1198,13 @@ class InteractiveSession:
         self._turn = number
         if succeeded:
             self._seed = self._pending_seed
+            if self._pending_serving_preference is not None:
+                pref_provider, pref_model, pref_force = self._pending_serving_preference
+                self._set_serving_preference(
+                    pref_provider, pref_model, force=pref_force, persist=False
+                )
         self._pending_seed = None
+        self._pending_serving_preference = None
         if self._seed is not None:
             self._last_epoch = self._seed.epoch
             self._last_checkpoint = self._seed.checkpoint_ref

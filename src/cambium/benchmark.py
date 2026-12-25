@@ -24,7 +24,7 @@ from .branch_history import session_event_stores
 from .oneshot import OneShotConfig, build_plan, resolve_provider
 from .process_env import build_subprocess_env
 from .prompts import validate_policy
-from .stats import row_cached, row_output, row_total
+from .stats import row_output, row_total, usage_breakdown
 from .store import iter_event_pages
 from .supervisor import run_plan
 from .worker import MAX_CONSECUTIVE_INVALID_ACTIONS
@@ -46,6 +46,16 @@ class ExperimentBudget:
     _lock: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False, compare=False
     )
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.max_usd, bool)
+            or not isinstance(self.max_usd, int | float)
+            or not math.isfinite(self.max_usd)
+            or float(self.max_usd) < 0.0
+        ):
+            raise ValueError(f"max_usd must be finite and non-negative, got {self.max_usd!r}")
+        self.max_usd = float(self.max_usd)
 
     def __deepcopy__(self, memo: dict) -> ExperimentBudget:
         # Candidate copies share the experiment's resource owner.
@@ -295,13 +305,13 @@ class _TraceSummary:
             if data.get("failure_reason"):
                 self.failed_calls += 1
             else:
-                self.task_providers.setdefault(event.get("task_id", "unknown"), set()).add(
-                    data.get("provider", "unknown")
+                self.task_providers.setdefault(event.get("task_id") or "unknown", set()).add(
+                    data.get("provider") or "unknown"
                 )
             usage = data.get("usage")
             if isinstance(usage, Mapping):
                 self.output_tokens += row_output(usage)
-                self.cached_tokens += row_cached(usage)
+                self.cached_tokens += usage_breakdown(usage).cache_read
         elif kind == "context_fork":
             self.child_policies.append(
                 {

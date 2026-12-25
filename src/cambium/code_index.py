@@ -119,6 +119,7 @@ _GENERIC_SYMBOL = re.compile(
     re.MULTILINE,
 )
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
 _GENERIC_STRING = re.compile(r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)""")
 _GENERIC_COMMENT = re.compile(r"(?:#|//|/\*|--).*$")
 
@@ -219,7 +220,7 @@ def _python_symbols(path: Path, text: str, root: Path) -> list[SourceLocation]:
         tree = ast.parse(text)
     except (SyntaxError, ValueError):
         return []
-    lines = text.splitlines()
+    lines = _LINE_BREAK_RE.split(text)
     rel = str(path.relative_to(root))
     result: list[SourceLocation] = []
     for node in ast.walk(tree):
@@ -347,10 +348,10 @@ def read_symbol(
     context_lines: int = 40,
 ) -> dict[str, Any]:
     """Return one bounded source window around a declaration/reference."""
-    if line <= 0:
-        raise ValueError("line must be positive")
-    if not 0 < context_lines <= 200:
-        raise ValueError("context_lines must be in [1, 200]")
+    if type(line) is not int or line <= 0:
+        raise ValueError("line must be a positive integer")
+    if type(context_lines) is not int or not 0 < context_lines <= 200:
+        raise ValueError("context_lines must be an integer in [1, 200]")
     resolved_root = Path(root).resolve()
     target = _inside(resolved_root, resolved_root / path)
     text = _read(target)
@@ -547,7 +548,7 @@ def query_lsp(
     protocol_method = _LSP_METHODS.get(method)
     if protocol_method is None:
         raise ValueError(f"unsupported LSP query method {method!r}")
-    if line <= 0 or column <= 0:
+    if type(line) is not int or line <= 0 or type(column) is not int or column <= 0:
         raise ValueError("LSP line and column are one-based positive integers")
     if not 0 < timeout_s <= 60:
         raise ValueError("LSP timeout_s must be in (0, 60]")

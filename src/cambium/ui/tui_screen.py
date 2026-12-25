@@ -72,6 +72,9 @@ def _split_display_cells(chunk: str, width: int) -> list[str]:
             head = "?"
         pieces.append(head)
         chunk = tail
+    if chunk and pieces and terminal_display_width(chunk) == 0:
+        pieces[-1] += chunk
+        return pieces
     return [*pieces, chunk] if chunk or not pieces else pieces
 
 
@@ -726,7 +729,11 @@ class LinearTimeline:
         before = display(text[:cursor])
         text = display(text)
         cursor = len(before)
-        room = max(1, self._last_size.columns - terminal_display_width(label) - 3)
+        cols = max(1, self._last_size.columns)
+        max_label = max(0, cols - 4)
+        if terminal_display_width(label) > max_label:
+            label = clip(label, max_label)
+        room = max(1, cols - terminal_display_width(label) - 3)
         spans = terminal_grapheme_spans(text)
         # The editor normally keeps the cursor on a grapheme boundary. Clamp
         # defensively when display sanitization changes a code-point index.
@@ -830,7 +837,7 @@ class LinearTimeline:
             sanitize_terminal_text(cumulative_line).replace(chr(10), " "),
             sanitize_terminal_text(activity_line).replace(chr(10), " "),
         )
-        if self._draw_in_flight or (not force and self._input_owns_line()):
+        if self._draw_in_flight or self._input_owns_line():
             # Native readline owns its mutable line.  Keep the newest event
             # until Enter/Ctrl-C releases that storage.
             self._pending_draw = request

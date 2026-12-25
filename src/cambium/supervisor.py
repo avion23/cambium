@@ -165,6 +165,7 @@ from .supervisor_plan import (
     build_session_result,
     plan_tasks,
     preassign_lanes,
+    read_store_events,
     reject_duplicate_task_ids,
     reject_duplicate_task_ownership,
     release_lane,
@@ -641,6 +642,8 @@ class _Runtime:
         for task_id in task_specs:
             if task_id in self._results:
                 continue
+            if session_status == "suspended" and task_id in self._planned_task_ids:
+                continue
             status = "cancelled" if session_status == "cancelled" else "failed"
             if status == "cancelled":
                 self._cancelled_tasks.add(task_id)
@@ -908,7 +911,7 @@ class _Runtime:
 
     async def reject_ambiguous_tool_recovery(self, specs: Sequence[Mapping[str, Any]]) -> None:
         """Block persisted tasks whose effectful tool result lacks a checkpoint."""
-        events = await asyncio.to_thread(self._store.events_after, 0)
+        events = await asyncio.to_thread(read_store_events, self._store)
         for spec in specs:
             task_id = spec.get("task_id")
             if not isinstance(task_id, str) or task_id in self._results:
@@ -1159,11 +1162,11 @@ class _Runtime:
     ) -> None:
         if isinstance(exc, NoCredentialFeasibleProvidersError):
             reason = "no credential-feasible providers"
+            await emit_provider_infeasible(self._child_host(), spec)
         elif isinstance(exc, InvalidBaseCommitError):
             reason = "invalid_base_commit"
         else:
             reason = "worktree_recovery_failed"
-        await emit_provider_infeasible(self._child_host(), spec)
         if isinstance(exc, WorktreeRecoveryError):
             detail = str(exc).strip().replace("\n", " ")[:512]
             if detail:
@@ -1327,13 +1330,12 @@ class _Runtime:
         completed_session = False
         for event in events:
             kind = event.get("kind")
+            payload = event.get("payload")
             if event.get("task_id") == task_id and kind in {"compaction_paused", "task_suspended"}:
-                payload = event.get("payload")
                 pause_record = (kind, payload if isinstance(payload, Mapping) else {})
                 pause_generation = event.get("generation")
                 completed_session = False
             elif event.get("task_id") == task_id and kind == "result":
-                payload = event.get("payload")
                 if (
                     isinstance(payload, Mapping)
                     and payload.get("status") == "suspended"
@@ -1344,13 +1346,19 @@ class _Runtime:
                     pause_record = ("result", payload)
                     pause_generation = event.get("generation")
                     completed_session = False
-            elif (
-                kind == "session_ended"
-                and event.get("payload", {}).get("results", {}).get(task_id) == "succeeded"
-            ):
+            elif event.get("task_id") == task_id and kind in {"worker_failed", "task_failed"}:
+                pause_record = None
+                pause_generation = None
+            elif event.get("task_id") == task_id and kind == "worktree_pruned":
                 pause_record = None
                 pause_generation = None
                 completed_session = True
+            elif kind == "session_ended" and isinstance(payload, Mapping):
+                results = payload.get("results")
+                if isinstance(results, Mapping) and results.get(task_id) == "succeeded":
+                    pause_record = None
+                    pause_generation = None
+                    completed_session = True
         if pause_record is None and not completed_session:
             checkpoint = self._latest_turn_checkpoint(spec)
             if (
@@ -1374,7 +1382,19 @@ class _Runtime:
         """Replay durable snapshot/child-integration advances for one task branch."""
         effective_base = initial_base
         base_is_published = initial_published
-        if not isinstance(branch, str) or not isinstance(effective_base, str):
+        if not isinstance(branch, str):
+            return effective_base, base_is_published
+        for event in events:
+            if event.get("kind") != "task_assigned" or event.get("task_id") != task_id:
+                continue
+            payload = event.get("payload")
+            if not isinstance(payload, Mapping) or payload.get("branch") != branch:
+                continue
+            assigned_base = payload.get("base_commit")
+            if isinstance(assigned_base, str) and assigned_base:
+                effective_base = assigned_base
+                break
+        if not isinstance(effective_base, str):
             return effective_base, base_is_published
         for event in events:
             kind = event.get("kind")
@@ -1635,7 +1655,7 @@ class _Runtime:
                 suspension_reason=suspension_reason,
                 expected_turn=cast(int, envelope_turn),
             )
-        lifecycle_events = await asyncio.to_thread(self._store.events_after, 0)
+        lifecycle_events = await asyncio.to_thread(read_store_events, self._store)
         lifecycle_reason = tool_lifecycle_recovery_reason(lifecycle_events, task_id)
         if checkpoint_payload is None or resume_payload is None or lifecycle_reason is not None:
             return None, None, None, lifecycle_reason or "checkpoint/workspace mismatch"
@@ -1961,6 +1981,8 @@ class _Runtime:
             if merged is None:
                 conflict = self._merge_conflicts.get(task_id)
                 if conflict is not None:
+                    release_lane(self._lanes, spec)
+                    self._lane_changed.set()
                     merged = await resolve_merge_conflict(
                         self._merge_host(),
                         spec,
@@ -2249,7 +2271,7 @@ class _Runtime:
         reason: str,
     ) -> tuple[bool, int, int]:
         task_id = spec["task_id"]
-        lifecycle_events = await asyncio.to_thread(self._store.events_after, 0)
+        lifecycle_events = await asyncio.to_thread(read_store_events, self._store)
         lifecycle_reason = tool_lifecycle_recovery_reason(lifecycle_events, task_id)
         if lifecycle_reason is not None:
             await self.emit(
@@ -2396,7 +2418,7 @@ class _Runtime:
         # Only a durable typed pause record authorizes explicit replay. The
         # event, checkpoint, current task plan, exact branch, generation and
         # workspace hash must all agree before advancing the generation fence.
-        events = await asyncio.to_thread(self._store.events_after, 0)
+        events = await asyncio.to_thread(read_store_events, self._store)
         pause_record, pause_generation = self._find_durable_pause_record(events, spec, task_id)
         if pause_record is not None:
             generation = await self._resume_from_durable_pause(
@@ -2750,20 +2772,25 @@ async def _dispatch_static_waves(
     succeeded = {tid for tid, result in runtime.results.items() if result.status == "succeeded"}
     terminal = set(runtime.results)
 
-    def cascade_skip(failed_tid: str) -> None:
-        """Mark every transitive descendant of ``failed_tid`` failed, unspawned."""
+    def cascade_skip(failed_tid: str, *, record_failure: bool) -> None:
+        """Mark every transitive descendant of ``failed_tid`` unspawned."""
         stack = list(children.get(failed_tid, []))
         while stack:
             descendant = stack.pop()
             if descendant in terminal:
                 continue
             terminal.add(descendant)
-            runtime.record_dependency_failed(descendant, failed_tid)
+            if record_failure:
+                runtime.record_dependency_failed(descendant, failed_tid)
             stack.extend(children.get(descendant, []))
 
     for tid in list(terminal):
         if tid not in succeeded:
-            cascade_skip(tid)
+            result = runtime.results.get(tid)
+            cascade_skip(
+                tid,
+                record_failure=not (result is not None and result.status == "suspended"),
+            )
 
     while len(terminal) < len(tree.nodes):
         ready_nodes = [
@@ -2793,7 +2820,10 @@ async def _dispatch_static_waves(
             if result is not None and result.status == "succeeded":
                 succeeded.add(tid)
             else:
-                cascade_skip(tid)
+                cascade_skip(
+                    tid,
+                    record_failure=not (result is not None and result.status == "suspended"),
+                )
 
 
 def _resolve_plan_resolver_options(

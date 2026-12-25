@@ -54,6 +54,7 @@ _SUPERVISOR_RESULT_FIELDS = frozenset(
         "timeout_phase",
         "provider",
         "fell_back_from",
+        "is_dynamic_child",
         "results",
     }
 )
@@ -273,10 +274,16 @@ def _append_plan_results(parts: list[str], results: list[Any] | tuple[Any, ...])
     def safe(value: Any) -> str:
         return _sanitize_field(str(value))
 
-    parts.append(f"plan=tasks:{len(results)}")
+    planned = [
+        entry
+        for entry in results
+        if isinstance(entry, Mapping) and not entry.get("is_dynamic_child", False)
+    ]
+    effective = planned if planned else results
+    parts.append(f"plan=tasks:{len(effective)}")
     statuses, failures, summaries = [], [], []
     recovery_sections, salvage_sections = [], []
-    for index, entry in enumerate(results):
+    for index, entry in enumerate(effective):
         if not isinstance(entry, Mapping):
             continue
         task = safe(entry.get("task_id") or index)

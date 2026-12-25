@@ -111,6 +111,7 @@ class SituationSnapshot:
     resource_scalars: tuple[tuple[str, str], ...] = ()
     anchors: tuple[str, ...] = ()
     task_base: str | None = None
+    anchors_truncated: bool = False
 
 
 def _raw_scalar(value: Any) -> str:
@@ -450,11 +451,11 @@ def _child_row_id(row: str) -> str | None:
     return match.group(1) if match is not None else None
 
 
-def _situation_blocks(
+def _situation_blocks_with_truncation(
     messages: Sequence[Mapping[str, Any]],
-) -> list[tuple[dict[str, str], dict[str, list[str]]]]:
-    """Return each user message's first complete frame as (attributes, sections)."""
-    blocks: list[tuple[dict[str, str], dict[str, list[str]]]] = []
+) -> list[tuple[dict[str, str], dict[str, list[str]], set[str]]]:
+    """Return each user message's first complete frame with truncated section names."""
+    blocks: list[tuple[dict[str, str], dict[str, list[str]], set[str]]] = []
     for message in messages:
         content = message.get("content")
         if (
@@ -474,15 +475,33 @@ def _situation_blocks(
         except ValueError:
             continue
         sections: dict[str, list[str]] = {}
-        current: list[str] | None = None
+        current_name: str | None = None
+        truncated_sections: set[str] = set()
         for line in lines[start + 1 : end]:
             if line in SECTION_ORDER:
-                current = sections[line] = []
-            elif current is not None and not line.startswith("  [truncated "):
-                current.append(line)
+                current_name = line
+                sections[current_name] = []
+            elif current_name is not None:
+                if line.startswith("  [truncated "):
+                    truncated_sections.add(current_name)
+                else:
+                    sections[current_name].append(line)
+        for name in truncated_sections:
+            if not sections.get(name):
+                sections.pop(name, None)
         attrs = {key: html.unescape(value) for key, value in _TAG_ATTR_RE.findall(lines[start])}
-        blocks.append((attrs, sections))
+        blocks.append((attrs, sections, truncated_sections))
     return blocks
+
+
+def _situation_blocks(
+    messages: Sequence[Mapping[str, Any]],
+) -> list[tuple[dict[str, str], dict[str, list[str]]]]:
+    """Return each user message's first complete frame as (attributes, sections)."""
+    return [
+        (attrs, sections)
+        for attrs, sections, _truncated in _situation_blocks_with_truncation(messages)
+    ]
 
 
 def _section_rows(
@@ -532,8 +551,8 @@ def _merge_accepted(
 
 
 def _merge_children(base: tuple[str, ...], rows: Sequence[str]) -> tuple[str, ...]:
-    if list(rows) == [_CLEARED]:
-        return ()
+    if rows and rows[0] == _CLEARED:
+        return tuple(rows[1:])
     ordered = list(base)
     positions = {
         branch_id: i
@@ -566,7 +585,11 @@ def _merge_resources(base: SituationSnapshot, rows: Sequence[str]) -> dict[str, 
 
 
 def _merge_anchors(base: tuple[str, ...], rows: Sequence[str]) -> tuple[str, ...]:
-    anchors = list(base)
+    if rows and rows[0] == _CLEARED:
+        anchors: list[str] = []
+        rows = rows[1:]
+    else:
+        anchors = list(base)
     for row in rows:
         match = _INDEXED_ITEM_RE.match(row)
         if match is not None and match.group(1) == "anchor" and match.group(2) not in anchors:
@@ -582,11 +605,14 @@ def _without_repeated_repo(rows: tuple[str, ...]) -> tuple[str, ...]:
 
 
 def _apply_frame(
-    previous: SituationSnapshot | None, sections: Mapping[str, list[str]]
+    previous: SituationSnapshot | None,
+    sections: Mapping[str, list[str]],
+    truncated_sections: set[str] | None = None,
 ) -> SituationSnapshot:
     """Fold one rendered frame into a snapshot: an epoch baseline when ``previous`` is None."""
     is_epoch = previous is None
     base = previous or SituationSnapshot()
+    truncated = truncated_sections or set()
     accepted, verifications = dict(base.accepted_scalars), base.verifications
     if "ACCEPTED" in sections:
         accepted, verifications = _merge_accepted(base, sections["ACCEPTED"], is_epoch=is_epoch)
@@ -598,6 +624,13 @@ def _apply_frame(
     if "RESOURCES" in sections:
         resources = _merge_resources(base, sections["RESOURCES"])
     authority = _section_rows(sections, "AUTHORITY", base.authority_rows, ("  tool[",))
+    anchors_rows = sections.get("ANCHORS", ())
+    if is_epoch:
+        anchors_truncated = "ANCHORS" in truncated
+    elif anchors_rows and anchors_rows[0] == _CLEARED:
+        anchors_truncated = "ANCHORS" in truncated
+    else:
+        anchors_truncated = base.anchors_truncated or ("ANCHORS" in truncated)
     return SituationSnapshot(
         mission_rows=_section_rows(sections, "MISSION", base.mission_rows, ("  objective: ",)),
         authority_rows=_without_repeated_repo(authority) if "AUTHORITY" in sections else authority,
@@ -606,8 +639,9 @@ def _apply_frame(
         open_rows=_section_rows(sections, "OPEN", base.open_rows),
         children_rows=children,
         resource_scalars=_ordered(resources, _COMPACT_RESOURCE_KEYS),
-        anchors=_merge_anchors(base.anchors, sections.get("ANCHORS", ())),
+        anchors=_merge_anchors(base.anchors, anchors_rows),
         task_base=accepted.get("task_base") or base.task_base or accepted.get("base_head"),
+        anchors_truncated=anchors_truncated,
     )
 
 
@@ -628,13 +662,13 @@ def extract_epoch_snapshot(
         "context_epoch": _raw_scalar(context_epoch)[:128],
     }
     snapshot: SituationSnapshot | None = None
-    for attrs, sections in _situation_blocks(messages):
+    for attrs, sections, truncated in _situation_blocks_with_truncation(messages):
         if any(attrs.get(key) != value for key, value in expected.items()):
             continue
         if attrs.get("mode", "epoch") != "delta":
-            snapshot = _apply_frame(None, sections)
+            snapshot = _apply_frame(None, sections, truncated)
         elif snapshot is not None:
-            snapshot = _apply_frame(snapshot, sections)
+            snapshot = _apply_frame(snapshot, sections, truncated)
     return snapshot
 
 
@@ -765,7 +799,7 @@ def _delta_children_rows(
         branch_id for row in current.children_rows if (branch_id := _child_row_id(row)) is not None
     }
     if not prev_by_id.keys() <= curr_ids:
-        return list(bounded_current)
+        return [_CLEARED, *bounded_current]
     return [
         row
         for row in bounded_current
@@ -779,14 +813,19 @@ def _delta_anchor_rows(
     *,
     limits: SituationFrameLimits,
 ) -> list[str]:
-    bounded_current = _bounded_rows("ANCHORS", _collection("anchor", sorted(state.anchors)), limits)
+    curr_anchors = tuple(_text(anchor) for anchor in sorted(state.anchors))
     prev_anchors = set(previous.anchors)
-    missing = [
-        value
-        for row in bounded_current
-        if (match := _INDEXED_ITEM_RE.match(row)) is not None
-        and (value := match.group(2)) not in prev_anchors
-    ]
+    curr_rows = [f"  anchor[{index}]: {value}" for index, value in enumerate(curr_anchors)]
+    bounded_current = _bounded_rows("ANCHORS", curr_rows, limits)
+    if not prev_anchors <= set(curr_anchors):
+        if not curr_anchors:
+            return [_CLEARED]
+        return [_CLEARED, *bounded_current]
+    if previous.anchors_truncated:
+        prev_rows = [f"  anchor[{index}]: {value}" for index, value in enumerate(previous.anchors)]
+        if bounded_current == _bounded_rows("ANCHORS", prev_rows, limits):
+            return []
+    missing = [value for value in curr_anchors if value not in prev_anchors]
     return [f"  anchor[{index}]: {value}" for index, value in enumerate(missing)]
 
 

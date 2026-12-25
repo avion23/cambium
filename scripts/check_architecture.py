@@ -140,6 +140,7 @@ class Module:
         "defined",
         "has_getattr",
         "noqa",
+        "ast_violations",
         "tables",
     )
 
@@ -152,6 +153,7 @@ class Module:
         self.defined: set[str] = set()
         self.has_getattr = False
         self.noqa: list[int] = []
+        self.ast_violations: list[tuple[int, str]] = []
         # Text of module-level __all__ / list / dict statements for the checks that parse them.
         self.tables: dict[str, str] = {}
 
@@ -425,12 +427,224 @@ def _scan_dynamic_imports(
             )
 
 
+def _scan_semicolon_imports(
+    module: Module,
+    lines: list[str],
+    inside: bytearray,
+    modules: set[str],
+    import_lines: set[int],
+) -> None:
+    """Parse semicolon-joined statements containing import/from via ast."""
+    for index, line in enumerate(lines):
+        if inside[index] or ";" not in line or "import" not in line:
+            continue
+        code = _strip_line_comment(line).lstrip()
+        try:
+            tree = ast.parse(code)
+        except SyntaxError:
+            continue
+        context = Context.RUNTIME if not line[:1].isspace() else _context(lines, inside, index)
+        for node in tree.body:
+            if not isinstance(node, ast.Import | ast.ImportFrom):
+                continue
+            import_lines.add(index)
+            _record_ast_import(module, index + 1, context, node, modules)
+
+
+def _record_ast_import(
+    module: Module,
+    line_no: int,
+    context: Context,
+    node: ast.Import | ast.ImportFrom,
+    modules: set[str],
+) -> None:
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            internal = _is_internal(alias.name)
+            module.imports.append(
+                Import(
+                    line_no, context, alias.name if internal else alias.name.split(".")[0], internal
+                )
+            )
+            if context is Context.RUNTIME:
+                bound = alias.asname or alias.name.split(".")[0]
+                module.defined.add(bound)
+        return
+    target = _resolve(module, node.level, node.module or "")
+    if context is Context.RUNTIME:
+        for alias in node.names:
+            if alias.name != "*":
+                module.defined.add(alias.asname or alias.name)
+    if not _is_internal(target):
+        imported = tuple(alias.name for alias in node.names)
+        module.imports.append(Import(line_no, context, target.split(".")[0], False, imported))
+        return
+    attributes = []
+    for alias in node.names:
+        if f"{target}.{alias.name}" in modules:
+            module.imports.append(Import(line_no, context, f"{target}.{alias.name}", True))
+        else:
+            attributes.append(alias.name)
+    if attributes:
+        module.imports.append(Import(line_no, context, target, True, tuple(attributes)))
+
+
+def _is_dynamic_import_callee(
+    func: ast.expr,
+    import_module_aliases: set[str],
+    importlib_aliases: set[str],
+    builtins_aliases: set[str],
+) -> bool:
+    if isinstance(func, ast.Name):
+        return func.id in import_module_aliases
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        return (func.value.id in importlib_aliases and func.attr == "import_module") or (
+            func.value.id in builtins_aliases and func.attr == "__import__"
+        )
+    return False
+
+
+def _record_alias_import(
+    node: ast.Import | ast.ImportFrom,
+    import_module_aliases: set[str],
+    importlib_aliases: set[str],
+    builtins_aliases: set[str],
+    shadows: list[tuple[int, str]],
+) -> None:
+    msg = "TYPE_CHECKING assignment shadows typing.TYPE_CHECKING"
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            bound = alias.asname or alias.name.split(".")[0]
+            if alias.name == "importlib":
+                importlib_aliases.add(bound)
+            elif alias.name == "builtins":
+                builtins_aliases.add(bound)
+            if bound == "TYPE_CHECKING":
+                shadows.append((node.lineno, msg))
+        return
+    for alias in node.names:
+        bound = alias.asname or alias.name
+        if node.module == "importlib" and alias.name == "import_module":
+            import_module_aliases.add(bound)
+        if bound == "TYPE_CHECKING" and not (
+            node.module == "typing" and alias.name == "TYPE_CHECKING"
+        ):
+            shadows.append((node.lineno, msg))
+
+
+def _collect_ast_aliases(
+    tree: ast.Module,
+) -> tuple[set[str], set[str], set[str], list[tuple[int, str]]]:
+    import_module_aliases: set[str] = {"__import__", "_import_or_fail", "import_module"}
+    importlib_aliases: set[str] = set()
+    builtins_aliases: set[str] = set()
+    shadows: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import | ast.ImportFrom):
+            _record_alias_import(
+                node, import_module_aliases, importlib_aliases, builtins_aliases, shadows
+            )
+        elif (
+            isinstance(node, ast.Name)
+            and node.id == "TYPE_CHECKING"
+            and isinstance(node.ctx, ast.Store)
+        ):
+            shadows.append((node.lineno, "TYPE_CHECKING assignment shadows typing.TYPE_CHECKING"))
+    # Propagate simple variable aliases like `loader = importlib.import_module`
+    for _ in range(2):
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and _is_dynamic_import_callee(
+                node.value, import_module_aliases, importlib_aliases, builtins_aliases
+            ):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        import_module_aliases.add(tgt.id)
+    return import_module_aliases, importlib_aliases, builtins_aliases, shadows
+
+
+def _walk_ast_dynamic_calls(
+    module: Module,
+    node: ast.AST,
+    *,
+    lines: list[str],
+    inside: bytearray,
+    import_module_aliases: set[str],
+    importlib_aliases: set[str],
+    builtins_aliases: set[str],
+    enclosing_func: str | None = None,
+) -> None:
+    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+        enclosing_func = node.name
+    if isinstance(node, ast.Call) and _is_dynamic_import_callee(
+        node.func, import_module_aliases, importlib_aliases, builtins_aliases
+    ):
+        arg: ast.expr | None = node.args[0] if node.args else None
+        if arg is None:
+            arg = next((kw.value for kw in node.keywords if kw.arg == "name"), None)
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            target = _resolve_dynamic_target(module, arg.value)
+            internal = _is_internal(target)
+            resolved_target = target if internal else target.split(".")[0]
+            if not any(
+                imp.line == node.lineno and imp.target == resolved_target
+                for imp in module.dynamic_imports
+            ):
+                context = _context(lines, inside, node.lineno - 1)
+                module.dynamic_imports.append(
+                    Import(node.lineno, context, resolved_target, internal)
+                )
+        elif not (
+            (module.name == PACKAGE and enclosing_func == "__getattr__")
+            or (module.name == f"{PACKAGE}.cli" and enclosing_func == "_import_or_fail")
+        ):
+            module.ast_violations.append((node.lineno, "non-literal dynamic import target"))
+    for child in ast.iter_child_nodes(node):
+        _walk_ast_dynamic_calls(
+            module,
+            child,
+            lines=lines,
+            inside=inside,
+            import_module_aliases=import_module_aliases,
+            importlib_aliases=importlib_aliases,
+            builtins_aliases=builtins_aliases,
+            enclosing_func=enclosing_func,
+        )
+
+
+def _scan_ast_hygiene(module: Module, source: str, lines: list[str], inside: bytearray) -> None:
+    need_ast = any(
+        token in source
+        for token in ("import_module", "__import__", "_import_or_fail", "TYPE_CHECKING")
+    )
+    if not need_ast:
+        return
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return
+    import_module_aliases, importlib_aliases, builtins_aliases, shadows = _collect_ast_aliases(tree)
+    module.ast_violations.extend(shadows)
+    _walk_ast_dynamic_calls(
+        module,
+        tree,
+        lines=lines,
+        inside=inside,
+        import_module_aliases=import_module_aliases,
+        importlib_aliases=importlib_aliases,
+        builtins_aliases=builtins_aliases,
+    )
+
+
 def scan_module(module: Module, source: str, modules: set[str]) -> None:
     lines = source.split("\n")
     inside, noqa, triple_starts = _scan_lex(source, len(lines))
     module.noqa.extend(noqa)
     import_lines = _line_indices(source, "import ")
+    semicolon_lines: set[int] = set()
+    _scan_semicolon_imports(module, lines, inside, modules, semicolon_lines)
     for index in sorted(import_lines):
+        if index in semicolon_lines:
+            continue
         line = lines[index]
         text = line.lstrip()
         if inside[index] or not text.startswith(("import ", "from ")):
@@ -439,6 +653,8 @@ def scan_module(module: Module, source: str, modules: set[str]) -> None:
         statement = _statement(lines, index, len(line) - len(text), inside).lstrip()
         _scan_import(module, index + 1, context, statement, modules)
     _scan_dynamic_imports(module, source, lines, inside, triple_starts)
+    _scan_ast_hygiene(module, source, lines, inside)
+    import_lines |= semicolon_lines
     for index, line in enumerate(lines):
         if line[:1] in _IDENTIFIER_START and not inside[index] and index not in import_lines:
             _scan_definition(module, lines, index, inside)
@@ -504,9 +720,7 @@ def _short(name: str) -> str:
 
 def _is_core(name: str) -> bool:
     return (
-        (name == PACKAGE or name.count(".") == 1)
-        and name not in FRONTEND_ENTRYPOINTS
-        and not _under(name, UI_PACKAGE)
+        _under(name, PACKAGE) and name not in FRONTEND_ENTRYPOINTS and not _under(name, UI_PACKAGE)
     )
 
 
@@ -587,6 +801,8 @@ def check_import_graph(modules: dict[str, Module], root: str) -> list[str]:
     graph: dict[str, set[str]] = {name: set() for name in modules}
     for module in modules.values():
         where = _rel(module.path, root)
+        for line, message in module.ast_violations:
+            errors.append(f"{where}:{line}: {message}")
         for imp in (*module.imports, *module.dynamic_imports):
             if imp.context is Context.RUNTIME and imp.target in modules:
                 if imp.target != module.name:

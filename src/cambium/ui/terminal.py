@@ -285,12 +285,18 @@ class TerminalInput:
                 self.timeline.stream.write("\x1b[?2004h")
                 self.timeline.stream.flush()
         except BaseException:
-            self.loop.remove_reader(fd)
+            self._safe_remove_reader()
             try:
                 termios.tcsetattr(fd, termios.TCSANOW, self.saved)
             except (OSError, termios.error):
                 pass
             raise
+
+    def _safe_remove_reader(self) -> None:
+        try:
+            self.loop.remove_reader(self.fd)
+        except (OSError, RuntimeError, ValueError):
+            pass
 
     def _cancel_escape_timer(self) -> None:
         if self._escape_timer is not None:
@@ -303,12 +309,13 @@ class TerminalInput:
 
     def _flush_pending_escape(self) -> None:
         self._escape_timer = None
-        if self.pending != "\x1b":
-            return
-        self.pending = ""
-        if not self.pasting:
-            self._key("\x1b")
-        self._paint()
+        if self.pending == "\x1b":
+            self.pending = ""
+            if not self.pasting:
+                self._key("\x1b")
+            self._paint()
+        elif self.pending.startswith(("\x1b[", "\x1bO")):
+            self.pending = ""
 
     def _write_history(self) -> None:
         if not self.history:
@@ -322,7 +329,7 @@ class TerminalInput:
         import termios
 
         self._cancel_escape_timer()
-        self.loop.remove_reader(self.fd)
+        self._safe_remove_reader()
         try:
             termios.tcsetattr(self.fd, termios.TCSANOW, self.saved)
         except (OSError, termios.error):
@@ -513,20 +520,74 @@ class TerminalInput:
         elif key == "\t" or (len(key) == 1 and _is_text_character(key)):
             self._insert("    " if key == "\t" else key)
 
+    @staticmethod
+    def _control_string_end(text: str, *, allow_bel: bool) -> int | None:
+        start = 2 if text.startswith("\x1b") else 1
+        index = start
+        while index < len(text):
+            char = text[index]
+            if allow_bel and char == "\x07":
+                return index + 1
+            if char == "\x9c":
+                return index + 1
+            if char == "\x1b":
+                if index + 1 >= len(text):
+                    return None
+                if text[index + 1] == "\\":
+                    return index + 2
+            index += 1
+        return None
+
+    def _consume_escape_sequence(self) -> tuple[bool, str | None]:
+        """Advance past one escape/control sequence; return (need_more, key)."""
+        if self.pending.startswith(("\x90", "\x98", "\x9d", "\x9e", "\x9f")):
+            end = self._control_string_end(self.pending, allow_bel=self.pending[0] == "\x9d")
+            if end is None:
+                return True, None
+            self.pending = self.pending[end:]
+            return False, None
+        if len(self.pending) == 1:
+            self._schedule_escape_timer()
+            return True, None
+        introducer = self.pending[1]
+        if introducer in "]P^_X":
+            end = self._control_string_end(self.pending, allow_bel=introducer == "]")
+            if end is None:
+                return True, None
+            self.pending = self.pending[end:]
+            return False, None
+        if introducer in "[O":
+            sequence_end = next(
+                (i for i in range(2, len(self.pending)) if "@" <= self.pending[i] <= "~"),
+                None,
+            )
+            if sequence_end is None:
+                self._schedule_escape_timer()
+                return True, None
+            key = self.pending[: sequence_end + 1]
+            self.pending = self.pending[sequence_end + 1 :]
+            return False, key
+        key, self.pending = self.pending[:2], self.pending[2:]
+        return False, key
+
     def _read_ready(self) -> None:
         self._cancel_escape_timer()
         try:
             data = os.read(self.fd, 65536)
             if not data:
-                self.loop.remove_reader(self.fd)
+                self._safe_remove_reader()
                 self._submit(None)
                 return
             self.pending += self.decoder.decode(data)
             while self.pending:
-                if self.pasting and not self.pending.startswith("\x1b"):
+                introducers = ("\x1b", "\x90", "\x98", "\x9d", "\x9e", "\x9f")
+                if self.pasting and not self.pending.startswith(introducers):
                     # Insert a paste chunk once, not by repeatedly copying the
                     # whole draft for each character. Leave split CRLF intact.
-                    end = self.pending.find("\x1b")
+                    positions = [
+                        pos for token in introducers if (pos := self.pending.find(token)) >= 0
+                    ]
+                    end = min(positions) if positions else -1
                     if end < 0:
                         end = len(self.pending) - int(self.pending.endswith("\r"))
                     if not end:
@@ -537,27 +598,13 @@ class TerminalInput:
                         "".join(char for char in text if _is_text_character(char) or char in "\n\t")
                     )
                     continue
-                if self.pending.startswith("\x1b"):
-                    # CSI sequences can arrive across reads; never execute a
-                    # newline inside a pasted payload as an operator command.
-                    if len(self.pending) == 1:
-                        self._schedule_escape_timer()
+                if self.pending.startswith(introducers):
+                    need_more, maybe_key = self._consume_escape_sequence()
+                    if need_more:
                         break
-                    if self.pending[1] in "[O":
-                        sequence_end = next(
-                            (
-                                i
-                                for i in range(2, len(self.pending))
-                                if "@" <= self.pending[i] <= "~"
-                            ),
-                            None,
-                        )
-                        if sequence_end is None:
-                            break
-                        key = self.pending[: sequence_end + 1]
-                        self.pending = self.pending[sequence_end + 1 :]
-                    else:
-                        key, self.pending = self.pending[:2], self.pending[2:]
+                    if maybe_key is None:
+                        continue
+                    key = maybe_key
                 else:
                     key, self.pending = self.pending[0], self.pending[1:]
                 if self.pasting and key != "\x1b[201~":
@@ -567,7 +614,7 @@ class TerminalInput:
                     self._key(key)
             self._paint()
         except OSError:
-            self.loop.remove_reader(self.fd)
+            self._safe_remove_reader()
             self._submit(None)
 
 

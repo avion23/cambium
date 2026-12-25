@@ -706,14 +706,26 @@ def _finite_json(value: Any) -> str:
     return json.dumps(json_finite(value), indent=2, allow_nan=False)
 
 
+def _effective_results(entries: tuple[Any, ...]) -> tuple[Any, ...]:
+    planned = tuple(entry for entry in entries if not getattr(entry, "is_dynamic_child", False))
+    return planned or entries
+
+
+def _effective_summaries(entries: tuple[Any, ...]) -> list[str]:
+    return [
+        summary
+        for entry in _effective_results(entries)
+        if isinstance((summary := getattr(entry, "summary", None)), str) and summary
+    ]
+
+
 def _run_json_payload(result: Any, session_dir: Path | None) -> dict[str, Any]:
     """The structured ``cambium run --json`` record of one finished run."""
     from . import eval_harness
     from .supervisor_plan import primary_task_result
 
     entries = tuple(result.results)
-    planned = tuple(entry for entry in entries if not getattr(entry, "is_dynamic_child", False))
-    effective = planned or entries
+    effective = _effective_results(entries)
     metrics = eval_harness.inspect_session(session_dir) if session_dir is not None else None
     primary = primary_task_result(entries)
     status = getattr(primary, "status", None)
@@ -722,13 +734,19 @@ def _run_json_payload(result: Any, session_dir: Path | None) -> dict[str, Any]:
             status = metrics["status"]
         else:
             status = "succeeded" if result.exit_code == 0 else "failed"
-    summaries = [entry.summary for entry in effective if getattr(entry, "summary", None)]
+    summaries = _effective_summaries(entries)
     payload: dict[str, Any] = {
         "exit_code": result.exit_code,
         "status": status,
         "session_dir": None if session_dir is None else str(session_dir),
         "accepted_commit": next(
-            (entry.merge_sha for entry in effective if getattr(entry, "merge_sha", None)), None
+            (
+                entry.merge_sha
+                for entry in reversed(effective)
+                if getattr(entry, "status", None) == "succeeded"
+                and getattr(entry, "merge_sha", None)
+            ),
+            None,
         ),
         "summary": "\n\n".join(summaries) or None,
         "metrics": metrics,
@@ -798,11 +816,7 @@ async def _run_oneshot(args: argparse.Namespace) -> int:
         print(_finite_json(_run_json_payload(result, session_dir)))
         return result.exit_code
     print(render.render_text_result(result))
-    summaries = [
-        summary
-        for entry in result.results
-        if isinstance((summary := getattr(entry, "summary", None)), str) and summary
-    ]
+    summaries = _effective_summaries(tuple(result.results))
     if summaries:
         from .ui.render_markdown import render_markdown_if_tty
 
@@ -986,15 +1000,30 @@ def _run_session_resume(args: argparse.Namespace) -> int:
     except supervisor.SessionAlreadyRunningError as exc:
         print(f"cambium session: {exc}", file=sys.stderr)
         return ExitCode.TEMPORARY_FAILURE
+    pinned = {
+        task["task_id"]: task["assigned_provider"]
+        for task in supervisor.plan_tasks(plan)
+        if isinstance(task, dict)
+        and isinstance(task.get("task_id"), str)
+        and isinstance(task.get("assigned_provider"), str)
+        and task["assigned_provider"]
+    }
+    if pinned:
+        for entry in result.results:
+            origin = getattr(entry, "fell_back_from", None)
+            serving = getattr(entry, "provider", None)
+            task_id = getattr(entry, "task_id", None)
+            if task_id in pinned and isinstance(origin, str) and origin:
+                print(
+                    f"cambium session: WARNING: pinned provider {origin!r} fell back to "
+                    f"{serving or 'another provider'!r}",
+                    file=sys.stderr,
+                )
     if getattr(args, "json", False):
         print(_finite_json(_run_json_payload(result, path)))
         return result.exit_code
     print(render.render_text_result(result))
-    summaries = [
-        summary
-        for entry in result.results
-        if isinstance((summary := getattr(entry, "summary", None)), str) and summary
-    ]
+    summaries = _effective_summaries(tuple(result.results))
     if summaries:
         from .ui.render_markdown import render_markdown_if_tty
 

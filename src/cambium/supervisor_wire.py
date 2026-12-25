@@ -392,10 +392,19 @@ def _clamp_omitted_child_budgets(
             if wall_limit <= 0:
                 raise ValueError("child max_wall_s has no remaining parent budget")
             child_spec["max_wall_s"] = wall_limit
+    if "max_tokens" not in child_spec:
+        token_limit = limits["max_tokens"]
+        if token_limit is not None:
+            if token_limit < 1:
+                raise ValueError("child max_tokens has no remaining parent budget")
+            child_spec["max_tokens"] = int(token_limit)
 
 
 def prepare_child_budget(
-    parent_spec: Mapping[str, Any], proposal: dict[str, Any]
+    parent_spec: Mapping[str, Any],
+    proposal: dict[str, Any],
+    *,
+    used_tokens: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Clamp requested and omitted child budgets and return the admission decision."""
     raw_spec = proposal.get("spec")
@@ -408,9 +417,17 @@ def prepare_child_budget(
         if field_name in raw_spec
     }
     prepared = dict(proposal)
-    prepared.pop("_parent_budget", None)
+    snapshot = prepared.pop("_parent_budget", None)
 
     limits = parent_budget_limits(parent_spec, proposal)
+    snapshot_has_tokens = isinstance(snapshot, Mapping) and "max_tokens" in snapshot
+    if (
+        not snapshot_has_tokens
+        and type(used_tokens) is int
+        and used_tokens >= 0
+        and limits["max_tokens"] is not None
+    ):
+        limits["max_tokens"] = max(0, int(limits["max_tokens"]) - used_tokens)
     admitted: dict[str, int | float] = {}
     clamped: list[str] = []
     for field_name, value in requested.items():
@@ -431,7 +448,9 @@ def prepare_child_budget(
     }
 
 
-def proposal_parent_budget(state: Any) -> dict[str, int | float | None]:
+def proposal_parent_budget(
+    state: Any, *, used_tokens: int | None = None
+) -> dict[str, int | float | None]:
     """Snapshot a generation's remaining budget before buffering its proposal.
 
     ``None`` represents an unlimited turn budget; finite exhaustion is retained
@@ -450,10 +469,21 @@ def proposal_parent_budget(state: Any) -> dict[str, int | float | None]:
                 current_turn = result_turn
         remaining_turns = max(0, configured_turns - current_turn)
     admission_deadline = getattr(state, "wall_admission_deadline", state.wall_deadline)
-    return {
+    snapshot: dict[str, int | float | None] = {
         "max_turns": remaining_turns,
         "max_wall_s": max(0.0, admission_deadline - state.loop.time()),
     }
+    raw_max_tokens = state.spec.get("max_tokens", 0)
+    if type(raw_max_tokens) is int and raw_max_tokens > 0:
+        consumed = (
+            used_tokens
+            if type(used_tokens) is int and used_tokens >= 0
+            else getattr(state, "tokens_used", 0)
+        )
+        if type(consumed) is not int or consumed < 0:
+            consumed = 0
+        snapshot["max_tokens"] = max(0, raw_max_tokens - consumed)
+    return snapshot
 
 
 def _invalid_fields(
@@ -1095,7 +1125,10 @@ def terminal_action_for_event(value: Any) -> dict[str, Any] | None:
     summary = value.get("summary")
     if not isinstance(summary, str):
         summary = ""
-    summary = bounded_result_string(summary) or ""
+    try:
+        summary = cap_utf8(summary, MAX_SUMMARY_CHARS)
+    except UnicodeEncodeError:
+        summary = ""
     summary_present = value.get("summary_present")
     if type(summary_present) is not bool:
         summary_present = bool(summary)

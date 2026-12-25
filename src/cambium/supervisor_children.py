@@ -35,6 +35,7 @@ from .supervisor_plan import (
     declared_child_policy,
     ensure_lanes,
     fork_cache_compatible_supervisor,
+    iter_store_events,
     merged_provider_env,
     provider_config_path,
     reject_duplicate_task_ownership,
@@ -48,6 +49,8 @@ from .supervisor_wire import (
 )
 from .tasktree import ENVELOPE_KEYS, TaskTreeError, build_tree
 from .worker_config import MAX_ENVELOPE_FIELD_CHARS
+
+_MAX_RESUME_CHILD_RESULTS_BYTES = 192 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -353,24 +356,33 @@ async def admit_child(
                 message=reason,
             )
         finally:
-            rollback_child_admission(host, parent_task_id, child_task_id, child_spec)
+            rollback_child_admission(
+                host, parent_task_id, child_task_id, child_spec, keep_session_task=True
+            )
         return []
     host.admitted_children.setdefault(parent_task_id, []).append(child_task_id)
     return [child_task_id]
 
 
 def rollback_child_admission(
-    host: ChildAdmissionHost, parent_task_id: str, child_task_id: str, child_spec: dict[str, Any]
+    host: ChildAdmissionHost,
+    parent_task_id: str,
+    child_task_id: str,
+    child_spec: dict[str, Any],
+    *,
+    keep_session_task: bool = False,
 ) -> None:
-    """Remove every in-memory child admission artifact before spawn."""
-    host.session_tasks[:] = [
-        task for task in host.session_tasks if task.get("spec") is not child_spec
-    ]
+    """Remove in-memory child admission artifacts on rollback or failed spawn."""
+    if not keep_session_task:
+        host.session_tasks[:] = [
+            task for task in host.session_tasks if task.get("spec") is not child_spec
+        ]
     admitted = host.admitted_children.get(parent_task_id)
     if admitted is not None:
         host.admitted_children[parent_task_id] = [
             task_id for task_id in admitted if task_id != child_task_id
         ]
+    host.child_runners.pop(child_task_id, None)
     completion = host.child_completion.pop(child_task_id, None)
     host.child_parent.pop(child_task_id, None)
     if completion is not None and not completion.done():
@@ -414,7 +426,7 @@ def child_results_for_resume(
     recorded = BranchState(identity=Identity(branch_id=parent_task_id))
     admitted_ids = set(child_ids)
     if host.store is not None and admitted_ids:
-        for event in host.store.events_after(0):
+        for event in iter_store_events(host.store):
             if (
                 event.get("kind") == "child_admitted" and event.get("task_id") == parent_task_id
             ) or (event.get("kind") == "usage_event" and event.get("task_id") in admitted_ids):
@@ -423,6 +435,8 @@ def child_results_for_resume(
     child_results: list[dict[str, Any]] = []
     child_usage: list[dict[str, Any] | None] = []
     emitted_child_ids: list[str] = []
+    child_results_bytes = 0
+    budget_exceeded = False
     truncated = False
     workspace_changed = False
     for child_id in child_ids:
@@ -448,10 +462,17 @@ def child_results_for_resume(
                     "cancelled" if result is not None and result.reason == "cancelled" else "failed"
                 ),
             }
-        if len(child_results) >= MAX_ENVELOPE_ITEMS:
+        if len(child_results) >= MAX_ENVELOPE_ITEMS or budget_exceeded:
             truncated = True
             continue
-        child_results.append(bounded_strict_envelope(envelope))
+        bounded = bounded_strict_envelope(envelope)
+        encoded_bytes = len(json.dumps(bounded, ensure_ascii=False).encode("utf-8"))
+        if child_results_bytes + encoded_bytes > _MAX_RESUME_CHILD_RESULTS_BYTES:
+            budget_exceeded = True
+            truncated = True
+            continue
+        child_results_bytes += encoded_bytes
+        child_results.append(bounded)
         emitted_child_ids.append(child_id)
         usage = usage_by_child.get(child_id)
         snapshot = usage.to_dict() if usage is not None and usage.calls else None
@@ -1027,7 +1048,7 @@ def reserve_assigned_lane(host: ChildAdmissionHost, spec: dict[str, Any]) -> Non
         spec["_lane_reserved"] = True
         return
     lane.has_request_slot(retry_after_count)
-    retry_at = lane.next_request_slot_at(time.time())
+    retry_at = lane.next_request_slot_at(time.time(), retry_after_count)
     raise LaneCapacityExhausted(
         f"waiting for assigned provider lane {provider_name!r}",
         retry_at=retry_at,
@@ -1092,6 +1113,7 @@ async def _await_lane(
             if announce_queue:
                 await host.emit("task_queued", task_id=spec["task_id"], reason=str(exc))
                 announce_queue = False
+                continue
             delay = remaining
             if exc.retry_at is not None:
                 delay = min(delay, max(0.001, exc.retry_at - time.time()))

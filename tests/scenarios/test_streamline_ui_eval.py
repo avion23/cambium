@@ -124,7 +124,7 @@ def test_benchmark_build_report_row_folds_single_pass_iterator(tmp_path: Path) -
             "task_id": "c1",
             "payload": {
                 "provider": "zai",
-                "usage": {"output_tokens": 30, "cached_tokens": 12},
+                "usage": {"input_tokens": 20, "output_tokens": 30, "cached_tokens": 12},
             },
         },
         {"kind": "child_result", "task_id": "root", "payload": {"child_task_id": "c1"}},

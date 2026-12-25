@@ -212,33 +212,35 @@ def _collect_early_root_records(
     limits: Mapping[str, int] | None,
     next_positions: dict[str, int],
     records: list[_EventRecord],
-) -> int:
+) -> tuple[int, bool]:
     """Drain legacy parent-store records whose logical turn precedes ``first_turn``."""
     root_limit = limits.get("root") if limits is not None else None
     if limits is not None and "root" not in limits:
-        return root_after
+        return root_after, False
     if root_limit is not None and root_after >= root_limit:
-        return root_after
-    root_probe, _locked = _read_page_or_empty(
+        return root_after, False
+    root_probe, locked = _read_page_or_empty(
         root_event_db,
         after_seq=root_after,
         page_size=_INTERACTIVE_READ_PAGE_SIZE,
         limit=root_limit,
     )
+    if locked:
+        return root_after, True
     early_root: list[dict[str, Any]] = []
     for event in root_probe:
         if _interactive_event_turn(event, fallback_turn) > first_turn:
             break
         early_root.append(event)
     if not early_root:
-        return root_after
+        return root_after, False
     new_root_after = early_root[-1]["seq"]
     next_positions["root"] = new_root_after
     records.extend(
         (_interactive_event_turn(event, fallback_turn), 1, event["seq"], event)
         for event in early_root
     )
-    return new_root_after
+    return new_root_after, False
 
 
 def _drain_single_turn_store(
@@ -287,26 +289,29 @@ def _collect_tail_root_records(
     limits: Mapping[str, int] | None,
     next_positions: dict[str, int],
     records: list[_EventRecord],
-) -> None:
+) -> bool:
     """Drain remaining parent-store rows once turn-local rows have claimed budget."""
     if len(records) >= _INTERACTIVE_READ_PAGE_SIZE:
-        return
+        return False
     if limits is not None and "root" not in limits:
-        return
+        return False
     root_limit = limits.get("root") if limits is not None else None
     if root_limit is not None and root_after >= root_limit:
-        return
-    root_events, _locked = _read_page_or_empty(
+        return False
+    root_events, locked = _read_page_or_empty(
         root_event_db,
         after_seq=root_after,
         page_size=_INTERACTIVE_READ_PAGE_SIZE - len(records),
         limit=root_limit,
     )
+    if locked:
+        return True
     if root_events:
         next_positions["root"] = max(event["seq"] for event in root_events)
     for event in root_events:
         logical_turn = _interactive_event_turn(event, fallback_turn)
         records.append((logical_turn, 1, event["seq"], event))
+    return False
 
 
 def _read_interactive_events_with_cursor(
@@ -337,7 +342,7 @@ def _read_interactive_events_with_cursor(
     root_after = positions.get("root", 0)
     if not blocked_on_lock:
         if prefetched_turn is not None:
-            root_after = _collect_early_root_records(
+            root_after, root_locked = _collect_early_root_records(
                 root_event_db,
                 first_turn=prefetched_turn,
                 fallback_turn=fallback_turn,
@@ -346,34 +351,37 @@ def _read_interactive_events_with_cursor(
                 next_positions=next_positions,
                 records=records,
             )
-
-        for turn, event_db in turn_stores:
-            store_key = _interactive_store_key(turn)
-            if limits is not None and store_key not in limits:
-                continue
-            start_after = positions.get(store_key, 0)
-            source_limit = limits.get(store_key) if limits is not None else None
-            first_page = prefetched_page if turn == prefetched_turn else None
-            if turn == prefetched_turn:
-                prefetched_page = []
-            end_after, store_locked = _drain_single_turn_store(
-                turn,
-                event_db,
-                source_after=start_after,
-                source_limit=source_limit,
-                first_page=first_page,
-                records=records,
-            )
-            if end_after > start_after:
-                next_positions[store_key] = end_after
-            if store_locked:
+            if root_locked:
                 blocked_on_lock = True
-                break
-            if len(records) >= _INTERACTIVE_READ_PAGE_SIZE:
-                break
+
+        if not blocked_on_lock:
+            for turn, event_db in turn_stores:
+                store_key = _interactive_store_key(turn)
+                if limits is not None and store_key not in limits:
+                    continue
+                start_after = positions.get(store_key, 0)
+                source_limit = limits.get(store_key) if limits is not None else None
+                first_page = prefetched_page if turn == prefetched_turn else None
+                if turn == prefetched_turn:
+                    prefetched_page = []
+                end_after, store_locked = _drain_single_turn_store(
+                    turn,
+                    event_db,
+                    source_after=start_after,
+                    source_limit=source_limit,
+                    first_page=first_page,
+                    records=records,
+                )
+                if end_after > start_after:
+                    next_positions[store_key] = end_after
+                if store_locked:
+                    blocked_on_lock = True
+                    break
+                if len(records) >= _INTERACTIVE_READ_PAGE_SIZE:
+                    break
 
     if not blocked_on_lock:
-        _collect_tail_root_records(
+        tail_locked = _collect_tail_root_records(
             root_event_db,
             fallback_turn=fallback_turn,
             root_after=root_after,
@@ -381,6 +389,10 @@ def _read_interactive_events_with_cursor(
             next_positions=next_positions,
             records=records,
         )
+        if tail_locked:
+            blocked_on_lock = True
+            records.clear()
+            next_positions = dict(positions)
 
     merged = _numbered_records(records, cursor.watermark)
     next_cursor = EventCursor(
@@ -654,6 +666,7 @@ def _project_historical_status_event(
     if task_id == _INTERACTIVE_ROOT_TASK_ID or task_id in latest_child_ids:
         if kind != "usage_event":
             return None
+    if kind == "usage_event":
         tagged = dict(event)
         tagged[_STATUS_HISTORICAL_MARKER] = True
         return tagged

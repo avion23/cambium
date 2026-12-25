@@ -14,6 +14,7 @@ that spelling to ``E999`` for callers.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -23,10 +24,82 @@ from .auth import scrub_environment
 
 LINT_TIMEOUT_S = 10
 RUFF_LINT_SUFFIXES = frozenset({".py", ".pyi", ".pyw"})
+_PYTHON_BIN_RE = re.compile(r"(?:python|pypy)(?:\d+(?:\.\d+)*)?\Z")
+_ENV_VALUE_FLAGS = frozenset({"-u", "-C", "-S", "--unset", "--chdir", "--split-string"})
+_RUNNER_VALUE_FLAGS = frozenset(
+    {
+        "-C",
+        "-p",
+        "--directory",
+        "--env-file",
+        "--extra",
+        "--group",
+        "--package",
+        "--project",
+        "--python",
+        "--with",
+    }
+)
+
+
+def _skip_env_prefix(cmd: list[str], idx: int) -> int:
+    while idx < len(cmd):
+        token = cmd[idx]
+        if token == "--":
+            return idx + 1
+        if token in _ENV_VALUE_FLAGS:
+            idx += 2
+            continue
+        if token.startswith("-") or ("=" in token and not token.startswith("/")):
+            idx += 1
+            continue
+        break
+    return idx
+
+
+def _skip_runner_flags(cmd: list[str], idx: int) -> int:
+    while idx < len(cmd):
+        token = cmd[idx]
+        if token == "--":
+            return idx + 1
+        if token in _RUNNER_VALUE_FLAGS:
+            idx += 2
+            continue
+        if token.startswith("-"):
+            idx += 1
+            continue
+        break
+    return idx
 
 
 def _is_ruff_command(cmd: list[str]) -> bool:
-    return bool(cmd) and Path(cmd[0]).stem.casefold() == "ruff"
+    idx = 0
+    while idx < len(cmd):
+        head = Path(cmd[idx]).name.casefold().removesuffix(".exe")
+        if head == "env":
+            idx = _skip_env_prefix(cmd, idx + 1)
+            continue
+        if head in {"uv", "poetry"} and idx + 1 < len(cmd) and cmd[idx + 1] == "run":
+            idx = _skip_runner_flags(cmd, idx + 2)
+            continue
+        if _PYTHON_BIN_RE.fullmatch(head) is not None:
+            probe = idx + 1
+            while probe < len(cmd):
+                token = cmd[probe]
+                if token == "-m":
+                    break
+                if token == "-c" or not token.startswith("-"):
+                    return False
+                if token in {"-W", "-X", "--check-hash-based-pycs"}:
+                    probe += 2
+                    continue
+                probe += 1
+            if probe + 1 < len(cmd) and cmd[probe] == "-m":
+                idx = probe + 1
+                continue
+            return False
+        return Path(cmd[idx]).stem.casefold() == "ruff"
+    return False
 
 
 def _location_value(diagnostic: dict[str, Any], direct: str, nested: str) -> Any:

@@ -706,13 +706,28 @@ def supports_anthropic_cache_control(provider: ProviderConfig, *, model: str | N
     return "anthropic" in hostname or "claude" in effective_model
 
 
-def _count_cache_control(node: Any) -> int:
-    if isinstance(node, Mapping):
-        here = 1 if "cache_control" in node else 0
-        return here + sum(_count_cache_control(value) for value in node.values())
-    if isinstance(node, list):
-        return sum(_count_cache_control(item) for item in node)
-    return 0
+def _count_tool_cache_control(tools: Any) -> int:
+    if not isinstance(tools, list):
+        return 0
+    return sum(1 for tool in tools if isinstance(tool, Mapping) and "cache_control" in tool)
+
+
+def _count_message_cache_control(message: Any) -> int:
+    if not isinstance(message, Mapping):
+        return 0
+    count = 1 if "cache_control" in message else 0
+    content = message.get("content")
+    if isinstance(content, list):
+        count += sum(
+            1 for block in content if isinstance(block, Mapping) and "cache_control" in block
+        )
+    return count
+
+
+def _count_messages_cache_control(messages: Any) -> int:
+    if not isinstance(messages, list):
+        return 0
+    return sum(_count_message_cache_control(message) for message in messages)
 
 
 def _is_summary_entry_message(message: Any) -> bool:
@@ -729,7 +744,7 @@ def _is_summary_entry_message(message: Any) -> bool:
 
 
 def _mark_message_cache_control(message: Mapping[str, Any]) -> dict[str, Any] | None:
-    if _count_cache_control(message) > 0:
+    if message.get("role") == "tool" or _count_message_cache_control(message) > 0:
         return None
     content = message.get("content")
     if isinstance(content, str):
@@ -770,7 +785,7 @@ def _inject_message_breakpoints(messages: list[Any], remaining: int) -> list[Any
         if remaining <= 0 or index in marked or not (0 <= index < len(copied)):
             return False
         candidate = copied[index]
-        if not isinstance(candidate, Mapping):
+        if not isinstance(candidate, Mapping) or candidate.get("role") == "tool":
             return False
         updated = _mark_message_cache_control(candidate)
         if updated is None:
@@ -783,7 +798,7 @@ def _inject_message_breakpoints(messages: list[Any], remaining: int) -> list[Any
     first = copied[0]
     system_marked = False
     if isinstance(first, Mapping) and first.get("role") in {"system", "developer"}:
-        system_marked = _try_mark(0) or _count_cache_control(first) > 0
+        system_marked = _try_mark(0) or _count_message_cache_control(first) > 0
 
     last_summary_idx = max(
         (idx for idx in range(1, len(copied)) if _is_summary_entry_message(copied[idx])),
@@ -802,7 +817,7 @@ def _inject_message_breakpoints(messages: list[Any], remaining: int) -> list[Any
 def inject_anthropic_cache_control(body: Mapping[str, Any]) -> dict[str, Any]:
     """Return a copy of ``body`` with up to 4 ephemeral Anthropic cache_control breakpoints."""
     result = dict(body)
-    existing = _count_cache_control(result.get("tools")) + _count_cache_control(
+    existing = _count_tool_cache_control(result.get("tools")) + _count_messages_cache_control(
         result.get("messages")
     )
     remaining = max(0, _MAX_ANTHROPIC_CACHE_BREAKPOINTS - existing)
@@ -984,6 +999,14 @@ def _codex_event_error(event: Mapping[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _codex_event_key(primary: Any, output_index: Any) -> str:
+    if primary is not None:
+        return str(primary)
+    if output_index is not None:
+        return str(output_index)
+    return "0"
+
+
 def _collect_codex_output(
     event: Mapping[str, Any],
     text_parts: dict[str, list[str]],
@@ -994,17 +1017,29 @@ def _collect_codex_output(
     if event_type == "response.output_text.delta":
         delta = event.get("delta")
         if isinstance(delta, str):
-            key = str(event.get("item_id", event.get("output_index", 0)))
+            key = _codex_event_key(event.get("item_id"), event.get("output_index"))
             text_parts.setdefault(key, []).append(delta)
     elif event_type in {"response.output_item.added", "response.output_item.done"}:
         item = event.get("item")
         if isinstance(item, dict) and item.get("type") in {"message", "function_call"}:
-            key = str(item.get("id", event.get("output_index", 0)))
+            key = _codex_event_key(item.get("id"), event.get("output_index"))
             output_items[key] = item
     elif event_type == "response.function_call_arguments.done":
-        key = str(event.get("item_id", event.get("output_index", 0)))
+        key = _codex_event_key(event.get("item_id"), event.get("output_index"))
         if key in output_items:
             output_items[key] = {**output_items[key], "arguments": event.get("arguments")}
+
+
+def _backfill_message_item(
+    item: Any, index: int, text_parts: Mapping[str, list[str]]
+) -> tuple[Any, bool]:
+    if not isinstance(item, dict) or item.get("type") != "message" or _codex_text(item):
+        return item, False
+    key = _codex_event_key(item.get("id"), index)
+    parts = text_parts.get(key) or text_parts.get(str(index))
+    if not parts:
+        return item, False
+    return {**item, "content": [{"type": "output_text", "text": "".join(parts)}]}, True
 
 
 def _backfill_codex_output(
@@ -1012,9 +1047,12 @@ def _backfill_codex_output(
     text_parts: Mapping[str, list[str]],
     output_items: Mapping[str, dict[str, Any]],
 ) -> None:
-    """Restore streamed output items when the completed event omits them."""
+    """Restore streamed output items or empty message text when completed omits them."""
     response = completed.get("response")
-    if isinstance(response, dict) and not response.get("output") and output_items:
+    if not isinstance(response, dict):
+        return
+    output = response.get("output")
+    if not output and output_items:
         response["output"] = [
             item
             if item.get("content") or item.get("type") == "function_call"
@@ -1029,6 +1067,17 @@ def _backfill_codex_output(
             }
             for key, item in output_items.items()
         ]
+        return
+    if not isinstance(output, list):
+        return
+    backfilled: list[Any] = []
+    changed = False
+    for index, item in enumerate(output):
+        updated, item_changed = _backfill_message_item(item, index, text_parts)
+        backfilled.append(updated)
+        changed = changed or item_changed
+    if changed:
+        response["output"] = backfilled
 
 
 def _parse_codex_events(
@@ -1068,7 +1117,9 @@ def _parse_codex_events(
     _backfill_codex_output(completed, text_parts, output_items)
     answer = _codex_answer(completed)
     if answer is not None:
-        text = _codex_text(answer)
+        answer_text = _codex_text(answer)
+        if answer_text:
+            text = answer_text
     return completed, text, None
 
 
@@ -1693,9 +1744,15 @@ class CodexResponsesTransport:
         profile = router.codex_profile
         origin = str(profile.get("api_origin") or "").rstrip("/")
         path = str(profile.get("api_path") or "")
-        scheme = _transport_scheme(
+        _transport_scheme(
             provider, origin, "codex responses endpoint origin must be an absolute http(s) URL"
         )
+        if not path.startswith("/"):
+            raise ProviderError(
+                provider.name,
+                ProviderOutcome.AUTH_ERROR,
+                "codex responses endpoint path must start with '/'",
+            )
         credential = router.credential_source
         if credential is None:
             raise ProviderError(
@@ -1711,6 +1768,9 @@ class CodexResponsesTransport:
             )
         access_token = credential.access_token
         url = f"{origin}{path}"
+        scheme = _transport_scheme(
+            provider, url, "codex responses endpoint URL must be an absolute http(s) URL"
+        )
         cache_key = router.codex_session_id if provider.supports_prompt_cache_key else None
         body = codex_request_body(
             provider,

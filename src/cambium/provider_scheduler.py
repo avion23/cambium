@@ -777,9 +777,16 @@ class QuotaLedger:
                 "reservation_window.reservation_id=reservation.reservation_id AND "
                 "reservation_window.provider=reservation.provider "
                 "WHERE reservation.provider=? AND reservation_window.name=? "
-                "AND reservation_window.reset_at=? AND reservation.reconciled=0",
-                (provider, name, reset_at),
+                "AND reservation_window.reset_at>? AND reservation.reconciled=0",
+                (provider, name, timestamp),
             ).fetchone()
+            connection.execute(
+                "UPDATE quota_reservation_windows SET reset_at=? "
+                "WHERE provider=? AND name=? AND reset_at>? AND reservation_id IN ("
+                "SELECT reservation_id FROM quota_reservations "
+                "WHERE provider=? AND reconciled=0)",
+                (reset_at, provider, name, timestamp, provider),
+            )
             connection.execute(
                 _UPSERT_QUOTA_WINDOW_SQL,
                 (

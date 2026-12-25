@@ -114,16 +114,12 @@ def usage_breakdown(usage: Mapping[str, Any] | None) -> TokenUsageBreakdown:
     has_anthropic = anthropic_read is not None or anthropic_write is not None
     disjoint = has_anthropic and (
         not has_inclusive
-        or anthropic_write is not None
+        or (anthropic_write is not None and anthropic_write > 0)
         or (anthropic_read is not None and anthropic_read > raw_input)
     )
     if disjoint:
         uncached_input = raw_input
-        cache_read = (
-            anthropic_read
-            if anthropic_read is not None
-            else (0 if anthropic_write is not None else (reported_cached(usage) or 0))
-        )
+        cache_read = anthropic_read if anthropic_read is not None else (reported_cached(usage) or 0)
         cache_write = anthropic_write or 0
         total_input = uncached_input + cache_read + cache_write
         cache_known = True
@@ -319,7 +315,8 @@ def percentile(values: Sequence[float], quantile: float) -> float:
     upper = math.ceil(position)
     if lower == upper:
         return ordered[lower]
-    return ordered[lower] + (ordered[upper] - ordered[lower]) * (position - lower)
+    t = position - lower
+    return ordered[lower] * (1.0 - t) + ordered[upper] * t
 
 
 __all__ = [

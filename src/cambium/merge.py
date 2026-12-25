@@ -12,10 +12,12 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import stat
 import subprocess
+import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, cast
@@ -166,11 +168,31 @@ class GitError(RuntimeError):
         super().__init__(message)
 
 
+def _iter_porcelain_z_records(stdout: str) -> Iterator[tuple[str, str, str | None]]:
+    """Yield ``(xy, path, orig_path)`` records from ``git status --porcelain=v1 -z``."""
+    tokens = stdout.split("\0")
+    idx = 0
+    while idx < len(tokens):
+        rec = tokens[idx]
+        idx += 1
+        if len(rec) < 4 or rec[2] != " ":
+            continue
+        status = rec[:2]
+        path = rec[3:]
+        orig_path: str | None = None
+        if "R" in status or "C" in status:
+            if idx < len(tokens):
+                orig_path = tokens[idx]
+                idx += 1
+        yield status, path, orig_path
+
+
 def run_git(
     cwd: str | Path,
     *args: str,
     check: bool = True,
     env: dict[str, str] | None = None,
+    timeout: float | None = 120.0,
 ) -> subprocess.CompletedProcess[str]:
     """Run Git with the strict subprocess environment; failures raise ``GitError``."""
     trusted_overrides: dict[str, str] = {
@@ -178,18 +200,44 @@ def run_git(
         for key in ("GIT_EDITOR", "GIT_SEQUENCE_EDITOR")
         if env is not None and key in env
     }
+    git_env = build_subprocess_env(worktree=Path(cwd), overrides=trusted_overrides)
     try:
-        result = subprocess.run(
-            ["git", *args],
+        config_count = int(git_env.get("GIT_CONFIG_COUNT", "0"))
+    except ValueError:
+        config_count = 0
+    git_env[f"GIT_CONFIG_KEY_{config_count}"] = "core.fsmonitor"
+    git_env[f"GIT_CONFIG_VALUE_{config_count}"] = "false"
+    git_env["GIT_CONFIG_COUNT"] = str(config_count + 1)
+    cmd = ["git", *args]
+    try:
+        proc = subprocess.Popen(
+            cmd,
             cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            env=build_subprocess_env(worktree=Path(cwd), overrides=trusted_overrides),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            errors="replace",
+            env=git_env,
             start_new_session=True,
         )
     except OSError as exc:
         # e.g. the repo path is a file, not a directory (NotADirectoryError)
         raise GitError(Path(cwd), list(args), cause=f"{type(exc).__name__}: {exc}") from exc
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        stdout, stderr = proc.communicate()
+        raise GitError(
+            Path(cwd),
+            list(args),
+            subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr),
+            cause=f"timed out after {timeout}s",
+        ) from exc
+    result = subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
     if check and result.returncode != 0:
         raise GitError(Path(cwd), list(args), result)
     return result
@@ -327,9 +375,38 @@ class MergeSequencer:
                 pending.extend(Path(entry.path) for entry in entries)
         return total
 
+    @staticmethod
+    def _use_proc_fd() -> bool:
+        return sys.platform.startswith("linux") and Path("/proc/self/fd").is_dir()
+
+    def _anchored_path(self, fd: int, fallback: Path, child: str | None = None) -> Path:
+        if self._use_proc_fd():
+            base = Path(f"/proc/{os.getpid()}/fd/{fd}")
+            return base / child if child is not None else base
+        target = fallback / child if child is not None else fallback
+        if fallback.is_symlink() or target.is_symlink():
+            raise StagingCleanupError("quarantine path contains a symlink")
+        try:
+            fallback_stat = os.lstat(fallback)
+            opened_stat = os.fstat(fd)
+        except OSError as exc:
+            raise StagingCleanupError("quarantine path changed during worktree move") from exc
+        if not stat.S_ISDIR(fallback_stat.st_mode) or not os.path.samestat(
+            fallback_stat, opened_stat
+        ):
+            raise StagingCleanupError("quarantine path changed during worktree move")
+        return target
+
     def _artifact_bytes(self, path: Path) -> int:
         total = self._allocated_bytes(path)
-        git_dir = run_git(path, "rev-parse", "--path-format=absolute", "--git-dir").stdout.strip()
+        try:
+            git_dir = run_git(
+                path, "rev-parse", "--path-format=absolute", "--git-dir"
+            ).stdout.strip()
+        except GitError:
+            return total
+        if not git_dir:
+            return total
         admin = Path(git_dir)
         if admin.exists() and not admin.is_relative_to(path):
             total += self._allocated_bytes(admin)
@@ -358,10 +435,7 @@ class MergeSequencer:
         if status_result.returncode != 0:
             raise StagingCleanupError("cannot inspect staging worktree state")
         reasons: set[str] = set()
-        for record in status_result.stdout.split("\0"):
-            if len(record) < 2:
-                continue
-            pair = record[:2]
+        for pair, _path, _orig_path in _iter_porcelain_z_records(status_result.stdout):
             if pair == "??":
                 reasons.add("untracked")
             elif pair == "!!":
@@ -552,12 +626,13 @@ class MergeSequencer:
         worktree_path: Path,
         staging_sha: str,
         destination_name: str,
+        task_dir_path: Path,
         task_fd: int,
         source_parent_fd: int,
         flags: int,
         chain: tuple[tuple[int, str, int], ...],
     ) -> tuple[int, int]:
-        anchored_destination = Path(f"/proc/{os.getpid()}/fd/{task_fd}/{destination_name}")
+        anchored_destination = self._anchored_path(task_fd, task_dir_path, destination_name)
         result = run_git(
             repo, "worktree", "move", str(worktree_path), str(anchored_destination), check=False
         )
@@ -574,7 +649,9 @@ class MergeSequencer:
             if not all(self._is_open_child(*link) for link in chain):
                 raise StagingCleanupError("quarantine path changed during worktree move")
             destination_fd = os.open(destination_name, flags, dir_fd=task_fd)
-            opened_destination = Path(f"/proc/{os.getpid()}/fd/{destination_fd}")
+            opened_destination = self._anchored_path(
+                destination_fd, task_dir_path / destination_name
+            )
             allocated = self._artifact_bytes(opened_destination)
             if not all(self._is_open_child(*link) for link in chain):
                 raise StagingCleanupError("quarantine path changed during worktree move")
@@ -614,14 +691,16 @@ class MergeSequencer:
             root_fd, task_fd = fds[-2:]
             if not all(self._is_open_child(*link) for link in chain):
                 raise StagingCleanupError("quarantine path changed before worktree move")
-            anchored_destination = Path(f"/proc/{os.getpid()}/fd/{task_fd}/{destination_name}")
-            anchored_root = Path(f"/proc/{os.getpid()}/fd/{root_fd}")
+            task_dir_path = root / task_name
+            anchored_destination = self._anchored_path(task_fd, task_dir_path, destination_name)
+            anchored_root = self._anchored_path(root_fd, root)
 
             destination_fd, allocated = self._move_worktree_to_quarantine(
                 repo=repo,
                 worktree_path=worktree_path,
                 staging_sha=staging_sha,
                 destination_name=destination_name,
+                task_dir_path=task_dir_path,
                 task_fd=task_fd,
                 source_parent_fd=source_parent_fd,
                 flags=flags,
@@ -706,11 +785,32 @@ class MergeSequencer:
         ref ``refs/remotes/origin/<branch>`` (never a local
         ``refs/heads/<branch>``), which is then resolved directly.
         """
+        if not branch or branch.startswith("-"):
+            raise GitError(
+                repo,
+                ["check-ref-format", "--branch", branch],
+                cause=f"invalid branch name: {branch!r}",
+            )
+        valid = run_git(repo, "check-ref-format", "--branch", branch, check=False)
+        if valid.returncode != 0:
+            raise GitError(
+                repo,
+                ["check-ref-format", "--branch", branch],
+                valid,
+                cause=f"invalid branch name: {branch!r}",
+            )
         try:
             return self._rev_parse(repo, f"refs/heads/{branch}")
         except GitError:
             pass
-        run_git(repo, "fetch", "origin", branch, check=False)
+        run_git(
+            repo,
+            "fetch",
+            "--",
+            "origin",
+            f"refs/heads/{branch}:refs/remotes/origin/{branch}",
+            check=False,
+        )
         try:
             return self._rev_parse(repo, f"refs/remotes/origin/{branch}")
         except GitError:
@@ -739,9 +839,9 @@ class MergeSequencer:
         )
         if status.returncode == 0:
             conflicts = [
-                record[3:]
-                for record in status.stdout.split("\0")
-                if len(record) >= 3 and record[:2] in UNMERGED_STATUS_PAIRS and record[3:]
+                path
+                for pair, path, _orig_path in _iter_porcelain_z_records(status.stdout)
+                if pair in UNMERGED_STATUS_PAIRS and path
             ]
             if conflicts:
                 return list(dict.fromkeys(conflicts))
@@ -947,7 +1047,7 @@ class MergeSequencer:
                 f"git update-ref was refused by a quarantine environment: {detail[:512]}"
             )
         current: str | None = None
-        match = re.search(r"is at ([0-9a-f]{40}) but expected", detail)
+        match = re.search(r"is at ([0-9a-f]{40}(?:[0-9a-f]{24})?) but expected", detail)
         if match:
             current = match.group(1)
         lock_contention = "cannot lock ref" in detail and "File exists" in detail
@@ -1061,10 +1161,14 @@ class MergeSequencer:
             for entry in self._quarantine_entries(root):
                 relative_id = entry.relative_to(self._session_dir / ".cambium" / "quarantine")
                 task_key = entry.parent.name.removeprefix("task-")
+                try:
+                    staging_sha = self._rev_parse(entry, "HEAD")
+                except GitError:
+                    staging_sha = "unknown"
                 self._event(
                     "merge_staging_quarantined",
                     task=self._task_id if task_key == self._task_key else None,
-                    staging_sha=self._rev_parse(entry, "HEAD"),
+                    staging_sha=staging_sha,
                     quarantine_id=relative_id.as_posix(),
                     allocated_bytes=self._artifact_bytes(entry),
                     reason="startup-reconciled",

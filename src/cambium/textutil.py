@@ -23,6 +23,10 @@ _CSI = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
 # terminal input.
 _OSC = re.compile(r"(?:\x1b\]|\x9d)(?s:.*?)(?:\x07|\x1b\\|\x9c|\Z)")
 
+# DCS, SOS, PM, and APC control strings terminate at ST (ESC \ or 0x9C) or end
+# of input.  Strip them before single-byte C0/C1 removal so payloads never leak.
+_CONTROL_STRING = re.compile(r"(?:\x1b[PX^_]|\x90|\x98|\x9e|\x9f)(?s:.*?)(?:\x1b\\|\x9c|\Z)")
+
 # Preserve the fact that an explicit bidi-format control was present without
 # letting it reorder paths, source snippets, diagnostics, or neighbouring UI
 # labels.  ASCII escapes are visible, searchable, and stable in logs.
@@ -103,6 +107,7 @@ def sanitize_terminal_text(value: Any, *, single_line: bool = False) -> str:
     text = str(value)
     text = _UNICODE_LINE_SEPARATOR.sub("\n", text)
     text = _OSC.sub("", text)
+    text = _CONTROL_STRING.sub("", text)
     text = _CSI.sub("", text)
     text = _BIDI_CONTROL.sub(_escape_bidi_control, text)
     text = _SURROGATE.sub(_escape_surrogate, text)

@@ -1264,11 +1264,13 @@ class _InteractiveTuiRunner:
                 self.timeline_stream.flush()
             except (BrokenPipeError, OSError, ValueError):
                 pass
-            await self._close_input_reader()
-            if self.editor is not None:
-                self.editor.close()
-            elif self.native_input:
-                _save_history(self.history_path)
+            try:
+                await self._close_input_reader()
+            finally:
+                if self.editor is not None:
+                    self.editor.close()
+                elif self.native_input:
+                    _save_history(self.history_path)
 
 
 async def _run_interactive(

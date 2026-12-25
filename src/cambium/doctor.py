@@ -211,35 +211,27 @@ def check_worktrees(cwd: Path) -> tuple[Status, str]:
     return Status.PASS, f"{len(worktrees)} worktree(s), all directories present"
 
 
-def _check_session_db(
-    session_dir: Path | None,
-    relative: str,
-    inspect: Callable[[Path, sqlite3.Connection], tuple[Status, str]],
-) -> tuple[Status, str]:
-    """Integrity-check one session database read-only, then run ``inspect`` on it."""
+def check_event_store(session_dir: Path | None) -> tuple[Status, str]:
     if session_dir is None:
         return Status.SKIP, "no --session-dir given"
-    db = session_dir / relative
-    if not db.is_file():
-        return Status.SKIP, f"{db} does not exist"
-    try:
-        with _connect_read_only(db) as conn:
-            integrity = [row[0] for row in conn.execute("PRAGMA integrity_check")]
-            problems = [line for line in integrity if line != "ok"]
-            if problems:
-                return Status.FAIL, f"{db}: integrity_check: {problems[:3]}"
-            return inspect(db, conn)
-    except sqlite3.Error as exc:
-        return Status.FAIL, f"{db}: {exc}"
-
-
-def _event_count(db: Path, conn: sqlite3.Connection) -> tuple[Status, str]:
-    count = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-    return Status.PASS, f"{db}: integrity ok, {count} events"
-
-
-def check_event_store(session_dir: Path | None) -> tuple[Status, str]:
-    return _check_session_db(session_dir, EVENTS_DB_REL, _event_count)
+    databases = session_event_stores(session_dir)
+    if not databases:
+        return Status.SKIP, f"{session_dir / EVENTS_DB_REL} does not exist"
+    total_events = 0
+    for db in databases:
+        try:
+            with _connect_read_only(db) as conn:
+                integrity = [row[0] for row in conn.execute("PRAGMA integrity_check")]
+                problems = [line for line in integrity if line != "ok"]
+                if problems:
+                    return Status.FAIL, f"{db}: integrity_check: {problems[:3]}"
+                total_events += int(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
+        except sqlite3.Error as exc:
+            return Status.FAIL, f"{db}: {exc}"
+    return (
+        Status.PASS,
+        f"{session_dir}: {len(databases)} event database(s), integrity ok, {total_events} events",
+    )
 
 
 def _scan_cache_report(session_dir: Path) -> tuple[Status, str, dict[str, CacheProviderStats]]:
@@ -386,15 +378,19 @@ def check_provider_env(cwd: Path) -> tuple[Status, str]:
         source, providers = _doctor_providers(cwd)
     except (OSError, ValueError) as exc:
         return Status.FAIL, f"provider config validation failed: {exc}"
-    routing_path: Path | None = None
-    if not os.environ.get("CAMBIUM_ROUTING_STATE"):
-        repo_routing = cwd / ".cambium" / "routing-state.json"
-        if repo_routing.is_file():
-            routing_path = repo_routing
+    from .oneshot import OneShotConfig, routing_state_path
+
+    routing_path = routing_state_path(OneShotConfig(), cwd)
     try:
         debt_store = DebtStore(routing_path)
         debt_store.load()
-        debts = debt_store.as_mapping()
+        debts = dict(debt_store.as_mapping())
+        if not os.environ.get("CAMBIUM_ROUTING_STATE"):
+            repo_routing = cwd / ".cambium" / "routing-state.json"
+            if repo_routing.is_file() and repo_routing.resolve() != routing_path.resolve():
+                repo_store = DebtStore(repo_routing)
+                repo_store.load()
+                debts = {**repo_store.as_mapping(), **debts}
         disabled = {
             name: debt.disable_reason
             for name, debt in debts.items()

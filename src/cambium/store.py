@@ -63,6 +63,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
 
+from .atomic_file import fsync_directory
+from .jsonutil import reject_json_constant
+
 try:
     fcntl: Any
     import fcntl
@@ -349,6 +352,18 @@ def _make_private_dir(path: Path) -> None:
         pass
 
 
+def _fsync_parent_dir(directory: Path) -> None:
+    try:
+        fsync_directory(directory)
+    except OSError as exc:
+        if exc.errno not in (
+            errno.EINVAL,
+            errno.ENOTSUP,
+            getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+        ):
+            raise
+
+
 def _ensure_private_regular_file(path: Path, *, create: bool, label: str) -> None:
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     base_flags = (os.O_RDWR if create else os.O_RDONLY) | os.O_CLOEXEC | nofollow
@@ -479,11 +494,21 @@ def _decode_jsonl_line(path: Path, line_no: int, raw_line: bytes) -> dict[str, A
     if not raw_line.strip():
         return None
     try:
-        value = json.loads(raw_line.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        value = json.loads(
+            raw_line.decode("utf-8"),
+            parse_constant=reject_json_constant(
+                lambda constant: ValueError(f"non-standard JSON constant {constant!r}")
+            ),
+        )
+    except (UnicodeDecodeError, ValueError) as exc:
         if not raw_line.endswith(b"\n"):
             return None
-        raise _event_store_error(path, "invalid JSON", line_no) from exc
+        detail = (
+            "invalid JSON"
+            if isinstance(exc, UnicodeDecodeError | json.JSONDecodeError)
+            else str(exc)
+        )
+        raise _event_store_error(path, detail, line_no) from exc
     try:
         return _validate_event_record(value)
     except (TypeError, ValueError) as exc:
@@ -694,6 +719,7 @@ class _BoundedEventQueue:
         deadline: float,
         on_admit: Callable[[], Any] | None,
         on_evict: Callable[[Any, float], None] | None,
+        on_restore_failed: Callable[[Any], None] | None,
         check_state: Callable[[], None],
         dropped_holder: list[int] | None,
     ) -> int:
@@ -701,11 +727,16 @@ class _BoundedEventQueue:
             if on_evict is not None:
                 on_evict(evicted, deadline)
         except BaseException:
+            restore_failed = False
             with self._cond:
                 if self._remove_pending_eviction(evicted):
-                    if not self._restore_evicted(evicted) and dropped_holder is not None:
-                        dropped_holder[0] = 1
+                    if not self._restore_evicted(evicted):
+                        restore_failed = True
+                        if dropped_holder is not None:
+                            dropped_holder[0] = 1
                 self._cond.notify_all()
+            if restore_failed and on_restore_failed is not None:
+                on_restore_failed(evicted)
             raise
 
         with self._cond:
@@ -734,6 +765,7 @@ class _BoundedEventQueue:
         evict_noncritical: bool = True,
         on_admit: Callable[[], Any] | None = None,
         on_evict: Callable[[Any, float], None] | None = None,
+        on_restore_failed: Callable[[Any], None] | None = None,
         cancel: threading.Event | None = None,
         check: Callable[[], None] | None = None,
         dropped_holder: list[int] | None = None,
@@ -775,6 +807,7 @@ class _BoundedEventQueue:
                 deadline=deadline,
                 on_admit=on_admit,
                 on_evict=on_evict,
+                on_restore_failed=on_restore_failed,
                 check_state=check_state,
                 dropped_holder=dropped_holder,
             )
@@ -862,7 +895,13 @@ class EventStore:
         self._path = Path(path)
         self._path.parent.mkdir(parents=True, exist_ok=True)
         _make_private_dir(self._path.parent)
-        _make_private_db_file(self._path)
+        lock_fd = _acquire_writer_lock(self._path)
+        try:
+            is_new_db = not self._path.exists()
+            _make_private_db_file(self._path)
+        except BaseException:
+            _release_writer_lock(lock_fd)
+            raise
         self._fsync_interval_s = fsync_interval_s
         self._critical_timeout_s = critical_timeout_s
         self._checkpoint_busy_retry_s = checkpoint_busy_retry_s
@@ -881,9 +920,16 @@ class EventStore:
         self._next_seq = 0
         self._started = threading.Event()
         self._thread = threading.Thread(
-            target=self._writer_loop, name="cambium-event-store", daemon=True
+            target=self._writer_loop,
+            args=(lock_fd, is_new_db),
+            name="cambium-event-store",
+            daemon=True,
         )
-        self._thread.start()
+        try:
+            self._thread.start()
+        except BaseException:
+            _release_writer_lock(lock_fd)
+            raise
         if not self._started.wait(startup_timeout_s):
             self._stop_requested.set()
             self._queue.wake()
@@ -939,6 +985,9 @@ class EventStore:
                 deadline=deadline,
                 on_admit=admit,
                 on_evict=self._reserve_evicted_sequence,
+                on_restore_failed=lambda evicted: self._remember_sequence_high_water(
+                    evicted[0] + 1
+                ),
                 cancel=self._close_requested,
                 check=self._check_writer_alive,
                 dropped_holder=dropped_holder,
@@ -1197,12 +1246,22 @@ class EventStore:
         self._stop_requested.set()
         self._queue.wake()
         self._fail_pending(exc)
-        if not self._persist_pending_sequence_high_water(deadline):
-            failure = StoreTimeout(
-                "event store close: sequence reservation was not persisted before "
-                "the close deadline"
-            )
-            failure.__cause__ = exc
+        persist_error: BaseException | None = None
+        try:
+            persisted = self._persist_pending_sequence_high_water(deadline)
+        except BaseException as err:
+            persisted = False
+            persist_error = err
+        if not persisted:
+            failure: BaseException
+            if persist_error is not None:
+                failure = persist_error
+            else:
+                failure = StoreTimeout(
+                    "event store close: sequence reservation was not persisted before "
+                    "the close deadline"
+                )
+                failure.__cause__ = exc
             with self._lock:
                 if self._close_error is None:
                     self._close_error = failure
@@ -1220,13 +1279,15 @@ class EventStore:
 
     def _open_writer_resources(
         self,
+        lock_fd: int,
+        is_new_db: bool,
     ) -> tuple[sqlite3.Connection, int, int, int] | None:
         conn = None
         db_fd = None
         wal_fd = None
-        lock_fd = -1
         try:
-            lock_fd = _acquire_writer_lock(self._path)
+            wal_path = Path(f"{self._path}-wal")
+            is_new_wal = not wal_path.exists()
             conn = sqlite3.connect(self._path, isolation_level=None)
             _set_busy_timeout(conn, _WRITER_BUSY_TIMEOUT_MS)
             conn.execute("PRAGMA journal_mode=WAL").fetchall()
@@ -1236,7 +1297,9 @@ class EventStore:
             conn.execute(_SEQUENCE_SCHEMA)
             nofollow = getattr(os, "O_NOFOLLOW", 0)
             db_fd = os.open(self._path, os.O_RDWR | os.O_CLOEXEC | nofollow)
-            wal_fd = os.open(f"{self._path}-wal", os.O_RDWR | os.O_CLOEXEC | nofollow)
+            wal_fd = os.open(wal_path, os.O_RDWR | os.O_CLOEXEC | nofollow)
+            if is_new_db or is_new_wal:
+                _fsync_parent_dir(self._path.parent)
             self._conn = conn
             self._db_fd = db_fd
             self._wal_fd = wal_fd
@@ -1312,8 +1375,8 @@ class EventStore:
             pending.exc = exc
             pending.event.set()
 
-    def _writer_loop(self) -> None:
-        opened = self._open_writer_resources()
+    def _writer_loop(self, lock_fd: int, is_new_db: bool) -> None:
+        opened = self._open_writer_resources(lock_fd, is_new_db)
         if opened is None:
             return
         conn, db_fd, wal_fd, lock_fd = opened
@@ -1434,6 +1497,7 @@ class EventStore:
         """
         deadline = time.monotonic() + self._checkpoint_busy_retry_s
         _set_busy_timeout(self._conn, _CHECKPOINT_BUSY_TIMEOUT_MS)
+        exc_active = False
         try:
             while True:
                 if self._stop_requested.is_set():
@@ -1452,8 +1516,17 @@ class EventStore:
                 self._stop_requested.wait(
                     min(_CHECKPOINT_RETRY_SLEEP_S, max(deadline - time.monotonic(), 0.0))
                 )
+        except BaseException:
+            exc_active = True
+            raise
         finally:
-            _set_busy_timeout(self._conn, _WRITER_BUSY_TIMEOUT_MS)
+            if exc_active:
+                try:
+                    _set_busy_timeout(self._conn, _WRITER_BUSY_TIMEOUT_MS)
+                except sqlite3.Error:
+                    pass
+            else:
+                _set_busy_timeout(self._conn, _WRITER_BUSY_TIMEOUT_MS)
         os.fsync(self._wal_fd)
         os.fsync(self._db_fd)
 

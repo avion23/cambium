@@ -139,11 +139,15 @@ def _display_cmd(name: str, args: dict[str, Any]) -> str:
 def _tool_event_error_snippet(error: Any, config: AgentConfig) -> str | None:
     if not isinstance(error, str):
         return None
-    text = error.strip()
+    text = sanitize_terminal_text(error.strip(), single_line=True).strip()
     if not text:
         return None
     text = redact_error_text(text, "")
-    for env_key in config.provider_env_keys:
+    env_keys = set(config.provider_env_keys)
+    for env_key in os.environ:
+        if env_key.startswith(("CAMBIUM_OAUTH_ACCESS_", "CAMBIUM_OAUTH_ACCOUNT_")):
+            env_keys.add(env_key)
+    for env_key in env_keys:
         secret = os.environ.get(env_key, "")
         if len(secret) >= 8:
             text = redact_error_text(text, secret)
@@ -570,7 +574,7 @@ def loop_result_envelope(
         "files_changed": [],
         "diff": "",
         "diff_truncated": False,
-        "summary": loop_outcome.get("summary", "")[:MAX_SUMMARY_CHARS],
+        "summary": cap_utf8(loop_outcome.get("summary", "") or "", MAX_SUMMARY_CHARS),
     }
     response = loop_outcome.get("response")
     if isinstance(response, str) and response:
@@ -654,9 +658,10 @@ def finalize_worktree(
             **commit_fields,
             status="succeeded",
             failure_reason=None,
-            summary=(loop_outcome.get("summary") or f"completed {config.task_id}")[
-                :MAX_SUMMARY_CHARS
-            ],
+            summary=cap_utf8(
+                loop_outcome.get("summary") or f"completed {config.task_id}",
+                MAX_SUMMARY_CHARS,
+            ),
         )
         if terminal_checkpoint is not None:
             outcome["_context_checkpoint"] = terminal_checkpoint

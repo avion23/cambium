@@ -28,7 +28,7 @@ from typing import Any, cast
 from .auth import scrub_environment
 from .child_policy import ChildPolicyError
 from .lint_diag import LintDiag
-from .schemas import TOOL_SCHEMAS, validate_tool_call
+from .schemas import INSPECTION_GIT_OPS, TOOL_SCHEMAS, validate_tool_call
 from .tasktree import TaskKind
 from .textutil import sanitize_terminal_text
 
@@ -78,6 +78,7 @@ _PARALLEL_CHECK_MODULES = frozenset({"pytest", "unittest", "ruff", "mypy", "pyri
 _PARALLEL_MUTATION_FLAGS = frozenset(
     {
         "--accept",
+        "--add-noqa",
         "--basetemp",
         "--cache",
         "--cache-clear",
@@ -110,6 +111,12 @@ _PARALLEL_MUTATION_FLAGS = frozenset(
         "--update-snapshots",
         "--upload",
         "--write",
+        "-coverprofile",
+        "-exec",
+        "-export-fixes",
+        "-fix",
+        "-fix-errors",
+        "-o",
     }
 )
 _PARALLEL_CONTROL_TOKENS = frozenset({";", "&&", "||", "|", ">", ">>", "<", "<<"})
@@ -215,7 +222,7 @@ def _assigned_worktree_file(path: Path, worktree: Path) -> bool:
         relative = path.relative_to(worktree)
     except ValueError:
         return False
-    return not relative.parts or relative.parts[0] not in {".git", ".cambium"}
+    return not any(part in {".git", ".cambium"} for part in relative.parts)
 
 
 def _mutation_path(ctx: ToolContext, raw_path: str) -> Path:
@@ -538,6 +545,7 @@ _EDIT_CONTEXT_MAX_CHARS = 480
 _EDIT_CONTEXT_MAX_LINES = 8
 _EDIT_CONTEXT_ANCHORS = 5
 _EDIT_CONTEXT_FUZZY_LIMIT = 2_000
+_EDIT_CONTEXT_FUZZY_MAX_QUERY = 240
 
 
 def _format_numbered_window(lines: list[str], start: int, end: int) -> str:
@@ -598,16 +606,20 @@ def _best_anchor_range(lines: list[str], target_lines: list[str]) -> tuple[int, 
 def _best_fuzzy_range(lines: list[str], target_lines: list[str]) -> tuple[int, int] | None:
     if len(lines) > _EDIT_CONTEXT_FUZZY_LIMIT:
         return None
-    query = max(target_lines, key=len)
-    if len(query) < 4:
+    query = max(target_lines, key=len)[:_EDIT_CONTEXT_FUZZY_MAX_QUERY]
+    query_len = len(query)
+    if query_len < 4:
         return None
+    max_cand_len = max(_EDIT_CONTEXT_FUZZY_MAX_QUERY, query_len * 2)
     matcher = difflib.SequenceMatcher(None, query, "")
     best_ratio = 0.5
     best_idx: int | None = None
     for idx, line in enumerate(lines):
-        stripped = line.strip()
-        if not stripped:
+        stripped_full = line.strip()
+        full_len = len(stripped_full)
+        if not full_len or 2 * min(query_len, full_len) <= best_ratio * (query_len + full_len):
             continue
+        stripped = stripped_full[:max_cand_len]
         matcher.set_seq2(stripped)
         if matcher.quick_ratio() <= best_ratio:
             continue
@@ -624,9 +636,12 @@ def _edit_context(content: str, old_string: str) -> str:
     if not content:
         return "<empty file>"
     if old_string and (pos := content.find(old_string)) >= 0:
-        return repr(content[max(0, pos - 80) : min(len(content), pos + len(old_string) + 80)])
-    lines = content.splitlines()
-    target_lines = [line.strip() for line in old_string.splitlines() if line.strip()]
+        preview = repr(content[max(0, pos - 80) : min(len(content), pos + len(old_string) + 80)])
+        if len(preview) > _EDIT_CONTEXT_MAX_CHARS:
+            return preview[: _EDIT_CONTEXT_MAX_CHARS - 1] + "…"
+        return preview
+    lines = _LINE_BREAK_RE.split(content)
+    target_lines = [line.strip() for line in _LINE_BREAK_RE.split(old_string) if line.strip()]
     if target_lines:
         bounds = _best_anchor_range(lines, target_lines) or _best_fuzzy_range(lines, target_lines)
         if bounds is not None:
@@ -640,9 +655,10 @@ async def _edit_file(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     old_string = args["old_string"]
     occurrences = content.count(old_string)
     if occurrences != 1:
+        context = await asyncio.to_thread(_edit_context, content, old_string)
         raise _ToolFailure(
             "edit_file requires exactly one occurrence of old_string; "
-            f"found {occurrences}. Context: {_edit_context(content, old_string)}"
+            f"found {occurrences}. Context: {context}"
         )
     try:
         await asyncio.to_thread(
@@ -858,6 +874,13 @@ def _cap_timeout(
     return min(timeout, remaining), remaining <= timeout
 
 
+def _kill_process_group(pid: int) -> None:
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
 async def _run_shell_process(
     command: list[str],
     cwd: Path,
@@ -888,38 +911,40 @@ async def _run_shell_process(
         timeout, capped = _cap_timeout(command, timeout, ctx, raise_immediately=False)
         hard_limited = hard_limited or capped
         try:
-            await asyncio.wait_for(asyncio.shield(completion), timeout)
-        except (TimeoutError, asyncio.CancelledError) as exc:
             try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            await _bounded_process_drain(completion)
-            if isinstance(exc, asyncio.CancelledError):
-                raise
+                await asyncio.wait_for(asyncio.shield(completion), timeout)
+            except (TimeoutError, asyncio.CancelledError) as exc:
+                _kill_process_group(process.pid)
+                await _bounded_process_drain(completion)
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                stdout.flush()
+                stderr.flush()
+                output, output_ref, output_sha256, output_bytes = await asyncio.to_thread(
+                    _shell_output, stdout, stderr, ctx, output_limit
+                )
+                raise _timeout_expired(
+                    command,
+                    timeout,
+                    ctx,
+                    hard_limited,
+                    output,
+                    (output_ref, output_sha256, output_bytes),
+                ) from exc
+
             stdout.flush()
             stderr.flush()
-            output, output_ref, output_sha256, output_bytes = await asyncio.to_thread(
+            output, *meta = await asyncio.to_thread(
                 _shell_output, stdout, stderr, ctx, output_limit
             )
-            raise _timeout_expired(
-                command,
-                timeout,
-                ctx,
-                hard_limited,
-                output,
-                (output_ref, output_sha256, output_bytes),
-            ) from exc
-
-        stdout.flush()
-        stderr.flush()
-        output, *meta = await asyncio.to_thread(_shell_output, stdout, stderr, ctx, output_limit)
-        if process.returncode is None:
-            raise _timeout_expired(command, timeout, ctx, hard_limited, output, tuple(meta))  # type: ignore[arg-type]
-        completed = subprocess.CompletedProcess(command, process.returncode, output, "")
-        completed.output_ref, completed.output_sha256, completed.output_bytes = meta  # type: ignore[attr-defined]
-        completed.stderr_bytes = os.fstat(stderr.fileno()).st_size  # type: ignore[attr-defined]
-        return completed
+            if process.returncode is None:
+                raise _timeout_expired(command, timeout, ctx, hard_limited, output, tuple(meta))  # type: ignore[arg-type]
+            completed = subprocess.CompletedProcess(command, process.returncode, output, "")
+            completed.output_ref, completed.output_sha256, completed.output_bytes = meta  # type: ignore[attr-defined]
+            completed.stderr_bytes = os.fstat(stderr.fileno()).st_size  # type: ignore[attr-defined]
+            return completed
+        finally:
+            _kill_process_group(process.pid)
 
 
 async def _capture_process_stream(
@@ -980,23 +1005,69 @@ def _has_no_index_option(options: Sequence[str]) -> bool:
     )
 
 
-def _validate_git_no_index_paths(
+def _validate_single_diff_path(raw_path: str, worktree: Path, ctx: ToolContext) -> None:
+    if not raw_path:
+        return
+    requested = worktree / Path(raw_path).expanduser()
+    resolved = requested.resolve()
+    _reject_active_session_read(ctx, requested, resolved)
+    if raw_path.startswith(("/", "~")):
+        raise _ToolFailure(f"git diff path must stay inside the assigned worktree: {raw_path}")
+    if any(part in {"..", ".git", ".cambium"} for part in Path(raw_path).parts):
+        raise _ToolFailure(
+            "git diff path must stay inside the assigned worktree and outside "
+            f"reserved .git/.cambium metadata: {raw_path}"
+        )
+    if not _assigned_worktree_file(resolved, worktree):
+        raise _ToolFailure(
+            "git diff path must stay inside the assigned worktree and outside "
+            f"reserved .git/.cambium metadata: {raw_path}"
+        )
+
+
+def _validate_git_diff_token(
+    raw_path: str, worktree: Path, ctx: ToolContext, *, allow_revspec: bool
+) -> None:
+    _validate_single_diff_path(raw_path, worktree, ctx)
+    if not allow_revspec or ":" not in raw_path:
+        return
+    for idx, ch in enumerate(raw_path):
+        if ch != ":":
+            continue
+        suffix = raw_path[idx + 1 :]
+        _validate_single_diff_path(suffix, worktree, ctx)
+        if suffix.startswith("(") and ")" in suffix:
+            _validate_single_diff_path(suffix.split(")", 1)[1], worktree, ctx)
+
+
+def _validate_git_diff_paths(
     tokens: Sequence[str], options: Sequence[str], ctx: ToolContext
 ) -> None:
-    if not _has_no_index_option(options):
-        return
     worktree = Path(ctx.cwd).resolve()
     after = list(tokens[tokens.index("--") + 1 :]) if "--" in tokens else []
     before = [token for token in options if not token.startswith("-")]
-    for raw_path in (*before, *after):
-        requested = worktree / Path(raw_path).expanduser()
-        resolved = requested.resolve()
-        _reject_active_session_read(ctx, requested, resolved)
-        if not _assigned_worktree_file(resolved, worktree):
-            raise _ToolFailure(
-                "git diff --no-index path must stay inside the assigned worktree and outside "
-                f"reserved .git/.cambium metadata: {raw_path}"
-            )
+    for raw_path in before:
+        _validate_git_diff_token(raw_path, worktree, ctx, allow_revspec=True)
+    for raw_path in after:
+        _validate_git_diff_token(raw_path, worktree, ctx, allow_revspec=False)
+
+
+def _is_forbidden_git_flag(op: str, flag: str) -> bool:
+    if flag in {"--output", "--ext-diff", "--textconv", "--show-signature"}:
+        return True
+    if op in {"diff", "log"} and (
+        flag == "-o"
+        or (flag.startswith("-o") and not flag.startswith("--"))
+        or flag.startswith("--output")
+        or (flag.startswith("--out") and "--output".startswith(flag))
+    ):
+        return True
+    return (
+        op == "diff"
+        and flag.startswith("--")
+        and flag != "--text"
+        and any(opt.startswith(flag) for opt in ("--ext-diff", "--textconv"))
+    )
 
 
 def _build_git_command(op: str, argument_tokens: list[str]) -> tuple[list[str], list[str]]:
@@ -1007,16 +1078,9 @@ def _build_git_command(op: str, argument_tokens: list[str]) -> tuple[list[str], 
     )
     if op not in {"status", "diff", "log"}:
         return ["git", "-c", "core.hooksPath=/dev/null", op, *argument_tokens], options
-    forbidden = {"--output", "--ext-diff", "--textconv", "--show-signature"}
     for token in options:
         flag = token.partition("=")[0]
-        callback_abbrev = (
-            op == "diff"
-            and flag.startswith("--")
-            and flag != "--text"
-            and any(opt.startswith(flag) for opt in ("--ext-diff", "--textconv"))
-        )
-        if flag in forbidden or callback_abbrev:
+        if _is_forbidden_git_flag(op, flag):
             raise _ToolFailure(f"git inspection does not permit {flag}")
     flags = ["--no-ext-diff", "--no-textconv"] if op in {"diff", "log"} else []
     if op == "log":
@@ -1039,11 +1103,13 @@ async def _git_op(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     op = args["op"]
     if op not in GIT_OPS:
         raise _ToolFailure(f"git operation is not allowlisted: {op!r}")
+    if ctx.policy is not None and not ctx.policy.shell and op not in INSPECTION_GIT_OPS:
+        return ToolResult(ok=False, error="permission_denied:shell")
     cwd = Path(ctx.cwd)
     tokens = _normalize_git_op_tokens(op, args.get("args", ""), cwd)
     command, options = _build_git_command(op, tokens)
     if op == "diff":
-        _validate_git_no_index_paths(tokens, options, ctx)
+        _validate_git_diff_paths(tokens, options, ctx)
     try:
         result = await _run_shell_process(command, cwd, GIT_TIMEOUT_S, ctx, MAX_OUTPUT_BYTES)
     except subprocess.TimeoutExpired as exc:
@@ -1138,6 +1204,15 @@ def _python_parallel_check(arguments: tuple[str, ...]) -> bool:
     return arguments[1] != "ruff" or (len(arguments) >= 3 and arguments[2] == "check")
 
 
+def _is_parallel_mutation_token(token: str) -> bool:
+    if token in _PARALLEL_CONTROL_TOKENS:
+        return True
+    flag = token.partition("=")[0]
+    if flag in _PARALLEL_MUTATION_FLAGS or flag.startswith("--cov"):
+        return True
+    return flag.startswith("-o") and not flag.startswith("--")
+
+
 def is_parallel_shell_command(command: object) -> bool:
     """Return whether ``command`` has a known local check/test shape."""
     if not isinstance(command, Sequence) or isinstance(command, str | bytes | bytearray):
@@ -1145,12 +1220,7 @@ def is_parallel_shell_command(command: object) -> bool:
     tokens = tuple(command)
     if not tokens or any(not isinstance(t, str) or not t for t in tokens):
         return False
-    if any(
-        t in _PARALLEL_CONTROL_TOKENS
-        or t.partition("=")[0] in _PARALLEL_MUTATION_FLAGS
-        or t.startswith("--cov")
-        for t in tokens
-    ):
+    if any(_is_parallel_mutation_token(t) for t in tokens):
         return False
     executable = Path(tokens[0]).name.lower().removesuffix(".exe")
     arguments = tokens[1:]

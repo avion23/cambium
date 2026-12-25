@@ -638,7 +638,7 @@ def canonical_action_message(action: dict[str, Any]) -> dict[str, str]:
         persisted["summary"] = user_summary(persisted["summary"])
     return {
         "role": "assistant",
-        "content": json.dumps(persisted, separators=(",", ":")),
+        "content": json.dumps(persisted, ensure_ascii=False, separators=(",", ":")),
     }
 
 
@@ -1309,22 +1309,117 @@ def omit_verbatim_evidence_item(content: str, index: int) -> str | None:
     return json.dumps(decoded, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
 
 
-def parent_envelope_lines(parent_envelope: dict[str, Any]) -> str:
-    """Render a bounded parent-outcome block."""
+_PARENT_CONTEXT_OPEN = "<cambium-parent-context>\n"
+_PARENT_CONTEXT_CLOSE = "\n</cambium-parent-context>"
+
+
+def _bounded_envelope_list_line(prefix: str, items: Sequence[Any], max_bytes: int) -> str:
+    full = prefix + ", ".join(map(str, items))
+    if _utf8_len(full) <= max_bytes:
+        return full
+    kept: list[str] = []
+    for idx, item in enumerate(items):
+        token = str(item)
+        remaining = len(items) - idx - 1
+        suffix = f", ... (+{remaining} more)" if remaining > 0 else ""
+        candidate = prefix + ", ".join([*kept, token]) + suffix
+        if _utf8_len(candidate) <= max_bytes:
+            kept.append(token)
+        else:
+            break
+    remaining = len(items) - len(kept)
+    if kept:
+        return prefix + ", ".join(kept) + f", ... (+{remaining} more)"
+    marker = f"{prefix}... (+{len(items)} more)"
+    return cap_utf8(marker, max(0, max_bytes))
+
+
+def _render_parent_envelope_lines(
+    parent_envelope: dict[str, Any],
+    *,
+    summary_text: str | None,
+    list_budget: int | None,
+) -> list[str]:
     lines = ["Parent task context:"]
-    if isinstance(parent_envelope.get("parent_task_id"), str):
-        lines.append(f"parent: {parent_envelope['parent_task_id']}")
-    summary = parent_envelope.get("summary")
-    if isinstance(summary, str) and summary.strip():
-        lines.append(f"parent summary: {summary}")
+    parent_id = parent_envelope.get("parent_task_id")
+    if isinstance(parent_id, str):
+        lines.append(f"parent: {parent_id}")
+    if summary_text is not None:
+        lines.append(f"parent summary: {summary_text}")
     for key in ("files_changed", "commits"):
         items = parent_envelope.get(key)
         if isinstance(items, list) and items:
-            lines.append(f"parent {key.replace('_', ' ')}: " + ", ".join(map(str, items)))
+            prefix = f"parent {key.replace('_', ' ')}: "
+            if list_budget is None:
+                lines.append(prefix + ", ".join(map(str, items)))
+            else:
+                lines.append(_bounded_envelope_list_line(prefix, items, list_budget))
     status = parent_envelope.get("status")
     if isinstance(status, str) and status.strip():
         lines.append(f"parent status: {status}")
-    return "\n".join(lines)
+    return lines
+
+
+def parent_envelope_lines(parent_envelope: dict[str, Any]) -> str:
+    """Render a bounded parent-outcome block that fits inside ``MAX_OBSERVATION_BYTES``."""
+    raw_summary = parent_envelope.get("summary")
+    summary_text = raw_summary if isinstance(raw_summary, str) and raw_summary.strip() else None
+    unbounded = "\n".join(
+        _render_parent_envelope_lines(parent_envelope, summary_text=summary_text, list_budget=None)
+    )
+    wrapper_bytes = _utf8_len(_PARENT_CONTEXT_OPEN) + _utf8_len(_PARENT_CONTEXT_CLOSE)
+    content_budget = MAX_OBSERVATION_BYTES - wrapper_bytes
+    if _utf8_len(unbounded) <= content_budget:
+        return unbounded
+
+    list_count = sum(
+        1
+        for key in ("files_changed", "commits")
+        if isinstance(parent_envelope.get(key), list) and parent_envelope[key]
+    )
+    fixed_no_summary = "\n".join(
+        _render_parent_envelope_lines(
+            {
+                k: v
+                for k, v in parent_envelope.items()
+                if k not in {"files_changed", "commits", "summary"}
+            },
+            summary_text=None,
+            list_budget=None,
+        )
+    )
+    remaining = max(0, content_budget - _utf8_len(fixed_no_summary) - list_count - 1)
+    if list_count > 0:
+        divisor = list_count * 2 if summary_text is not None else list_count
+        list_budget = max(64, remaining // divisor)
+    else:
+        list_budget = None
+    with_lists = "\n".join(
+        _render_parent_envelope_lines(parent_envelope, summary_text=None, list_budget=list_budget)
+    )
+    if summary_text is not None:
+        summary_budget = max(
+            0, content_budget - _utf8_len(with_lists) - _utf8_len("\nparent summary: ")
+        )
+        if summary_budget > 0:
+            summary_text = cap_utf8(summary_text, summary_budget)
+        else:
+            summary_text = None
+    rendered = "\n".join(
+        _render_parent_envelope_lines(
+            parent_envelope, summary_text=summary_text, list_budget=list_budget
+        )
+    )
+    if _utf8_len(rendered) > content_budget and list_budget is not None:
+        tight_budget = max(0, (content_budget - _utf8_len(fixed_no_summary) - list_count))
+        rendered = "\n".join(
+            _render_parent_envelope_lines(
+                parent_envelope,
+                summary_text=None,
+                list_budget=tight_budget // list_count,
+            )
+        )
+    return cap_utf8(rendered, content_budget)
 
 
 def parent_envelope_message(parent_envelope: dict[str, Any]) -> dict[str, str]:
@@ -1332,9 +1427,7 @@ def parent_envelope_message(parent_envelope: dict[str, Any]) -> dict[str, str]:
     return {
         "role": "user",
         "content": (
-            "<cambium-parent-context>\n"
-            + parent_envelope_lines(parent_envelope)
-            + "\n</cambium-parent-context>"
+            _PARENT_CONTEXT_OPEN + parent_envelope_lines(parent_envelope) + _PARENT_CONTEXT_CLOSE
         ),
     }
 

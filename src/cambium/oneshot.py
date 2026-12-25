@@ -593,9 +593,9 @@ def routing_state_path(config: OneShotConfig, repo: Path) -> Path:
     env_path = os.environ.get("CAMBIUM_ROUTING_STATE")
     if env_path:
         return Path(env_path).expanduser().resolve()
-    from .routing import DEFAULT_ROUTING_STATE_PATH
+    from .routing import default_routing_state_path
 
-    return DEFAULT_ROUTING_STATE_PATH
+    return default_routing_state_path()
 
 
 def _routing_debt(config: OneShotConfig, repo: Path) -> dict[str, Any]:
@@ -760,13 +760,16 @@ def _resolve_env_key_providers(
 
     environment: dict[str, str] = {}
     env_store = auth_store if auth_store is not None else AuthStore()
-    candidates = [
-        p
-        for p in load_providers(config.provider_config_path)
-        if p.api_key_env in config.provider_env_keys
-    ]
-    if set(config.provider_env_keys) - {p.api_key_env for p in candidates}:
+    providers = load_providers(config.provider_config_path)
+    _report_provider_quarantine(providers)
+    configured = [p for p in providers if p.api_key_env in config.provider_env_keys]
+    if set(config.provider_env_keys) - {p.api_key_env for p in configured}:
         raise ValueError("provider credential is not configured")
+    candidates = [p for p in configured if getattr(p, "enabled", True)]
+    if config.authorized_providers:
+        candidates = [p for p in candidates if p.name in config.authorized_providers]
+    if set(config.provider_env_keys) - {p.api_key_env for p in candidates}:
+        raise ValueError("provider credential lane is disabled or unauthorized")
     excluded = [
         f"{provider.name} ({reason})"
         for provider in candidates
