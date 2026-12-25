@@ -37,6 +37,7 @@ from .supervisor_plan import (
     fork_cache_compatible_supervisor,
     iter_store_events,
     merged_provider_env,
+    probe_unpinned_oauth_pool,
     provider_config_path,
     reject_duplicate_task_ownership,
     release_lane,
@@ -1090,6 +1091,22 @@ def resolve_assignment(host: ChildAdmissionHost, spec: dict[str, Any]) -> None:
 
 async def await_assignment(host: ChildAdmissionHost, spec: dict[str, Any], deadline: float) -> None:
     """Queue on actual capacity; wake on release, usage, or a known reset."""
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+        evicted = await asyncio.to_thread(
+            probe_unpinned_oauth_pool,
+            spec,
+            provider_environment=host.provider_environment,
+            oauth_store=host.oauth_store,
+            timeout_s=remaining,
+        )
+        if evicted and spec.get("assigned_provider") in evicted:
+            release_lane(host.lanes, spec)
+            host.lane_changed.set()
+            spec.pop("assigned_provider", None)
+            fanout = spec.get("fanout_config")
+            if isinstance(fanout, dict):
+                fanout.pop("model", None)
     await _await_lane(host, spec, deadline, resolve_assignment, announce_queue=True)
 
 

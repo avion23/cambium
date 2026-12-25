@@ -87,16 +87,17 @@ def _is_ruff_command(cmd: list[str]) -> bool:
             while probe < len(cmd):
                 token = cmd[probe]
                 if token == "-m":
-                    break
-                if token == "-c" or not token.startswith("-"):
+                    if probe + 1 >= len(cmd):
+                        return False
+                    return Path(cmd[probe + 1]).stem.casefold() == "ruff"
+                if token.startswith("-m") and len(token) > 2:
+                    return token[2:].casefold() == "ruff"
+                if token in {"-", "--"} or token.startswith("-c") or not token.startswith("-"):
                     return False
                 if token in {"-W", "-X", "--check-hash-based-pycs"}:
                     probe += 2
                     continue
                 probe += 1
-            if probe + 1 < len(cmd) and cmd[probe] == "-m":
-                idx = probe + 1
-                continue
             return False
         return Path(cmd[idx]).stem.casefold() == "ruff"
     return False

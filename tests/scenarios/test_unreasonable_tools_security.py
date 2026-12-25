@@ -338,3 +338,12 @@ def test_schema_constraints_tightened() -> None:
     assert validate_tool_call(
         read_batch, {"name": "read_batch", "arguments": {"paths": [f"f{i}" for i in range(17)]}}
     )
+
+
+def test_is_ruff_command_rejects_python_double_dash_and_compact_c() -> None:
+    from cambium.lint_diag import _is_ruff_command
+
+    assert _is_ruff_command(["python", "--", "-m", "ruff"]) is False
+    assert _is_ruff_command(["python", "-cimport sys", "-m", "ruff"]) is False
+    assert _is_ruff_command(["python", "-m", "ruff", "check", "a.py"]) is True
+    assert _is_ruff_command(["python", "-mruff", "check", "a.py"]) is True

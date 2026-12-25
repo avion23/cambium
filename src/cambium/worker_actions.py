@@ -169,6 +169,10 @@ _PROSE_JSON_ACTION_MARKERS = (
     '"type":"finish"',
     '"type": "finish"',
 )
+_PROSE_XML_ACTION_RE = re.compile(
+    r"</?(?:tool_call|function_calls|arg_key|arg_value)\b|<invoke\b",
+    re.IGNORECASE,
+)
 _STRICT_ACTION_DECODER = json.JSONDecoder()
 _LENIENT_ACTION_DECODER = json.JSONDecoder(strict=False)
 
@@ -589,6 +593,8 @@ def prose_finish_action(
     if text.startswith(("{", "[", "```")):
         return None
     if any(marker in text for marker in _PROSE_JSON_ACTION_MARKERS):
+        return None
+    if _PROSE_XML_ACTION_RE.search(text):
         return None
     if _PROSE_PREAMBLE_RE.match(text):
         return None

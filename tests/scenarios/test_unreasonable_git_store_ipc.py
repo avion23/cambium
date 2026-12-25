@@ -606,3 +606,12 @@ def test_status_replay_marks_historical_child_usage_events(tmp_path: Path) -> No
     usage = [e for e in events if e["kind"] == "usage_event" and e["task_id"] == "old-child"]
     assert len(usage) == 1
     assert usage[0][event_replay._STATUS_HISTORICAL_MARKER] is True
+
+
+def test_fencing_rejects_oversized_generation_tail(tmp_path: Path) -> None:
+    gen_file = tmp_path / ".cambium" / "generation"
+    gen_file.parent.mkdir(parents=True)
+    gen_file.write_bytes(b"5" + b" " * 127 + b"CORRUPT\n")
+    with pytest.raises(fencing.GenerationConflictError, match="128 bytes"):
+        fencing._read_generation_strict(gen_file)
+    assert fencing.read_generation(tmp_path) == 0

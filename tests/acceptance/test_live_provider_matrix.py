@@ -281,6 +281,24 @@ def _load_config_entry(path: Path, provider_name: str) -> dict[str, object]:
     pytest.fail("provider config does not contain the requested acceptance provider")
 
 
+def _default_cache_provider(entries: list[dict[str, object]]) -> str | None:
+    for entry in entries:
+        name = entry.get("name")
+        if (
+            isinstance(name, str)
+            and entry.get("auth", "api_key") == "api_key"
+            and "price_per_1m_cached_in" in entry
+            and entry.get("pricing_known") is True
+        ):
+            return name
+    if any(
+        entry.get("name") == "opencode-zen" and entry.get("auth", "api_key") == "api_key"
+        for entry in entries
+    ):
+        return "opencode-zen"
+    return None
+
+
 def _default_provider_name(provider_env: str, entries: list[dict[str, object]]) -> str | None:
     """Choose a conservative default provider from a local config.
 
@@ -289,27 +307,19 @@ def _default_provider_name(provider_env: str, entries: list[dict[str, object]]) 
     paid/cache lane when the config does not describe one.
     """
 
+    enabled_entries = [entry for entry in entries if entry.get("enabled", True) is not False]
+    enabled_names = {entry.get("name") for entry in enabled_entries}
     if provider_env == CODEX_PROVIDER_ENV:
-        return "codex"
+        return "codex" if "codex" in enabled_names else None
     if provider_env == ZAI_PROVIDER_ENV:
-        return "zai"
+        return "zai" if "zai" in enabled_names else None
     if provider_env == OPENCODE_ZEN_PROVIDER_ENV:
-        return "opencode-zen"
+        return next((n for n in ("opencode-zen", "opencode-go") if n in enabled_names), None)
     if provider_env == CACHE_PROVIDER_ENV:
-        for entry in entries:
-            name = entry.get("name")
-            if (
-                isinstance(name, str)
-                and "price_per_1m_cached_in" in entry
-                and entry.get("pricing_known") is True
-            ):
-                return name
-        if any(entry.get("name") == "opencode-zen" for entry in entries):
-            return "opencode-zen"
-        return None
+        return _default_cache_provider(enabled_entries)
     if provider_env in (OPENROUTER_FREE_PROVIDER_ENV, OPENROUTER_PAID_PROVIDER_ENV):
         candidates: list[dict[str, object]] = []
-        for entry in entries:
+        for entry in enabled_entries:
             name = entry.get("name")
             if not isinstance(name, str) or "openrouter" not in name.casefold():
                 continue
@@ -928,6 +938,8 @@ def test_codex_restart_and_reuse() -> None:
 
 @pytest.mark.acceptance
 def test_zai_rolling_windows(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    if not os.environ.get(QUOTA_DB_ENV):
+        monkeypatch.setenv(QUOTA_DB_ENV, str(tmp_path / "zai-quota.db"))
     context = _api_provider_context(
         ZAI_CONFIG_ENV,
         ZAI_PROVIDER_ENV,

@@ -639,3 +639,27 @@ def test_oauth_deadline_and_lock_file_stat_validation(
     )
     with pytest.raises(OAuthStoreError, match="hard links"):
         _validate_lock_file_stat(bad_nlink)  # type: ignore[arg-type]
+
+
+def test_redact_error_text_handles_single_label_slash_pw_and_quoted_auth() -> None:
+    assert (
+        redact_error_text("https://user:p@ss/w0rd@internal/v1", "")
+        == "https://[REDACTED]@internal/v1"
+    )
+    assert (
+        redact_error_text("https://user:1234/pass@api.example.com/v1", "")
+        == "https://[REDACTED]@api.example.com/v1"
+    )
+    assert (
+        redact_error_text('Authorization: Bearer "sk-secret-123456"', "")
+        == 'Authorization: Bearer "[REDACTED]"'
+    )
+    assert redact_error_text("Bearer 'secret123456'", "") == "Bearer '[REDACTED]'"
+    for safe in (
+        "https://api.example.com/@scope/pkg",
+        "https://api.example.com:8080/users/alice@example.com",
+        "http://internal:8080/@scope/pkg",
+        "short Bearer abc",
+        "Basic authentication failed",
+    ):
+        assert redact_error_text(safe, "") == safe

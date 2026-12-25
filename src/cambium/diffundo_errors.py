@@ -25,26 +25,93 @@ from .diffundo_types import (
     ProviderOutcome,
 )
 
-_URL_HOST_LOOKAHEAD = (
-    r"(?:localhost|\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-fA-F:]+\]"
-    r"|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)(?::\d+)?"
-)
-_URL_CREDENTIALS_RE = re.compile(
-    r"(?P<scheme>\b[a-z][a-z0-9+.-]*://)"
-    r"(?:"
-    r"[^\s/?#]+@(?=(?:" + _URL_HOST_LOOKAHEAD + r"|(?![^\s?#]*@)[^\s/?#@]+)(?:[/?#\s]|\Z))"
-    r"|[^\s/?#:]+:(?!\d+(?:[/?#\s]|\Z))[^\s?#]*?@(?=" + _URL_HOST_LOOKAHEAD + r"(?:[/?#\s]|\Z))"
-    r")",
-    re.IGNORECASE,
-)
+_URL_SPAN_RE = re.compile(r"\b([a-z][a-z0-9+.-]*://)([^\s\"'<>]+)", re.IGNORECASE)
+_IPV4_RE = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}\Z")
+_IPV6_HOSTPORT_RE = re.compile(r"\[[0-9a-fA-F:]+\](?::(\d+))?\Z")
 _AUTH_HEADER_CREDENTIALS_RE = re.compile(
-    r"(\bauthorization\s*[:=]\s*(?:bearer|basic)\s+)[^\s,;\"']+"
-    r"|(\bbearer\s+)[^\s,;\"']{6,}"
-    r"|(\bbasic\s+)(?=[A-Za-z0-9._~+/:=-]*[0-9=:+/]|(?-i:(?=[^\s]*[a-z])(?=[^\s]*[A-Z])))"
-    r"[^\s,;\"']{4,}",
+    r"(\bauthorization\s*[:=]\s*(?:bearer|basic)\s+)([\"']?)([^\s,;\"']+)\2"
+    r"|(\bbearer\s+)([\"']?)([^\s,;\"']{6,})\5"
+    r"|(\bbasic\s+)([\"']?)(?=[A-Za-z0-9._~+/:=-]*[0-9=:+/]"
+    r"|(?-i:(?=[^\s\"']*[a-z])(?=[^\s\"']*[A-Z])))"
+    r"([^\s,;\"']{4,})\8",
     re.IGNORECASE,
 )
 _REDACTED = "[REDACTED]"
+
+
+def _split_authority_tail(body: str) -> tuple[str, str]:
+    for idx, ch in enumerate(body):
+        if ch in "/?#":
+            return body[:idx], body[idx:]
+    return body, ""
+
+
+def _is_valid_port(port_text: str | None) -> bool:
+    if port_text is None:
+        return True
+    if not port_text.isascii() or not port_text.isdigit():
+        return False
+    port = int(port_text)
+    return 1 <= port <= 65535
+
+
+def _host_and_valid(text: str) -> tuple[str, bool]:
+    if not text or "@" in text or "/" in text:
+        return "", False
+    if text.startswith("["):
+        match = _IPV6_HOSTPORT_RE.fullmatch(text)
+        if match is None or not _is_valid_port(match.group(1)):
+            return "", False
+        return text.split("]", 1)[0] + "]", True
+    if ":" in text:
+        host, sep, port_text = text.partition(":")
+        if not host or ":" in port_text or not sep or not _is_valid_port(port_text):
+            return "", False
+        return host, True
+    return text, True
+
+
+def _is_valid_hostport(text: str) -> bool:
+    return _host_and_valid(text)[1]
+
+
+def _is_explicit_host(hostport: str) -> bool:
+    host, valid = _host_and_valid(hostport)
+    if not valid:
+        return False
+    if host.startswith("[") or host.casefold() == "localhost":
+        return True
+    if _IPV4_RE.fullmatch(host) is not None:
+        return True
+    return "." in host
+
+
+def _redact_url_match(match: re.Match[str]) -> str:
+    scheme = match.group(1)
+    raw_body = match.group(2)
+    body = raw_body.rstrip(".,;)")
+    suffix = raw_body[len(body) :]
+    authority, tail = _split_authority_tail(body)
+    if "@" in authority:
+        _, hostport = authority.rsplit("@", 1)
+        if _is_explicit_host(hostport) or (_is_valid_hostport(hostport) and "@" not in tail):
+            return f"{scheme}{_REDACTED}@{hostport}{tail}{suffix}"
+    valid_authority = _is_valid_hostport(authority)
+    has_malformed_slash_pw = ":" in authority and (
+        not valid_authority
+        or (not authority.startswith("[") and not _is_explicit_host(authority) and "@" in tail)
+    )
+    if has_malformed_slash_pw:
+        require_explicit = valid_authority
+        idx = body.rfind("@")
+        while idx >= 0:
+            after_at = body[idx + 1 :]
+            seg, _ = _split_authority_tail(after_at)
+            ok = _is_explicit_host(seg) if require_explicit else _is_valid_hostport(seg)
+            if ok:
+                return f"{scheme}{_REDACTED}@{after_at}{suffix}"
+            idx = body.rfind("@", 0, idx)
+    return match.group(0)
 
 
 _CLOUDFLARE_1010_RE = re.compile(
@@ -657,11 +724,12 @@ def account_quota_owner(body: str | Mapping[str, Any], api_key: str) -> str | No
 def redact_error_text(message: str, api_key: str) -> str:
     """Remove credentials while retaining safe provider diagnostics."""
     redacted = message.replace(api_key, _REDACTED) if api_key else message
-    redacted = _URL_CREDENTIALS_RE.sub(r"\g<scheme>" + _REDACTED + "@", redacted)
+    redacted = _URL_SPAN_RE.sub(_redact_url_match, redacted)
 
     def _replace_auth(match: re.Match[str]) -> str:
-        prefix = match.group(1) or match.group(2) or match.group(3) or ""
-        return f"{prefix}{_REDACTED}"
+        prefix = match.group(1) or match.group(4) or match.group(7) or ""
+        quote = match.group(2) or match.group(5) or match.group(8) or ""
+        return f"{prefix}{quote}{_REDACTED}{quote}"
 
     return _AUTH_HEADER_CREDENTIALS_RE.sub(_replace_auth, redacted)
 

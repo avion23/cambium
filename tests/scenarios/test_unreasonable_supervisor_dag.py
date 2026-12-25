@@ -679,3 +679,112 @@ def test_emit_typed_task_failure_emits_provider_infeasible_only_for_no_creds(
         assert events.count("provider_infeasible") == 1
 
     asyncio.run(scenario())
+
+
+def test_unpinned_pool_evicts_oauth_provider_when_refresh_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cambium import supervisor_children, supervisor_plan
+    from cambium.oauth import OAuthDoc, OAuthStore, RefreshUnavailableError
+    from cambium.routing import DebtStore, LaneState
+    from cambium.supervisor_children import ChildAdmissionHost
+
+    cfg = tmp_path / "providers.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "providers": [
+                    {
+                        "name": "codex",
+                        "tier": "fast",
+                        "auth": "codex_chatgpt",
+                        "protocol": "codex_responses",
+                        "model": "gpt-6-luna",
+                        "priority": 0,
+                        "enabled": True,
+                    },
+                    {
+                        "name": "zai",
+                        "tier": "fast",
+                        "auth": "api_key",
+                        "protocol": "chat_completions",
+                        "base_url": "https://api.z.ai/api/coding/paas/v4",
+                        "api_key_env": "CAMBIUM_PROVIDER_ZAI_API_KEY",
+                        "model": "glm-5.3",
+                        "priority": 2,
+                        "enabled": True,
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = OAuthStore(tmp_path / "oauth.json")
+    store.save_provider(
+        OAuthDoc(
+            provider="codex",
+            access_token="expired-access",
+            refresh_token="expired-refresh",
+            expires_at=1.0,
+            account_id="acct-1",
+        )
+    )
+    lanes = {"codex": LaneState(), "zai": LaneState()}
+    lanes["codex"].in_flight = 1
+    spec: dict[str, Any] = {
+        "task_id": "pool-failover",
+        "task": "hello",
+        "provider_config_path": str(cfg),
+        "_provider_pinned": False,
+        "assigned_provider": "codex",
+        "_lane_reserved": True,
+        "authorized_providers": ["codex", "zai"],
+        "authorized_providers_explicit": True,
+        "model_candidates": ["gpt-6-luna", "glm-5.3"],
+        "fanout_config": {"tier": "fast", "model": "gpt-6-luna"},
+        "provider_env_keys": ["CAMBIUM_PROVIDER_ZAI_API_KEY"],
+    }
+
+    async def noop_emit(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    host = ChildAdmissionHost(
+        session_dir=tmp_path,
+        store=None,
+        debt_store=DebtStore(tmp_path / "routing.json"),
+        oauth_store=store,
+        provider_environment={"CAMBIUM_PROVIDER_ZAI_API_KEY": "zai-test-key-123456"},
+        context_reuse=False,
+        session_tasks=[{"task_id": "pool-failover", "spec": spec}],
+        pending_children={},
+        child_envelopes={},
+        task_epochs={},
+        child_tasks={},
+        child_runners={},
+        child_completion={},
+        child_parent={},
+        admitted_children={},
+        child_result_by_task={},
+        child_result_meta={},
+        child_result_by_generation={},
+        child_result_emitted=set(),
+        results={},
+        lanes=lanes,
+        lane_changed=asyncio.Event(),
+        task_group=None,
+        next_rid=lambda: "rid-1",
+        emit=noop_emit,
+        supervise_task=lambda _s: asyncio.sleep(0),  # type: ignore[arg-type]
+    )
+
+    def fail_refresh(*_args: Any, **_kwargs: Any) -> Any:
+        raise RefreshUnavailableError("simulated issuer 503")
+
+    monkeypatch.setattr(supervisor_plan.TokenManager, "ensure_fresh", fail_refresh)
+    asyncio.run(supervisor_children.await_assignment(host, spec, deadline=time.monotonic() + 30.0))
+
+    assert spec["assigned_provider"] == "zai"
+    assert spec["authorized_providers"] == ["zai"]
+    assert lanes["codex"].in_flight == 0
+    assert lanes["zai"].in_flight == 1
+    assert any(item[0] == "codex" for item in spec["_provider_infeasible"])

@@ -1310,6 +1310,35 @@ def test_prose_finish_guards_byte_limit_and_finalized_state(tmp_path: Path) -> N
     )
     assert worker_actions.prose_finish_action(res, can_finish_from_prose=True) is None
 
+    xml_tool_calls = (
+        "<tool_call>edit_file\npath: calc.py\nold_string: def add(a, b):\n"
+        "    return a + b</arg_value><arg_key>new_string: def add(a, b):\n"
+        '    """Return the sum."""\n    return a + b</arg_value></tool_call>',
+        '<function_calls><invoke name="edit_file"></invoke></function_calls>',
+        "Finished editing:\n<arg_key>path</arg_key><arg_value>calc.py</arg_value>",
+    )
+    for snippet in xml_tool_calls:
+        bad = CallResult(
+            content=snippet,
+            provider="zai",
+            model="glm-5.3",
+            tier=ProviderTier.FAST,
+            usage={},
+            latency_s=0.01,
+        )
+        assert worker_actions.prose_finish_action(bad, can_finish_from_prose=True) is None
+
+    # Legitimate prose mentioning a finished change must still pass.
+    ok_prose = CallResult(
+        content="Added a one-line docstring to add in calc.py and verified add(2, 3) == 5.",
+        provider="zai",
+        model="glm-5.3",
+        tier=ProviderTier.FAST,
+        usage={},
+        latency_s=0.01,
+    )
+    assert worker_actions.prose_finish_action(ok_prose, can_finish_from_prose=True) is not None
+
     wt = _make_worktree(tmp_path / "wt")
     runner = worker._AgentLoopRunner(
         config=_agent_config(wt, requires_commit=False),

@@ -33,6 +33,8 @@ from .checkpoints import (
     validate_provider_boundary,
 )
 from .oauth import (
+    DEFAULT_HTTP_TIMEOUT_S,
+    DEFAULT_LOCK_TIMEOUT_S,
     DEFAULT_REFRESH_MARGIN_S,
     OAuthError,
     OAuthMissingError,
@@ -920,6 +922,80 @@ def _filter_feasible_providers(
         raise NoCredentialFeasibleProvidersError()
     spec["authorized_providers"] = [provider.name for provider in feasible]
     return feasible, frozenset(provider.name for provider in feasible)
+
+
+def probe_unpinned_oauth_pool(
+    spec: dict[str, Any],
+    *,
+    provider_environment: Mapping[str, str] | None = None,
+    oauth_store: OAuthStore | None = None,
+    timeout_s: float | None = None,
+) -> tuple[str, ...]:
+    """Evict unpinned pool Codex OAuth providers whose refresh fails when a backup exists."""
+    if spec.get("_provider_pinned"):
+        return ()
+    authorized_raw = spec.get("authorized_providers")
+    candidates_raw = spec.get("model_candidates")
+    if (
+        not isinstance(authorized_raw, list)
+        or len(authorized_raw) <= 1
+        or not isinstance(candidates_raw, list)
+        or not candidates_raw
+    ):
+        return ()
+    source = merged_provider_env(provider_environment)
+    codex_names = sorted(codex_oauth_provider_names(spec, source))
+    if not codex_names:
+        return ()
+    try:
+        providers = load_providers(provider_config_path(source, spec))
+    except (OSError, ValueError):
+        return ()
+    authorized_set = set(authorized_raw)
+    candidate_set = set(candidates_raw)
+    has_non_oauth_backup = any(
+        getattr(provider, "enabled", True)
+        and provider.auth is not AuthMode.CODEX_CHATGPT
+        and provider.name in authorized_set
+        and provider.model in candidate_set
+        and provider_credential_ready_at_admission(provider, provider_environment, oauth_store)
+        for provider in providers
+    )
+    if not has_non_oauth_backup:
+        return ()
+    store = OAuthStore() if oauth_store is None else oauth_store
+    client_id = source.get("CAMBIUM_CODEX_CLIENT_ID") or None
+    refresh_timeout = (
+        max(1.0, min(DEFAULT_HTTP_TIMEOUT_S, timeout_s))
+        if timeout_s is not None
+        else DEFAULT_HTTP_TIMEOUT_S
+    )
+    lock_timeout = (
+        max(2.0, min(DEFAULT_LOCK_TIMEOUT_S, max(2.0, timeout_s)))
+        if timeout_s is not None
+        else DEFAULT_LOCK_TIMEOUT_S
+    )
+    evicted: list[str] = []
+    for provider_name in codex_names:
+        manager = TokenManager(
+            store=store,
+            provider=provider_name,
+            client_id=client_id,
+            refresh_timeout_s=refresh_timeout,
+            lock_timeout_s=lock_timeout,
+        )
+        try:
+            manager.ensure_fresh()
+        except OAuthError as exc:
+            _record_infeasible_providers(spec, [(provider_name, f"oauth refresh failed: {exc}")])
+            evicted.append(provider_name)
+    if evicted:
+        evicted_set = set(evicted)
+        spec["authorized_providers"] = [
+            name for name in authorized_raw if isinstance(name, str) and name not in evicted_set
+        ]
+        spec["authorized_providers_explicit"] = True
+    return tuple(evicted)
 
 
 def _capability_routing_request(requirements: Any) -> RoutingRequest:

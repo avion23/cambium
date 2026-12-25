@@ -141,10 +141,9 @@ def _generation_lock(worktree: Path) -> Iterator[Path]:
 
 def _read_generation_path(path: Path) -> int:
     try:
-        generation = int(path.read_text(encoding="ascii").strip(), 10)
-    except (OSError, UnicodeError, ValueError):
+        return _read_generation_strict(path)
+    except GenerationConflictError:
         return 0
-    return generation if generation >= 0 else 0
 
 
 def _read_generation_strict(path: Path) -> int:
@@ -158,10 +157,20 @@ def _read_generation_strict(path: Path) -> int:
             raise GenerationConflictError(f"generation file must not be a symlink: {path}") from exc
         raise GenerationConflictError(f"cannot read generation file {path}: {exc}") from exc
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
             raise GenerationConflictError(f"generation file must be a regular file: {path}")
-        raw_bytes = os.read(fd, 128)
-        raw = raw_bytes.decode("ascii")
+        if st.st_size > 128:
+            raise GenerationConflictError(f"generation file exceeds 128 bytes: {path}")
+        chunks = bytearray()
+        while len(chunks) < 129:
+            chunk = os.read(fd, 129 - len(chunks))
+            if not chunk:
+                break
+            chunks.extend(chunk)
+        if len(chunks) > 128:
+            raise GenerationConflictError(f"generation file exceeds 128 bytes: {path}")
+        raw = chunks.decode("ascii")
     except (OSError, UnicodeError) as exc:
         raise GenerationConflictError(f"cannot read generation file {path}: {exc}") from exc
     finally:
